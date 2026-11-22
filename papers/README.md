@@ -6,7 +6,7 @@ The PDFs are **not in git**: most are publisher, arXiv or author copies that we 
 scripts/fetch-papers.sh   # downloads missing PDFs into papers/ and verifies each sha256
 ```
 
-Manifest rows marked `manual` have no public direct download. They were obtained by hand: Chu et al. 2009, Hölldobler et al. 2010, and CCAnr 2015. Fetch them via your library access and save them under the slug shown; the script then verifies them. A `MISMATCH` means the upstream file changed, for example a newer arXiv version. The notes cite the pinned version.
+Manifest rows marked `manual` have no public direct download. They were obtained by hand: Chu et al. 2009, Hölldobler et al. 2010, Pipatsrisawat & Darwiche 2011, CCAnr 2015, and CUD@SAT 2015 (author draft). Fetch them via your library access and save them under the slug shown; the script then verifies them. A `MISMATCH` means the upstream file changed, for example a newer arXiv version. The notes cite the pinned version.
 
 ## Layout
 
@@ -24,10 +24,3 @@ Manifest rows marked `manual` have no public direct download. They were obtained
 4. For a core paper, also write a note.
 
 Mark anything you did not read as `[unverified]`.
-
-## Still wanted
-
-| Slug to use | Paper |
-|---|---|
-| `2011-pipatsrisawat-resolution` | Pipatsrisawat, Darwiche. *On the Power of Clause-Learning SAT Solvers as Resolution Engines*. AIJ 175, 2011 (low priority: theory covered by Atserias et al. and Buss–Nordström) |
-| `2015-dalpalu-cudasat` | Dal Palù, Dovier, Formisano, Pontelli. *CUD@SAT: SAT Solving on GPUs*. JETAI 27(3), 2015 (low priority: outdated GPU baseline) |

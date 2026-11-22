@@ -1,6 +1,6 @@
 # Literature report: entry point
 
-The archive holds 70 papers, listed with sha256 in `papers/manifest.tsv` and downloaded by `scripts/fetch-papers.sh`; the PDFs are gitignored. There are also per-paper notes in `papers/notes/` and BibTeX in `papers/bib/`. Two area reports carry the full index tables, theme syntheses and claim checks:
+The archive holds 72 papers, listed with sha256 in `papers/manifest.tsv` and downloaded by `scripts/fetch-papers.sh`; the PDFs are gitignored. There are also per-paper notes in `papers/notes/` and BibTeX in `papers/bib/`. Two area reports carry the full index tables, theme syntheses and claim checks:
 
 - [`cpu.md`](cpu.md) covers CDCL foundations, simplification and structure, SDCL/PR, proofs, proof complexity, memory locality, incrementality and parallelism, and the 2025/2026 competition results.
 - [`gpu.md`](gpu.md) covers continuous/Fourier search, GPU hybrids, local search with CDCL, learned guidance, LLM-evolved solvers, and what a single 8 GB RDNA4 budget implies.
@@ -67,11 +67,11 @@ This page is the synthesis: what the evidence says, what it means for this proje
 | AE-Kissat-MAB won the 2025 main track | Verified |
 | Slab allocator 23% + prefetch 12% (2010) | Partially. §5.1: 23% average runtime reduction for "cache clause" + slab vs basic riss. The 12% is a *separate* prefetching result, not additional on top. The best combination used 39.7% of baseline cycles. Setup: riss, 40 SC2009 industrial instances, Opteron 285 (2010-era) |
 | Huge pages "nearly free" speedup | Partially: real (≈19% on Glucose), but system- and workload-dependent |
-| CDCL simulates resolution, "so the gap is heuristics" | Partially: the simulation result holds, the inference does not follow |
+| CDCL simulates resolution, "so the gap is heuristics" | Partially: the theorem holds for the CLR model (asserting learning, suitable restarts, nondeterministic decisions; Pipatsrisawat & Darwiche 2011 §§5–6). The inference that the practical gap is only heuristics does not follow |
 | CaDiCaL 3.0 features, Factoring no-regression, Backtrackable Inprocessing 1.5× | Verified / partially / partially (1.48× is a ratio of *additional* BMC bounds) |
 
 ## Missing papers
 
-The user supplied Hölldobler et al. 2010, Chu et al. 2009 and CCAnr 2015. Two low-priority papers remain unobtainable: Pipatsrisawat & Darwiche (AIJ 2011) and CUD@SAT (JETAI 2015). See `papers/README.md`.
+None. The user supplied the five papers that could not be downloaded automatically (manifest source `manual`).
 
 Also worth adding later, not yet archived: Kissat-MAB (Cherif, Habet, Terrioux); the satsuma-iter and Lymphosat system descriptions once the SC2026 proceedings appear; the IDRUP/LIDRUP incremental-proof formats; and Gauss–Jordan in CryptoMiniSat 5 (Soos, Gocht, Meel, CAV 2020).

@@ -38,7 +38,7 @@ PDFs reside in `papers/`, detailed core notes in `papers/notes/`, and citations 
 | 2022-baek-frat | A Flexible Proof Format for SAT Solver-Elaborator Communication | LMCS 2022 | background | ✓ | FRAT |
 | 2023-pollitt-lrat | Faster LRAT Checking Than Solving with CaDiCaL | SAT 2023 | background | ✓ | LRAT |
 | 2011-atserias-clause-learning | Clause-Learning Algorithms with Many Restarts and Bounded-Width Resolution | JAIR 2011 | background | ✓ | CDCL, resolution |
-| 2011-pipatsrisawat-resolution | On the Power of Clause-Learning SAT Solvers as Resolution Engines | Artificial Intelligence 2011 | background | ✗ | CDCL, resolution |
+| 2011-pipatsrisawat-resolution | On the Power of Clause-Learning SAT Solvers as Resolution Engines | Artificial Intelligence 2011 | background | ✓ (supplied by the user) | CDCL, resolution |
 | 2003-zhang-cache | Cache Performance of SAT Solvers | SAT 2003 | core | ✓ | BCP, cache, watched literals |
 | 2010-holldobler-resource | Improving Resource-Unaware SAT Solvers | LPAR 2010 | core | ✓ (supplied by the user) | cache, profiling, clause layout |
 | 2010-manthey-resource-usage | Towards Improving the Resource Usage of SAT Solvers | POS 2010 | background | ✓ | cache, prefetch, watch lists |
@@ -128,7 +128,7 @@ Other paper code repositories: [SBVA](https://github.com/hgarrereyn/SBVA) HEAD `
 |---|---|---|
 | 1. LPAR 2010 slab and clause representations up to 23%, plus prefetch 12% | Partially verified (paper later supplied by the user) | §5.1: 23% average runtime reduction for cache clause + slab vs basic riss; prefetching 12% is a separate experiment without the clause changes, not 12% more on top. Combinations (Table 3) reach 39.7% of baseline cycles. 40 SC2009 industrial instances, Opteron 285; see [note](../../papers/notes/2010-holldobler-resource.md). |
 | 2. Huge pages reduce propagation TLB misses with nearly free speedup | Partially verified | Fichte et al. §§3.1, 5.2, Table 2: approximately 90% of sampled TLB misses in propagation; Glucose 3.72 vs 4.58 hours on common-solved cases. THP effectiveness, allocation overhead and system costs are workload-dependent. |
-| 3. CDCL with restarts polynomially simulates general resolution, so gap is heuristics | Partially verified | Atserias et al. bounded-width/restart result and Buss–Nordström chapter analyze theoretical simulation under specific models; Pipatsrisawat PDF unavailable. Existential proof simulation does not identify all practical performance gaps as heuristics. |
+| 3. CDCL with restarts polynomially simulates general resolution, so gap is heuristics | Partially verified | Pipatsrisawat & Darwiche 2011 §§5–6 (Theorems 1–4) prove it for the CLR model: asserting learning, suitable restarts, nondeterministic decisions. Atserias et al. give the bounded-width analogue. Existential proof simulation does not identify all practical performance gaps as heuristics; see [note](../../papers/notes/2011-pipatsrisawat-resolution.md). |
 | 4. SDCL has short pigeonhole proofs without new variables; practical pruning remains hard | Verified with qualifications | Heule et al. 2017 §§5,7; 2019 §§4,7. These are family-specific constructions/experiments and reduct checks add substantial cost, not an efficient universal procedure. |
 | 5. CaDiCaL 3.0 adds Kissat closure, sweeping, BVA, implied literals and work-based scheduling | Verified with qualifications | 2026 CaDiCaL abstract and §§3–6; implied literals are propagation consequences under assumptions, not all logical consequences; work estimates are deterministic ticks. |
 | 6. Factoring helps hard combinatorial cases without competition-set degradation | Partially verified | Factoring §§3,5 report gains and competition aggregate; family outcomes vary, with easier pigeonhole instances degrading. No universal no-regression conclusion. |
@@ -139,4 +139,4 @@ Other paper code repositories: [SBVA](https://github.com/hgarrereyn/SBVA) HEAD `
 ## Download failures
 
 - Hölldobler et al. 2010 and Chu et al. 2009 were unreachable automatically (Springer returned HTML, academia.edu 403, the author host served an anti-bot page, IOS Press 403). The user supplied both later; their manifest source is `manual`.
-- Pipatsrisawat and Darwiche, *On the Power of Clause-Learning SAT Solvers as Resolution Engines*: [author PDF](https://reasoning.cs.ucla.edu/fetch.php?id=109&type=pdf) timed out; bibliographic [abstract](https://www.sciencedirect.com/science/article/pii/S0004370210001669).
+- Pipatsrisawat and Darwiche 2011: the [author PDF](https://reasoning.cs.ucla.edu/fetch.php?id=109&type=pdf) timed out. The user supplied the paper later (manifest source `manual`).

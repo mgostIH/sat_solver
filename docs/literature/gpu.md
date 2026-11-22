@@ -16,7 +16,7 @@ The PDF marker refers to an archived paper in `papers/`; core notes are in `pape
 | 2025-dai-turbosat | TurboSAT: Gradient-Guided Boolean Satisfiability Accelerated on GPU-CPU Hybrid System | arXiv 2025 | core | ✓ | GPU, differentiable, CDCL |
 | 2021-prevot-gpusharesat | Leveraging GPUs for Effective Clause Sharing in Parallel SAT Solving | SAT 2021 | core | ✓ | portfolio, bitsets, sharing |
 | 2024-osama-parafrost | Certified SAT Solving with GPU Accelerated Inprocessing | FMSD 2024, online 2023 | core | ✓ | GPU, BVE, proof, reconstruction |
-| 2015-dalpalu-cudasat | CUD@SAT: SAT Solving on GPUs | JETAI 2015 | background | ✗ | GPU BCP. GPAP §3.3 reports up to 15× against the authors' simplified CPU propagator, not modern watched literals. |
+| 2015-dalpalu-cudasat | CUD@SAT: SAT Solving on GPUs | JETAI 2015 (author draft) | background | ✓ (supplied by the user) | GPU BCP. About 15× against the authors' sequential scan-based CPU prototype on a replicated-clause stress test (§5.1, Table 1); not compared with watched-literal propagation. |
 | 2012-balint-probsat | Choosing Probability Distributions for Stochastic Local Search and the Role of Make versus Break | SAT 2012 | core | ✓ | SLS, break counts |
 | 2022-cai-deepcooperation | Deep Cooperation of CDCL and Local Search for SAT | IJCAI 2022 extended abstract of SAT 2021 | core | ✓ | phases, conflict frequency |
 | 2022-cai-targetphases | Better Decision Heuristics in CDCL through Local Search and Target Phases | JAIR 2022 | core | ✓ | phases, CDCL, SLS |
@@ -82,6 +82,6 @@ Observed HEAD via `git ls-remote` (not cloned): [FastFourierSAT](https://github.
 ## Download failures
 
 - `2015-cai-ccanr`: the [Springer PDF](https://link.springer.com/content/pdf/10.1007/978-3-319-24318-4_1.pdf) returned HTML; the user later supplied the paper (manifest source `manual`).
-- `2015-dalpalu-cudasat`: [publisher PDF](https://www.tandfonline.com/doi/pdf/10.1080/0952813X.2014.954274) returned HTTP 403. Background summary is from GPAP's related-work discussion; no paywall bypass attempted.
+- `2015-dalpalu-cudasat`: the [publisher PDF](https://www.tandfonline.com/doi/pdf/10.1080/0952813X.2014.954274) returned HTTP 403. The user supplied the author draft later (manifest source `manual`).
 
 The initially supplied Freiburg URLs for target phases and ParaFROST timed out, but the same papers were retrieved from JAIR and Eindhoven's open institutional repository respectively.
