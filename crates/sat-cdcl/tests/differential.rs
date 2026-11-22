@@ -600,6 +600,94 @@ fn elimination_incremental_random_sessions() {
 }
 
 #[test]
+fn factor_incremental_user_variables_and_assumptions() {
+    for (eliminate, probe, substitute, sweep) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, true, false),
+        (false, false, false, true),
+    ] {
+        let mut solver = Solver::new(Config {
+            factor: true,
+            eliminate,
+            probe,
+            substitute,
+            sweep,
+            subsume: false,
+            ..Config::default()
+        });
+        let mut cnf = Cnf::with_vars(6);
+        for a in 0..3 {
+            for b in 3..6 {
+                let clause = [Var::from_index(a).positive(), Var::from_index(b).positive()];
+                cnf.add_clause(&clause);
+                solver.add_clause(&clause);
+            }
+        }
+        check_query(&mut solver, &cnf, &[], false, "factor initial");
+        assert!(solver.stats().factor_variables > 0);
+        assert_eq!(solver.num_vars(), 6);
+        let new = solver.new_var();
+        assert_eq!(new.index(), 6);
+        for clause in [[new.positive(), Var::from_index(0).negative()], [new.negative(), Var::from_index(3).negative()]]
+        {
+            cnf.add_clause(&clause);
+            solver.add_clause(&clause);
+        }
+        for a in [new.positive(), new.negative()] {
+            for b in [Var::from_index(0).positive(), Var::from_index(0).negative()] {
+                check_query(&mut solver, &cnf, &[a, b], false, "factor incremental");
+            }
+        }
+        let exported = solver.simplified_cnf();
+        assert!(exported.num_vars() >= solver.num_vars());
+    }
+}
+
+#[test]
+fn factor_random_formulas_match_brute_force() {
+    let mut rng = Rng::new(0xfac7);
+    for case in 0..200 {
+        let extra = generate::messy(&mut rng, 8, 1 + (case % 18), 4);
+        let mut cnf = Cnf::with_vars(8);
+        for a in 0..3 {
+            for b in 3..6 {
+                cnf.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
+            }
+        }
+        for clause in extra.clauses() {
+            cnf.add_clause(clause);
+        }
+        let expected = brute_force(&cnf).is_some();
+        for (eliminate, probe, substitute, sweep) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, true, false),
+            (false, false, false, true),
+        ] {
+            let mut solver = Solver::new(Config {
+                factor: true,
+                eliminate,
+                probe,
+                substitute,
+                sweep,
+                subsume: false,
+                ..Config::default()
+            });
+            solver.add_cnf(&cnf);
+            match solver.solve() {
+                Status::Sat => {
+                    assert!(expected, "case {case}");
+                    check_model(&cnf, &solver.model().unwrap()).unwrap();
+                }
+                Status::Unsat => assert!(!expected, "case {case}"),
+                Status::Unknown => panic!("unexpected interruption"),
+            }
+        }
+    }
+}
+
+#[test]
 fn scrambled_formulas_agree() {
     let mut rng = Rng::new(99);
     for _ in 0..40 {

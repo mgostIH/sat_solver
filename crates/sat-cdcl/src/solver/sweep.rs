@@ -97,7 +97,7 @@ struct SweepIndex {
 
 impl SweepIndex {
     fn new(solver: &Solver) -> Self {
-        let vars = solver.num_vars() as usize;
+        let vars = solver.internal_num_vars() as usize;
         let mut members = vec![Vec::new(); vars];
         for v in 0..vars {
             members[solver.representatives[2 * v].var().index()].push(v);
@@ -725,7 +725,7 @@ impl Solver {
             self.sweep_interval = (self.config.sweep_int as f64 * nlogn * factor) as u64;
             self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
         }
-        self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.num_vars() as u64);
+        self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.internal_num_vars() as u64);
         if self.sweep_pending.is_empty() {
             let mut candidates: Vec<_> = (0..index.occurs.len())
                 .filter(|&v| {

@@ -137,6 +137,10 @@ pub struct Stats {
     pub strengthened: u64,
     pub subsume_units: u64,
     pub subsume_ticks: u64,
+    pub factor_ticks: u64,
+    pub factor_variables: u64,
+    pub factor_clauses_removed: u64,
+    pub factor_literals_removed: u64,
     /// Wall-clock time spent in subsumption rounds.
     pub subsume_seconds: f64,
     pub garbage_collections: u64,
@@ -168,6 +172,7 @@ impl Stats {
             .saturating_add(self.watch_replacement_probes)
             .saturating_add(self.walk_ticks)
             .saturating_add(self.subsume_ticks)
+            .saturating_add(self.factor_ticks)
             .saturating_add(self.eliminate_ticks)
             .saturating_add(self.sweep_ticks)
     }
@@ -190,6 +195,10 @@ impl fmt::Display for Stats {
             ("conflicts", self.conflicts.to_string()),
             ("restarts", self.restarts.to_string()),
             ("ticks", self.ticks.to_string()),
+            ("factor_ticks", self.factor_ticks.to_string()),
+            ("factor_variables", self.factor_variables.to_string()),
+            ("factor_clauses_removed", self.factor_clauses_removed.to_string()),
+            ("factor_literals_removed", self.factor_literals_removed.to_string()),
             ("mode_switches", self.mode_switches.to_string()),
             ("rephase_original", self.rephase_original.to_string()),
             ("rephase_inverted", self.rephase_inverted.to_string()),
