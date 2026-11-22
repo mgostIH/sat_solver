@@ -43,7 +43,9 @@ fn sat_and_unsat_with_checked_outputs() {
         let proof = dir.path().join(format!("unsat.{format}.drat"));
         let out = solver().args(["-q", "--proof-format", format]).arg(&unsat_path).arg(&proof).output().unwrap();
         assert_eq!(out.status.code(), Some(20));
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), "s UNSATISFIABLE\n");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with("c work-ticks "));
+        assert!(text.ends_with("s UNSATISFIABLE\n"));
         let Some(checker) = drat_trim() else {
             eprintln!("skipping proof check: tools/bin/drat-trim missing (run scripts/fetch-tools.sh)");
             continue;
@@ -62,7 +64,14 @@ fn limits_errors_and_stdin() {
     let hard = write_cnf(dir.path(), "hard.cnf", &generate::pigeonhole(11, 10));
     let out = solver().args(["--conflicts", "50", "-q"]).arg(&hard).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "s UNKNOWN\n");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("c work-ticks "));
+    assert!(text.ends_with("s UNKNOWN\n"));
+
+    let first = solver().args(["--tick-limit", "10000", "--seed", "7", "-q"]).arg(&hard).output().unwrap();
+    let second = solver().args(["--tick-limit", "10000", "--seed", "7", "-q"]).arg(&hard).output().unwrap();
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(first.stdout, second.stdout);
 
     let bad = dir.path().join("bad.cnf");
     std::fs::write(&bad, "p cnf 2 1\n1 3 0\n").unwrap();

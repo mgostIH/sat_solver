@@ -81,6 +81,7 @@ impl Solver {
         debug_assert_eq!(self.qhead, self.trail.len());
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
         {
             return;
         }
@@ -89,20 +90,28 @@ impl Solver {
         self.simplify();
         let terminate = self.terminate.clone();
         let deadline = self.deadline;
+        let remaining_work = self.work_limit.map(|limit| limit.saturating_sub(self.stats.work_ticks()));
+        let local_ticks = std::cell::Cell::new(0u64);
+        let poll_work = std::cell::Cell::new(0u64);
         let mut polls = 0u64;
         let mut interrupted = || {
+            poll_work.set(poll_work.get().saturating_add(1));
             polls = polls.wrapping_add(1);
             if !polls.is_multiple_of(4096) {
                 return false;
             }
             terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || remaining_work
+                    .is_some_and(|remaining| local_ticks.get().saturating_add(poll_work.get()) >= remaining)
                 || deadline.is_some_and(|limit| Instant::now() >= limit)
         };
         let n = self.vals.len();
         let mut graph = vec![Vec::new(); n];
         let mut ticks = n as u64;
+        local_ticks.set(ticks);
         for cref in self.db.refs() {
             if interrupted() {
+                self.stats.work_extra = self.stats.work_extra.saturating_add(poll_work.get());
                 self.stats.ticks = self.stats.ticks.saturating_add(ticks);
                 self.stats.substitute_ticks =
                     self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
@@ -112,6 +121,7 @@ impl Solver {
                 continue;
             }
             ticks = ticks.saturating_add(self.db.len(cref) as u64);
+            local_ticks.set(ticks);
             if self.db.len(cref) == 2 {
                 let a = self.db.lit(cref, 0);
                 let b = self.db.lit(cref, 1);
@@ -123,6 +133,7 @@ impl Solver {
         }
         self.stats.ticks = self.stats.ticks.saturating_add(ticks);
         let Some(component) = components(&graph, &mut interrupted) else {
+            self.stats.work_extra = self.stats.work_extra.saturating_add(poll_work.get());
             self.stats.substitute_ticks =
                 self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
             return;
@@ -141,6 +152,7 @@ impl Solver {
                 if self.propagate().is_some() {
                     self.mark_unsat();
                 }
+                self.stats.work_extra = self.stats.work_extra.saturating_add(poll_work.get());
                 self.stats.substitute_ticks =
                     self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
                 return;
@@ -166,6 +178,7 @@ impl Solver {
                     let mut head = 0;
                     while head < queue.len() {
                         if interrupted() {
+                            self.stats.work_extra = self.stats.work_extra.saturating_add(poll_work.get());
                             self.stats.substitute_ticks =
                                 self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
                             return;
@@ -176,6 +189,7 @@ impl Solver {
                         let edges = if reverse { &graph[node ^ 1] } else { &graph[node] };
                         for &edge in edges {
                             if interrupted() {
+                                self.stats.work_extra = self.stats.work_extra.saturating_add(poll_work.get());
                                 self.stats.substitute_ticks =
                                     self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
                                 return;
@@ -194,8 +208,10 @@ impl Solver {
                 }
             }
         }
+        self.stats.work_extra = self.stats.work_extra.saturating_add(poll_work.get());
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
         {
             self.stats.substitute_ticks =
                 self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));

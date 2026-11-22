@@ -205,6 +205,7 @@ pub struct Solver {
     terminate: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
     conflict_limit: Option<u64>,
+    work_limit: Option<u64>,
     /// Decision points visited in the current `solve` call; the clock is read every 64th.
     limit_polls: u64,
     rng: u64,
@@ -316,6 +317,7 @@ impl Solver {
             terminate: None,
             deadline: None,
             conflict_limit: None,
+            work_limit: None,
             limit_polls: 0,
             rng,
         }
@@ -360,6 +362,15 @@ impl Solver {
     /// Limit on conflicts per `solve` call.
     pub fn set_conflict_limit(&mut self, limit: Option<u64>) {
         self.conflict_limit = limit;
+    }
+
+    /// Limit on cumulative work, including work performed before this solve.
+    pub fn set_tick_limit(&mut self, limit: Option<u64>) {
+        self.work_limit = limit;
+    }
+
+    pub(crate) fn work_limit_reached(&self) -> bool {
+        self.work_limit.is_some_and(|limit| self.stats.work_ticks() >= limit)
     }
 
     pub fn stats(&self) -> &Stats {
@@ -421,6 +432,8 @@ impl Solver {
         if !self.ok {
             return false;
         }
+        self.stats.work_extra =
+            self.stats.work_extra.saturating_add((lits.len() as u64).saturating_mul(2).saturating_add(1));
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
             self.ensure_vars(max);
         }
@@ -494,11 +507,17 @@ impl Solver {
                 return Some(Status::Unsat);
             }
         }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
+        }
         if self.config.probe && self.stats.probe_rounds == 0 {
             self.probe();
             if !self.ok {
                 return Some(Status::Unsat);
             }
+        }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
         }
         if self.config.substitute && self.stats.substitute_rounds == 0 {
             self.substitute();
@@ -506,11 +525,17 @@ impl Solver {
                 return Some(Status::Unsat);
             }
         }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
+        }
         if self.config.sweep && self.stats.sweep_rounds == 0 {
             self.sweep();
             if !self.ok {
                 return Some(Status::Unsat);
             }
+        }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
         }
         self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
         if self.config.eliminate && self.stats.eliminate_rounds == 0 {
@@ -522,6 +547,7 @@ impl Solver {
         }
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
         {
             return Some(Status::Unknown);
         }
@@ -717,6 +743,7 @@ impl Solver {
             'next_watch: while i < n {
                 let w = ws[i];
                 i += 1;
+                self.stats.work_extra = self.stats.work_extra.saturating_add(1);
                 let blocker_value = self.vals[w.blocker.code()];
                 if blocker_value > 0 {
                     ws[j] = w;
@@ -846,6 +873,7 @@ impl Solver {
                 let used = if self.db.lbd(confl) <= self.config.tier2 { 2 } else { 1 };
                 self.db.set_used(confl, used);
             }
+            self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(confl) as u64 + 1);
             for &q in self.db.lits(confl) {
                 if pivot.is_some_and(|p| p.var() == q.var()) {
                     continue;
@@ -945,6 +973,7 @@ impl Solver {
         while let Some(q) = self.analyze_stack.pop() {
             let reason = self.reason[q.var().index()];
             debug_assert!(!reason.is_none());
+            self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(reason) as u64 + 1);
             for &l in self.db.lits(reason) {
                 if l.var() == q.var() {
                     continue;
@@ -1010,6 +1039,7 @@ impl Solver {
                     if reason.is_none() {
                         break;
                     }
+                    self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(reason) as u64 + 1);
                     for k in 0..self.db.len(reason) {
                         let lit = self.db.lit(reason, k);
                         let u = lit.var().index();
@@ -1163,6 +1193,9 @@ impl Solver {
                 if !self.ok {
                     return Episode::Done(Status::Unsat);
                 }
+                if self.work_limit_reached() {
+                    return Episode::Done(Status::Unknown);
+                }
                 return Episode::Restart;
             }
             if self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len {
@@ -1211,6 +1244,9 @@ impl Solver {
     }
 
     fn limit_reached(&self, start_conflicts: u64, check_clock: bool) -> bool {
+        if self.work_limit_reached() {
+            return true;
+        }
         if self.tick_limit.is_some_and(|limit| self.stats.ticks >= limit) {
             return true;
         }
@@ -1321,7 +1357,7 @@ impl Solver {
         }
         if self.rephase_due() {
             self.rephase();
-            if !self.ok {
+            if !self.ok || self.work_limit_reached() {
                 return;
             }
         }
@@ -1333,10 +1369,13 @@ impl Solver {
             self.inprocess_count = self.inprocess_count.saturating_add(1);
             let interval = self.config.inprocess_int.saturating_mul(self.inprocess_count.saturating_add(1));
             self.next_inprocess = self.stats.conflicts.saturating_add(interval);
+            if self.work_limit_reached() {
+                return;
+            }
         }
         if self.vivify_due() {
             self.vivify();
-            if !self.ok {
+            if !self.ok || self.work_limit_reached() {
                 return;
             }
         }
@@ -1352,6 +1391,9 @@ impl Solver {
             self.substitute_count = self.substitute_count.saturating_add(1);
             let interval = self.config.inprocess_int.saturating_mul(self.substitute_count.saturating_add(1));
             self.next_substitute = self.stats.conflicts.saturating_add(interval);
+            if self.work_limit_reached() {
+                return;
+            }
         }
         if self.ok
             && self.config.eliminate
@@ -1362,8 +1404,14 @@ impl Solver {
             let interval = self.config.eliminate_int.saturating_mul(self.stats.eliminate_rounds.saturating_add(1));
             self.next_eliminate = self.stats.conflicts.saturating_add(interval);
         }
+        if self.work_limit_reached() {
+            return;
+        }
         if self.ok && self.probe_due() {
             self.probe();
+        }
+        if self.work_limit_reached() {
+            return;
         }
         if self.ok && self.config.sweep && self.config.sweep_int > 0 && self.stats.conflicts >= self.next_sweep {
             self.sweep();
@@ -1410,6 +1458,7 @@ impl Solver {
     /// Resets saved phases to escape a persistent assignment (Biere & Fleury 2020).
     /// Rephases are spaced arithmetically: the k-th is followed by `k + 1` intervals.
     fn rephase(&mut self) {
+        self.stats.work_extra = self.stats.work_extra.saturating_add(self.phase.len() as u64);
         let index = self.rephase_count as usize;
         let kind = match index {
             0 => Rephase::Original,
@@ -1489,6 +1538,7 @@ impl Solver {
                 walker.add_clause(self.db.lits(cref));
             }
         }
+        let budget = self.work_limit.map_or(budget, |limit| budget.min(limit.saturating_sub(self.stats.work_ticks())));
         // Captures only the limit fields, so `self.phase` can be lent to the walker.
         let mut stop = || {
             let terminated = self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
@@ -1542,6 +1592,11 @@ impl Solver {
         self.stats.reductions += 1;
         self.reduce_interval += self.config.reduce_increment;
         self.next_reduce = self.stats.conflicts + self.reduce_interval;
+        self.stats.work_extra = self
+            .stats
+            .work_extra
+            .saturating_add((self.trail.len() as u64).saturating_mul(2))
+            .saturating_add(self.learnts.len() as u64);
 
         for i in 0..self.trail.len() {
             let reason = self.reason[self.trail[i].var().index()];
@@ -1562,7 +1617,12 @@ impl Solver {
             candidates.push(cref);
         }
         // Worst first: higher LBD, then longer.
-        candidates.sort_by_key(|&c| std::cmp::Reverse((self.db.lbd(c), self.db.len(c))));
+        let mut sort_work = 0u64;
+        candidates.sort_by_key(|&c| {
+            sort_work = sort_work.saturating_add(1);
+            std::cmp::Reverse((self.db.lbd(c), self.db.len(c)))
+        });
+        self.stats.work_extra = self.stats.work_extra.saturating_add(sort_work);
         for &cref in &candidates[..candidates.len() / 2] {
             self.delete_clause(cref);
             self.stats.deleted_learnts += 1;
@@ -1583,6 +1643,7 @@ impl Solver {
         debug_assert_eq!(self.decision_level(), 0);
         debug_assert_eq!(self.qhead, self.trail.len());
         self.stats.simplifications += 1;
+        self.stats.work_extra = self.stats.work_extra.saturating_add(self.trail.len() as u64);
         // Root literals implied by clauses become explicit units in the proof,
         // so deleting their (satisfied) reason clauses keeps them derivable.
         if let Some(p) = &mut self.proof {
@@ -1602,6 +1663,7 @@ impl Solver {
             let cref = ClauseRef::from_raw(offset as u32);
             // Deletion leaves the length intact; compaction happens after the scan.
             offset = self.db.next_offset(cref);
+            self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(cref) as u64 + 1);
             if !self.db.is_deleted(cref) && self.db.lits(cref).iter().any(|&l| self.vals[l.code()] > 0) {
                 self.delete_clause(cref);
                 self.stats.deleted_satisfied += 1;
@@ -1627,6 +1689,7 @@ impl Solver {
         self.dirty_watches.sort_unstable();
         self.dirty_watches.dedup();
         for index in self.dirty_watches.drain(..) {
+            self.stats.work_extra = self.stats.work_extra.saturating_add(self.watches[index].len() as u64);
             self.watches[index].retain(|w| !db.is_deleted(w.cref()));
         }
     }
@@ -1636,6 +1699,7 @@ impl Solver {
             return;
         }
         self.stats.garbage_collections += 1;
+        self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.arena_words() as u64);
         let reloc = self.db.compact();
         for ws in &mut self.watches {
             for w in ws.iter_mut() {

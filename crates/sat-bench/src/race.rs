@@ -19,6 +19,12 @@ pub struct RaceArgs {
     set: Option<PathBuf>,
     #[arg(long, default_value_t = 20.0)]
     timeout: f64,
+    /// Deterministic work budget; wall timeout remains a safety limit.
+    #[arg(long)]
+    tick_limit: Option<u64>,
+    /// Minimum challenger budget in ticks (defaults to one quarter of the budget).
+    #[arg(long)]
+    cap_min_ticks: Option<u64>,
     #[arg(long, default_value_t = 16)]
     jobs: usize,
     /// Append all race records here.
@@ -71,6 +77,7 @@ struct Stats {
     cap_saved: f64,
     cache_saved: f64,
     decision: Option<&'static str>,
+    wall_timeouts: usize,
 }
 
 fn solved(record: &Value) -> bool {
@@ -88,7 +95,7 @@ fn wall(record: &Value) -> Result<f64> {
     Ok(t)
 }
 
-fn score(inc: &Value, arm: &Value, timeout: f64) -> Result<(f64, i8)> {
+fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Result<(f64, i8)> {
     for record in [inc, arm] {
         if !solved(record) && !matches!(record["verdict"].as_str(), Some("timeout" | "unknown")) {
             return Err(format!("invalid race verdict: {}", record["verdict"]).into());
@@ -103,13 +110,29 @@ fn score(inc: &Value, arm: &Value, timeout: f64) -> Result<(f64, i8)> {
         return Err("conflicting solver answers in race block".into());
     }
     let (a, b) = (solved(inc), solved(arm));
-    let (x, y) = (wall(inc)?, wall(arm)?);
+    let metric = |record: &Value| -> Result<f64> {
+        if tick_limit.is_some() {
+            record["work_ticks"].as_u64().map(|n| n as f64).ok_or_else(|| "missing work_ticks".into())
+        } else {
+            wall(record)
+        }
+    };
+    let limit = tick_limit.map_or(timeout, |n| n as f64);
+    let smoothing = tick_limit.map_or(1.0, |n| n as f64 / 20.0);
+    let x = if a { metric(inc)? } else { 2.0 * limit };
+    let y = if b { metric(arm)? } else { 2.0 * limit };
     // A capped challenger ran for at least its cap: score it censored there, not as a full
     // timeout, so capping keeps the sign of the block without inflating the loss.
     let capped = arm["race"]["capped"].as_bool() == Some(true);
-    let arm_time = if b || capped { y } else { 2.0 * timeout };
-    let d = ((if a { x } else { 2.0 * timeout } + 1.0) / (arm_time + 1.0)).ln();
-    let sign = if !a && !b || a && b && (x - y).abs() <= 1.0_f64.max(0.1 * x) {
+    let arm_time = if b {
+        y
+    } else if capped {
+        if tick_limit.is_some() { arm["race"]["cap"].as_f64().ok_or("missing tick cap")? } else { wall(arm)? }
+    } else {
+        2.0 * limit
+    };
+    let d = ((x + smoothing) / (arm_time + smoothing)).ln();
+    let sign = if !a && !b || a && b && (x - y).abs() <= smoothing.max(0.1 * x) {
         0
     } else if !a || a && b && y < x {
         1
@@ -138,7 +161,7 @@ impl Stats {
         cached: bool,
         cap_saved: f64,
     ) -> Result<()> {
-        let (d, sign) = score(inc, arm, args.timeout)?;
+        let (d, sign) = score(inc, arm, args.timeout, args.tick_limit)?;
         self.blocks += 1;
         self.sum += d;
         let cluster = self.groups.entry(family.to_owned()).or_default();
@@ -154,6 +177,10 @@ impl Stats {
         self.core += wall(arm)? + if cached { 0.0 } else { wall(inc)? };
         self.cache_saved += if cached { wall(inc)? } else { 0.0 };
         self.cap_saved += cap_saved;
+        if args.tick_limit.is_some() {
+            self.wall_timeouts += usize::from(inc["verdict"] == "timeout");
+            self.wall_timeouts += usize::from(arm["verdict"] == "timeout");
+        }
         let (families, mean, se) = self.interval();
         if self.decision.is_none() && families >= args.min_families && families >= 2 {
             self.decision = if mean > args.z * se {
@@ -277,6 +304,9 @@ fn replay_blocks(args: &RaceArgs, family_map: &HashMap<String, String>) -> Resul
         if recorded_timeout < args.timeout {
             return Err("replay recording timeout shorter than requested timeout".into());
         }
+        if args.tick_limit.is_some_and(|n| record["tick_limit"].as_u64().is_some_and(|recorded| recorded < n)) {
+            return Err("replay recording tick limit shorter than requested limit".into());
+        }
         names.insert(name.clone());
         let key = (sha.clone(), seed);
         let path = record.pointer("/instance/path").and_then(Value::as_str).map(Path::new);
@@ -320,7 +350,28 @@ fn truncate(record: &Value, limit: f64) -> Result<(Value, f64)> {
 }
 
 fn capped_limit(args: &RaceArgs, inc: &Value) -> Result<f64> {
-    Ok(if solved(inc) { args.timeout.min((args.cap_factor * wall(inc)?).max(args.cap_min)) } else { args.timeout })
+    if let Some(ticks) = args.tick_limit {
+        let full = ticks as f64;
+        let min = args.cap_min_ticks.unwrap_or(ticks.div_ceil(4)) as f64;
+        let elapsed = if solved(inc) { inc["work_ticks"].as_u64().ok_or("missing work_ticks")? as f64 } else { full };
+        Ok(full.min((args.cap_factor * elapsed).max(min)).ceil())
+    } else {
+        Ok(if solved(inc) { args.timeout.min((args.cap_factor * wall(inc)?).max(args.cap_min)) } else { args.timeout })
+    }
+}
+
+fn truncate_ticks(record: &Value, limit: f64) -> Result<(Value, f64)> {
+    let mut result = record.clone();
+    if record["verdict"] == "timeout" && record["work_ticks"].is_null() {
+        return Ok((record.clone(), 0.0));
+    }
+    let elapsed = record["work_ticks"].as_u64().ok_or("missing work_ticks")? as f64;
+    let spent = elapsed.min(limit);
+    if elapsed > limit {
+        result["verdict"] = json!("unknown");
+        result["work_ticks"] = json!(spent as u64);
+    }
+    Ok((result, spent))
 }
 
 fn report(stats: &BTreeMap<String, Stats>) {
@@ -348,6 +399,9 @@ fn report(stats: &BTreeMap<String, Stats>) {
             s.cap_saved,
             s.cache_saved
         );
+        if s.wall_timeouts > 0 {
+            eprintln!("warning: {}: {} wall timeouts in tick mode", name, s.wall_timeouts);
+        }
     }
 }
 
@@ -362,7 +416,12 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
         let Some(original_inc) = block.records.get(&args.incumbent) else {
             continue;
         };
-        let (mut inc, _) = truncate(original_inc, args.timeout)?;
+        let full_limit = args.tick_limit.map_or(args.timeout, |n| n as f64);
+        let (mut inc, _) = if args.tick_limit.is_some() {
+            truncate_ticks(original_inc, full_limit)?
+        } else {
+            truncate(original_inc, full_limit)?
+        };
         inc["race"] = json!({"block":index,"capped":false,"role":"incumbent","cached":false});
         let limit = capped_limit(args, &inc)?;
         let mut wrote_inc = false;
@@ -373,10 +432,21 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
             let Some(original) = block.records.get(name) else {
                 continue;
             };
-            let (mut arm, spent) = truncate(original, limit)?;
-            let capped = limit < args.timeout && arm["verdict"] == "timeout";
-            arm["race"] = json!({"block":index,"capped":capped,"role":"challenger","cached":false});
-            let full = wall(original)?.min(args.timeout);
+            let (mut arm, spent) =
+                if args.tick_limit.is_some() { truncate_ticks(original, limit)? } else { truncate(original, limit)? };
+            let capped = limit < full_limit
+                && if args.tick_limit.is_some() {
+                    arm["verdict"] == "unknown" && spent >= limit
+                } else {
+                    arm["verdict"] == "timeout"
+                };
+            arm["race"] = json!({"block":index,"capped":capped,"cap":limit,"role":"challenger","cached":false});
+            let full = if args.tick_limit.is_some() {
+                original["work_ticks"].as_u64().map_or(0.0, |ticks| ticks as f64)
+            } else {
+                wall(original)?
+            }
+            .min(full_limit);
             stat.observe(&block.family, &inc, &arm, args, false, (full - spent).max(0.0))?;
             if let Some(file) = &mut out {
                 if !wrote_inc {
@@ -417,6 +487,7 @@ fn live_block(args: &RaceArgs, solvers: &[Solver], work: Work, meta: &Value) -> 
         solver: vec![],
         instances: vec![],
         timeout: args.timeout,
+        tick_limit: args.tick_limit,
         out: PathBuf::new(),
         jobs: args.jobs,
         proof_check: false,
@@ -436,19 +507,29 @@ fn live_block(args: &RaceArgs, solvers: &[Solver], work: Work, meta: &Value) -> 
     let limit = capped_limit(args, &inc)?;
     let mut arms = Vec::new();
     for &arm in &work.active {
-        run_args.timeout = limit;
+        if args.tick_limit.is_some() {
+            run_args.tick_limit = Some(limit as u64);
+        } else {
+            run_args.timeout = limit;
+        }
         let mut record = run_one(&run_args, &solvers[arm], &instance, work.block.seed, temp.path(), meta);
-        let capped = limit < args.timeout && record["verdict"] == "timeout";
-        record["race"] = json!({"block":work.index,"capped":capped,"role":"challenger","cached":false});
-        // The full duration is unknown; this is saved timeout budget, not measured runtime.
-        let saved = if capped { args.timeout - limit } else { 0.0 };
+        let full = args.tick_limit.map_or(args.timeout, |n| n as f64);
+        let capped = limit < full
+            && if args.tick_limit.is_some() {
+                record["verdict"] == "unknown"
+                    && record["work_ticks"].as_u64().is_some_and(|ticks| ticks as f64 >= limit)
+            } else {
+                record["verdict"] == "timeout"
+            };
+        record["race"] = json!({"block":work.index,"capped":capped,"cap":limit,"role":"challenger","cached":false});
+        let saved = if capped { full - limit } else { 0.0 };
         arms.push((arm, record, saved));
     }
     Ok(Completed { work, inc, arms })
 }
 
-fn cache_key(solver: &Solver, sha: &str, seed: usize, timeout: f64, jobs: usize) -> String {
-    format!("{}\n{}\n{}\n{}\n{}\n{}", solver.hash, solver.template, sha, seed, timeout, jobs)
+fn cache_key(solver: &Solver, sha: &str, seed: usize, timeout: f64, jobs: usize, ticks: Option<u64>) -> String {
+    format!("{}\n{}\n{}\n{}\n{}\n{}\n{:?}", solver.hash, solver.template, sha, seed, timeout, jobs, ticks)
 }
 fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()> {
     if args.instances.is_empty() || args.out.is_none() {
@@ -457,6 +538,9 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
     let mut solvers = solvers(&args.arm)?;
     let pos = solvers.iter().position(|s| s.name == args.incumbent).ok_or("incumbent must be an arm")?;
     solvers.swap(0, pos);
+    if args.tick_limit.is_some() && solvers.iter().any(|solver| !solver.template.contains("{ticks}")) {
+        return Err("tick races require {ticks} in every arm command".into());
+    }
     if solvers.len() < 2 || solvers.iter().map(|s| &s.name).collect::<HashSet<_>>().len() != solvers.len() {
         return Err("at least two uniquely named arms required".into());
     }
@@ -495,7 +579,7 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
             ) else {
                 continue;
             };
-            let key = format!("{hash}\n{template}\n{sha}\n{seed}\n{timeout}\n{jobs}");
+            let key = format!("{hash}\n{template}\n{sha}\n{seed}\n{timeout}\n{jobs}\n{:?}", r["tick_limit"].as_u64());
             cache.insert(key, r);
         }
     }
@@ -534,7 +618,7 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
                     break;
                 }
                 let block = blocks[next].clone();
-                let key = cache_key(&solvers[0], &block.sha, block.seed, args.timeout, args.jobs);
+                let key = cache_key(&solvers[0], &block.sha, block.seed, args.timeout, args.jobs, args.tick_limit);
                 let cached = cache.get(&key).cloned();
                 send_work.send(Work { index: next, block, active, cached })?;
                 next += 1;
@@ -553,6 +637,7 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
                     completed.work.block.seed,
                     args.timeout,
                     args.jobs,
+                    args.tick_limit,
                 );
                 cache.insert(key, completed.inc.clone());
                 if let Some(file) = &mut cache_file {
@@ -583,6 +668,11 @@ pub fn race(args: RaceArgs) -> Result<()> {
     if args.jobs == 0
         || args.min_families == 0
         || args.max_instances == Some(0)
+        || args.tick_limit == Some(0)
+        || args.tick_limit.is_some_and(|limit| {
+            let minimum = args.cap_min_ticks.unwrap_or(limit.div_ceil(4)) as f64;
+            minimum < (limit as f64 / 20.0) * args.cap_factor / (args.cap_factor - 1.0)
+        })
         || !args.timeout.is_finite()
         || args.timeout <= 0.0
         || !args.margin.is_finite()
@@ -625,14 +715,49 @@ mod tests {
                 if y > cap {
                     let (mut capped, _) = truncate(&arm, cap).unwrap();
                     capped["race"] = json!({"capped": true});
-                    let (full_d, full_sign) = score(&inc, &arm, 100.0).unwrap();
-                    let (capped_d, capped_sign) = score(&inc, &capped, 100.0).unwrap();
+                    let (full_d, full_sign) = score(&inc, &arm, 100.0, None).unwrap();
+                    let (capped_d, capped_sign) = score(&inc, &capped, 100.0, None).unwrap();
                     assert_eq!(full_sign, capped_sign);
                     // Censored at the cap: still a loss, never larger than the true one.
                     assert!(capped_d < 0.0 && capped_d >= full_d);
                 }
             }
         }
+    }
+
+    #[test]
+    fn tick_capping_preserves_sign() {
+        let inc = json!({"verdict":"sat_verified","work_ticks":100,"wall_seconds":8});
+        let arm = json!({"verdict":"sat_verified","work_ticks":800,"wall_seconds":1});
+        let censored = json!({"verdict":"unknown","work_ticks":205,"wall_seconds":3,"race":{"capped":true,"cap":200}});
+        let (full, sign) = score(&inc, &arm, 20.0, Some(1000)).unwrap();
+        let (capped, cap_sign) = score(&inc, &censored, 20.0, Some(1000)).unwrap();
+        assert_eq!(sign, cap_sign);
+        assert!(full < capped && capped < 0.0);
+    }
+
+    #[test]
+    fn tick_replay_uses_work_not_wall() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for i in 0..4 {
+            for (name, ticks, wall) in [("base", 500, 1.0), ("fast", 100, 10.0)] {
+                writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":format!("{i:064x}")},"repeat":0,"verdict":"sat_verified","wall_seconds":wall,"work_ticks":ticks,"tick_limit":1000,"timeout_seconds":20.0})).unwrap();
+            }
+        }
+        let args = RaceArgs::try_parse_from([
+            "race",
+            "--incumbent",
+            "base",
+            "--replay",
+            file.path().to_str().unwrap(),
+            "--tick-limit",
+            "1000",
+            "--min-families",
+            "3",
+        ])
+        .unwrap();
+        let stats = simulate_replay(&args, &HashMap::new()).unwrap();
+        assert_eq!(stats["fast"].decision, Some("better"));
     }
     #[test]
     fn synthetic_replay_stops_on_clear_winner() {

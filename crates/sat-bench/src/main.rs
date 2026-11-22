@@ -71,6 +71,8 @@ struct RunArgs {
     /// Solver wall-clock timeout in seconds.
     #[arg(long)]
     timeout: f64,
+    #[arg(skip)]
+    tick_limit: Option<u64>,
     /// Append JSONL records to this file.
     #[arg(long)]
     out: PathBuf,
@@ -353,16 +355,17 @@ fn classify(
         Status::Unknown => "unknown",
     }
 }
-fn solver_command(solver: &Solver, instance: &Instance, proof: &Path, seed: usize) -> Command {
+fn solver_command(solver: &Solver, instance: &Instance, proof: &Path, seed: usize, ticks: Option<u64>) -> Command {
     let input = instance.plain.to_string_lossy();
     let proof = proof.to_string_lossy();
     let seed = seed.to_string();
     let mut command = Command::new(&solver.exe);
-    command.args(
-        solver.words[1..]
-            .iter()
-            .map(|word| word.replace("{input}", &input).replace("{proof}", &proof).replace("{seed}", &seed)),
-    );
+    command.args(solver.words[1..].iter().map(|word| {
+        word.replace("{input}", &input)
+            .replace("{proof}", &proof)
+            .replace("{seed}", &seed)
+            .replace("{ticks}", &ticks.map_or_else(String::new, |n| n.to_string()))
+    }));
     command
 }
 
@@ -372,6 +375,7 @@ struct CheckedOutput {
     parsed: bool,
     model_ok: bool,
     errors: Vec<String>,
+    work_ticks: Option<u64>,
 }
 
 fn check_output(process: &Process, instance: &Instance) -> CheckedOutput {
@@ -384,6 +388,9 @@ fn check_output(process: &Process, instance: &Instance) -> CheckedOutput {
         result.errors.push("stdout exceeded 64 MiB limit".into());
         return result;
     }
+    result.work_ticks = std::str::from_utf8(&process.stdout)
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("c work-ticks ")?.trim().parse().ok()));
     match std::str::from_utf8(&process.stdout).map_err(|e| e.to_string()).and_then(parse_solver_output) {
         Ok(output) => {
             result.parsed = true;
@@ -476,7 +483,7 @@ fn build_record(
         Status::Unknown => "UNKNOWN",
     });
     let error = if result.output.errors.is_empty() { None } else { Some(result.output.errors.join("; ")) };
-    json!({
+    let mut record = json!({
         "timestamp": stamp,
         "tag": args.tag,
         "repo": meta,
@@ -492,6 +499,7 @@ fn build_record(
         },
         "repeat": index % args.repeat,
         "timeout_seconds": args.timeout,
+        "tick_limit": args.tick_limit,
         "wall_seconds": p.wall,
         "user_seconds": p.user,
         "sys_seconds": p.sys,
@@ -503,12 +511,16 @@ fn build_record(
         "proof_check": result.proof_info,
         "proof_path": if args.keep_proofs && proof.exists() { Some(proof) } else { None },
         "error": error,
-    })
+    });
+    if let Some(ticks) = result.output.work_ticks {
+        record["work_ticks"] = json!(ticks);
+    }
+    record
 }
 
 fn run_one(args: &RunArgs, solver: &Solver, instance: &Instance, index: usize, temp: &Path, meta: &Value) -> Value {
     let proof = temp.join(format!("proof-{index}.drat"));
-    let mut command = solver_command(solver, instance, &proof, index % args.repeat);
+    let mut command = solver_command(solver, instance, &proof, index % args.repeat, args.tick_limit);
     let result = match process(&mut command, args.timeout) {
         Err(error) => RunResult {
             process: Process::default(),

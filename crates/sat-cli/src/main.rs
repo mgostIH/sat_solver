@@ -62,6 +62,10 @@ struct Args {
     /// Wall-clock limit in seconds; prints `s UNKNOWN` when reached.
     #[arg(long)]
     time_limit: Option<f64>,
+    /// Cumulative deterministic work limit. Checked between atomic operations;
+    /// overshoot depends on formula size (not a fixed number of ticks).
+    #[arg(long)]
+    tick_limit: Option<u64>,
     /// Conflict limit; prints `s UNKNOWN` when reached.
     #[arg(long)]
     conflicts: Option<u64>,
@@ -358,6 +362,7 @@ fn run(args: &Args) -> Result<Status, String> {
     solver.set_terminate_flag(stop);
     solver.set_deadline(deadline);
     solver.set_conflict_limit(args.conflicts);
+    solver.set_tick_limit(args.tick_limit);
 
     solver.add_cnf(&cnf);
     if let Some(path) = &args.write_simplified {
@@ -374,6 +379,7 @@ fn run(args: &Args) -> Result<Status, String> {
                 writeln!(out, "c {line}").map_err(io_err)?;
             }
         }
+        writeln!(out, "c work-ticks {}", solver.stats().work_ticks()).map_err(io_err)?;
         write_solution(&mut out, Status::Unknown, None, cnf.num_vars()).map_err(io_err)?;
         out.flush().map_err(io_err)?;
         return Ok(Status::Unknown);
@@ -395,6 +401,7 @@ fn run(args: &Args) -> Result<Status, String> {
         }
         writeln!(out, "c total_seconds {:.3}", start.elapsed().as_secs_f64()).map_err(io_err)?;
     }
+    writeln!(out, "c work-ticks {}", solver.stats().work_ticks()).map_err(io_err)?;
     let printed_model = if args.no_model { None } else { model.as_ref() };
     write_solution(&mut out, status, printed_model, cnf.num_vars()).map_err(io_err)?;
     out.flush().map_err(io_err)?;
