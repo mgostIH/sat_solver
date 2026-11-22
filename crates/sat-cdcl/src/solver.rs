@@ -134,9 +134,6 @@ pub struct Solver {
     lbd_fast: f64,
     lbd_slow: f64,
     lbd_samples: u64,
-    // First reassignment of each literal undone by the most recent restart.
-    restart_pending: Vec<i8>,
-    restart_pending_mode: usize,
 
     // Search modes (stable/focused) and rephasing.
     stable: bool,
@@ -219,8 +216,6 @@ impl Solver {
             lbd_fast: 0.0,
             lbd_slow: 0.0,
             lbd_samples: 0,
-            restart_pending: Vec::new(),
-            restart_pending_mode: 0,
             stable,
             stable_luby_index: 0,
             mode_start_ticks: 0,
@@ -304,9 +299,6 @@ impl Solver {
         self.phase.resize(n, self.config.initial_phase);
         self.target.resize(n, None);
         self.best.resize(n, None);
-        if self.config.restart_reassignment_stats {
-            self.restart_pending.resize(n, 0);
-        }
         self.seen.resize(n, false);
         if self.level_stamp.len() < n + 1 {
             self.level_stamp.resize(n + 1, 0);
@@ -412,7 +404,6 @@ impl Solver {
             }
         };
         self.cancel_until(0);
-        self.restart_pending.fill(0);
         self.assumptions.clear();
         if let Some(p) = &mut self.proof {
             p.flush();
@@ -454,17 +445,6 @@ impl Solver {
     fn assign(&mut self, lit: Lit, reason: ClauseRef) {
         debug_assert_eq!(self.value(lit), 0);
         let v = lit.var().index();
-        if self.config.restart_reassignment_stats {
-            let previous = self.restart_pending[v];
-            if previous != 0 {
-                let mode = self.restart_pending_mode;
-                self.stats.restart_reassigned[mode] += 1;
-                if (previous > 0) == lit.is_positive() {
-                    self.stats.restart_reassigned_same[mode] += 1;
-                }
-                self.restart_pending[v] = 0;
-            }
-        }
         self.vals[lit.code()] = 1;
         self.vals[(!lit).code()] = -1;
         self.level[v] = self.decision_level();
@@ -852,13 +832,6 @@ impl Solver {
                 self.stats.restart_rephases += u64::from(rephase_due);
                 let root = self.trail_lim.first().copied().unwrap_or(self.trail.len());
                 self.stats.restart_literals[mode] += (self.trail.len() - root) as u64;
-                if self.config.restart_reassignment_stats {
-                    self.restart_pending.fill(0);
-                    self.restart_pending_mode = mode;
-                    for &lit in &self.trail[root..] {
-                        self.restart_pending[lit.var().index()] = if lit.is_positive() { 1 } else { -1 };
-                    }
-                }
                 self.save_phase_prefix(self.trail.len());
                 self.conflicts_since_restart = 0;
                 self.cancel_until(0);
@@ -1302,22 +1275,6 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
-    }
-
-    #[test]
-    fn restart_reassignment_counts_only_first_assignment() {
-        let mut s = Solver::new(Config { restart_reassignment_stats: true, ..Config::default() });
-        s.ensure_vars(2);
-        s.restart_pending_mode = 1;
-        s.restart_pending.copy_from_slice(&[1, -1]);
-        s.new_decision_level();
-        s.assign(lits(&[1])[0], ClauseRef::NONE);
-        s.assign(lits(&[2])[0], ClauseRef::NONE);
-        s.cancel_until(0);
-        s.new_decision_level();
-        s.assign(lits(&[1])[0], ClauseRef::NONE);
-        assert_eq!(s.stats.restart_reassigned, [0, 2]);
-        assert_eq!(s.stats.restart_reassigned_same, [0, 1]);
     }
 
     #[test]

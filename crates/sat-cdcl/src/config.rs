@@ -9,8 +9,6 @@ pub struct Config {
     pub mode: ModePolicy,
     /// When to prefer target phases over saved phases.
     pub target_phases: TargetPhases,
-    /// Collect first-reassignment statistics for literals undone by restarts.
-    pub restart_reassignment_stats: bool,
     /// Conflicts per stable-mode restart unit.
     pub stable_restart_unit: u64,
     /// Rephase interval in conflicts; zero disables rephasing.
@@ -94,7 +92,6 @@ impl Default for Config {
             restart: RestartPolicy::glucose(),
             mode: ModePolicy::Switch { mode_init: 1000 },
             target_phases: TargetPhases::Stable,
-            restart_reassignment_stats: false,
             stable_restart_unit: 1024,
             rephase_int: 1000,
             walk_enabled: true,

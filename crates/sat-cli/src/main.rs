@@ -76,9 +76,6 @@ struct Args {
     /// When to use target phases.
     #[arg(long, value_enum, default_value_t = Target::Stable)]
     target_phases: Target,
-    /// Track first reassignments of literals undone by restarts.
-    #[arg(long)]
-    restart_reassignment_stats: bool,
     /// Conflicts per stable-mode restart unit.
     #[arg(long, default_value_t = 1024)]
     stable_restart_unit: u64,
@@ -140,7 +137,6 @@ fn config(args: &Args) -> Config {
             Target::Stable => TargetPhases::Stable,
             Target::Always => TargetPhases::Always,
         },
-        restart_reassignment_stats: args.restart_reassignment_stats,
         stable_restart_unit: args.stable_restart_unit,
         rephase_int: args.rephase_int,
         walk_enabled: !args.no_walk,

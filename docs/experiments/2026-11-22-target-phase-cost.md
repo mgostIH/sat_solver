@@ -6,7 +6,7 @@ Why does ce4345 need about 2.5 times as many propagations with default target ph
 
 ## Method
 
-Baseline is `73fea64ab6d961260922b834700b81546290f4bd` plus the instrumentation in this commit. Ryzen 9 9950X, Linux 7.3.4, concurrent machine load, up to four processes, all niced. This is an exploratory count comparison, not a timing benchmark. All our runs below hit 60,000 conflicts and returned UNKNOWN. Same seed (0) unless stated. The eight files are the hashes under `/tmp/diag/` as in [gap diagnosis](2026-11-22-gap-diagnosis.md). The instrumented release binary was built with `CARGO_BUILD_JOBS=4 nice -n 19 cargo build --release`.
+Baseline is `73fea64ab6d961260922b834700b81546290f4bd` plus the instrumentation preserved in commit `8dec27b9e553e160421123ed397450a8656870ac`. The first-reassignment numbers were produced with `--restart-reassignment-stats`; that instrumentation and flag were removed afterwards, so build commit `8dec27b` to reproduce the commands using the flag. Ryzen 9 9950X, Linux 7.3.4, concurrent machine load, up to four processes, all niced. This is an exploratory count comparison, not a timing benchmark. All matrix runs hit 60,000 conflicts and returned UNKNOWN. Same seed (0) unless stated. The eight files are the hashes under `/tmp/diag/` as in [gap diagnosis](2026-11-22-gap-diagnosis.md). The instrumented release binary was built with `CARGO_BUILD_JOBS=4 nice -n 19 cargo build --release`.
 
 Exact matrix command, from the worktree root:
 
@@ -155,4 +155,4 @@ The claimed stable-mode-specific overhead is not reproducible as a general rule:
 
 ## Decision
 
-Do not implement trail reuse or chronological backtracking on this evidence. Restarts directly account for too little work on ce4345 to address the observed gap, while chronological backtracking changes propagation, analysis and proof invariants and would require its own controlled experiment. Keep search defaults unchanged. The instrumentation remains available to measure backjump and restart behavior; first-reassignment tracking is opt-in because it adds work to assignments.
+Do not implement trail reuse or chronological backtracking on this evidence. Restarts directly account for too little work on ce4345 to address the observed gap, while chronological backtracking changes propagation, analysis and proof invariants and would require its own controlled experiment. Keep search defaults unchanged. Cheap per-mode backjump and restart counters remain available; first-reassignment tracking was removed because it added work in the assignment hot path.

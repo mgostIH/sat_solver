@@ -36,6 +36,7 @@ In the ablation column, each factor is how many more conflicts kissat needs with
 - **Not propagation speed.** We propagate 3.5–19M literals/s; kissat 3.4–29M/s.
 - **Learnt clauses are long.** Ours average 26–70 literals; on the 180-variable clique instance, 58. Perf puts 92% of our time on that instance in `propagate`, with only 19 propagations per conflict: the learnt-clause database is long-clause heavy.
 - **Target phases are expensive on one instance.** On ce4345, the first 60k conflicts took 13.5 s with the default configuration and 6.5 s with `--target-phases off`. The default does 2.5× more propagations (255M vs 108M).
+  - **Correction, 2026-11-22:** This is a single-trajectory effect, not a general stable-mode penalty. The propagation comparison reverses in stable-only mode and with rephasing disabled; other seeds also change the stable-only outcomes. See [target-phase cost follow-up](2026-11-22-target-phase-cost.md).
 
 ## Interpretation
 
