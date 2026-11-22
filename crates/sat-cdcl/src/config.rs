@@ -27,6 +27,14 @@ pub struct Config {
     pub subsume_min_effort: u64,
     /// Effort as permille of search ticks since the previous round.
     pub subsume_effort_permille: u64,
+    /// Vivification interval in conflicts; zero disables it.
+    pub vivify_int: u64,
+    /// Maximum LBD of vivification candidates.
+    pub vivify_lbd: u32,
+    /// Minimum propagation-tick budget per vivification round.
+    pub vivify_min_effort: u64,
+    /// Vivification effort as permille of search propagation ticks.
+    pub vivify_effort_permille: u64,
     /// Conflicts before the first learnt-clause reduction.
     pub reduce_first: u64,
     /// Growth of the reduction interval after each reduction.
@@ -109,6 +117,10 @@ impl Default for Config {
             inprocess_int: 10_000,
             subsume_min_effort: 10_000,
             subsume_effort_permille: 20,
+            vivify_int: 2000,
+            vivify_lbd: 6,
+            vivify_min_effort: 1000,
+            vivify_effort_permille: 100,
             reduce_first: 2000,
             reduce_increment: 300,
             keep_lbd: 2,
@@ -137,6 +149,9 @@ impl Config {
         }
         if self.subsume && self.subsume_min_effort == 0 && self.subsume_effort_permille == 0 {
             return Err("subsume effort must be nonzero when enabled".into());
+        }
+        if self.vivify_int > 0 && self.vivify_min_effort == 0 && self.vivify_effort_permille == 0 {
+            return Err("enabled vivification needs a nonzero effort budget".into());
         }
         match self.restart {
             RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),

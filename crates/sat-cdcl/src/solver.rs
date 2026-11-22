@@ -31,6 +31,8 @@ mod subsume;
 
 const BINARY_FLAG: u32 = 1 << 31;
 
+mod vivify;
+
 /// Entry in the watch list of literal `l`: a clause watching `l`, visited when `l` becomes false.
 #[derive(Copy, Clone, Debug)]
 struct Watch {
@@ -151,6 +153,11 @@ pub struct Solver {
 
     // Learnt clause reduction and root simplification.
     next_reduce: u64,
+    next_vivify: u64,
+    vivify_interval: u64,
+    last_vivify_search_ticks: u64,
+    vivify_candidates: Vec<ClauseRef>,
+    vivify_clause: Vec<Lit>,
     reduce_interval: u64,
     simplified_trail_len: usize,
     subsume_dirty: bool,
@@ -189,6 +196,7 @@ impl Solver {
         }
         let next_reduce = config.reduce_first;
         let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
+        let next_vivify = config.vivify_int;
         let stable = matches!(config.mode, ModePolicy::Stable);
         let next_rephase = config.rephase_int;
         let next_inprocess = config.inprocess_int;
@@ -231,6 +239,11 @@ impl Solver {
             mode_start_ticks: 0,
             mode_budget: 0,
             next_rephase,
+            next_vivify,
+            vivify_interval: next_vivify,
+            last_vivify_search_ticks: 0,
+            vivify_candidates: Vec::new(),
+            vivify_clause: Vec::new(),
             rephase_count: 0,
             last_walk_ticks: 0,
             next_reduce,
@@ -988,7 +1001,7 @@ impl Solver {
         if matches!(self.config.restart, RestartPolicy::Never) {
             return false;
         }
-        self.mode_switch_due() || self.rephase_due()
+        self.mode_switch_due() || self.rephase_due() || self.vivify_due()
     }
 
     /// Runs at decision level 0 after every restart.
@@ -1005,10 +1018,18 @@ impl Solver {
             let interval = self.config.inprocess_int.saturating_mul(self.inprocess_count.saturating_add(1));
             self.next_inprocess = self.stats.conflicts.saturating_add(interval);
         }
+        if self.vivify_due() {
+            self.vivify();
+        }
     }
 
     fn rephase_due(&self) -> bool {
         self.config.rephase_int > 0 && self.stats.conflicts >= self.next_rephase
+    }
+
+    /// Propagation and watch-scan ticks attributable to search, excluding vivification.
+    fn search_ticks(&self) -> u64 {
+        self.stats.ticks - self.stats.vivify_ticks
     }
 
     /// CaDiCaL-style mode switching. The first focused phase lasts `mode_init`
@@ -1023,14 +1044,14 @@ impl Solver {
         if self.mode_budget == 0 {
             self.stats.conflicts >= mode_init
         } else {
-            self.stats.ticks - self.mode_start_ticks >= self.mode_budget
+            self.search_ticks() - self.mode_start_ticks >= self.mode_budget
         }
     }
 
     fn switch_mode(&mut self) {
-        let elapsed = self.stats.ticks - self.mode_start_ticks;
+        let elapsed = self.search_ticks() - self.mode_start_ticks;
         self.mode_budget = if self.mode_budget == 0 { elapsed.max(1) } else { self.mode_budget.saturating_mul(2) };
-        self.mode_start_ticks = self.stats.ticks;
+        self.mode_start_ticks = self.search_ticks();
         self.stable = !self.stable;
         self.stats.mode_switches += 1;
     }
@@ -1084,7 +1105,7 @@ impl Solver {
     /// half of it, so large formulas are not rebuilt for a handful of flips.
     fn walk(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
-        let search_ticks = self.stats.ticks - self.last_walk_ticks;
+        let search_ticks = self.search_ticks() - self.last_walk_ticks;
         let scaled = search_ticks.saturating_mul(self.config.walk_effort_permille) / 1000;
         let budget = self.config.walk_min_effort.max(scaled);
         let setup_ticks = 2 * self.db.irredundant_literals() as u64 + self.num_vars() as u64;
@@ -1105,7 +1126,7 @@ impl Solver {
             terminated || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
         };
         let outcome = walker.run(&mut self.phase, seed, budget, &mut stop);
-        self.last_walk_ticks = self.stats.ticks;
+        self.last_walk_ticks = self.search_ticks();
         self.stats.walk_flips += outcome.flips;
         self.stats.walk_ticks += outcome.ticks;
         if outcome.best_unsat < outcome.initial_unsat {
@@ -1290,6 +1311,78 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn vivification_drops_implied_false_literal_with_proof() {
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buffer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut cnf = Cnf::with_vars(5);
+        for clause in [&[1, 2, 3][..], &[1, -2], &[4, 5], &[4, -5], &[-4, 5], &[-4, -5]] {
+            cnf.add_clause(&lits(clause));
+        }
+        let output = Buffer(Arc::new(Mutex::new(Vec::new())));
+        let mut s = Solver::default();
+        s.set_proof(Box::new(output.clone()), ProofFormat::Text);
+        s.add_cnf(&cnf);
+        // A learnt copy of an input clause; like any learnt clause it must be in the
+        // proof, or later deletions of both copies would delete an absent clause.
+        let original = s.db.alloc(&lits(&[1, 2, 3]), true, 3);
+        s.proof.as_mut().unwrap().add(&lits(&[1, 2, 3]));
+        s.attach(original);
+        s.learnts.push(original);
+        s.vivify();
+        assert_eq!(s.stats.vivify_shortened, 1);
+        assert_eq!(s.db.lits(s.learnts[0]), lits(&[1, 3]));
+        assert_eq!(s.solve(), Status::Unsat);
+        s.finish_proof().unwrap();
+        let proof = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        sat_testkit::rup::check_drup(&cnf, &proof).unwrap();
+    }
+
+    #[test]
+    fn vivification_watch_scans_consume_budget_not_search_ticks() {
+        let config = Config { vivify_min_effort: 1, vivify_effort_permille: 0, ..Config::default() };
+        let mut s = Solver::new(config);
+        s.ensure_vars(6);
+        for clause in [&[1, 2, 3][..], &[1, 2, 4], &[1, 2, 5], &[1, 2, 6]] {
+            let cref = s.db.alloc(&lits(clause), true, 3);
+            s.attach(cref);
+            s.learnts.push(cref);
+        }
+        s.mode_budget = 1;
+        s.vivify();
+        assert_eq!(s.stats.vivify_candidates, 1);
+        assert!(s.stats.vivify_ticks >= 8);
+        assert_eq!(s.search_ticks(), 0);
+        assert!(!s.mode_switch_due());
+        assert_eq!(s.stats.simplifications, 0);
+    }
+
+    #[test]
+    fn vivification_honours_termination_before_a_round() {
+        let mut s = Solver::default();
+        s.ensure_vars(3);
+        let cref = s.db.alloc(&lits(&[1, 2, 3]), true, 3);
+        s.attach(cref);
+        s.learnts.push(cref);
+        s.set_terminate_flag(Arc::new(AtomicBool::new(true)));
+        s.vivify();
+        assert_eq!(s.stats.vivify_candidates, 0);
+        assert!(!s.db.is_vivified(cref));
+        assert_eq!(s.decision_level(), 0);
     }
 
     #[test]

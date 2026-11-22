@@ -103,6 +103,9 @@ struct Args {
     /// Subsumption effort as permille of search ticks.
     #[arg(long, default_value_t = 20)]
     subsume_effort_permille: u64,
+    /// Disable learnt-clause vivification.
+    #[arg(long)]
+    no_vivify: bool,
     #[arg(long, default_value_t = 0.0)]
     random_freq: f64,
     #[arg(long, default_value_t = 0)]
@@ -158,6 +161,7 @@ fn config(args: &Args) -> Config {
         inprocess_int: args.inprocess_int,
         subsume_min_effort: args.subsume_min_effort,
         subsume_effort_permille: args.subsume_effort_permille,
+        vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         random_var_freq: args.random_freq,
         seed: args.seed,
         minimize: !args.no_minimize,

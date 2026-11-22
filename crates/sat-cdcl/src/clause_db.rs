@@ -39,7 +39,8 @@ const LEARNT: u32 = 1 << 0;
 const DELETED: u32 = 1 << 1;
 const USED: u32 = 1 << 2;
 const LOCKED: u32 = 1 << 3;
-const LBD_SHIFT: u32 = 4;
+const VIVIFIED: u32 = 1 << 4;
+const LBD_SHIFT: u32 = 5;
 const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
 #[derive(Default)]
@@ -134,6 +135,16 @@ impl ClauseDb {
     #[inline]
     pub fn is_deleted(&self, cref: ClauseRef) -> bool {
         self.meta(cref) & DELETED != 0
+    }
+
+    #[inline]
+    pub fn is_vivified(&self, cref: ClauseRef) -> bool {
+        self.meta(cref) & VIVIFIED != 0
+    }
+
+    #[inline]
+    pub fn set_vivified(&mut self, cref: ClauseRef) {
+        *self.meta_mut(cref) |= VIVIFIED;
     }
 
     #[inline]
