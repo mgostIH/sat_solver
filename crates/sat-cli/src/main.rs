@@ -112,6 +112,18 @@ struct Args {
     seed: u64,
     #[arg(long)]
     no_minimize: bool,
+    /// Enable block-UIP learnt-clause shrinking.
+    #[arg(long, conflicts_with = "no_shrink")]
+    shrink: bool,
+    /// Disable block-UIP learnt-clause shrinking.
+    #[arg(long)]
+    no_shrink: bool,
+    /// Permanently retain learnt clauses up to this LBD.
+    #[arg(long)]
+    tier1: Option<u32>,
+    /// Give recently used learnt clauses up to this LBD longer protection.
+    #[arg(long)]
+    tier2: Option<u32>,
     /// Conflicts before the first learnt-clause reduction.
     #[arg(long)]
     reduce_first: Option<u64>,
@@ -165,6 +177,9 @@ fn config(args: &Args) -> Config {
         random_var_freq: args.random_freq,
         seed: args.seed,
         minimize: !args.no_minimize,
+        shrink: if args.no_shrink { false } else { args.shrink || defaults.shrink },
+        tier1: args.tier1.unwrap_or(defaults.tier1),
+        tier2: args.tier2.unwrap_or(defaults.tier2),
         reduce_first: args.reduce_first.unwrap_or(defaults.reduce_first),
         ..defaults
     }

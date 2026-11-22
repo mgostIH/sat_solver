@@ -8,6 +8,8 @@ PDFs reside in `papers/`, detailed core notes in `papers/notes/`, and citations 
 |---|---|---|---|---|---|
 | 2003-een-minisat | An Extensible SAT-solver | SAT 2003 (LNCS 2919, 2004) | core | ✓ | CDCL, incrementality, watched literals |
 | 2009-audemard-glucose | Predicting Learnt Clauses Quality in Modern SAT Solvers | IJCAI 2009 | core | ✓ | LBD, learned clauses, Glucose |
+| 2021-fleury-shrinking | Efficient All-UIP Learned Clause Minimization | SAT 2021, extended TR | core | ✓ | CDCL, all-UIP, shrinking, minimization |
+| 2016-oh-dissertation | Improving SAT Solvers by Exploiting Empirical Characteristics of CDCL | NYU dissertation 2016 | core | ✓ | LBD, core clauses, retention |
 | 2001-moskewicz-chaff | Chaff: Engineering an Efficient SAT Solver | DAC 2001 | background | ✓ | watched literals, VSIDS, BCP |
 | 1999-marques-silva-grasp | GRASP: A Search Algorithm for Propositional Satisfiability | IEEE Transactions on Computers 48(5), 1999 | background | ✓ | conflict analysis, learning, backjumping |
 | 2016-liang-lrb | Learning Rate Based Branching Heuristic for SAT Solvers | SAT 2016 | background | ✓ | LRB, branching, learning rate |

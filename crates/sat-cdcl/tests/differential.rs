@@ -33,7 +33,7 @@ impl SharedBuf {
 /// Configurations that exercise different code paths. `stress` reduces the
 /// learnt database and collects garbage after a handful of conflicts.
 fn configs() -> Vec<(&'static str, Config)> {
-    let stress = Config { reduce_first: 4, reduce_increment: 1, keep_lbd: 0, ..Config::default() };
+    let stress = Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, ..Config::default() };
     vec![
         ("default", Config::default()),
         (
@@ -69,6 +69,9 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("switch-walk", switch_walk()),
         ("vivify", vivify_stress()),
         ("stress", stress.clone()),
+        ("shrink-stress", Config { shrink: true, ..stress.clone() }),
+        ("shrink-tiers", Config { shrink: true, tier2: 3, ..stress.clone() }),
+        ("tiers", Config { tier2: 3, ..stress.clone() }),
         ("stress-luby", Config { restart: RestartPolicy::Luby { unit: 1 }, ..stress }),
     ]
 }

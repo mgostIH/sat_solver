@@ -37,11 +37,13 @@ const HEADER: usize = 2;
 
 const LEARNT: u32 = 1 << 0;
 const DELETED: u32 = 1 << 1;
-const USED: u32 = 1 << 2;
-const LOCKED: u32 = 1 << 3;
-const VIVIFIED: u32 = 1 << 4;
-const LBD_SHIFT: u32 = 5;
-const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
+const USED_SHIFT: u32 = 2;
+const USED_MASK: u32 = 3 << USED_SHIFT;
+const LOCKED: u32 = 1 << 4;
+const VIVIFIED: u32 = 1 << 5;
+const LBD_SHIFT: u32 = 6;
+/// Stored LBDs saturate here; tier limits must stay below it (see `Config::validate`).
+pub(crate) const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
 #[derive(Default)]
 pub(crate) struct ClauseDb {
@@ -159,14 +161,15 @@ impl ClauseDb {
     }
 
     #[inline]
-    pub fn is_used(&self, cref: ClauseRef) -> bool {
-        self.meta(cref) & USED != 0
+    pub fn used(&self, cref: ClauseRef) -> u32 {
+        (self.meta(cref) & USED_MASK) >> USED_SHIFT
     }
 
     #[inline]
-    pub fn set_used(&mut self, cref: ClauseRef, used: bool) {
+    pub fn set_used(&mut self, cref: ClauseRef, used: u32) {
+        debug_assert!(used <= 3);
         let meta = self.meta_mut(cref);
-        if used { *meta |= USED } else { *meta &= !USED }
+        *meta = (*meta & !USED_MASK) | (used << USED_SHIFT);
     }
 
     #[inline]
@@ -251,14 +254,14 @@ mod tests {
         let a = db.alloc(&lits(&[1, 2, 3]), false, 0);
         let b = db.alloc(&lits(&[-1, 4]), true, 2);
         let c = db.alloc(&lits(&[5, -6, 7, 8]), true, 3);
-        db.set_used(c, true);
+        db.set_used(c, 2);
         db.delete(b);
         assert_eq!(db.refs().count(), 3);
         let reloc = db.compact();
         let (a2, c2) = (reloc.get(a), reloc.get(c));
         assert_eq!(db.lits(a2), lits(&[1, 2, 3]).as_slice());
         assert_eq!(db.lits(c2), lits(&[5, -6, 7, 8]).as_slice());
-        assert!(db.is_learnt(c2) && db.is_used(c2) && db.lbd(c2) == 3);
+        assert!(db.is_learnt(c2) && db.used(c2) == 2 && db.lbd(c2) == 3);
         assert_eq!(db.refs().collect::<Vec<_>>(), [a2, c2]);
         assert_eq!(db.wasted_fraction(), 0.0);
     }
