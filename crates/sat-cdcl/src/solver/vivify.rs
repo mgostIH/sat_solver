@@ -36,11 +36,12 @@ impl Solver {
         }
         let mut candidates = std::mem::take(&mut self.vivify_candidates);
         candidates.clear();
-        candidates.extend(
-            self.learnts.iter().copied().filter(|&c| {
-                self.db.len(c) >= 3 && self.db.lbd(c) <= self.config.vivify_lbd && !self.db.is_vivified(c)
-            }),
-        );
+        candidates.extend(self.learnts.iter().copied().filter(|&c| {
+            !self.db.is_deleted(c)
+                && self.db.len(c) >= 3
+                && self.db.lbd(c) <= self.config.vivify_lbd
+                && !self.db.is_vivified(c)
+        }));
         if candidates.is_empty() {
             self.vivify_candidates = candidates;
             return;
@@ -140,7 +141,7 @@ impl Solver {
 
     /// Whether long clause `cref` is the reason of an assignment. `propagate` moves the
     /// implied literal of a long clause to position 0, so checking that literal suffices.
-    fn is_reason(&self, cref: ClauseRef) -> bool {
+    pub(super) fn is_reason(&self, cref: ClauseRef) -> bool {
         debug_assert!(self.db.len(cref) > 2);
         let first = self.db.lit(cref, 0);
         self.value(first) > 0 && self.reason[first.var().index()] == cref
