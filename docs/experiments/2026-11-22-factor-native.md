@@ -2,6 +2,10 @@
 
 ## Method
 
+The mechanism and outcome measurements below are for the original
+implementation at commit `2f1f92415e`, before the subsequent review fixes to
+budget accounting and interruption. They do not measure the revised pass.
+
 The opt-in root pass follows the occurrence-ordered candidate and quotient-growth
 scheme in Kissat 4.0.4 `src/factor.c:151–175,211–235,325–497`. Like its
 non-structural default, tied next factors prefer larger occurrence lists; the
@@ -130,3 +134,20 @@ All returned exit 0 and explicit `s VERIFIED`; their factor-variable counts
 were: `04907203` 615, `246afd75` 77, `4fdcf424` 418, `758f9ed6` 514 and
 `b09585f2` 77. The no-subsume setting ensures factoring was actually exercised
 in these proof runs. A checker timeout with exit 0 was not counted as verified.
+
+## Review follow-up
+
+The follow-up fixes cache the projected model at solve time, avoid growing an
+already-unsatisfiable solver, and keep the identity failed-assumption fast
+path. Factoring now charges index setup and quotient snapshots, uses
+literal-indexed factor marks, and polls a latched interruption during scans and
+immediately before the atomic replacement. Regression tests cover these paths.
+
+After the fixes, fmt, clippy with `-D warnings`, and release tests passed; the
+four default-trajectory replays again matched. The generated matrix and
+factor-sensitive `4fdcf424` and `758f9ed6` proofs all returned explicit
+`s VERIFIED` and checker exit 0; their fresh-variable counts were 1, 418 and
+514. On the review's 1,200-variable clique, `--time-limit 0.5` returned
+UNKNOWN in 0.540 seconds under shared load; `--tick-limit 3597001` stopped with
+3,597,001 total work-ticks and one factoring tick. Timing is a responsiveness
+observation, not a performance comparison.

@@ -146,7 +146,7 @@ pub struct Solver {
 
     assumptions: Vec<Lit>,
     failed: Vec<Lit>,
-    /// Model of the last `solve`, present only if it returned SAT.
+    /// External-variable projection of the last SAT model, fixed at solve time.
     model: Option<Vec<bool>>,
 
     // Restarts.
@@ -450,6 +450,9 @@ impl Solver {
     }
 
     pub fn add_cnf(&mut self, cnf: &Cnf) -> bool {
+        if !self.ok {
+            return false;
+        }
         self.ensure_vars(cnf.num_vars());
         for clause in cnf.clauses() {
             self.add_clause(clause);
@@ -462,6 +465,9 @@ impl Solver {
     /// Duplicate literals are removed, tautologies ignored, and literals false
     /// at the root level dropped.
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        if !self.ok {
+            return false;
+        }
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
             self.ensure_vars(max);
         }
@@ -653,6 +659,10 @@ impl Solver {
         cnf
     }
 
+    fn failed_needs_remap(&self) -> bool {
+        self.external_to_internal.is_some() || self.stats.substituted_vars > 0
+    }
+
     pub fn solve(&mut self) -> Status {
         self.solve_with_assumptions(&[])
     }
@@ -684,7 +694,7 @@ impl Solver {
             }
         };
         self.cancel_until(0);
-        if status == Status::Unsat && !self.failed.is_empty() {
+        if status == Status::Unsat && !self.failed.is_empty() && self.failed_needs_remap() {
             let mut failed = vec![false; self.vals.len()];
             for lit in self.failed.drain(..) {
                 failed[lit.code()] = true;
@@ -702,19 +712,12 @@ impl Solver {
 
     /// Value of `lit` in the model of the last satisfiable `solve`.
     pub fn model_value(&self, lit: Lit) -> Option<bool> {
-        if lit.var().index() >= self.external_vars as usize {
-            return None;
-        }
-        self.model.as_ref()?.get(self.internal_lit(lit).var().index()).map(|&v| v != lit.is_negative())
+        self.model.as_ref()?.get(lit.var().index()).map(|&v| v != lit.is_negative())
     }
 
-    /// The model of the last satisfiable `solve`, total over all solver variables.
+    /// The model of the last satisfiable `solve`, over variables known then.
     pub fn model(&self) -> Option<Model> {
-        self.model.as_ref().map(|m| {
-            Model::from_values(
-                (0..self.external_vars).map(|v| m[self.internal_lit(Var::from_index(v).positive()).var().index()]),
-            )
-        })
+        self.model.as_ref().map(|m| Model::from_values(m.iter().copied()))
     }
 
     /// Assumptions of the last unsatisfiable `solve` that suffice for unsatisfiability.
@@ -1307,7 +1310,11 @@ impl Solver {
                 None => match self.pick_branch_lit() {
                     Some(lit) => lit,
                     None => {
-                        self.model = Some(self.extend_model());
+                        let mut model = self.extend_model();
+                        if let Some(map) = &self.external_to_internal {
+                            model = map.iter().map(|&v| model[v as usize]).collect();
+                        }
+                        self.model = Some(model);
                         return Episode::Done(Status::Sat);
                     }
                 },
@@ -1824,6 +1831,58 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn cached_model_is_fixed_before_user_variables_grow() {
+        for factor in [false, true] {
+            let mut s = Solver::new(Config { factor, subsume: false, ..Config::default() });
+            if factor {
+                for a in 0..3 {
+                    for b in 3..6 {
+                        s.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
+                    }
+                }
+            } else {
+                s.add_clause(&lits(&[1]));
+            }
+            assert_eq!(s.solve(), Status::Sat);
+            if factor {
+                assert!(s.stats.factor_variables > 0);
+            }
+            let old = s.model().unwrap();
+            let new = s.new_var();
+            assert_eq!(s.model_value(new.positive()), None);
+            assert_eq!(s.model().unwrap(), old);
+            s.add_clause(&[Var::from_index(new.index() as u32 + 2).positive()]);
+            assert_eq!(s.model().unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn permanent_unsat_does_not_grow_user_variables() {
+        let mut s = Solver::default();
+        assert!(!s.add_clause(&[]));
+        assert!(!s.add_clause(&[Var::from_index(999_999).positive()]));
+        assert_eq!(s.num_vars(), 0);
+        assert!(!s.add_cnf(&Cnf::with_vars(1_000_000)));
+        assert_eq!(s.num_vars(), 0);
+    }
+
+    #[test]
+    fn identity_failed_assumptions_skip_remap() {
+        let mut s = Solver::default();
+        s.ensure_vars(10_000);
+        s.add_clause(&lits(&[1]));
+        for _ in 0..1000 {
+            assert!(!s.failed_needs_remap());
+            assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unsat);
+            assert_eq!(s.failed_assumptions(), lits(&[-1]));
+        }
+        s.external_to_internal = Some((0..s.external_vars).collect());
+        assert!(s.failed_needs_remap());
+        assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unsat);
+        assert_eq!(s.failed_assumptions(), lits(&[-1]));
     }
 
     #[test]
