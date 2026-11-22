@@ -50,6 +50,7 @@ fn configs() -> Vec<(&'static str, Config)> {
             Config {
                 mode: ModePolicy::Stable,
                 target_phases: TargetPhases::Always,
+                restart_reassignment_stats: true,
                 stable_restart_unit: 1,
                 rephase_int: 1,
                 walk_min_effort: 20_000,

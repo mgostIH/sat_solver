@@ -10,6 +10,22 @@ pub struct Stats {
     pub propagations: u64,
     pub conflicts: u64,
     pub restarts: u64,
+    /// Search counters indexed by mode: focused (0), stable (1).
+    pub mode_propagations: [u64; 2],
+    pub mode_conflicts: [u64; 2],
+    pub mode_decisions: [u64; 2],
+    pub mode_restarts: [u64; 2],
+    pub mode_forced_restarts: [u64; 2],
+    /// Sums over non-root conflicts, before asserting the learnt clause.
+    pub backjump_levels: [u64; 2],
+    pub backjump_literals: [u64; 2],
+    /// Sums over restart episodes, excluding root assignments.
+    pub restart_literals: [u64; 2],
+    /// First reassignment before the next restart, whether same or opposite.
+    pub restart_reassigned: [u64; 2],
+    pub restart_reassigned_same: [u64; 2],
+    pub restart_mode_switches: u64,
+    pub restart_rephases: u64,
     /// Search effort: dequeued literals plus long-clause visits in propagation.
     pub ticks: u64,
     /// Transitions between focused and stable search.
@@ -80,6 +96,24 @@ impl fmt::Display for Stats {
         for (name, value) in rows {
             writeln!(f, "{name:<20} {value}")?;
         }
+        for (i, mode) in ["focused", "stable"].iter().enumerate() {
+            for (name, values) in [
+                ("propagations", &self.mode_propagations),
+                ("conflicts", &self.mode_conflicts),
+                ("decisions", &self.mode_decisions),
+                ("restarts", &self.mode_restarts),
+                ("forced_restarts", &self.mode_forced_restarts),
+                ("backjump_levels", &self.backjump_levels),
+                ("backjump_literals", &self.backjump_literals),
+                ("restart_literals", &self.restart_literals),
+                ("restart_reassigned", &self.restart_reassigned),
+                ("restart_reassigned_same", &self.restart_reassigned_same),
+            ] {
+                writeln!(f, "{mode}_{name} {}", values[i])?;
+            }
+        }
+        writeln!(f, "restart_mode_switches {}", self.restart_mode_switches)?;
+        writeln!(f, "restart_rephases {}", self.restart_rephases)?;
         Ok(())
     }
 }
