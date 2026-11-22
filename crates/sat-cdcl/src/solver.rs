@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod eliminate;
 mod probe;
 mod substitute;
 mod subsume;
@@ -104,6 +105,9 @@ pub struct Solver {
     /// Lists containing watches of clauses deleted since the last cleanup.
     dirty_watches: Vec<usize>,
     representatives: Vec<Lit>,
+    eliminated: Vec<bool>,
+    extension: Vec<Option<eliminate::Elimination>>,
+    elimination_index: Vec<usize>,
 
     // Per variable.
     level: Vec<u32>,
@@ -180,6 +184,8 @@ pub struct Solver {
     inprocess_count: u64,
     next_substitute: u64,
     substitute_count: u64,
+    next_eliminate: u64,
+    last_eliminate_search_ticks: u64,
 
     proof: Option<ProofWriter>,
     /// Root-trail prefix whose literals have been written to the proof as units.
@@ -214,6 +220,7 @@ impl Solver {
         let stable = matches!(config.mode, ModePolicy::Stable);
         let next_rephase = config.rephase_int;
         let next_inprocess = config.inprocess_int;
+        let next_eliminate = config.eliminate_int;
         let saved_positions = config.watch_saved_position;
         Solver {
             config,
@@ -222,6 +229,9 @@ impl Solver {
             watches: Vec::new(),
             dirty_watches: Vec::new(),
             representatives: Vec::new(),
+            eliminated: Vec::new(),
+            extension: Vec::new(),
+            elimination_index: Vec::new(),
             level: Vec::new(),
             reason: Vec::new(),
             activity: Vec::new(),
@@ -280,6 +290,8 @@ impl Solver {
             inprocess_count: 0,
             next_substitute: next_inprocess,
             substitute_count: 0,
+            next_eliminate,
+            last_eliminate_search_ticks: 0,
             proof: None,
             proof_units: 0,
             stats: Stats::default(),
@@ -297,6 +309,8 @@ impl Solver {
     /// clauses exactly as passed to [`Solver::add_clause`]; it certifies
     /// unsatisfiability of a single non-assumption `solve`, not of an
     /// incremental session.
+    /// Restoring eliminated clauses in a later incremental session is outside
+    /// this proof contract.
     pub fn set_proof(&mut self, out: Box<dyn Write + Send>, format: ProofFormat) {
         assert!(self.db.refs().next().is_none() && self.trail.is_empty() && self.ok, "set_proof after adding clauses");
         self.proof = Some(ProofWriter::new(out, format));
@@ -348,6 +362,8 @@ impl Solver {
         self.vals.resize(2 * n, 0);
         self.watches.resize_with(2 * n, Vec::new);
         self.representatives.extend((2 * old..2 * n).map(|code| Lit::from_code(code as u32)));
+        self.eliminated.resize(n, false);
+        self.elimination_index.resize(n, usize::MAX);
         self.level.resize(n, 0);
         self.reason.resize(n, ClauseRef::NONE);
         self.activity.resize(n, 0.0);
@@ -389,6 +405,10 @@ impl Solver {
         }
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
             self.ensure_vars(max);
+        }
+        self.restore_literals(lits);
+        if !self.ok {
+            return false;
         }
         let mapped = lits.iter().any(|lit| self.representatives[lit.code()] != *lit);
         let mut clause: Vec<_> = lits.iter().map(|lit| self.representatives[lit.code()]).collect();
@@ -443,6 +463,10 @@ impl Solver {
         if !self.ok {
             return Status::Unsat;
         }
+        self.restore_literals(assumptions);
+        if !self.ok {
+            return Status::Unsat;
+        }
         if self.propagate().is_some() {
             self.mark_unsat();
             return Status::Unsat;
@@ -471,6 +495,12 @@ impl Solver {
             }
         }
         self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
+        if self.config.eliminate && self.stats.eliminate_rounds == 0 {
+            self.eliminate();
+            if !self.ok {
+                return Status::Unsat;
+            }
+        }
         let start_conflicts = self.stats.conflicts;
         let status = loop {
             match self.search(start_conflicts) {
@@ -1077,14 +1107,7 @@ impl Solver {
                 None => match self.pick_branch_lit() {
                     Some(lit) => lit,
                     None => {
-                        self.model = Some(
-                            (0..self.num_vars() as usize)
-                                .map(|v| {
-                                    let rep = self.representatives[2 * v];
-                                    self.vals[rep.code()] > 0
-                                })
-                                .collect(),
-                        );
+                        self.model = Some(self.extend_model());
                         return Episode::Done(Status::Sat);
                     }
                 },
@@ -1120,7 +1143,7 @@ impl Solver {
             if r < self.config.random_var_freq {
                 let slot = (self.next_random() % self.heap.len() as u64) as usize;
                 let v = self.heap.at(slot) as usize;
-                if self.vals[2 * v] == 0 && self.representatives[2 * v].var().index() == v {
+                if self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v {
                     self.stats.decisions += 1;
                     self.stats.random_decisions += 1;
                     return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
@@ -1129,7 +1152,7 @@ impl Solver {
         }
         while let Some(v) = self.heap.pop_max(&self.activity) {
             let v = v as usize;
-            if self.vals[2 * v] == 0 && self.representatives[2 * v].var().index() == v {
+            if self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v {
                 self.stats.decisions += 1;
                 return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
             }
@@ -1235,6 +1258,15 @@ impl Solver {
             let interval = self.config.inprocess_int.saturating_mul(self.substitute_count.saturating_add(1));
             self.next_substitute = self.stats.conflicts.saturating_add(interval);
         }
+        if self.ok
+            && self.config.eliminate
+            && self.config.eliminate_int > 0
+            && self.stats.conflicts >= self.next_eliminate
+        {
+            self.eliminate();
+            let interval = self.config.eliminate_int.saturating_mul(self.stats.eliminate_rounds.saturating_add(1));
+            self.next_eliminate = self.stats.conflicts.saturating_add(interval);
+        }
         if self.ok && self.probe_due() {
             self.probe();
         }
@@ -1289,16 +1321,34 @@ impl Solver {
         };
         match kind {
             Rephase::Original => {
-                self.phase.fill(self.config.initial_phase);
+                if self.config.eliminate {
+                    for (phase, &eliminated) in self.phase.iter_mut().zip(&self.eliminated) {
+                        if !eliminated {
+                            *phase = self.config.initial_phase;
+                        }
+                    }
+                } else {
+                    self.phase.fill(self.config.initial_phase);
+                }
                 self.stats.rephase_original += 1;
             }
             Rephase::Inverted => {
-                self.phase.fill(!self.config.initial_phase);
+                if self.config.eliminate {
+                    for (phase, &eliminated) in self.phase.iter_mut().zip(&self.eliminated) {
+                        if !eliminated {
+                            *phase = !self.config.initial_phase;
+                        }
+                    }
+                } else {
+                    self.phase.fill(!self.config.initial_phase);
+                }
                 self.stats.rephase_inverted += 1;
             }
             Rephase::Best => {
-                for (phase, best) in self.phase.iter_mut().zip(&self.best) {
-                    if let Some(best) = *best {
+                for ((phase, best), &eliminated) in self.phase.iter_mut().zip(&self.best).zip(&self.eliminated) {
+                    if let Some(best) = *best
+                        && !eliminated
+                    {
                         *phase = best;
                     }
                 }

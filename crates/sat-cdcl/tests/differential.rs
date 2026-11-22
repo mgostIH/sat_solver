@@ -48,6 +48,30 @@ fn configs() -> Vec<(&'static str, Config)> {
     vec![
         ("default", Config::default()),
         (
+            "eliminate-stress",
+            Config {
+                eliminate: true,
+                eliminate_int: 1,
+                eliminate_min_effort: 1_000_000,
+                subsume: false,
+                restart: RestartPolicy::Luby { unit: 1 },
+                ..Config::default()
+            },
+        ),
+        (
+            "eliminate-substitute-probe",
+            Config {
+                eliminate: true,
+                eliminate_int: 1,
+                eliminate_min_effort: 1_000_000,
+                substitute: true,
+                probe: true,
+                inprocess_int: 1,
+                restart: RestartPolicy::Luby { unit: 1 },
+                ..Config::default()
+            },
+        ),
+        (
             "probe-stress",
             Config {
                 probe: true,
@@ -459,6 +483,52 @@ fn incremental_assumption_sessions_match_brute_force() {
             solver.set_conflict_limit(None);
         }
     }
+}
+
+#[test]
+fn elimination_incremental_random_sessions() {
+    let mut rng = Rng::new(0xb0e);
+    let mut restored = 0;
+    let mut eliminated = 0;
+    for session in 0..150 {
+        let n = 3 + rng.below(7) as u32;
+        let mut solver = Solver::new(Config {
+            eliminate: true,
+            eliminate_int: 1,
+            eliminate_min_effort: 1_000_000,
+            substitute: session % 2 == 0,
+            probe: session % 2 == 0,
+            restart: RestartPolicy::Luby { unit: 1 },
+            inprocess_int: 1,
+            subsume: false,
+            ..Config::default()
+        });
+        let mut baseline = Solver::new(Config { subsume: false, ..Config::default() });
+        let mut cnf = Cnf::with_vars(n);
+        solver.ensure_vars(n);
+        baseline.ensure_vars(n);
+        for _step in 0..10 {
+            let count = 1 + rng.below(3) as usize;
+            let extra = generate::messy(&mut rng, n, count, 4);
+            for clause in extra.clauses() {
+                cnf.add_clause(clause);
+                solver.add_clause(clause);
+                baseline.add_clause(clause);
+            }
+            check_query(&mut solver, &cnf, &[], false, "unconditional query");
+            assert_eq!(baseline.solve(), if solver.model().is_some() { Status::Sat } else { Status::Unsat });
+            let assumptions = random_assumptions(&mut rng, n, 4);
+            check_query(&mut solver, &cnf, &assumptions, false, "incremental query");
+            assert_eq!(
+                baseline.solve_with_assumptions(&assumptions),
+                if solver.model().is_some() { Status::Sat } else { Status::Unsat }
+            );
+        }
+        restored += solver.stats().eliminate_restored;
+        eliminated += solver.stats().eliminated_vars;
+    }
+    assert!(eliminated > 0);
+    assert!(restored > 0);
 }
 
 #[test]

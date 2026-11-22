@@ -118,6 +118,9 @@ struct Args {
     /// Enable experimental equivalent-literal substitution.
     #[arg(long)]
     substitute: bool,
+    /// Enable bounded variable elimination.
+    #[arg(long)]
+    eliminate: bool,
     /// Disable learnt-clause vivification.
     #[arg(long)]
     no_vivify: bool,
@@ -196,6 +199,7 @@ fn config(args: &Args) -> Config {
         probe_min_effort: args.probe_min_effort,
         probe_effort_permille: args.probe_effort_permille,
         substitute: args.substitute,
+        eliminate: args.eliminate,
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         watch_saved_position: args.watch_saved_position,
         random_var_freq: args.random_freq,
