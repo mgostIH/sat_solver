@@ -356,6 +356,10 @@ impl Solver {
             let record = self.extension[self.elimination_index[v]].take().expect("elimination record");
             self.elimination_index[v] = usize::MAX;
             self.stats.eliminate_restored += 1;
+            // Restored variables may be newer than the focused queue cursor.
+            if self.config.focused_vmtf && self.vals[2 * v] == 0 {
+                self.vmtf.unassign(v);
+            }
             if !self.heap.contains(v as u32) {
                 self.heap.insert(v as u32, &self.activity);
             }
@@ -420,8 +424,67 @@ impl Solver {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Config, Solver};
+    use crate::{Config, ModePolicy, Solver};
     use sat_types::{Cnf, Status, Var, check_model};
+
+    #[test]
+    fn restored_variables_remain_reachable_by_focused_vmtf() {
+        let [x, y, z] = [0, 1, 2].map(|v| Var::from_index(v).positive());
+        for (switch_after_restore, repeat_assumption) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut solver = Solver::new(Config {
+                focused_vmtf: true,
+                mode: ModePolicy::Focused,
+                eliminate: true,
+                subsume: false,
+                ..Config::default()
+            });
+            solver.add_clause(&[!x, z]);
+            solver.add_clause(&[y, z]);
+            assert_eq!(solver.solve_with_assumptions(&[!x]), Status::Sat);
+            assert!(solver.eliminated[1] && solver.eliminated[2]);
+            if switch_after_restore {
+                solver.stable = true;
+            }
+            for clause in [[y, !z], [!y, z], [!y, !z]] {
+                solver.add_clause(&clause);
+            }
+            assert!(!solver.eliminated[1] && !solver.eliminated[2]);
+            if switch_after_restore {
+                solver.switch_mode();
+                assert!(!solver.stable);
+            }
+            let status = if repeat_assumption { solver.solve_with_assumptions(&[!x]) } else { solver.solve() };
+            assert_eq!(status, Status::Unsat);
+        }
+    }
+
+    #[test]
+    fn restoring_transitive_dependencies_reactivates_vmtf() {
+        let [x, y, z, w] = [0, 1, 2, 3].map(|v| Var::from_index(v).positive());
+        let mut solver =
+            Solver::new(Config { focused_vmtf: true, eliminate: true, subsume: false, ..Config::default() });
+        for clause in [[x, y], [!x, z], [!y, w]] {
+            solver.add_clause(&clause);
+        }
+        solver.assumptions = vec![z, w];
+        solver.eliminate();
+        solver.assumptions.clear();
+        assert!(solver.eliminated[0] && solver.eliminated[1]);
+        // Exhaust the cursor past the eliminated variables before restoring x.
+        let mut occupied = solver.vals.clone();
+        occupied[2 * z.var().index()] = 1;
+        occupied[2 * w.var().index()] = 1;
+        assert!(solver.vmtf.pick(&occupied, &solver.eliminated, &solver.representatives).is_none());
+        solver.restore_literals(&[x]);
+        assert!(!solver.eliminated[0] && !solver.eliminated[1]);
+        let mut picked = Vec::new();
+        while let Some(v) = solver.vmtf.pick(&solver.vals, &solver.eliminated, &solver.representatives) {
+            picked.push(v);
+            solver.new_decision_level();
+            solver.assign(Var::from_index(v as u32).positive(), crate::clause_db::ClauseRef::NONE);
+        }
+        assert!(picked.contains(&0) && picked.contains(&1));
+    }
 
     #[test]
     fn substitution_and_elimination_interleave() {

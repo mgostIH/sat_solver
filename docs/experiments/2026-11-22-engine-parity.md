@@ -93,6 +93,12 @@ For each of `php-h7`, `php-h8`, `tseitin-unsat-v40`, and `tseitin-unsat-v60` fro
 
 Final gates passed: `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --release` (including all 16 differential tests).
 
+Review follow-up: restoring an eliminated variable now reactivates it in the
+focused VMTF cursor, including transitive restorations. A complete assignment
+is not discarded by a Kissat-policy restart; decision-rate samples reset on
+mode entry; and successful block-UIP replacements join the analyzed bump set.
+The measurements above precede these fixes and must be remeasured in a race.
+
 ## Race arms and next steps
 
 ```text
