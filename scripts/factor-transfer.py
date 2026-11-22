@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# ///
 """Run the SBVA transfer experiment; all generated data stays under /tmp/factor."""
 import collections
 import concurrent.futures as futures

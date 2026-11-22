@@ -52,8 +52,8 @@ Commands (from the worktree root):
 
 ```sh
 nice -n 10 scripts/fetch-tools.sh
-nice -n 10 scripts/factor-transfer.py > /tmp/factor/experiment.log 2>&1
-nice -n 10 scripts/factor-transfer.py --post > /tmp/factor/post.log 2>&1
+nice -n 10 uv run scripts/factor-transfer.py > /tmp/factor/experiment.log 2>&1
+nice -n 10 uv run scripts/factor-transfer.py --post > /tmp/factor/post.log 2>&1
 ```
 
 The proof replay uses `sbva -i ORIGINAL -o REDUCED -p PREP.drat -t 10`, then
