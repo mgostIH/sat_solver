@@ -386,6 +386,7 @@ impl Solver {
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
             self.ensure_vars(max);
         }
+        let mapped = lits.iter().any(|lit| self.representatives[lit.code()] != *lit);
         let mut clause: Vec<_> = lits.iter().map(|lit| self.representatives[lit.code()]).collect();
         clause.sort_unstable();
         clause.dedup();
@@ -400,7 +401,7 @@ impl Solver {
         // Root shortening and representative substitution produce RUP clauses.
         // An empty result is logged once by `mark_unsat`.
         if !clause.is_empty()
-            && clause != lits
+            && (mapped || clause.len() != lits.len())
             && let Some(p) = &mut self.proof
         {
             p.add(&clause);
@@ -474,10 +475,13 @@ impl Solver {
             }
         };
         self.cancel_until(0);
-        if status == Status::Unsat && !self.failed.is_empty() {
-            let mapped = std::mem::take(&mut self.failed);
-            self.failed =
-                assumptions.iter().copied().filter(|lit| mapped.contains(&self.representatives[lit.code()])).collect();
+        if status == Status::Unsat && !self.failed.is_empty() && self.stats.substituted_vars > 0 {
+            let mut failed = vec![false; self.vals.len()];
+            for lit in self.failed.drain(..) {
+                failed[lit.code()] = true;
+            }
+            self.failed
+                .extend(assumptions.iter().copied().filter(|lit| failed[self.representatives[lit.code()].code()]));
         }
         self.assumptions.clear();
         if let Some(p) = &mut self.proof {
@@ -1169,18 +1173,30 @@ impl Solver {
     fn on_restart(&mut self) {
         if self.mode_switch_due() {
             self.switch_mode();
+            if !self.ok {
+                return;
+            }
         }
         if self.rephase_due() {
             self.rephase();
+            if !self.ok {
+                return;
+            }
         }
         if self.config.subsume && self.config.inprocess_int > 0 && self.stats.conflicts >= self.next_inprocess {
             self.try_simplify_round();
+            if !self.ok {
+                return;
+            }
             self.inprocess_count = self.inprocess_count.saturating_add(1);
             let interval = self.config.inprocess_int.saturating_mul(self.inprocess_count.saturating_add(1));
             self.next_inprocess = self.stats.conflicts.saturating_add(interval);
         }
         if self.vivify_due() {
             self.vivify();
+            if !self.ok {
+                return;
+            }
         }
         if self.ok
             && self.config.substitute
@@ -1188,6 +1204,9 @@ impl Solver {
             && self.stats.conflicts >= self.next_substitute
         {
             self.substitute();
+            if !self.ok {
+                return;
+            }
             self.substitute_count = self.substitute_count.saturating_add(1);
             let interval = self.config.inprocess_int.saturating_mul(self.substitute_count.saturating_add(1));
             self.next_substitute = self.stats.conflicts.saturating_add(interval);
@@ -1490,6 +1509,19 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn restart_stops_after_subsumption_conflict() {
+        let config = Config { inprocess_int: 1, vivify_int: 1, ..Config::default() };
+        let mut solver = Solver::new(config);
+        for clause in [&[1, 2][..], &[-1, 2], &[1, -2], &[-1, -2]] {
+            solver.add_clause(&lits(clause));
+        }
+        solver.stats.conflicts = 1;
+        solver.on_restart();
+        assert!(!solver.ok);
+        assert_eq!(solver.stats.vivify_rounds, 0);
     }
 
     #[test]

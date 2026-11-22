@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// Iterative Tarjan SCC decomposition. Stack frames hold a vertex and its next edge.
-fn components(graph: &[Vec<usize>]) -> Vec<usize> {
+fn components(graph: &[Vec<usize>], interrupted: &mut impl FnMut() -> bool) -> Option<Vec<usize>> {
     let n = graph.len();
     let mut index = vec![usize::MAX; n];
     let mut low = vec![0; n];
@@ -17,6 +17,9 @@ fn components(graph: &[Vec<usize>]) -> Vec<usize> {
     let mut clock = 0;
     let mut count = 0;
     for start in 0..n {
+        if interrupted() {
+            return None;
+        }
         if index[start] != usize::MAX {
             continue;
         }
@@ -27,6 +30,9 @@ fn components(graph: &[Vec<usize>]) -> Vec<usize> {
         stack.push(start);
         frames.push((start, 0));
         while let Some((v, next)) = frames.last_mut() {
+            if interrupted() {
+                return None;
+            }
             let v = *v;
             if *next < graph[v].len() {
                 let w = graph[v][*next];
@@ -48,6 +54,9 @@ fn components(graph: &[Vec<usize>]) -> Vec<usize> {
                 }
                 if low[v] == index[v] {
                     loop {
+                        if interrupted() {
+                            return None;
+                        }
                         let w = stack.pop().expect("active SCC vertex");
                         active[w] = false;
                         component[w] = count;
@@ -60,7 +69,7 @@ fn components(graph: &[Vec<usize>]) -> Vec<usize> {
             }
         }
     }
-    component
+    Some(component)
 }
 
 impl Solver {
@@ -78,10 +87,27 @@ impl Solver {
         let start = self.stats.ticks;
         self.stats.substitute_rounds += 1;
         self.simplify();
+        let terminate = self.terminate.clone();
+        let deadline = self.deadline;
+        let mut polls = 0u64;
+        let mut interrupted = || {
+            polls = polls.wrapping_add(1);
+            if !polls.is_multiple_of(4096) {
+                return false;
+            }
+            terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || deadline.is_some_and(|limit| Instant::now() >= limit)
+        };
         let n = self.vals.len();
         let mut graph = vec![Vec::new(); n];
         let mut ticks = n as u64;
         for cref in self.db.refs() {
+            if interrupted() {
+                self.stats.ticks = self.stats.ticks.saturating_add(ticks);
+                self.stats.substitute_ticks =
+                    self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
+                return;
+            }
             if self.db.is_deleted(cref) {
                 continue;
             }
@@ -96,7 +122,11 @@ impl Solver {
             }
         }
         self.stats.ticks = self.stats.ticks.saturating_add(ticks);
-        let component = components(&graph);
+        let Some(component) = components(&graph, &mut interrupted) else {
+            self.stats.substitute_ticks =
+                self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
+            return;
+        };
         let mut minimum = vec![usize::MAX; n];
         for code in 0..n {
             minimum[component[code]] = minimum[component[code]].min(code);
@@ -117,23 +147,68 @@ impl Solver {
             }
         }
         let map: Vec<Lit> = (0..n).map(|code| Lit::from_code(minimum[component[code]] as u32)).collect();
-        let mut changed = false;
-        // Keep proof-only equivalence anchors until the proof ends. Each is RUP
-        // by the original implication paths, even after their clauses are deleted.
-        for v in 0..n / 2 {
-            let lit = Lit::from_code((2 * v) as u32);
-            let rep = map[2 * v];
-            if lit == rep {
-                continue;
-            }
-            debug_assert_eq!(map[2 * v + 1], !rep);
-            changed = true;
-            self.stats.substituted_vars += 1;
-            if let Some(proof) = &mut self.proof {
-                proof.add(&[!lit, rep]);
-                proof.add(&[lit, !rep]);
+        let changed = (0..n / 2).any(|v| map[2 * v].var().index() != v);
+        let mut anchors = Vec::new();
+        if changed && self.proof.is_some() {
+            let mut forward_seen = vec![false; n];
+            let mut reverse_seen = vec![false; n];
+            let mut queue = Vec::new();
+            for v in 0..n / 2 {
+                let root = 2 * v;
+                if map[root].code() != root {
+                    continue;
+                }
+                for reverse in [false, true] {
+                    let seen = if reverse { &mut reverse_seen } else { &mut forward_seen };
+                    seen[root] = true;
+                    queue.clear();
+                    queue.push(root);
+                    let mut head = 0;
+                    while head < queue.len() {
+                        if interrupted() {
+                            self.stats.substitute_ticks =
+                                self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
+                            return;
+                        }
+                        let node = queue[head];
+                        head += 1;
+                        // Contraposition supplies reverse edges without a second graph.
+                        let edges = if reverse { &graph[node ^ 1] } else { &graph[node] };
+                        for &edge in edges {
+                            if interrupted() {
+                                self.stats.substitute_ticks =
+                                    self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
+                                return;
+                            }
+                            let next = if reverse { edge ^ 1 } else { edge };
+                            if component[next] != component[root] || seen[next] {
+                                continue;
+                            }
+                            seen[next] = true;
+                            queue.push(next);
+                            let member = Lit::from_code(next as u32);
+                            let representative = Lit::from_code(root as u32);
+                            anchors.push(if reverse { [!member, representative] } else { [member, !representative] });
+                        }
+                    }
+                }
             }
         }
+        if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.stats.substitute_ticks =
+                self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
+            return;
+        }
+        // Once proof emission begins, complete the rewrite atomically. The tree
+        // orders make each anchor RUP through an already-emitted parent shortcut.
+        if let Some(proof) = &mut self.proof {
+            for anchor in &anchors {
+                proof.add(anchor);
+            }
+        }
+        self.stats.substituted_vars += (0..n / 2).filter(|&v| map[2 * v].var().index() != v).count() as u64;
         if changed {
             let refs: Vec<_> = self.db.refs().collect();
             for cref in refs {
@@ -189,5 +264,25 @@ impl Solver {
         }
         self.stats.substitute_ticks =
             self.stats.substitute_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::components;
+
+    #[test]
+    fn scc_discovery_honours_cancellation() {
+        let graph: Vec<_> = (0..100).map(|i| vec![(i + 1) % 100]).collect();
+        let mut visits = 0;
+        assert!(
+            components(&graph, &mut || {
+                visits += 1;
+                visits == 50
+            })
+            .is_none()
+        );
+        let result = components(&graph, &mut || false).unwrap();
+        assert!(result.iter().all(|&component| component == result[0]));
     }
 }

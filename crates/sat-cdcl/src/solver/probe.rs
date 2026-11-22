@@ -16,10 +16,17 @@ impl Solver {
         self.probe_interval = self.probe_interval.saturating_add(self.config.probe_int);
         self.next_probe = self.stats.conflicts.saturating_add(self.probe_interval);
         let search_ticks = self.search_ticks();
-        let budget = self.config.probe_min_effort.max(
+        let mut budget = self.config.probe_min_effort.max(
             search_ticks.saturating_sub(self.last_probe_search_ticks).saturating_mul(self.config.probe_effort_permille)
                 / 1000,
         );
+        let setup = (self.db.arena_words() as u64).saturating_add(self.vals.len() as u64);
+        if self.stats.probe_rounds == 0 {
+            budget = budget.max(setup.saturating_mul(4));
+        } else if budget < setup.saturating_mul(2) {
+            // Preserve unspent search effort for a later attempt.
+            return;
+        }
         self.last_probe_search_ticks = search_ticks;
         let start = self.stats.ticks;
         self.stats.probe_rounds += 1;
@@ -38,16 +45,13 @@ impl Solver {
             incoming[a.code()] = true;
             incoming[b.code()] = true;
         }
-        self.stats.ticks = self.stats.ticks.saturating_add(self.db.arena_words() as u64 + self.vals.len() as u64);
+        self.stats.ticks = self.stats.ticks.saturating_add(setup);
         let mut candidates: Vec<_> =
             (0..self.vals.len()).filter(|&i| outgoing[i] && !incoming[i]).map(|i| Lit::from_code(i as u32)).collect();
         if !candidates.is_empty() {
             let offset = self.probe_cursor % candidates.len();
             candidates.rotate_left(offset);
         }
-        // As in subsumption, preprocessing receives linear effort even before search.
-        let setup = self.stats.ticks.saturating_sub(start);
-        let budget = if self.stats.probe_rounds == 1 { budget.max(setup.saturating_mul(4)) } else { budget };
         let mut visited = 0;
         let mut first = vec![0usize; self.vals.len()];
         for lit in candidates {
@@ -66,7 +70,7 @@ impl Solver {
             let root = self.trail.len();
             self.new_decision_level();
             self.assign(lit, ClauseRef::NONE);
-            let failed = self.propagate().is_some();
+            let failed = self.probe_propagate().is_some();
             if !failed {
                 for implied in &self.trail[root + 1..] {
                     first[implied.code()] = visited;
@@ -79,7 +83,7 @@ impl Solver {
             }
             self.new_decision_level();
             self.assign(!lit, ClauseRef::NONE);
-            let failed = self.propagate().is_some();
+            let failed = self.probe_propagate().is_some();
             let common: Vec<_> = if failed {
                 Vec::new()
             } else {
@@ -112,6 +116,18 @@ impl Solver {
         self.probe_cursor = self.probe_cursor.saturating_add(visited);
         self.stats.probe_ticks = self.stats.probe_ticks.saturating_add(self.stats.ticks.saturating_sub(start));
     }
+    /// Charge watch lists for the propagated trail segment in addition to the
+    /// ordinary propagation ticks. Binary watches do not move; long watches
+    /// that remain are conservatively charged again.
+    fn probe_propagate(&mut self) -> Option<ClauseRef> {
+        let start = self.qhead;
+        let conflict = self.propagate();
+        let scans = self.trail[start..]
+            .iter()
+            .fold(0u64, |sum, lit| sum.saturating_add(self.watches[(!*lit).code()].len() as u64));
+        self.stats.ticks = self.stats.ticks.saturating_add(scans);
+        conflict
+    }
 
     fn probe_unit(&mut self, lit: Lit) {
         if let Some(proof) = &mut self.proof {
@@ -119,8 +135,45 @@ impl Solver {
         }
         self.stats.probe_units += 1;
         self.assign(lit, ClauseRef::NONE);
-        if self.propagate().is_some() {
+        if self.probe_propagate().is_some() {
             self.mark_unsat();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use sat_types::Var;
+
+    #[test]
+    fn charges_true_binary_watch_blockers() {
+        let mut solver = Solver::default();
+        let hub = Var::from_index(0).positive();
+        for v in 1..=100 {
+            let other = Var::from_index(v).positive();
+            solver.add_clause(&[!hub, other]);
+        }
+        for v in 1..=100 {
+            solver.add_clause(&[Var::from_index(v).positive()]);
+        }
+        let start = solver.stats.ticks;
+        solver.new_decision_level();
+        solver.assign(hub, ClauseRef::NONE);
+        assert!(solver.probe_propagate().is_none());
+        assert!(solver.stats.ticks - start >= 100);
+        solver.cancel_until(0);
+    }
+
+    #[test]
+    fn skips_setup_when_budget_is_insufficient() {
+        let config = Config { probe: true, probe_min_effort: 1, probe_effort_permille: 0, ..Config::default() };
+        let mut solver = Solver::new(config);
+        solver.ensure_vars(100);
+        solver.stats.probe_rounds = 1;
+        solver.probe();
+        assert_eq!(solver.stats.probe_rounds, 1);
+        assert_eq!(solver.stats.probe_ticks, 0);
     }
 }

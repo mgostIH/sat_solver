@@ -30,6 +30,16 @@ impl SharedBuf {
     }
 }
 
+#[test]
+fn literal_reordering_does_not_emit_proof_lemma() {
+    let output = SharedBuf::default();
+    let mut solver = Solver::default();
+    solver.set_proof(Box::new(output.clone()), ProofFormat::Text);
+    solver.add_clause(&[Lit::from_dimacs(2).unwrap(), Lit::from_dimacs(-1).unwrap()]);
+    solver.finish_proof().unwrap();
+    assert!(output.text().is_empty());
+}
+
 /// Configurations that exercise different code paths. `stress` reduces the
 /// learnt database and collects garbage after a handful of conflicts.
 fn configs() -> Vec<(&'static str, Config)> {
@@ -196,6 +206,74 @@ fn common_implication_has_a_drup_proof() {
     let (status, stats) = solve_certified(&cnf, &config, Some(false));
     assert_eq!(status, Status::Unsat);
     assert!(stats.probe_units > 0);
+}
+#[test]
+fn restart_inprocessing_conflict_regression() {
+    let mut cnf = Cnf::with_vars(30);
+    for clause in [
+        &[-23, 24][..],
+        &[-23, -24],
+        &[1, -12, -28],
+        &[-2, 13],
+        &[2, -13],
+        &[-3, 14],
+        &[3, -14],
+        &[-4, 15],
+        &[4, -15],
+        &[-5, 16],
+        &[5, -16],
+        &[-7, 18],
+        &[7, -18],
+        &[7, 18, 28],
+        &[-8, -19],
+        &[8, 19],
+        &[-10, 21],
+        &[10, 21, 28],
+        &[-11, 22],
+        &[11, -22],
+        &[12, 23],
+        &[4, 14, -11],
+        &[-15, 14, -11],
+        &[-3, -8, -22],
+        &[13, -3, -18],
+        &[-4, -12, 8],
+        &[-3, -16, 18],
+        &[22, -19, 7],
+        &[13, -18, 14],
+        &[4, 8, -3],
+        &[-12, 14, 10],
+        &[-2, -1, -3],
+        &[-19, -2, -18],
+        &[13, -8, 16],
+        &[-21, 11, -8],
+    ] {
+        cnf.add_dimacs_clause(clause);
+    }
+    let config = Config {
+        probe: true,
+        probe_int: 1,
+        probe_min_effort: 100_000,
+        substitute: true,
+        inprocess_int: 1,
+        subsume: true,
+        subsume_min_effort: 100_000,
+        vivify_int: 1,
+        vivify_min_effort: 100_000,
+        reduce_first: 1,
+        reduce_increment: 1,
+        tier1: 0,
+        tier2: 0,
+        restart: RestartPolicy::Luby { unit: 1 },
+        stable_restart_unit: 1,
+        mode: ModePolicy::Switch { mode_init: 1 },
+        rephase_int: 1,
+        walk_min_effort: 1000,
+        target_phases: TargetPhases::Always,
+        random_var_freq: 0.3,
+        seed: 2,
+        ..Config::default()
+    };
+    assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
 }
 
 #[test]
