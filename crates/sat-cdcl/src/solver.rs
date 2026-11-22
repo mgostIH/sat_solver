@@ -620,6 +620,10 @@ impl Solver {
     // Propagation
 
     /// Unit propagation over the queue; returns a falsified clause on conflict.
+    ///
+    /// A long watch names a clause of at least three literals; its saved scan
+    /// position is in `2..len`. Splitting off the first two leaves the scan
+    /// positions within the remaining slice.
     fn propagate(&mut self) -> Option<ClauseRef> {
         let mut conflict = None;
         while self.qhead < self.trail.len() {
@@ -655,25 +659,33 @@ impl Solver {
                 let saved = self.config.watch_saved_position && self.db.len(cref) >= SAVED_POSITION_MIN_LEN;
                 let start = if saved { self.db.saved_position(cref) } else { 2 };
                 let lits = self.db.lits_mut(cref);
-                if lits[0] == false_lit {
-                    lits.swap(0, 1);
+                // Long watches refer only to clauses with at least three literals.
+                let [first, second, rest @ ..] = lits else {
+                    unreachable!("long watch on a short clause");
+                };
+                debug_assert!(!rest.is_empty());
+                if *first == false_lit {
+                    std::mem::swap(first, second);
                 }
-                debug_assert_eq!(lits[1], false_lit);
-                let first = lits[0];
+                debug_assert_eq!(*second, false_lit);
+                let first = *first;
                 let kept = Watch::long(first, cref);
                 if first != w.blocker && self.vals[first.code()] > 0 {
                     ws[j] = kept;
                     j += 1;
                     continue;
                 }
-                for k in start..lits.len() {
-                    let candidate = lits[k];
+                // The saved cursor is always in 2..clause length, or 2 when disabled.
+                let (before, after) = rest.split_at_mut(start - 2);
+                let rest_len = before.len() + after.len();
+                for (offset, slot) in after.iter_mut().enumerate() {
+                    let candidate = *slot;
                     if self.vals[candidate.code()] >= 0 {
-                        lits[1] = candidate;
-                        lits[k] = false_lit;
-                        self.stats.watch_replacement_probes += (k - start + 1) as u64;
+                        *second = candidate;
+                        *slot = false_lit;
+                        self.stats.watch_replacement_probes += (offset + 1) as u64;
                         if saved {
-                            let next = if k + 1 == lits.len() { 2 } else { k + 1 };
+                            let next = if start + offset + 1 == rest_len + 2 { 2 } else { start + offset + 1 };
                             self.db.set_saved_position(cref, next);
                         }
                         self.watches[candidate.code()].push(kept);
@@ -681,18 +693,18 @@ impl Solver {
                     }
                 }
                 // Wrap only for saved-position scans. Each candidate is visited at most once.
-                for k in 2..start {
-                    let candidate = lits[k];
+                for (offset, slot) in before.iter_mut().enumerate() {
+                    let candidate = *slot;
                     if self.vals[candidate.code()] >= 0 {
-                        lits[1] = candidate;
-                        lits[k] = false_lit;
-                        self.stats.watch_replacement_probes += (lits.len() - start + k - 1) as u64;
-                        self.db.set_saved_position(cref, k + 1);
+                        *second = candidate;
+                        *slot = false_lit;
+                        self.stats.watch_replacement_probes += (rest_len + offset + 3 - start) as u64;
+                        self.db.set_saved_position(cref, offset + 3);
                         self.watches[candidate.code()].push(kept);
                         continue 'next_watch;
                     }
                 }
-                self.stats.watch_replacement_probes += (lits.len() - 2) as u64;
+                self.stats.watch_replacement_probes += rest_len as u64;
                 ws[j] = kept;
                 j += 1;
                 if self.vals[first.code()] < 0 {
