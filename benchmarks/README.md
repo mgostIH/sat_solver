@@ -76,12 +76,20 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   Ticks charge each literal scanned as one unit, so a change that trades scans
   for extra memory traffic looks better in ticks than in time:
   `--watch-saved-position` runs at 0.86× the default's ticks per second.
-  Confirm every promotion in wall time (`dev-confirm`, 100 s).
-- After each completed block the race tests the family-clustered mean block
-  sign (+1 win, −1 loss, 0 tie: net wins per block); `z=3` is a conservative
-  constant boundary for repeated looks, not a formal anytime-valid guarantee.
-  A 95% interval within ±0.05 net wins per block gives an equivalence
-  decision. An undecided race is not evidence of equivalence. The sign is the
+  Races select candidates; they do not promote defaults. Promotion needs a
+  separate fixed, uncapped wall-time confirmation with one prespecified
+  analysis: `dev-confirm` at 100 s plus an easy/negative-control slice.
+- The race observes blocks in their fixed random order, never in completion
+  order (fast blocks finish first and would bias decisions toward easy
+  instances), and applies the stopping rule only after each complete wave of
+  `--wave` blocks (default 32) and once at the end. The statistic is the
+  family-clustered mean block sign (+1 win, −1 loss, 0 tie: net wins per
+  block); `z=3` is a conservative boundary for these repeated looks, not a
+  formal anytime-valid guarantee. No decision before `--min-nonties` (20)
+  informative blocks: an all-tie prefix has zero estimated variance. A 95%
+  interval within ±0.05 net wins per block gives an equivalence decision,
+  checked before better/worse. The tie band (1 s or 10% of the slower run) is
+  symmetric. An undecided race is not evidence of equivalence. The sign is the
   decision statistic because capping preserves it exactly, while a capped
   run's runtime is unknown: the log-ratio is reported only as bounds, with
   capped challengers scored as unsolved (low) and at their cap (high). Using

@@ -49,6 +49,14 @@ pub struct RaceArgs {
     max_instances: Option<usize>,
     #[arg(long, default_value_t = 20)]
     min_families: usize,
+    /// Apply the stopping rule only after each complete wave of this many blocks, taken in
+    /// the fixed random block order (not completion order), and once at the end.
+    #[arg(long, default_value_t = 32)]
+    wave: usize,
+    /// Minimum non-tie blocks before any decision: an all-tie prefix has zero estimated
+    /// variance and would otherwise look "equivalent".
+    #[arg(long, default_value_t = 20)]
+    min_nonties: usize,
     /// Replay recorded JSONL files, using their repeat as seed.
     #[arg(long, num_args = 1..)]
     replay: Vec<PathBuf>,
@@ -82,6 +90,8 @@ struct Stats {
     cap_saved: f64,
     cache_saved: f64,
     decision: Option<&'static str>,
+    /// Blocks observed when the decision was made.
+    decided_at: Option<usize>,
     wall_timeouts: usize,
 }
 
@@ -144,7 +154,7 @@ fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Res
     } else {
         wall(arm)?
     };
-    let sign = if !a && !b || a && b && (x - y).abs() <= smoothing.max(0.1 * x) {
+    let sign = if !a && !b || a && b && (x - y).abs() <= smoothing.max(0.1 * x.max(y)) {
         0
     } else if !a || a && b && y < x {
         1
@@ -200,19 +210,31 @@ impl Stats {
             self.wall_timeouts += usize::from(inc["verdict"] == "timeout");
             self.wall_timeouts += usize::from(arm["verdict"] == "timeout");
         }
-        let (families, mean, se) = self.interval();
-        if self.decision.is_none() && families >= args.min_families && families >= 2 {
-            self.decision = if mean > args.z * se {
-                Some("better")
-            } else if mean < -args.z * se {
-                Some("worse")
-            } else if mean.abs() + 1.96 * se <= args.margin {
-                Some("equivalent")
-            } else {
-                None
-            };
-        }
         Ok(())
+    }
+
+    /// The stopping rule, applied only at wave boundaries. Equivalence is checked first so
+    /// that a practically negligible but significant difference is not called better/worse.
+    fn decide(&mut self, args: &RaceArgs) {
+        if self.decision.is_some() {
+            return;
+        }
+        let (families, mean, se) = self.interval();
+        if families < args.min_families.max(2) || self.wins + self.losses < args.min_nonties {
+            return;
+        }
+        self.decision = if mean.abs() + 1.96 * se <= args.margin {
+            Some("equivalent")
+        } else if mean > args.z * se {
+            Some("better")
+        } else if mean < -args.z * se {
+            Some("worse")
+        } else {
+            None
+        };
+        if self.decision.is_some() {
+            self.decided_at = Some(self.blocks);
+        }
     }
 }
 
@@ -414,7 +436,7 @@ fn report(stats: &BTreeMap<String, Stats>) {
             mean + 1.96 * se,
             s.log_low / n,
             s.log_high / n,
-            s.decision.unwrap_or("undecided"),
+            s.decision.map_or("undecided".to_owned(), |d| format!("{d} @{}", s.decided_at.unwrap_or(0))),
             s.solved,
             s.incumbent_solved,
             s.core,
@@ -431,6 +453,7 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
     let (blocks, names) = replay_blocks(args, family_map)?;
     let mut stats: BTreeMap<String, Stats> = names.into_iter().map(|n| (n, Stats::default())).collect();
     let mut out = args.out.as_ref().map(|p| OpenOptions::new().create(true).append(true).open(p)).transpose()?;
+    let mut observed = 0;
     for (index, block) in blocks.iter().enumerate() {
         if stats.values().all(|s| s.decision.is_some()) {
             break;
@@ -478,7 +501,12 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
                 append(file, &arm)?;
             }
         }
+        observed += 1;
+        if observed % args.wave == 0 {
+            stats.values_mut().for_each(|s| s.decide(args));
+        }
     }
+    stats.values_mut().for_each(|s| s.decide(args));
     Ok(stats)
 }
 
@@ -633,6 +661,11 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
         drop(send_done);
         let mut next = 0;
         let mut in_flight = 0;
+        // Observation follows the fixed random block order, never completion order: fast
+        // blocks finish first, and letting them drive decisions biases races toward easy
+        // instances. Completed blocks wait here until all earlier blocks are observed.
+        let mut pending: BTreeMap<usize, Completed> = BTreeMap::new();
+        let mut observed = 0;
         loop {
             while in_flight < args.jobs && next < blocks.len() {
                 let active: Vec<_> = (1..solvers.len()).filter(|&i| stats[i].decision.is_none()).collect();
@@ -666,18 +699,24 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
                     append(file, &completed.inc)?;
                 }
             }
-            for (index, record, saved) in completed.arms {
-                append(&mut out, &record)?;
-                stats[index].observe(
-                    &completed.work.block.family,
-                    &completed.inc,
-                    &record,
-                    args,
-                    completed.work.cached.is_some(),
-                    saved,
-                )?;
+            for (_, record, _) in &completed.arms {
+                append(&mut out, record)?;
+            }
+            pending.insert(completed.work.index, completed);
+            while let Some(done) = pending.remove(&observed) {
+                let cached = done.work.cached.is_some();
+                for (index, record, saved) in done.arms {
+                    if stats[index].decision.is_none() {
+                        stats[index].observe(&done.work.block.family, &done.inc, &record, args, cached, saved)?;
+                    }
+                }
+                observed += 1;
+                if observed % args.wave == 0 {
+                    stats.iter_mut().for_each(|s| s.decide(args));
+                }
             }
         }
+        stats.iter_mut().for_each(|s| s.decide(args));
         drop(send_work);
         Ok(())
     })?;
@@ -688,6 +727,7 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
 
 pub fn race(args: RaceArgs) -> Result<()> {
     if args.jobs == 0
+        || args.wave == 0
         || args.min_families == 0
         || args.max_instances == Some(0)
         || args.tick_limit == Some(0)
@@ -778,6 +818,8 @@ mod tests {
             "1000",
             "--min-families",
             "3",
+            "--min-nonties",
+            "3",
         ])
         .unwrap();
         let stats = simulate_replay(&args, &HashMap::new()).unwrap();
@@ -799,11 +841,33 @@ mod tests {
             file.path().to_str().unwrap(),
             "--min-families",
             "3",
+            "--min-nonties",
+            "3",
+            "--wave",
+            "1",
         ])
         .unwrap();
         let stats = simulate_replay(&args, &HashMap::new()).unwrap();
         let stat = &stats["fast"];
         assert_eq!(stat.decision, Some("better"));
         assert_eq!(stat.blocks, 3);
+    }
+
+    #[test]
+    fn all_tie_prefix_is_not_equivalence() {
+        // Identical arms tie on every block, so the estimated variance is zero; without a
+        // minimum number of informative blocks this used to stop as "equivalent".
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for i in 0..40 {
+            for name in ["base", "same"] {
+                writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":format!("{i:064x}")},"repeat":0,"verdict":"sat_verified","wall_seconds":3.0,"timeout_seconds":20.0})).unwrap();
+            }
+        }
+        let path = file.path().to_str().unwrap();
+        let args =
+            RaceArgs::try_parse_from(["race", "--incumbent", "base", "--replay", path, "--min-families", "3"]).unwrap();
+        let stats = simulate_replay(&args, &HashMap::new()).unwrap();
+        assert_eq!(stats["same"].decision, None);
+        assert_eq!(stats["same"].blocks, 40);
     }
 }
