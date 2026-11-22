@@ -31,6 +31,8 @@ cargo clippy --workspace --all-targets
 cargo fmt --all                           # rustfmt.toml: width 120
 scripts/fetch-tools.sh                    # pinned kissat, cadical, drat-trim -> tools/bin
 scripts/gen-dev-suite.sh                  # regenerate benchmarks/generated/dev
+scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev   # competition sets, see benchmarks/README.md
+scripts/ram-target.sh                     # once per checkout/worktree: build output on tmpfs
 target/release/sat-gen php holes=9 > x.cnf
 target/release/sat-solver x.cnf x.drat && tools/bin/drat-trim x.cnf x.drat
 target/release/sat-bench run --solver 'ours=target/release/sat-solver {input} {proof}' \
@@ -40,6 +42,8 @@ target/release/sat-bench summarize runs/NAME.jsonl
 ```
 
 Python is allowed only where it is clearly the better tool, for example plotting or reproducing a paper's reference code. Always run it via `uv` (`uv run`, `uv add`), never a global pip.
+
+Keep bulk writes off the SSD. `target/` is a symlink into `/tmp` (tmpfs) via `scripts/ram-target.sh`. Proofs, perf data and other scratch output go under `/tmp` as well; `sat-bench` already puts its proof files there. Only small results (JSONL, notes) belong in the repository or `runs/`.
 
 ## Correctness gates before committing solver changes
 
@@ -68,7 +72,7 @@ Python is allowed only where it is clearly the better tool, for example plotting
   - A k-thread portfolio is compared against k-thread baselines, never against one thread.
 - **Avoid overfitting.**
   - `benchmarks/generated/dev` is a smoke suite: random and crafted instances only, no industrial structure.
-  - Tune on dev sets only. When a held-out set exists (planned: instances from the Global Benchmark Database, split by family), agents must not look at per-instance results on it while developing.
+  - Competition sets are described in `benchmarks/README.md`. Tune on `dev`/`dev-wide` only, and do not look at per-instance results on `heldout*` while developing.
   - The SAT Competition 2026 organisers flagged exactly this memorisation risk for LLM-generated solvers.
 - Record everything in `docs/experiments/YYYY-MM-DD-slug.md`:
   - hypothesis; baseline; exact commands; commit (clean tree); hardware;
@@ -86,7 +90,7 @@ Python is allowed only where it is clearly the better tool, for example plotting
 
 ## Working alongside other agents
 
-- Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`) so concurrent agents do not edit the same checkout. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
+- Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`, then run `scripts/ram-target.sh` inside it) so concurrent agents do not edit the same checkout. Remove the worktree once it is merged. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
 - Major features and any change to proof logging, clause deletion or incrementality get an adversarial review (a reviewer agent) before merge. Give the reviewer the invariants to attack.
 - Research branches start with a short plan in `docs/experiments/`: hypothesis, baseline, budget, correctness argument, stop criterion.
 
