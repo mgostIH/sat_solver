@@ -55,3 +55,7 @@ For seed 13 and `--conflicts 5000`, comparison against `/tmp/ab-bins/main-ec51f5
 `target/release/sat-gen php holes=7` and `holes=8`, solved with `--eager-subsume` and binary DRAT output, were both `s VERIFIED` by `tools/bin/drat-trim`; eager deleted 1771 and 7803 clauses respectively. Differential configurations include eager subsumption plus reduction stress, and a unit test exercises the locked-reason exception.
 
 Race arm: `<bin> -q --eager-subsume --tick-limit {ticks} --seed {seed} {input}`. Decision: retain as an opt-in experiment; no promotion based on this cohort.
+
+## Screening race
+
+Tick race on `dev-race` (salt 8, 292 blocks, 69 families, binary `eager-a0762c9`, default vs `--eager-subsume`): 37 wins / 25 losses / 230 ties, net +0.041 per block [−0.005, 0.088], undecided; mean log-ratio bounds [+0.023, +0.080]; 211 vs 214 solved (capped arm counts). Merged opt-in (`3f1a537`) as a candidate for a combined confirmation with other positive-leaning opt-ins.
