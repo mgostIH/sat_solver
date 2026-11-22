@@ -4,6 +4,7 @@
 //! invalid models, and failed proofs are reported as wrong rather than solved.
 //! Wall times are observed with a 1 ms wait4 polling interval, plus scheduler delay.
 
+mod confirm;
 mod race;
 mod summary;
 
@@ -49,6 +50,8 @@ enum Action {
     Run(RunArgs),
     /// Run a paired sequential race, or replay recorded runs.
     Race(race::RaceArgs),
+    /// Analyze a complete paired confirmation against its cohort manifests.
+    Confirm(confirm::ConfirmArgs),
     /// Print Markdown statistics and disagreements; exit nonzero for wrong answers.
     Summarize {
         /// JSONL result files to aggregate.
@@ -623,8 +626,13 @@ fn run(args: RunArgs) -> Result<()> {
                     if i >= total {
                         break;
                     }
-                    let instance = &instances[i / (solvers.len() * args.repeat)];
-                    let solver = &solvers[(i / args.repeat) % solvers.len()];
+                    let block = i / solvers.len();
+                    let instance_index = block / args.repeat;
+                    let repeat = block % args.repeat;
+                    let solver_index = (i % solvers.len() + instance_index + repeat) % solvers.len();
+                    let instance = &instances[instance_index];
+                    let solver = &solvers[solver_index];
+                    let i = (instance_index * solvers.len() + solver_index) * args.repeat + repeat;
                     if tx.send(run_one(args, solver, instance, i, root, meta)).is_err() {
                         break;
                     }
@@ -649,6 +657,7 @@ fn main() {
     let result: Result<bool> = match Cli::parse().action {
         Action::Run(args) => run(args).map(|()| false),
         Action::Race(args) => race::race(args).map(|()| false),
+        Action::Confirm(args) => confirm::confirm(args),
         Action::Summarize { files, timeout } => summary::summarize(&files, timeout).map_err(|e| e.to_string().into()),
     };
     match result {

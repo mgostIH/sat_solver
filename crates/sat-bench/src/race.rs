@@ -119,6 +119,16 @@ fn wall(record: &Value) -> Result<f64> {
     }
     Ok(t)
 }
+/// Candidate's paired win sign, with the race's symmetric timing tie band.
+pub(super) fn block_sign(a: bool, b: bool, x: f64, y: f64, smoothing: f64) -> i8 {
+    if !a && !b || a && b && (x - y).abs() <= smoothing.max(0.1 * x.max(y)) {
+        0
+    } else if !a || a && b && y < x {
+        1
+    } else {
+        -1
+    }
+}
 
 fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Result<BlockScore> {
     for record in [inc, arm] {
@@ -154,13 +164,7 @@ fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Res
     } else {
         wall(arm)?
     };
-    let sign = if !a && !b || a && b && (x - y).abs() <= smoothing.max(0.1 * x.max(y)) {
-        0
-    } else if !a || a && b && y < x {
-        1
-    } else {
-        -1
-    };
+    let sign = block_sign(a, b, x, y, smoothing);
     Ok(BlockScore {
         sign,
         log_low: ((x + smoothing) / (y + smoothing)).ln(),
