@@ -135,6 +135,7 @@ impl Solver {
     fn vivify_interrupted(&self) -> bool {
         self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
     }
 
     /// Whether long clause `cref` is the reason of an assignment. `propagate` moves the

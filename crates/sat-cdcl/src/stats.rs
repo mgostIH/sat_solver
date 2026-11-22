@@ -45,6 +45,8 @@ pub struct Stats {
     pub restart_rephases: u64,
     /// Propagation ticks plus vivification watch-list scans; includes `vivify_ticks`.
     pub ticks: u64,
+    /// Additional work not covered by the scheduling counters.
+    pub work_extra: u64,
     /// Transitions between focused and stable search.
     pub mode_switches: u64,
     /// Rephasings to the original phase.
@@ -136,6 +138,19 @@ pub struct Stats {
     pub shrunken_blocks: u64,
     pub deleted_learnts: u64,
     pub deleted_satisfied: u64,
+}
+
+impl Stats {
+    /// Cumulative deterministic work, independent of scheduling budgets.
+    pub fn work_ticks(&self) -> u64 {
+        self.ticks
+            .saturating_add(self.work_extra)
+            .saturating_add(self.watch_replacement_probes)
+            .saturating_add(self.walk_ticks)
+            .saturating_add(self.subsume_ticks)
+            .saturating_add(self.eliminate_ticks)
+            .saturating_add(self.sweep_ticks)
+    }
 }
 
 impl fmt::Display for Stats {

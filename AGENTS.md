@@ -67,7 +67,8 @@ Keep bulk writes off the SSD:
 - Headline performance runs use `--jobs 1` on an otherwise idle machine.
   - Exploratory screening may use up to `--jobs 16` (one per physical core). Use `scripts/race.sh` for paired sequential races on `dev-race`; see `benchmarks/README.md`. Confirm promoted changes at 100 s on the incumbent's 20 s unsolved frontier. The older `scripts/ab.sh` comparisons are useful for fixed-budget reference measurements.
   - Run cadical 3.x with `--modelalllits=true`. By default it prints only some literals of its model, so the harness rejects many of its SAT answers.
-  - `--jobs 32` (SMT) slows runs by up to 1.7×, unevenly, and is for correctness sweeps only. See `docs/experiments/2026-11-22-concurrency.md`.
+  - `--jobs 32` (SMT) slows runs by up to 1.7×, unevenly, and is unsuitable for wall-time comparisons. See `docs/experiments/2026-11-22-concurrency.md`.
+  - Tick-budgeted races (`BUDGET=ticks scripts/race.sh ...`) use deterministic solver work rather than wall time; wall timeout remains a safety limit. Include `--tick-limit {ticks}` in every arm and investigate reported wall timeouts. Tick scores do not establish equal wall-clock speed.
   - The two GPUs share the CPU, memory, PCIe and power with everything else.
 - Report solved counts and PAR-2 (penalty 2×timeout for unsolved and wrong) for SAT, UNSAT and combined. Keep timeouts in the data, give the timeout, and state the instance families. Results from a family are not general results.
 - **Compare equal resources.** A GPU-assisted result answers one question: given the same CPU, the same thread count and one consumer GPU that would otherwise sit idle, how much faster in wall-clock time is the solver than the CPU-only baseline?

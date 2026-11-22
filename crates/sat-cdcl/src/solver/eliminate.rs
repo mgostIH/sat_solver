@@ -23,6 +23,7 @@ impl Solver {
         debug_assert_eq!(self.qhead, self.trail.len());
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
         {
             return;
         }
@@ -43,6 +44,7 @@ impl Solver {
         }
         let terminate = self.terminate.clone();
         let deadline = self.deadline;
+        let remaining_work = self.work_limit.map(|limit| limit.saturating_sub(self.stats.work_ticks()));
         let mut next_poll = 0u64;
         let mut interrupted = |ticks: u64| {
             if ticks < next_poll {
@@ -51,6 +53,7 @@ impl Solver {
             next_poll = ticks.saturating_add(4096);
             terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
                 || deadline.is_some_and(|limit| Instant::now() >= limit)
+                || remaining_work.is_some_and(|remaining| ticks >= remaining)
         };
         let mut work = 0u64;
         self.simplify();

@@ -55,6 +55,21 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   shuffled and interleaved. Supply `--set TSV` for family clustering when
   invoking `sat-bench race` directly. GBD TSVs identify compressed files by
   `hash` filename; JSONL records hash the decompressed CNF instead.
+- For deterministic work budgets, use `BUDGET=ticks scripts/race.sh` and include
+  `--tick-limit {ticks}` in every solver arm. This mode defaults to 32 jobs.
+  The default budget is 5.3 billion ticks (about 20 s at the measured
+  `dev-quick` median); `TICKS` overrides it and `TIMEOUT` overrides the
+  120 s safety timeout. See `docs/experiments/2026-11-22-tick-budgets.md`
+  for the broad rate spread and shared-load calibration.
+  `--timeout` remains a wall-clock safety limit, whose expirations are warned
+  about and treated as unsolved. Tick scores compare measured work, not wall
+  speed, and their calibration varies by instance and solver configuration.
+  Tick capping uses the incumbent's work and the `--cap-min-ticks` floor.
+  Replay requires work-tick records; wall-time records cannot be converted.
+  Work limits are polled between operations, not inside every scan: overshoot
+  is input-dependent and may include a complete propagation, clause-database
+  maintenance operation, atomic rewrite, or sweep round. Input loading is
+  completed before the first limit check.
 - After each completed block the race tests the family-clustered mean
   log-ratio; `z=3` is a conservative constant boundary for repeated looks, not
   a formal anytime-valid guarantee. A 95% interval within ±0.05 gives an
