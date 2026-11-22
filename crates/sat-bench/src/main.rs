@@ -317,7 +317,13 @@ enum ProofCheck {
     Inconclusive,
 }
 
-fn classify(p: &Process, status: Option<Status>, parsed_ok: bool, model_ok: bool, proof: Option<ProofCheck>) -> &'static str {
+fn classify(
+    p: &Process,
+    status: Option<Status>,
+    parsed_ok: bool,
+    model_ok: bool,
+    proof: Option<ProofCheck>,
+) -> &'static str {
     if p.timeout {
         return "timeout";
     }
