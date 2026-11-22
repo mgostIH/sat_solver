@@ -55,7 +55,10 @@ Python is allowed only where it is clearly the better tool, for example plotting
 ## Benchmarking and claims
 
 - Baselines are pinned in `scripts/fetch-tools.sh` and recorded in `tools/VERSIONS`. Changing a pin requires a note in `docs/experiments/`.
-- Performance runs use `--jobs 1` on an otherwise idle machine. Parallel runs are for correctness sweeps only. The two GPUs share the CPU, memory, PCIe and power with everything else.
+- Headline performance runs use `--jobs 1` on an otherwise idle machine.
+  - Exploratory A/B comparisons may use up to `--jobs 16` (one per physical core). Put both arms in the same invocation and raise timeouts, since each run is about 14% slower.
+  - `--jobs 32` (SMT) slows runs by up to 1.7×, unevenly, and is for correctness sweeps only. See `docs/experiments/2026-11-22-concurrency.md`.
+  - The two GPUs share the CPU, memory, PCIe and power with everything else.
 - Report solved counts and PAR-2 (penalty 2×timeout for unsolved and wrong) for SAT, UNSAT and combined. Keep timeouts in the data, give the timeout, and state the instance families. Results from a family are not general results.
 - **Compare equal resources.** A GPU-assisted result answers one question: given the same CPU, the same thread count and one consumer GPU that would otherwise sit idle, how much faster in wall-clock time is the solver than the CPU-only baseline?
   - The baseline is the same solver configuration without the GPU, on the same CPU with the same thread count. Also report the best CPU-only configuration at that thread count, so the GPU isn't credited for fixing a weak default.
