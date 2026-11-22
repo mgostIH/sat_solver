@@ -154,4 +154,4 @@ Shrinking alone reduced average final learnt length on all eight inputs, dramati
 
 ## Decision
 
-Keep shrinking opt-in (`--shrink`) because cb2e8b regressed severely on completion despite shorter clauses; default tier2 to tier1 (2). Expose `--tier2 6` for further experiments. The shrink gain on 65138a and the cb2e8b regression are single-seed, loaded, proof-unchecked runs; run the full repeated A/B separately before enabling either feature by default.
+Keep shrinking opt-in (`--shrink`): on cb2e8b the baseline finished (unchecked UNSAT) with seed 0 while shrinking timed out, and both arms timed out with seeds 1 and 2, so shorter clauses did not yet translate into better completion. Default tier2 to tier1 (2). Expose `--tier2 6` for further experiments. The shrink gain on 65138a and the cb2e8b result are single-seed, loaded, proof-unchecked runs; run the full repeated A/B separately before enabling either feature by default.

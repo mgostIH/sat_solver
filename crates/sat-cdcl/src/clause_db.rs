@@ -41,7 +41,8 @@ const USED_SHIFT: u32 = 2;
 const USED_MASK: u32 = 3 << USED_SHIFT;
 const LOCKED: u32 = 1 << 4;
 const LBD_SHIFT: u32 = 5;
-const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
+/// Stored LBDs saturate here; tier limits must stay below it (see `Config::validate`).
+pub(crate) const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
 #[derive(Default)]
 pub(crate) struct ClauseDb {

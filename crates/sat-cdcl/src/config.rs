@@ -132,6 +132,10 @@ impl Config {
         if self.tier2 < self.tier1 {
             return Err("tier2 must be at least tier1".into());
         }
+        // A saturated LBD would otherwise count as within the tier.
+        if self.tier2 >= crate::clause_db::LBD_MAX {
+            return Err(format!("tier2 must be below {}", crate::clause_db::LBD_MAX));
+        }
         match self.restart {
             RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),
             RestartPolicy::Glucose { fast_alpha, slow_alpha, margin, min_conflicts } => {

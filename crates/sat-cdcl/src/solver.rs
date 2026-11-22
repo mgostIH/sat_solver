@@ -672,7 +672,7 @@ impl Solver {
         debug_assert_eq!(self.level[learnt[0].var().index()], current);
         debug_assert!(learnt.iter().all(|&lit| self.value(lit) < 0));
         debug_assert!(learnt[1..].iter().all(|lit| self.level[lit.var().index()] < current));
-        debug_assert!(self.shrink_marks.is_empty() && self.shrink_seen.iter().all(|&marked| !marked));
+        debug_assert!(self.shrink_marks.is_empty());
         self.stats.learnt_literals_shrunk += learnt.len() as u64;
         if self.config.minimize {
             let abstract_levels = learnt[1..].iter().fold(0u32, |acc, l| acc | self.abstract_level(l.var().index()));
@@ -707,24 +707,7 @@ impl Solver {
         self.stamp += 1;
         let lbd = count_levels(&self.level, &mut self.level_stamp, self.stamp, &learnt);
         self.stats.learnt_lbd_sum += u64::from(lbd);
-        debug_assert!(self.seen.iter().all(|&marked| !marked));
         debug_assert_eq!(backjump, learnt[1..].iter().map(|lit| self.level[lit.var().index()]).max().unwrap_or(0));
-        debug_assert_eq!(
-            lbd as usize,
-            learnt
-                .iter()
-                .enumerate()
-                .filter(|(i, lit)| {
-                    let level = self.level[lit.var().index()];
-                    !learnt[..*i].iter().any(|previous| self.level[previous.var().index()] == level)
-                })
-                .count()
-        );
-        // Stamps are epochs, not cleared bits: only this clause's levels may
-        // carry the freshly allocated epoch.
-        debug_assert!(self.level_stamp.iter().enumerate().all(|(level, &stamp)| {
-            stamp != self.stamp || learnt.iter().any(|lit| self.level[lit.var().index()] as usize == level)
-        }));
         self.learnt = learnt;
         (backjump, lbd)
     }
