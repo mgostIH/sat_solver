@@ -4,9 +4,9 @@
 |---|---|---|
 | `generated/dev/` | 29 random and crafted smoke instances (`scripts/gen-dev-suite.sh`) | no (regenerated) |
 | `sets/*.tsv` | SAT Competition instance lists, pinned by GBD hash and sha256 | yes |
-| `sets/candidates.tsv` | The pool the sets were selected from | yes |
-| `gbd/pool/{dev,heldout}/` | Downloaded candidate pool (`<hash>.cnf.xz`) | no |
-| `gbd/<set>/` | One directory per set, hard-linked from the pool | no |
+| `sets/candidates.tsv`, `sets/candidates-v2.tsv` | The pools the sets were selected from | yes |
+| `gbd/pool/{dev,heldout}/`, `gbd/pool-v2/dev/` | Downloaded candidate pools (`<hash>.cnf.xz`) | no |
+| `gbd/<set>/` | One directory per set, linked from a pool | no |
 
 ```sh
 scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev       # likewise dev-wide, heldout, heldout-wide
@@ -25,6 +25,8 @@ for decompressed copies, avoiding bulk SSD writes.
 | `dev-wide` | 73 | 73 | 38 / 35 | any; 38 kissat timeouts, 3 under 0.5 s | startup costs, hard cases |
 | `heldout` | 38 | 26 | 24 / 14 | 0.5–60 s | milestones only |
 | `heldout-wide` | 55 | 55 | 24 / 31 | any; 29 kissat timeouts | milestones only |
+| `dev-race` | 292 | 69 | 149 / 143 | ≤ 20 s (pool v2), up to 8 per family | race screening (20 s) |
+| `dev-confirm` | 72 | 43 | 34 / 38 | 20–60 s (pool v2), up to 8 per family | 100 s confirmation of race winners |
 
 ## How the sets were selected
 
@@ -39,6 +41,8 @@ The source is the [Global Benchmark Database](https://benchmark-database.de) (GB
 The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not a sample of the main track. Say so when reporting results, and confirm milestone results on the wide sets.
 
 `dev-quick` is chosen from kissat timings only. Its first version kept instances *our* solver of the day solved in 0.5–60 s. That biased every later A/B toward that build, because on SAT instances its lucky fast solves are lost by almost any change; subsumption + vivification looked like 25 → 14 solved on it.
+
+**Pool v2** (`candidates-v2.tsv`) widens the dev side for races: GBD main tracks 2017–2025 plus anni_2022, at most 1 million clauses, up to 8 per family, with the same family hash split, so no held-out family moves to dev. Its 658 dev candidates (96 families) were calibrated with kissat at 60 s, `--jobs 16`: 183 verified SAT, 181 UNSAT (unchecked), 294 timeouts ([`docs/experiments/2026-11-22-gbd-calibration-v2.jsonl`](../docs/experiments/2026-11-22-gbd-calibration-v2.jsonl)). `finalize --splits dev --per-family 8` with windows 0–20 s and 20–60 s gives `dev-race` and `dev-confirm`; only the dev split was fetched. Their instance directories are symlinks into `gbd/pool-v2/dev/`.
 
 ## Rules
 
@@ -55,7 +59,8 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   log-ratio; `z=3` is a conservative constant boundary for repeated looks, not
   a formal anytime-valid guarantee. A 95% interval within ±0.05 gives an
   equivalence decision. An undecided race is not evidence of equivalence.
-  Capped timeouts count as unsolved at the full timeout's penalty. The
+  A capped challenger is a loss scored at its cap (censored), not at the full
+  timeout's 2T penalty, which would exaggerate the loss. The
   incumbent cache keys the binary hash, complete command, instance hash,
   seed, timeout and job count. Timing is exploratory and UNSAT without a proof
   is explicitly unchecked. Confirm promoted changes at 100 s on the

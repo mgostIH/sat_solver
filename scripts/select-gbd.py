@@ -116,7 +116,7 @@ def finalize(args: argparse.Namespace) -> None:
         if seconds is not None and args.min_seconds <= seconds <= args.max_seconds:
             timed[(row["split"], row["family"])].append((seconds, row))
 
-    for split in ("dev", "heldout"):
+    for split in args.splits.split(","):
         # The calibrated set: medium difficulty for the reference solver.
         write_set(args, f"{split}.tsv", split, timed, args.per_family)
         # One instance per family with no timing filter, so very easy instances (startup
@@ -194,6 +194,7 @@ def main() -> None:
     f.add_argument("--max-seconds", type=float, default=60.0)
     f.add_argument("--per-family", type=int, default=3)
     f.add_argument("--seed", default="2026-11")
+    f.add_argument("--splits", default="dev,heldout", help="splits to write; each needs its instances fetched")
     f.add_argument("--out-dir", default=str(ROOT / "benchmarks" / "sets"))
     q = sub.add_parser("quick")
     q.add_argument("--set", required=True, help="set TSV to draw from, e.g. benchmarks/sets/dev.tsv")
