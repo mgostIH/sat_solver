@@ -57,7 +57,12 @@ Python is allowed only where it is clearly the better tool, for example plotting
 - Baselines are pinned in `scripts/fetch-tools.sh` and recorded in `tools/VERSIONS`. Changing a pin requires a note in `docs/experiments/`.
 - Performance runs use `--jobs 1` on an otherwise idle machine. Parallel runs are for correctness sweeps only. The two GPUs share the CPU, memory, PCIe and power with everything else.
 - Report solved counts and PAR-2 (penalty 2×timeout for unsolved and wrong) for SAT, UNSAT and combined. Keep timeouts in the data, give the timeout, and state the instance families. Results from a family are not general results.
-- Compare equal resources. A CPU+GPU configuration is compared against a CPU configuration with the same host-core budget. A k-thread portfolio is compared against k-thread baselines, not against one thread.
+- **Compare equal resources.** A GPU-assisted result answers one question: given the same CPU, the same thread count and one consumer GPU that would otherwise sit idle, how much faster in wall-clock time is the solver than the CPU-only baseline?
+  - The baseline is the same solver configuration without the GPU, on the same CPU with the same thread count. Also report the best CPU-only configuration at that thread count, so the GPU isn't credited for fixing a weak default.
+  - Host threads that drive the GPU count toward the thread budget. Otherwise an extra CPU thread hides inside the "GPU gain".
+  - The target is consumer hardware like this machine's RX 9070 XT, with ≤ 8 GB of VRAM in use. Datacenter GPUs are out of scope for claims.
+  - The metric is wall-clock time: PAR-2 and solved counts. Energy and cost are not the criterion.
+  - A k-thread portfolio is compared against k-thread baselines, never against one thread.
 - **Avoid overfitting.**
   - `benchmarks/generated/dev` is a smoke suite: random and crafted instances only, no industrial structure.
   - Tune on dev sets only. When a held-out set exists (planned: instances from the Global Benchmark Database, split by family), agents must not look at per-instance results on it while developing.

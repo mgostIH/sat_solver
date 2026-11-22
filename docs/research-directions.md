@@ -13,7 +13,7 @@ These are opinions informed by the literature archive (`docs/literature/README.m
    This is the GPU direction with the best evidence (GPAP), it fits 8 GB, and it needs no FP64.
 3. **Prefer "stronger reasoning" research over heuristic tuning.** Symmetry breaking (2026 competition winner), structure recovery, Gauss–Jordan and PR/SDCL give exponential separations on the families where CDCL is provably weak. Heuristic evolution by LLMs is proven but crowded and compute-hungry, as AESAT, SATLUTION and Lymphosat show.
 4. **Keep incremental solving first-class.** Concolic execution lives on assumption-heavy query streams. Competitions under-weight that workload, which is good for us: less crowded, and directly useful for the end goal.
-5. **Hold every hybrid claim to resource-matched controls.** Compare 1 GPU + k cores against k cores. Don't pre-classify SAT/UNSAT. Include random-hint and CPU-helper controls. Most published GPU SAT speedups do not survive these.
+5. **Hold every hybrid claim to resource-matched controls.** The definition agreed with the user: same CPU, same thread count (host threads feeding the GPU included), plus one consumer GPU that would otherwise be idle; the measure is the wall-clock improvement over the CPU-only baseline. Don't pre-classify SAT/UNSAT. Include random-hint and CPU-helper controls. Most published GPU SAT speedups do not survive these: they add 100+ CPU threads and datacenter GPUs, and compare against single-threaded baselines.
 
 ## 1. Positioning
 
