@@ -65,7 +65,8 @@ Keep bulk writes off the SSD:
 
 - Baselines are pinned in `scripts/fetch-tools.sh` and recorded in `tools/VERSIONS`. Changing a pin requires a note in `docs/experiments/`.
 - Headline performance runs use `--jobs 1` on an otherwise idle machine.
-  - Exploratory A/B comparisons may use up to `--jobs 16` (one per physical core). Put both arms in the same invocation and raise timeouts, since each run is about 14% slower.
+  - Exploratory A/B comparisons may use up to `--jobs 16` (one per physical core). Use `scripts/ab.sh` (quick set) and `scripts/ab.sh --full`. They run only our variants and summarize them with the stored kissat/cadical records in `docs/experiments/reference-<set>.jsonl`. Re-record those (`--refs`) only when the set, timeout, job count or machine changes.
+  - Run cadical 3.x with `--modelalllits=true`. By default it prints only some literals of its model, so the harness rejects many of its SAT answers.
   - `--jobs 32` (SMT) slows runs by up to 1.7×, unevenly, and is for correctness sweeps only. See `docs/experiments/2026-11-22-concurrency.md`.
   - The two GPUs share the CPU, memory, PCIe and power with everything else.
 - Report solved counts and PAR-2 (penalty 2×timeout for unsolved and wrong) for SAT, UNSAT and combined. Keep timeouts in the data, give the timeout, and state the instance families. Results from a family are not general results.

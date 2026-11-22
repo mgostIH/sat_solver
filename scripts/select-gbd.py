@@ -151,6 +151,35 @@ def write_tsv(path: Path, rows: list[list]) -> None:
     path.write_text("".join("\t".join(map(str, r)) + "\n" for r in rows))
 
 
+def quick(args: argparse.Namespace) -> None:
+    """A fast A/B subset of a set, chosen from a baseline run of our own solver.
+
+    Keeps every instance ours solved in [min, max] seconds (regression detection)
+    plus up to `--hard` instances ours timed out on while the reference solved them
+    within `--reference-max` seconds (where improvements should show first)."""
+    rows = read_tsv(Path(args.set))
+    runs = defaultdict(dict)
+    for line in Path(args.baseline).read_text().splitlines():
+        rec = json.loads(line)
+        name = Path(rec["instance"]["path"]).name.split(".")[0]
+        runs[rec["solver"]["name"]][name] = (rec["verdict"], rec["wall_seconds"])
+    ours, reference = runs[args.ours], runs[args.reference]
+    solved, hard = [], []
+    for row in rows:
+        verdict, seconds = ours.get(row["hash"], (None, None))
+        ref_verdict, ref_seconds = reference.get(row["hash"], (None, None))
+        if verdict in ("sat_verified", "unsat_unchecked", "unsat_proof_verified") and args.min <= seconds <= args.max:
+            solved.append(row)
+        elif verdict == "timeout" and ref_verdict != "timeout" and ref_seconds is not None:
+            if ref_seconds <= args.reference_max:
+                hard.append(row)
+    hard.sort(key=lambda r: digest(args.seed, r["hash"]))
+    chosen = solved + hard[: args.hard]
+    header = list(rows[0].keys())
+    write_tsv(Path(args.out), [header] + [[r[k] for k in header] for r in chosen])
+    print(f"{args.out}: {len(solved)} solved by {args.ours} + {min(len(hard), args.hard)} hard", file=sys.stderr)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -171,8 +200,19 @@ def main() -> None:
     f.add_argument("--per-family", type=int, default=3)
     f.add_argument("--seed", default="2026-11")
     f.add_argument("--out-dir", default=str(ROOT / "benchmarks" / "sets"))
+    q = sub.add_parser("quick")
+    q.add_argument("--set", required=True, help="set TSV to draw from, e.g. benchmarks/sets/dev.tsv")
+    q.add_argument("--baseline", required=True, help="sat-bench JSONL containing both solvers on that set")
+    q.add_argument("--ours", default="ours")
+    q.add_argument("--reference", default="kissat")
+    q.add_argument("--min", type=float, default=0.5)
+    q.add_argument("--max", type=float, default=60.0)
+    q.add_argument("--hard", type=int, default=10)
+    q.add_argument("--reference-max", type=float, default=15.0)
+    q.add_argument("--seed", default="2026-11")
+    q.add_argument("--out", required=True)
     args = p.parse_args()
-    candidates(args) if args.cmd == "candidates" else finalize(args)
+    {"candidates": candidates, "finalize": finalize, "quick": quick}[args.cmd](args)
 
 
 if __name__ == "__main__":

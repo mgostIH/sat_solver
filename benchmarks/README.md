@@ -19,7 +19,8 @@ target/release/sat-bench run ... --instances benchmarks/gbd/dev ...
 
 | Set | Instances | Families | SAT / UNSAT | Kissat time (calibration) | Use |
 |---|---:|---:|---|---|---|
-| `dev` | 80 | 47 | 49 / 31 | 0.5–60 s | development, A/B tests |
+| `dev` | 80 | 47 | 49 / 31 | 0.5–60 s | development, full A/B tests (100 s timeout) |
+| `dev-quick` | 35 | 26 | subset of `dev` | 25 we solve in 0.5–60 s + 10 we time out on but kissat solves in ≤ 15 s | quick A/B per change (60 s timeout) |
 | `dev-wide` | 73 | 73 | 38 / 35 | any; 38 kissat timeouts, 3 under 0.5 s | startup costs, hard cases |
 | `heldout` | 38 | 26 | 24 / 14 | 0.5–60 s | milestones only |
 | `heldout-wide` | 55 | 55 | 24 / 31 | any; 29 kissat timeouts | milestones only |

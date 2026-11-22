@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Compares solver variants on a competition set, reusing stored reference results.
+#
+#   scripts/ab.sh [--full] NAME='COMMAND {input}' [NAME='COMMAND {input}' ...]
+#   scripts/ab.sh [--full] --refs        # (re)record kissat and cadical for that set
+#
+# Default: benchmarks/gbd/dev-quick (35 instances, 60 s timeout, about 1-2 min per
+# variant at 16 jobs). --full: benchmarks/gbd/dev (80 instances, 100 s timeout, about
+# 6-10 min per variant today). Kissat solves every dev instance in under 80 s, so
+# 100 s is the bar for "within reach of kissat"; see 2026-11-22-gbd-dev-baseline.md.
+# Pinned reference solvers only need running again when the set, timeout, job count
+# or machine changes; their records live in docs/experiments/reference-<set>.jsonl
+# and are summarized together with the new run.
+#
+# Timings at 16 parallel jobs are exploratory (AGENTS.md); headline numbers need
+# --jobs 1. Do not rebuild a binary while a run uses it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SET=dev-quick
+TIMEOUT=60
+if [[ "${1:-}" == --full ]]; then
+  SET=dev
+  TIMEOUT=100
+  shift
+fi
+if (($# == 0)); then
+  echo "usage: $0 [--full] (--refs | NAME='COMMAND {input}' ...)" >&2
+  exit 2
+fi
+
+BENCH="$ROOT/target/release/sat-bench"
+INSTANCES="$ROOT/benchmarks/gbd/$SET"
+REFERENCE="$ROOT/docs/experiments/reference-$SET.jsonl"
+[[ -x "$BENCH" ]] || (cd "$ROOT" && cargo build --release -q -p sat-bench)
+[[ -d "$INSTANCES" ]] || "$ROOT/scripts/fetch-gbd.sh" "$ROOT/benchmarks/sets/$SET.tsv" "$INSTANCES"
+
+solvers=()
+if [[ "$1" == --refs ]]; then
+  OUT="$REFERENCE"
+  rm -f "$OUT"
+  # cadical 3.x omits literals from its printed model unless asked to print them all.
+  solvers=(--solver "kissat=$ROOT/tools/bin/kissat -q {input}"
+    --solver "cadical=$ROOT/tools/bin/cadical -q --modelalllits=true {input}")
+else
+  OUT="$ROOT/runs/ab-$SET-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+  for solver in "$@"; do
+    solvers+=(--solver "$solver")
+  done
+fi
+
+"$BENCH" run "${solvers[@]}" --instances "$INSTANCES" --timeout "$TIMEOUT" --jobs "${JOBS:-16}" \
+  --out "$OUT" --tag "ab-$SET" >&2
+inputs=("$OUT")
+if [[ "$OUT" != "$REFERENCE" && -f "$REFERENCE" ]]; then
+  inputs+=("$REFERENCE")
+fi
+echo "results: $OUT" >&2
+"$BENCH" summarize "${inputs[@]}"
