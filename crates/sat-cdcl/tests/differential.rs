@@ -59,6 +59,21 @@ fn configs() -> Vec<(&'static str, Config)> {
             },
         ),
         (
+            "sweep-stress",
+            Config {
+                sweep: true,
+                sweep_int: 1,
+                sweep_min_effort: 100_000,
+                probe: true,
+                probe_int: 1,
+                substitute: true,
+                subsume: false,
+                mode: ModePolicy::Focused,
+                restart: RestartPolicy::Luby { unit: 1 },
+                ..Config::default()
+            },
+        ),
+        (
             "substitute-stress",
             Config {
                 probe: true,
@@ -299,6 +314,36 @@ fn substitution_preserves_incremental_assumptions_and_models() {
     assert!(solver.failed_assumptions().contains(&!z));
     assert_eq!(solver.solve_with_assumptions(&[y]), Status::Sat);
     assert_eq!(solver.model_value(x), Some(true));
+}
+
+#[test]
+fn swept_equivalence_supports_incremental_clauses_and_original_assumptions() {
+    let mut solver =
+        Solver::new(Config { sweep: true, subsume: false, sweep_min_effort: 1_000_000, ..Config::default() });
+    let x = Var::from_index(0).positive();
+    let y = Var::from_index(1).positive();
+    let z = Var::from_index(2).positive();
+    let w = Var::from_index(3).positive();
+    let mut cnf = Cnf::with_vars(4);
+    solver.ensure_vars(4);
+    for clause in [[!x, y, z], [!x, y, !z], [x, !y, z], [x, !y, !z]] {
+        cnf.add_clause(&clause);
+        solver.add_clause(&clause);
+    }
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().sweep_substituted_vars > 0);
+    check_model(&cnf, &solver.model().unwrap()).unwrap();
+    cnf.add_clause(&[y, w]);
+    solver.add_clause(&[y, w]);
+    assert_eq!(solver.solve_with_assumptions(&[!x]), Status::Sat);
+    check_model(&cnf, &solver.model().unwrap()).unwrap();
+    assert_eq!(solver.model_value(y), Some(false));
+    assert_eq!(solver.model_value(w), Some(true));
+    assert_eq!(solver.solve_with_assumptions(&[!y, !w]), Status::Unsat);
+    assert!(solver.failed_assumptions().contains(&!y));
+    assert!(solver.failed_assumptions().contains(&!w));
+    assert_eq!(solver.solve_with_assumptions(&[y]), Status::Sat);
+    check_model(&cnf, &solver.model().unwrap()).unwrap();
 }
 
 #[test]

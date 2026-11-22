@@ -7,7 +7,7 @@
 
 use clap::{Parser, ValueEnum};
 use sat_cdcl::{Config, ModePolicy, ProofFormat, RestartPolicy, Solver, TargetPhases};
-use sat_types::dimacs::{ParseOptions, parse_dimacs, write_solution};
+use sat_types::dimacs::{ParseOptions, parse_dimacs, write_dimacs, write_solution};
 use sat_types::{Status, check_model};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -51,6 +51,9 @@ struct Args {
     input: Option<PathBuf>,
     /// Write a DRAT proof to this file.
     proof: Option<PathBuf>,
+    /// Write the root-preprocessed formula as DIMACS and exit without search.
+    #[arg(long)]
+    write_simplified: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = ProofKind::Binary)]
     proof_format: ProofKind,
     /// Accept common DIMACS deviations (header mismatch, SATLIB '%' marker).
@@ -118,6 +121,33 @@ struct Args {
     /// Enable experimental equivalent-literal substitution.
     #[arg(long)]
     substitute: bool,
+    /// Enable experimental semantic SAT sweeping.
+    #[arg(long)]
+    sweep: bool,
+    /// Record sweeping progress at each round.
+    #[arg(long)]
+    sweep_trace: bool,
+    /// Initial sweeping interval in conflicts; zero disables later rounds.
+    #[arg(long, default_value_t = 100)]
+    sweep_int: u64,
+    /// Minimum sweeping budget in ticks.
+    #[arg(long, default_value_t = 1_000_000)]
+    sweep_min_effort: u64,
+    /// Sweeping effort in permille of search ticks.
+    #[arg(long, default_value_t = 100)]
+    sweep_effort_permille: u64,
+    /// Initial maximum environment depth.
+    #[arg(long, default_value_t = 2)]
+    sweep_depth: usize,
+    /// Initial maximum environment variables.
+    #[arg(long, default_value_t = 256)]
+    sweep_vars: usize,
+    /// Initial maximum environment clauses.
+    #[arg(long, default_value_t = 1024)]
+    sweep_clauses: usize,
+    /// Conflict limit per sweeping query.
+    #[arg(long, default_value_t = 1000)]
+    sweep_query_conflicts: u64,
     /// Disable learnt-clause vivification.
     #[arg(long)]
     no_vivify: bool,
@@ -196,6 +226,15 @@ fn config(args: &Args) -> Config {
         probe_min_effort: args.probe_min_effort,
         probe_effort_permille: args.probe_effort_permille,
         substitute: args.substitute,
+        sweep: args.sweep,
+        sweep_trace: args.sweep_trace,
+        sweep_int: args.sweep_int,
+        sweep_min_effort: args.sweep_min_effort,
+        sweep_effort_permille: args.sweep_effort_permille,
+        sweep_depth: args.sweep_depth,
+        sweep_vars: args.sweep_vars,
+        sweep_clauses: args.sweep_clauses,
+        sweep_query_conflicts: args.sweep_query_conflicts,
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         watch_saved_position: args.watch_saved_position,
         random_var_freq: args.random_freq,
@@ -221,6 +260,19 @@ fn validate(args: &Args, start: Instant) -> Result<(Config, Option<Instant>), St
             Some(start.checked_add(limit).ok_or_else(|| format!("--time-limit {s} is too large"))?)
         }
     };
+    if let Some(path) = &args.write_simplified {
+        if args.proof.is_some() {
+            return Err("--write-simplified cannot be combined with a proof file".into());
+        }
+        let input = match args.input.as_deref() {
+            None => Path::new("/dev/stdin"),
+            Some(p) if p.as_os_str() == "-" => Path::new("/dev/stdin"),
+            Some(p) => p,
+        };
+        if input == path || same_file(input, path) {
+            return Err(format!("simplified path {} is the input file", path.display()));
+        }
+    }
     if let Some(proof) = &args.proof {
         // Reading stdin: compare against the file actually redirected to it.
         let input = match args.input.as_deref() {
@@ -304,6 +356,24 @@ fn run(args: &Args) -> Result<Status, String> {
     solver.set_conflict_limit(args.conflicts);
 
     solver.add_cnf(&cnf);
+    if let Some(path) = &args.write_simplified {
+        let status = solver.preprocess();
+        if status == Some(Status::Unknown) {
+            return Err("preprocessing was interrupted; simplified formula not written".into());
+        }
+        let file = File::create(path).map_err(|e| format!("creating simplified formula: {e}"))?;
+        let mut file = BufWriter::new(file);
+        write_dimacs(&mut file, &solver.simplified_cnf()).map_err(|e| format!("writing simplified formula: {e}"))?;
+        file.flush().map_err(|e| format!("writing simplified formula: {e}"))?;
+        if comment {
+            for line in solver.stats().to_string().lines() {
+                writeln!(out, "c {line}").map_err(io_err)?;
+            }
+        }
+        write_solution(&mut out, Status::Unknown, None, cnf.num_vars()).map_err(io_err)?;
+        out.flush().map_err(io_err)?;
+        return Ok(Status::Unknown);
+    }
     let status = solver.solve();
     solver.finish_proof().map_err(|e| format!("writing proof: {e}"))?;
 

@@ -107,3 +107,23 @@ fn limits_errors_and_stdin() {
     let cnf = parse_dimacs(b"p cnf 3 0\n", ParseOptions::default()).unwrap().cnf;
     check_model(&cnf, &model).unwrap();
 }
+
+#[test]
+fn exports_preprocessed_formula_without_overwriting_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("original.cnf");
+    let reduced = dir.path().join("reduced.cnf");
+    let original = "p cnf 3 4\n-1 2 3 0\n-1 2 -3 0\n1 -2 3 0\n1 -2 -3 0\n";
+    std::fs::write(&input, original).unwrap();
+    let out = solver().args(["--sweep", "--write-simplified"]).arg(&reduced).arg(&input).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(parse_solver_output(&String::from_utf8(out.stdout).unwrap()).unwrap().status, Some(Status::Unknown));
+    let bytes = std::fs::read(&reduced).unwrap();
+    let cnf = parse_dimacs(&bytes, ParseOptions::default()).unwrap().cnf;
+    assert!(cnf.num_clauses() < 4);
+    let out = solver().arg(&reduced).output().unwrap();
+    assert_eq!(out.status.code(), Some(10));
+    let out = solver().arg("--write-simplified").arg(&input).arg(&input).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), original);
+}

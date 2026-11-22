@@ -37,6 +37,24 @@ pub struct Config {
     pub probe_effort_permille: u64,
     /// Enable equivalent-literal substitution.
     pub substitute: bool,
+    /// Enable proof-producing semantic SAT sweeping.
+    pub sweep: bool,
+    /// Record per-round sweeping progress in solver statistics.
+    pub sweep_trace: bool,
+    /// Initial interval between sweeping rounds in conflicts.
+    pub sweep_int: u64,
+    /// Minimum sweeping budget in ticks.
+    pub sweep_min_effort: u64,
+    /// Sweeping effort in permille of search ticks.
+    pub sweep_effort_permille: u64,
+    /// Initial maximum environment expansion depth.
+    pub sweep_depth: usize,
+    /// Initial maximum number of variables in an environment.
+    pub sweep_vars: usize,
+    /// Initial maximum number of clauses in an environment.
+    pub sweep_clauses: usize,
+    /// Maximum conflicts per mini-solver query.
+    pub sweep_query_conflicts: u64,
     /// Vivification interval in conflicts; zero disables it.
     pub vivify_int: u64,
     /// Maximum LBD of vivification candidates.
@@ -138,6 +156,15 @@ impl Default for Config {
             probe_min_effort: 1000,
             probe_effort_permille: 100,
             substitute: false,
+            sweep: false,
+            sweep_trace: false,
+            sweep_int: 100,
+            sweep_min_effort: 1_000_000,
+            sweep_effort_permille: 100,
+            sweep_depth: 2,
+            sweep_vars: 256,
+            sweep_clauses: 1024,
+            sweep_query_conflicts: 1000,
             vivify_int: 2000,
             vivify_lbd: 6,
             vivify_min_effort: 1000,
@@ -176,6 +203,12 @@ impl Config {
         }
         if self.probe && self.probe_min_effort == 0 && self.probe_effort_permille == 0 {
             return Err("enabled probing needs a nonzero effort budget".into());
+        }
+        if self.sweep && self.sweep_min_effort == 0 && self.sweep_effort_permille == 0 {
+            return Err("enabled sweeping needs a nonzero effort budget".into());
+        }
+        if self.sweep && (self.sweep_vars == 0 || self.sweep_clauses == 0) {
+            return Err("enabled sweeping needs nonzero environment limits".into());
         }
         if self.vivify_int > 0 && self.vivify_min_effort == 0 && self.vivify_effort_permille == 0 {
             return Err("enabled vivification needs a nonzero effort budget".into());
