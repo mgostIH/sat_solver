@@ -375,28 +375,42 @@ impl Solver {
                 }
                 scratch.seen[id] = scratch.epoch;
                 let clause = &clauses[id];
-                let mut satisfied = false;
+                let mut active_len = 0usize;
+                let mut new = 0usize;
+                let mut skip = false;
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
                     if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
                         break 'expand;
                     }
-                    if self.value(lit) > 0 {
-                        satisfied = true;
+                    let value = self.value(lit);
+                    if value > 0 {
+                        skip = true;
                         break;
                     }
+                    if value == 0 {
+                        active_len += 1;
+                        if scratch.ids[lit.var().index()] == usize::MAX {
+                            new += 1;
+                            if vars.len().saturating_add(new) > var_limit {
+                                skip = true;
+                                break;
+                            }
+                        }
+                    }
                 }
-                if satisfied {
-                    continue;
-                }
-                let active = clause.iter().copied().filter(|&lit| self.value(lit) == 0);
-                let active_len = active.clone().count();
-                let new = active.clone().filter(|lit| scratch.ids[lit.var().index()] == usize::MAX).count();
-                if vars.len().saturating_add(new) > var_limit || local_clauses.len() >= clause_limit {
+                if skip {
                     continue;
                 }
                 let mut local = Vec::with_capacity(active_len);
-                for lit in active {
+                for &lit in clause {
+                    self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
+                        break 'expand;
+                    }
+                    if self.value(lit) != 0 {
+                        continue;
+                    }
                     let v = lit.var().index();
                     if scratch.ids[v] == usize::MAX {
                         scratch.ids[v] = vars.len();
@@ -562,6 +576,8 @@ impl Solver {
         if a == b || a.var() == b.var() {
             return;
         }
+        let sweep_start = self.stats.sweep_ticks;
+        let propagation_start = self.stats.ticks;
         let (old, new) = if a.var().index() > b.var().index() { (a, b) } else { (b, a) };
         let source = Lit::from_code((2 * old.var().index()) as u32);
         let target = if old.is_negative() { !new } else { new };
@@ -626,6 +642,11 @@ impl Solver {
         if self.ok && self.propagate().is_some() {
             self.mark_unsat();
         }
+        self.stats.sweep_rewrite_ticks = self
+            .stats
+            .sweep_rewrite_ticks
+            .saturating_add(self.stats.sweep_ticks.saturating_sub(sweep_start))
+            .saturating_add(self.stats.ticks.saturating_sub(propagation_start));
     }
 
     fn sweep_index(&mut self, mut stopped: impl FnMut(&Self) -> bool) -> Option<SweepIndex> {
@@ -667,6 +688,7 @@ impl Solver {
         let previous_equivalences = self.stats.sweep_equivalences;
         let previous_units = self.stats.sweep_units;
         let previous_extraction = self.stats.sweep_extraction_ticks;
+        let previous_rewrite = self.stats.sweep_rewrite_ticks;
         let depth = self.config.sweep_depth.saturating_add(self.sweep_completed as usize).min(3);
         let previous_sat = self.stats.sweep_sat;
         let previous_unsat = self.stats.sweep_unsat;
@@ -678,14 +700,12 @@ impl Solver {
         let mut visited = 0usize;
         let mut skipped_assigned = 0usize;
         let search = self.search_ticks();
-        let mut budget = self.config.sweep_min_effort.max(
+        // Kissat uses the same effort floor for preprocessing and later rounds
+        // (sweep.c:139-146, kimits.h:135-162, probe.c:48-60).
+        let budget = self.config.sweep_min_effort.max(
             search.saturating_sub(self.last_sweep_search_ticks).saturating_mul(self.config.sweep_effort_permille)
                 / 1000,
         );
-        if self.stats.sweep_rounds == 0 {
-            let literals = self.db.irredundant_literals() as u64;
-            budget = budget.max(literals.saturating_mul(100));
-        }
         if self.stats.sweep_rounds == 0 {
             self.stats.sweep_first_conflict = self.stats.conflicts;
         }
@@ -798,6 +818,7 @@ impl Solver {
                     .saturating_add(self.stats.sweep_setup_ticks)
                     .saturating_sub(start),
                 extraction_ticks: self.stats.sweep_extraction_ticks - previous_extraction,
+                rewrite_ticks: self.stats.sweep_rewrite_ticks - previous_rewrite,
             });
         }
     }
@@ -1033,6 +1054,44 @@ mod tests {
         assert_eq!(env.vars.len(), 2);
         assert_eq!(env.clauses.len(), 1);
         assert_eq!(env.clauses[0].len(), 2);
+    }
+
+    #[test]
+    fn root_false_literals_allow_a_wide_clause_to_fit() {
+        let mut solver = solver();
+        solver.config.sweep_vars = 2;
+        let x = Lit::from_code(0);
+        let y = Lit::from_code(2);
+        let z = Lit::from_code(4);
+        solver.add_clause(&[!z]);
+        let clauses = vec![vec![x, z, y]];
+        let occurs = vec![vec![0], vec![0], vec![0]];
+        let mut scratch = SweepScratch::new(3, 1);
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        assert_eq!(env.vars.len(), 2);
+        assert_eq!(env.clauses, vec![vec![Lit::from_code(0), Lit::from_code(2)]]);
+    }
+
+    #[test]
+    fn oversized_clause_has_bounded_extraction() {
+        let mut solver = solver();
+        let n = 20_000;
+        let clause: Vec<_> = (0..n).map(|v| Lit::from_code(2 * v)).collect();
+        solver.add_clause(&clause);
+        solver.sweep();
+        // Each seed inspects at most the capped number of unassigned literals.
+        assert!(solver.stats.sweep_extraction_ticks < 6_000_000, "ticks: {}", solver.stats.sweep_extraction_ticks);
+        assert!(solver.stats.sweep_environments > 0);
+    }
+
+    #[test]
+    fn initial_sweep_uses_configured_effort_floor() {
+        let mut solver = solver();
+        solver.config.sweep_trace = true;
+        solver.config.sweep_min_effort = 1;
+        solver.add_clause(&[Lit::from_code(0), Lit::from_code(2)]);
+        solver.sweep();
+        assert_eq!(solver.stats.sweep_timeline[0].budget, 1);
     }
 
     #[test]
