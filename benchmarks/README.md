@@ -27,6 +27,7 @@ for decompressed copies, avoiding bulk SSD writes.
 | `heldout-wide` | 55 | 55 | 24 / 31 | any; 29 kissat timeouts | milestones only |
 | `dev-race` | 292 | 69 | 149 / 143 | ≤ 20 s (pool v2), up to 8 per family | race screening (20 s) |
 | `dev-confirm` | 72 | 43 | 34 / 38 | 20–60 s (pool v2), up to 8 per family | 100 s confirmation of race winners |
+| `dev-control` | 40 | 35 | 15 / 25 | 20 under 1 s, 20 at 1–20 s (subset of `dev-race`), one per family, chosen by kissat time and hash order | easy/negative-control slice of every confirmation |
 
 ## How the sets were selected
 
