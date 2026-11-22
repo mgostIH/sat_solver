@@ -19,6 +19,14 @@ pub struct Config {
     pub walk_min_effort: u64,
     /// Local-search effort as permille of search ticks.
     pub walk_effort_permille: u64,
+    /// Enable root-level backward subsumption and self-subsuming resolution.
+    pub subsume: bool,
+    /// Conflict interval between inprocessing rounds; zero disables inprocessing.
+    pub inprocess_int: u64,
+    /// Minimum occurrence-list entries visited per round.
+    pub subsume_min_effort: u64,
+    /// Effort as permille of search ticks since the previous round.
+    pub subsume_effort_permille: u64,
     /// Conflicts before the first learnt-clause reduction.
     pub reduce_first: u64,
     /// Growth of the reduction interval after each reduction.
@@ -97,6 +105,10 @@ impl Default for Config {
             walk_enabled: true,
             walk_min_effort: 1000,
             walk_effort_permille: 50,
+            subsume: true,
+            inprocess_int: 10_000,
+            subsume_min_effort: 10_000,
+            subsume_effort_permille: 20,
             reduce_first: 2000,
             reduce_increment: 300,
             keep_lbd: 2,
@@ -122,6 +134,9 @@ impl Config {
         }
         if self.stable_restart_unit == 0 {
             return Err("stable_restart_unit must be at least 1 conflict".into());
+        }
+        if self.subsume && self.subsume_min_effort == 0 && self.subsume_effort_permille == 0 {
+            return Err("subsume effort must be nonzero when enabled".into());
         }
         match self.restart {
             RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),

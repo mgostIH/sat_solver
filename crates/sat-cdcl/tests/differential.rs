@@ -36,6 +36,15 @@ fn configs() -> Vec<(&'static str, Config)> {
     let stress = Config { reduce_first: 4, reduce_increment: 1, keep_lbd: 0, ..Config::default() };
     vec![
         ("default", Config::default()),
+        (
+            "subsume-stress",
+            Config {
+                restart: RestartPolicy::Luby { unit: 1 },
+                inprocess_int: 1,
+                subsume_min_effort: 1_000_000,
+                ..Config::default()
+            },
+        ),
         ("luby", Config { restart: RestartPolicy::Luby { unit: 4 }, ..Config::default() }),
         ("never", Config { restart: RestartPolicy::Never, ..Config::default() }),
         ("no-minimize", Config { minimize: false, ..Config::default() }),
@@ -130,6 +139,27 @@ fn phase_machinery_runs_on_small_formulas() {
     assert!(total.mode_switches > 0, "{total}");
     assert!(total.rephase_original > 0 && total.rephase_inverted > 0 && total.rephase_best > 0, "{total}");
     assert!(total.rephase_walk > total.walks_skipped && total.walk_flips > 0, "{total}");
+}
+#[test]
+fn subsumption_runs_on_generated_redundancy() {
+    let mut rng = Rng::new(1701);
+    let mut subsumed = 0;
+    let mut strengthened = 0;
+    for _ in 0..20 {
+        let mut cnf = generate::random_ksat(&mut rng, 12, 30, 3).unwrap();
+        let clauses: Vec<_> = cnf.clauses().take(10).map(|clause| clause.to_vec()).collect();
+        for clause in &clauses {
+            cnf.add_clause(clause);
+            let mut resolvent = clause.clone();
+            resolvent[0] = !resolvent[0];
+            cnf.add_clause(&resolvent);
+        }
+        let (_, stats) = solve_certified(&cnf, &Config::default(), None);
+        subsumed += stats.subsumed;
+        strengthened += stats.strengthened;
+    }
+    assert!(subsumed > 0);
+    assert!(strengthened > 0);
 }
 
 #[test]

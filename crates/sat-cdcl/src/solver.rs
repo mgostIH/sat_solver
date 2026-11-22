@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod subsume;
+
 const BINARY_FLAG: u32 = 1 << 31;
 
 /// Entry in the watch list of literal `l`: a clause watching `l`, visited when `l` becomes false.
@@ -151,6 +153,13 @@ pub struct Solver {
     next_reduce: u64,
     reduce_interval: u64,
     simplified_trail_len: usize,
+    subsume_dirty: bool,
+    subsume_trail_len: usize,
+    last_subsume_ticks: u64,
+    /// Position in the size-ordered irredundant candidate sequence.
+    subsume_cursor: usize,
+    next_inprocess: u64,
+    inprocess_count: u64,
 
     proof: Option<ProofWriter>,
     /// Root-trail prefix whose literals have been written to the proof as units.
@@ -182,6 +191,7 @@ impl Solver {
         let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
         let stable = matches!(config.mode, ModePolicy::Stable);
         let next_rephase = config.rephase_int;
+        let next_inprocess = config.inprocess_int;
         Solver {
             config,
             ok: true,
@@ -226,6 +236,12 @@ impl Solver {
             next_reduce,
             reduce_interval: next_reduce,
             simplified_trail_len: 0,
+            subsume_dirty: false,
+            subsume_trail_len: 0,
+            last_subsume_ticks: 0,
+            subsume_cursor: 0,
+            next_inprocess,
+            inprocess_count: 0,
             proof: None,
             proof_units: 0,
             stats: Stats::default(),
@@ -364,6 +380,7 @@ impl Solver {
             }
             _ => {
                 let cref = self.db.alloc(&clause, false, 0);
+                self.subsume_dirty = true;
                 self.attach(cref);
             }
         }
@@ -394,6 +411,12 @@ impl Solver {
         self.limit_polls = 0;
         if self.limit_reached(self.stats.conflicts, true) {
             return Status::Unknown;
+        }
+        if self.config.subsume && (self.subsume_dirty || self.trail.len() != self.subsume_trail_len) {
+            self.try_simplify_round();
+            if !self.ok {
+                return Status::Unsat;
+            }
         }
         self.assumptions = assumptions.to_vec();
         let start_conflicts = self.stats.conflicts;
@@ -821,6 +844,9 @@ impl Solver {
                 self.cancel_until(0);
                 self.target_assigned = 0;
                 self.on_restart();
+                if !self.ok {
+                    return Episode::Done(Status::Unsat);
+                }
                 return Episode::Restart;
             }
             if self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len {
@@ -972,6 +998,12 @@ impl Solver {
         }
         if self.rephase_due() {
             self.rephase();
+        }
+        if self.config.subsume && self.config.inprocess_int > 0 && self.stats.conflicts >= self.next_inprocess {
+            self.try_simplify_round();
+            self.inprocess_count = self.inprocess_count.saturating_add(1);
+            let interval = self.config.inprocess_int.saturating_mul(self.inprocess_count.saturating_add(1));
+            self.next_inprocess = self.stats.conflicts.saturating_add(interval);
         }
     }
 
