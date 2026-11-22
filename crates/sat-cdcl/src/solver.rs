@@ -171,6 +171,8 @@ pub struct Solver {
 
     db: ClauseDb,
     learnts: Vec<ClauseRef>,
+    recent_learnts: [ClauseRef; 4],
+    eager_marks: Vec<bool>,
 
     // Conflict analysis scratch.
     learnt: Vec<Lit>,
@@ -315,6 +317,8 @@ impl Solver {
             qhead: 0,
             db: ClauseDb::new(saved_positions),
             learnts: Vec::new(),
+            recent_learnts: [ClauseRef::NONE; 4],
+            eager_marks: Vec::new(),
             learnt: Vec::new(),
             analyze_stack: Vec::new(),
             analyze_clear: Vec::new(),
@@ -470,6 +474,9 @@ impl Solver {
         }
         self.vals.resize(2 * n, 0);
         self.watches.resize_with(2 * n, Vec::new);
+        if self.config.eager_subsume {
+            self.eager_marks.resize(2 * n, false);
+        }
         self.representatives.extend((2 * old..2 * n).map(|code| Lit::from_code(code as u32)));
         self.eliminated.resize(n, false);
         self.elimination_index.resize(n, usize::MAX);
@@ -1336,6 +1343,7 @@ impl Solver {
         if let Some(p) = &mut self.proof {
             p.add(&learnt);
         }
+        let mut long_ref = ClauseRef::NONE;
         if learnt.len() == 1 {
             debug_assert_eq!(self.decision_level(), 0);
             self.stats.learnt_units += 1;
@@ -1345,10 +1353,73 @@ impl Solver {
             let cref = self.db.alloc(&learnt, true, lbd);
             self.attach(cref);
             self.learnts.push(cref);
+            if learnt.len() > 2 {
+                long_ref = cref;
+            }
             self.stats.learnt_clauses += 1;
             self.assign(learnt[0], cref);
         }
+        if self.config.eager_subsume {
+            self.eagerly_subsume(&learnt);
+            if !long_ref.is_none() {
+                self.recent_learnts.copy_within(0..3, 1);
+                self.recent_learnts[0] = long_ref;
+            }
+        }
         self.learnt = learnt;
+    }
+
+    fn eagerly_subsume(&mut self, learnt: &[Lit]) {
+        for &lit in learnt {
+            self.eager_marks[lit.code()] = true;
+        }
+        let mut removed = false;
+        for i in 0..self.recent_learnts.len() {
+            let cref = self.recent_learnts[i];
+            if cref.is_none()
+                || self.db.is_deleted(cref)
+                || !self.db.is_learnt(cref)
+                || self.db.len(cref) <= learnt.len()
+            {
+                continue;
+            }
+            let mut needed = learnt.len();
+            let mut remain = self.db.len(cref);
+            for &lit in self.db.lits(cref) {
+                self.stats.work_extra = self.stats.work_extra.saturating_add(1);
+                if self.eager_marks[lit.code()] {
+                    needed -= 1;
+                    if needed == 0 {
+                        break;
+                    }
+                }
+                remain -= 1;
+                if remain < needed {
+                    break;
+                }
+            }
+            if needed == 0 && !self.is_reason(cref) {
+                self.delete_clause(cref);
+                self.recent_learnts[i] = ClauseRef::NONE;
+                self.stats.eager_subsumed += 1;
+                self.stats.deleted_learnts += 1;
+                removed = true;
+            }
+        }
+        for &lit in learnt {
+            self.eager_marks[lit.code()] = false;
+        }
+        if removed {
+            self.remove_deleted_watches();
+            let mut out = 0;
+            for i in 0..self.recent_learnts.len() {
+                if !self.recent_learnts[i].is_none() {
+                    self.recent_learnts[out] = self.recent_learnts[i];
+                    out += 1;
+                }
+            }
+            self.recent_learnts[out..].fill(ClauseRef::NONE);
+        }
     }
 
     /// Computes the failed assumptions given that assumption `!p` is false (`p` is true).
@@ -1963,6 +2034,9 @@ impl Solver {
         }
         let mut candidates = Vec::new();
         for &cref in &self.learnts {
+            if self.db.is_deleted(cref) {
+                continue;
+            }
             if self.db.is_locked(cref) || self.db.lbd(cref) <= self.config.tier1 {
                 continue;
             }
@@ -2057,6 +2131,12 @@ impl Solver {
         }
         self.stats.garbage_collections += 1;
         self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.arena_words() as u64);
+        self.learnts.retain(|&c| !self.db.is_deleted(c));
+        for cref in &mut self.recent_learnts {
+            if !cref.is_none() && self.db.is_deleted(*cref) {
+                *cref = ClauseRef::NONE;
+            }
+        }
         let reloc = self.db.compact();
         for ws in &mut self.watches {
             for w in ws.iter_mut() {
@@ -2072,6 +2152,11 @@ impl Solver {
         }
         for cref in &mut self.learnts {
             *cref = reloc.get(*cref);
+        }
+        for cref in &mut self.recent_learnts {
+            if !cref.is_none() {
+                *cref = reloc.get(*cref);
+            }
         }
     }
 }
@@ -2109,6 +2194,25 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn eager_subsumption_preserves_trail_reasons() {
+        let mut s = Solver::new(Config { eager_subsume: true, ..Config::default() });
+        s.ensure_vars(4);
+        let locked = s.db.alloc(&lits(&[1, 2, 3]), true, 3);
+        let unlocked = s.db.alloc(&lits(&[1, 2, 4]), true, 3);
+        s.attach(locked);
+        s.attach(unlocked);
+        s.recent_learnts = [locked, unlocked, ClauseRef::NONE, ClauseRef::NONE];
+        s.new_decision_level();
+        s.assign(lits(&[-2])[0], ClauseRef::NONE);
+        s.assign(lits(&[-3])[0], ClauseRef::NONE);
+        s.assign(lits(&[1])[0], locked);
+        s.eagerly_subsume(&lits(&[1, 2]));
+        assert!(!s.db.is_deleted(locked));
+        assert!(s.db.is_deleted(unlocked));
+        assert_eq!(s.stats.eager_subsumed, 1);
     }
 
     #[test]

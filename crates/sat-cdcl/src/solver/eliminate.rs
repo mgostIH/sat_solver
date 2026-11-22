@@ -305,6 +305,9 @@ impl Solver {
         // projected formula or model extension.
         let learnts = std::mem::take(&mut self.learnts);
         for cref in learnts {
+            if self.db.is_deleted(cref) {
+                continue;
+            }
             ticks = ticks.saturating_add(self.db.len(cref) as u64);
             if self.db.lits(cref).iter().any(|lit| self.eliminated[lit.var().index()]) {
                 self.delete_clause(cref);

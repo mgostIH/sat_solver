@@ -69,6 +69,9 @@ struct Args {
     /// Conflict limit; prints `s UNKNOWN` when reached.
     #[arg(long)]
     conflicts: Option<u64>,
+    /// Eagerly subsume recent learned clauses.
+    #[arg(long)]
+    eager_subsume: bool,
     #[arg(long, value_enum, default_value_t = Restart::Glucose)]
     restart: Restart,
     /// Use Kissat's focused restart trigger and decision-trail reuse.
@@ -243,6 +246,7 @@ fn config(args: &Args) -> Config {
         walk_min_effort: args.walk_min_effort,
         walk_effort_permille: args.walk_effort_permille,
         subsume: !args.no_subsume,
+        eager_subsume: args.eager_subsume,
         inprocess_int: args.inprocess_int,
         subsume_min_effort: args.subsume_min_effort,
         subsume_effort_permille: args.subsume_effort_permille,

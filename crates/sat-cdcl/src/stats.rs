@@ -161,6 +161,7 @@ pub struct Stats {
     pub learnt_lbd_sum: u64,
     pub shrunken_blocks: u64,
     pub deleted_learnts: u64,
+    pub eager_subsumed: u64,
     pub deleted_satisfied: u64,
 }
 
@@ -290,6 +291,7 @@ impl fmt::Display for Stats {
             ("shrunken_blocks", self.shrunken_blocks.to_string()),
             ("reduced_percent", format!("{reduced:.1}")),
             ("deleted_learnts", self.deleted_learnts.to_string()),
+            ("eager_subsumed", self.eager_subsumed.to_string()),
             ("deleted_satisfied", self.deleted_satisfied.to_string()),
         ];
         for (name, value) in rows {

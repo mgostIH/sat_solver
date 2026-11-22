@@ -47,6 +47,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, shrink: false, ..Config::default() };
     vec![
         ("default", Config::default()),
+        ("eager-subsume", Config { eager_subsume: true, ..stress.clone() }),
         (
             "eliminate-stress",
             Config {

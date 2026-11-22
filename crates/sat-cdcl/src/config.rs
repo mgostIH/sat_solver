@@ -27,6 +27,8 @@ pub struct Config {
     pub walk_effort_permille: u64,
     /// Enable root-level backward subsumption and self-subsuming resolution.
     pub subsume: bool,
+    /// Eagerly subsume the four most recently learned long clauses.
+    pub eager_subsume: bool,
     /// Conflict interval between inprocessing rounds; zero disables inprocessing.
     pub inprocess_int: u64,
     /// Minimum occurrence-list entries visited per round.
@@ -172,6 +174,7 @@ impl Default for Config {
             walk_min_effort: 1000,
             walk_effort_permille: 50,
             subsume: true,
+            eager_subsume: false,
             inprocess_int: 10_000,
             subsume_min_effort: 10_000,
             subsume_effort_permille: 20,
