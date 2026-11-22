@@ -14,7 +14,7 @@ Kissat default plus 17 single-feature ablations on each instance (`/tmp/lost81`)
 |---|---:|---:|---|
 | `--probe=false` | 37 | 10 | puzzle 7, or_randxor 6, reg-n 4, register-allocation 3, hardware-model-checking 3, crafted-cec 2 |
 | `--factor=false` | 30 | 9 | puzzle 7, or_randxor 6, reg-n 4, register-allocation 3, bioinformatics 1, summle 1 |
-| `--minimize=false` | 23 | 7 | puzzle 6, hamiltonian 3, crafted-cec 2, battleship 2, argumentation 2, register-allocation 2 |
+| `--minimize=false` (also disables shrinking) | 23 | 7 | puzzle 6, hamiltonian 3, crafted-cec 2, battleship 2, argumentation 2, register-allocation 2 |
 | `--stable=0` (focused only) | 15 | 3 | battleship 3, others 1 each |
 | `--congruence=false` | 12 | 7 | scattered |
 | `--eagersubsume=0` | 11 | 4 | crafted-cec 2, hamiltonian 2, others 1 each |
@@ -32,6 +32,6 @@ Kissat default plus 17 single-feature ablations on each instance (`/tmp/lost81`)
 ## Interpretation
 
 - **Factoring is the largest single sensitivity** (30 of 81), concentrated in four families we lose almost entirely: puzzle, or_randxor, reg-n and register-allocation. This is the first structural experiment: [factor transfer](2026-11-22-factor-transfer.md) (branch `factor`) tests whether an external proof-producing factoring preprocessor transfers to our unchanged solver.
-- **Minimization is second** (23). We already minimize (recursive, MiniSat-style) and shrink, so the question is whether our minimization is as effective as kissat's on these families: compare raw/minimized/shrunk learnt lengths and removed literals per conflict on the puzzle and hamiltonian instances before writing code.
+- **Learnt-clause minimization plus shrinking is second** (23). In kissat, `--minimize=false` also switches off shrinking, which is nested under it (`analyze.c:560–565`), so this counts the bundle; `--shrink=0` alone gave 9 timeouts and 13 slowdowns. We already minimize (recursive, MiniSat-style) and shrink, so the question is whether ours is as effective as kissat's on these families: compare raw/minimized/shrunk learnt lengths and removed literals per conflict on the puzzle and hamiltonian instances before writing code (branch `minimize`).
 - Gate extraction for elimination (3), sweeping (6), chronological backtracking and backbone (4 each) matter on few lost instances. A general gate extractor is not the next step; congruence (12) remains a family-specific bet.
 - Eager subsumption of recent learnt clauses (11) and OTFS (5) are cheap core features we lack; candidates for a small factorial later.
