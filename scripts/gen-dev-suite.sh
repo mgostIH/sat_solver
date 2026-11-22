@@ -8,7 +8,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/benchmarks/generated/dev"
-cargo build --quiet --release -p sat-testkit --bin sat-gen --manifest-path "$ROOT/Cargo.toml"
+# Build from the checkout root so its .cargo/config.toml (tmpfs target-dir) applies.
+(cd "$ROOT" && cargo build --quiet --release -p sat-testkit --bin sat-gen)
 GEN="$ROOT/target/release/sat-gen"
 rm -rf "$OUT"
 mkdir -p "$OUT"

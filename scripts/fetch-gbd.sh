@@ -27,7 +27,11 @@ fetch_one() {
     local existing
     existing="$(find "$GBD_ROOT" -name "$hash.cnf.xz" -print -quit 2>/dev/null)"
     if [[ -n "$existing" ]]; then
-      ln "$existing" "$target"
+      # Hard links need the same filesystem; fall back to an atomic copy.
+      ln "$existing" "$target" 2>/dev/null || { cp "$existing" "$target.part" && mv "$target.part" "$target"; } || {
+        echo "FAILED   $hash: could not link or copy $existing"
+        return 1
+      }
     else
       local tmp="$target.part"
       if ! curl --fail --silent --show-error --retry 3 -o "$tmp" "https://benchmark-database.de/file/$hash"; then

@@ -32,9 +32,9 @@ cargo fmt --all                           # rustfmt.toml: width 120
 scripts/fetch-tools.sh                    # pinned kissat, cadical, drat-trim -> tools/bin
 scripts/gen-dev-suite.sh                  # regenerate benchmarks/generated/dev
 scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev   # competition sets, see benchmarks/README.md
-scripts/ram-target.sh                     # once per checkout/worktree: build output on tmpfs
-target/release/sat-gen php holes=9 > x.cnf
-target/release/sat-solver x.cnf x.drat && tools/bin/drat-trim x.cnf x.drat
+scripts/setup-worktree.sh [DIR]           # once per checkout/worktree: target/ on tmpfs, no sccache, shared .cache
+target/release/sat-gen php holes=9 > /tmp/x.cnf
+target/release/sat-solver /tmp/x.cnf /tmp/x.drat && tools/bin/drat-trim /tmp/x.cnf /tmp/x.drat
 target/release/sat-bench run --solver 'ours=target/release/sat-solver {input} {proof}' \
   --solver 'kissat=tools/bin/kissat -q {input} {proof}' --instances DIR --timeout 60 \
   --proof-check --out runs/NAME.jsonl --tag NAME
@@ -43,7 +43,12 @@ target/release/sat-bench summarize runs/NAME.jsonl
 
 Python is allowed only where it is clearly the better tool, for example plotting or reproducing a paper's reference code. Always run it via `uv` (`uv run`, `uv add`), never a global pip.
 
-Keep bulk writes off the SSD. `target/` is a symlink into `/tmp` (tmpfs) via `scripts/ram-target.sh`. Proofs, perf data and other scratch output go under `/tmp` as well; `sat-bench` already puts its proof files there. Only small results (JSONL, notes) belong in the repository or `runs/`.
+Keep bulk writes off the SSD:
+
+- `scripts/setup-worktree.sh` makes `target/` a symlink into `/tmp` (tmpfs), turns off the global sccache wrapper for the checkout, and links a worktree's `.cache` to the main checkout's, so competition instances are decompressed only once.
+- Proofs, CNF scratch and `perf record -o /tmp/... --max-size 512M` output go under `/tmp`. `sat-bench` keeps its proof files there already.
+- `/tmp` holds about 46 GB, and DRAT proofs of industrial instances can reach several GB each. Leave `{proof}` out of exploratory timing runs (the harness then marks UNSAT answers as unchecked), and run proof-checked sweeps with fewer jobs.
+- Only small results (JSONL, notes) belong in the repository or `runs/`.
 
 ## Correctness gates before committing solver changes
 
@@ -90,7 +95,7 @@ Keep bulk writes off the SSD. `target/` is a symlink into `/tmp` (tmpfs) via `sc
 
 ## Working alongside other agents
 
-- Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`, then run `scripts/ram-target.sh` inside it) so concurrent agents do not edit the same checkout. Remove the worktree once it is merged. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
+- Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`, then `scripts/setup-worktree.sh ../sat_solver-<feature>`) so concurrent agents do not edit the same checkout. Remove the worktree once it is merged. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
 - Major features and any change to proof logging, clause deletion or incrementality get an adversarial review (a reviewer agent) before merge. Give the reviewer the invariants to attack.
 - Research branches start with a short plan in `docs/experiments/`: hypothesis, baseline, budget, correctness argument, stop criterion.
 
