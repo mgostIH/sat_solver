@@ -73,6 +73,64 @@ fn components(graph: &[Vec<usize>], interrupted: &mut impl FnMut() -> bool) -> O
 }
 
 impl Solver {
+    /// Rewrite one clause, adding its RUP replacement before deleting the old clause.
+    /// The supplied mapping must be justified by proof-visible binary equivalences.
+    pub(super) fn rewrite_substitution_clause(
+        &mut self,
+        cref: ClauseRef,
+        map: impl Fn(Lit) -> Lit,
+    ) -> Option<ClauseRef> {
+        if self.db.is_deleted(cref) {
+            return None;
+        }
+        let old = self.db.lits(cref);
+        if !old.iter().any(|&lit| map(lit) != lit) {
+            return Some(cref);
+        }
+        // A root reason can be deleted by an immediate sweeping rewrite.
+        // Record the propagated fact before detaching its reason.
+        for &lit in old {
+            let v = lit.var().index();
+            if self.level[v] == 0 && self.reason[v] == cref && self.vals[lit.code()] > 0 {
+                if let Some(proof) = &mut self.proof {
+                    proof.add(&[lit]);
+                }
+                self.reason[v] = ClauseRef::NONE;
+            }
+        }
+        let mut clause: Vec<_> = old.iter().map(|&lit| map(lit)).collect();
+        clause.sort_unstable();
+        clause.dedup();
+        if clause.windows(2).any(|pair| pair[0].var() == pair[1].var())
+            || clause.iter().any(|&lit| self.value(lit) > 0)
+        {
+            self.delete_clause(cref);
+            return None;
+        }
+        clause.retain(|&lit| self.value(lit) == 0);
+        if clause.is_empty() {
+            self.mark_unsat();
+            return None;
+        }
+        if let Some(proof) = &mut self.proof {
+            proof.add(&clause);
+        }
+        let learnt = self.db.is_learnt(cref);
+        let lbd = self.db.lbd(cref);
+        self.delete_clause(cref);
+        if clause.len() == 1 {
+            self.assign(clause[0], ClauseRef::NONE);
+            None
+        } else {
+            let replacement = self.db.alloc(&clause, learnt, lbd);
+            self.attach(replacement);
+            if learnt {
+                self.learnts.push(replacement);
+            }
+            Some(replacement)
+        }
+    }
+
     /// Substitution is safe for future clauses: each recorded equivalence is
     /// implied by the current formula and adding clauses cannot invalidate it.
     /// Map all future clauses and assumptions and reconstruct the original model.
@@ -228,41 +286,9 @@ impl Solver {
         if changed {
             let refs: Vec<_> = self.db.refs().collect();
             for cref in refs {
-                if self.db.is_deleted(cref) {
-                    continue;
-                }
-                let old = self.db.lits(cref);
-                if !old.iter().any(|lit| map[lit.code()] != *lit) {
-                    continue;
-                }
-                let mut clause: Vec<_> = old.iter().map(|lit| map[lit.code()]).collect();
-                clause.sort_unstable();
-                clause.dedup();
-                if clause.windows(2).any(|pair| pair[0].var() == pair[1].var())
-                    || clause.iter().any(|&lit| self.value(lit) > 0)
-                {
-                    self.delete_clause(cref);
-                    continue;
-                }
-                clause.retain(|&lit| self.value(lit) == 0);
-                if clause.is_empty() {
-                    self.mark_unsat();
+                self.rewrite_substitution_clause(cref, |lit| map[lit.code()]);
+                if !self.ok {
                     break;
-                }
-                if let Some(proof) = &mut self.proof {
-                    proof.add(&clause);
-                }
-                let learnt = self.db.is_learnt(cref);
-                let lbd = self.db.lbd(cref);
-                self.delete_clause(cref);
-                if clause.len() == 1 {
-                    self.assign(clause[0], ClauseRef::NONE);
-                } else {
-                    let replacement = self.db.alloc(&clause, learnt, lbd);
-                    self.attach(replacement);
-                    if learnt {
-                        self.learnts.push(replacement);
-                    }
                 }
             }
             for rep in &mut self.representatives {

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 mod eliminate;
+mod kitten;
 mod probe;
 mod substitute;
 mod subsume;
@@ -188,12 +189,11 @@ pub struct Solver {
     next_sweep: u64,
     sweep_interval: u64,
     last_sweep_search_ticks: u64,
-    sweep_cursor: usize,
+    sweep_pending: Vec<usize>,
     sweep_completed: u32,
+    sweep_delay: u32,
+    sweep_delay_remaining: u32,
 
-    /// Optional derivation collector for isolated sweeping queries.
-    sweep_lemmas: Option<Vec<Vec<Lit>>>,
-    tick_limit: Option<u64>,
     next_eliminate: u64,
     last_eliminate_search_ticks: u64,
 
@@ -305,10 +305,10 @@ impl Solver {
             next_sweep,
             sweep_interval: next_sweep,
             last_sweep_search_ticks: 0,
-            sweep_cursor: 0,
+            sweep_pending: Vec::new(),
             sweep_completed: 0,
-            sweep_lemmas: None,
-            tick_limit: None,
+            sweep_delay: 0,
+            sweep_delay_remaining: 0,
             next_eliminate,
             last_eliminate_search_ticks: 0,
             proof: None,
@@ -700,9 +700,6 @@ impl Solver {
     fn mark_unsat(&mut self) {
         if self.ok {
             self.ok = false;
-            if let Some(lemmas) = &mut self.sweep_lemmas {
-                lemmas.push(Vec::new());
-            }
             if let Some(p) = &mut self.proof {
                 p.add(&[]);
             }
@@ -1090,9 +1087,6 @@ impl Solver {
     /// Adds `self.learnt` (after backjumping) and assigns its asserting literal.
     fn learn(&mut self, lbd: u32) {
         let learnt = std::mem::take(&mut self.learnt);
-        if let Some(lemmas) = &mut self.sweep_lemmas {
-            lemmas.push(learnt.clone());
-        }
         if let Some(p) = &mut self.proof {
             p.add(&learnt);
         }
@@ -1245,9 +1239,6 @@ impl Solver {
 
     fn limit_reached(&self, start_conflicts: u64, check_clock: bool) -> bool {
         if self.work_limit_reached() {
-            return true;
-        }
-        if self.tick_limit.is_some_and(|limit| self.stats.ticks >= limit) {
             return true;
         }
         if self.conflict_limit.is_some_and(|limit| self.stats.conflicts - start_conflicts >= limit) {
