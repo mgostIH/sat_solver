@@ -71,12 +71,21 @@ struct Args {
     conflicts: Option<u64>,
     #[arg(long, value_enum, default_value_t = Restart::Glucose)]
     restart: Restart,
+    /// Use Kissat's focused restart trigger and decision-trail reuse.
+    #[arg(long)]
+    kissat_restarts: bool,
     /// Conflicts per Luby unit.
     #[arg(long, default_value_t = 100)]
     luby_unit: u64,
     /// Search mode policy.
     #[arg(long, value_enum, default_value_t = Mode::Switch)]
     mode: Mode,
+    /// Use move-to-front branching in focused mode.
+    #[arg(long)]
+    focused_vmtf: bool,
+    /// Bump reason-side variables during conflict analysis.
+    #[arg(long)]
+    bump_reasons: bool,
     /// Initial conflict budget for switching modes.
     #[arg(long, default_value_t = 1000)]
     mode_init: u64,
@@ -214,6 +223,9 @@ fn config(args: &Args) -> Config {
             Mode::Stable => ModePolicy::Stable,
             Mode::Switch => ModePolicy::Switch { mode_init: args.mode_init },
         },
+        focused_vmtf: args.focused_vmtf,
+        bump_reasons: args.bump_reasons,
+        kissat_restarts: args.kissat_restarts,
         target_phases: match args.target_phases {
             Target::Off => TargetPhases::Off,
             Target::Stable => TargetPhases::Stable,

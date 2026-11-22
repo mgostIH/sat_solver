@@ -4,6 +4,12 @@
 pub struct Config {
     /// VSIDS decay factor applied after every conflict.
     pub var_decay: f64,
+    /// Use a move-to-front variable queue in focused mode.
+    pub focused_vmtf: bool,
+    /// Include reason-side literals in conflict heuristic bumps.
+    pub bump_reasons: bool,
+    /// Use Kissat's focused restart trigger and reuse the decision trail.
+    pub kissat_restarts: bool,
     pub restart: RestartPolicy,
     /// Search mode and optional alternation.
     pub mode: ModePolicy,
@@ -152,6 +158,9 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             var_decay: 0.95,
+            focused_vmtf: false,
+            bump_reasons: false,
+            kissat_restarts: false,
             restart: RestartPolicy::glucose(),
             mode: ModePolicy::Switch { mode_init: 1000 },
             target_phases: TargetPhases::Stable,

@@ -122,6 +122,29 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("no-minimize", Config { minimize: false, ..Config::default() }),
         ("random", Config { random_var_freq: 0.2, seed: 11, initial_phase: true, ..Config::default() }),
         ("focused", Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Off, ..Config::default() }),
+        ("focused-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..stress.clone() }),
+        ("bump-reasons", Config { bump_reasons: true, ..stress.clone() }),
+        ("kissat-restarts", Config { kissat_restarts: true, mode: ModePolicy::Focused, ..stress.clone() }),
+        (
+            "kissat-restarts-vmtf",
+            Config {
+                kissat_restarts: true,
+                focused_vmtf: true,
+                bump_reasons: true,
+                mode: ModePolicy::Switch { mode_init: 1 },
+                ..stress.clone()
+            },
+        ),
+        (
+            "vmtf-reasons-switch",
+            Config {
+                focused_vmtf: true,
+                bump_reasons: true,
+                mode: ModePolicy::Switch { mode_init: 1 },
+                restart: RestartPolicy::Luby { unit: 1 },
+                ..stress.clone()
+            },
+        ),
         (
             "focused-target-always",
             Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Always, ..Config::default() },
