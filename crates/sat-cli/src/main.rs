@@ -148,6 +148,9 @@ struct Args {
     /// Conflict limit per sweeping query.
     #[arg(long, default_value_t = 1000)]
     sweep_query_conflicts: u64,
+    /// Enable bounded variable elimination.
+    #[arg(long)]
+    eliminate: bool,
     /// Disable learnt-clause vivification.
     #[arg(long)]
     no_vivify: bool,
@@ -235,6 +238,7 @@ fn config(args: &Args) -> Config {
         sweep_vars: args.sweep_vars,
         sweep_clauses: args.sweep_clauses,
         sweep_query_conflicts: args.sweep_query_conflicts,
+        eliminate: args.eliminate,
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         watch_saved_position: args.watch_saved_position,
         random_var_freq: args.random_freq,

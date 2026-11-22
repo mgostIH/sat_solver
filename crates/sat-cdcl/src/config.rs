@@ -55,6 +55,19 @@ pub struct Config {
     pub sweep_clauses: usize,
     /// Maximum conflicts per mini-solver query.
     pub sweep_query_conflicts: u64,
+    /// Enable bounded variable elimination.
+    pub eliminate: bool,
+    /// Initial conflict interval between elimination rounds; zero disables later rounds.
+    pub eliminate_int: u64,
+    /// Maximum combined occurrences of a non-pure pivot, or occurrences of a pure pivot.
+    pub eliminate_occ_limit: usize,
+    /// Maximum length of a generated resolvent.
+    pub eliminate_clause_limit: usize,
+    /// Initial permitted increase in clause count.
+    pub eliminate_bound: usize,
+    /// Minimum elimination budget and fraction of search ticks, in permille.
+    pub eliminate_min_effort: u64,
+    pub eliminate_effort_permille: u64,
     /// Vivification interval in conflicts; zero disables it.
     pub vivify_int: u64,
     /// Maximum LBD of vivification candidates.
@@ -165,6 +178,13 @@ impl Default for Config {
             sweep_vars: 256,
             sweep_clauses: 1024,
             sweep_query_conflicts: 1000,
+            eliminate: false,
+            eliminate_int: 10_000,
+            eliminate_occ_limit: 2000,
+            eliminate_clause_limit: 100,
+            eliminate_bound: 0,
+            eliminate_min_effort: 10_000,
+            eliminate_effort_permille: 20,
             vivify_int: 2000,
             vivify_lbd: 6,
             vivify_min_effort: 1000,
@@ -209,6 +229,9 @@ impl Config {
         }
         if self.sweep && (self.sweep_vars == 0 || self.sweep_clauses == 0) {
             return Err("enabled sweeping needs nonzero environment limits".into());
+        }
+        if self.eliminate && self.eliminate_min_effort == 0 && self.eliminate_effort_permille == 0 {
+            return Err("enabled elimination needs a nonzero effort budget".into());
         }
         if self.vivify_int > 0 && self.vivify_min_effort == 0 && self.vivify_effort_permille == 0 {
             return Err("enabled vivification needs a nonzero effort budget".into());
