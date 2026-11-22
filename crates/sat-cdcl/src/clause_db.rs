@@ -203,6 +203,11 @@ impl ClauseDb {
         self.words.len()
     }
 
+    /// Offset immediately after this clause, even if it has been deleted.
+    pub fn next_offset(&self, cref: ClauseRef) -> usize {
+        cref.raw() as usize + HEADER + self.len(cref)
+    }
+
     /// All clause references in arena order, including deleted ones.
     pub fn refs(&self) -> impl Iterator<Item = ClauseRef> + '_ {
         let mut at = 0usize;

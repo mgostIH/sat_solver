@@ -99,6 +99,8 @@ pub struct Solver {
     // Per literal.
     vals: Vec<i8>,
     watches: Vec<Vec<Watch>>,
+    /// Lists containing watches of clauses deleted since the last cleanup.
+    dirty_watches: Vec<usize>,
 
     // Per variable.
     level: Vec<u32>,
@@ -207,6 +209,7 @@ impl Solver {
             ok: true,
             vals: Vec::new(),
             watches: Vec::new(),
+            dirty_watches: Vec::new(),
             level: Vec::new(),
             reason: Vec::new(),
             activity: Vec::new(),
@@ -1347,8 +1350,11 @@ impl Solver {
             self.reason[self.trail[i].var().index()] = ClauseRef::NONE;
         }
 
-        let refs: Vec<ClauseRef> = self.db.refs().collect();
-        for cref in refs {
+        let mut offset = 0;
+        while offset < self.db.arena_words() {
+            let cref = ClauseRef::from_raw(offset as u32);
+            // Deletion leaves the length intact; compaction happens after the scan.
+            offset = self.db.next_offset(cref);
             if !self.db.is_deleted(cref) && self.db.lits(cref).iter().any(|&l| self.vals[l.code()] > 0) {
                 self.delete_clause(cref);
                 self.stats.deleted_satisfied += 1;
@@ -1364,13 +1370,17 @@ impl Solver {
         if let Some(p) = &mut self.proof {
             p.delete(self.db.lits(cref));
         }
+        self.dirty_watches.push(self.db.lit(cref, 0).code());
+        self.dirty_watches.push(self.db.lit(cref, 1).code());
         self.db.delete(cref);
     }
 
     fn remove_deleted_watches(&mut self) {
         let db = &self.db;
-        for ws in &mut self.watches {
-            ws.retain(|w| !db.is_deleted(w.cref()));
+        self.dirty_watches.sort_unstable();
+        self.dirty_watches.dedup();
+        for index in self.dirty_watches.drain(..) {
+            self.watches[index].retain(|w| !db.is_deleted(w.cref()));
         }
     }
 
@@ -1470,6 +1480,31 @@ mod tests {
         s.finish_proof().unwrap();
         let proof = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         sat_testkit::rup::check_drup(&cnf, &proof).unwrap();
+    }
+
+    #[test]
+    fn deleted_watch_cleanup_handles_moved_watches_and_relocates_reasons() {
+        let mut s = Solver::default();
+        s.ensure_vars(6);
+        let moved = s.db.alloc(&lits(&[1, 2, 3]), false, 0);
+        let binary = s.db.alloc(&lits(&[2, 4]), false, 0);
+        let reason = s.db.alloc(&lits(&[5, 6]), false, 0);
+        for cref in [moved, binary, reason] {
+            s.attach(cref);
+        }
+        s.assign(lits(&[-1])[0], ClauseRef::NONE);
+        s.assign(lits(&[-6])[0], ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        assert!(s.db.lits(moved)[..2].contains(&lits(&[3])[0]));
+        assert_eq!(s.reason[4], reason);
+        s.delete_clause(moved);
+        s.delete_clause(binary);
+        s.remove_deleted_watches();
+        s.maybe_collect_garbage();
+        assert_eq!(s.stats.garbage_collections, 1);
+        let relocated = s.reason[4];
+        assert_eq!(s.db.lits(relocated), lits(&[5, 6]));
+        assert!(s.watches.iter().flatten().all(|w| w.cref() == relocated && w.is_binary()));
     }
 
     #[test]
