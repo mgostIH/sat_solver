@@ -80,6 +80,23 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   Races select candidates; they do not promote defaults. Promotion needs a
   separate fixed, uncapped wall-time confirmation with one prespecified
   analysis: `dev-confirm` at 100 s plus an easy/negative-control slice.
+- Confirmation analysis (since 2026-11-22, after the factoring confirmation
+  and its design review, `docs/experiments/2026-11-22-factor-heldout-confirmation.md`):
+  two primary endpoints over (instance, seed) blocks, **A** overall block
+  win (the race sign, solve flips included) and **B** coverage (+1 only the
+  candidate solves, −1 only the incumbent solves, else 0). Each gets a
+  one-sided family sign-flip randomization p-value: CR1-studentized mean,
+  99,999 draws that flip all of a family's scores together, a fixed recorded
+  RNG seed, p = (1 + #draws ≥ observed) / 100,000. Family-clustered normal z
+  is not valid here: sparse coverage flips made it reject 16.5% of the time
+  in a mean-zero example. Promote if min(p_A, p_B) ≤ 0.0114 (Holm's first
+  step at overall 0.0228, the level of the old z ≥ 2 rule) and every gate
+  holds: a complete run with no wrong answers, crashes or invalid models;
+  control solved count not lower; control matched-time ratio ≤ 1.05. Paired
+  PAR-2, SAT/UNSAT and per-family flips are reported without decision
+  weight. Before spending fresh instances, estimate the pass probability from
+  pilot data with a family-level simulation and size the cohort for 80%
+  power at the smallest useful effect.
 - The race observes blocks in their fixed random order, never in completion
   order (fast blocks finish first and would bias decisions toward easy
   instances), and applies the stopping rule only after each complete wave of
