@@ -101,8 +101,7 @@ impl Solver {
         let mut clause: Vec<_> = old.iter().map(|&lit| map(lit)).collect();
         clause.sort_unstable();
         clause.dedup();
-        if clause.windows(2).any(|pair| pair[0].var() == pair[1].var())
-            || clause.iter().any(|&lit| self.value(lit) > 0)
+        if clause.windows(2).any(|pair| pair[0].var() == pair[1].var()) || clause.iter().any(|&lit| self.value(lit) > 0)
         {
             self.delete_clause(cref);
             return None;

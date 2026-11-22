@@ -1,7 +1,7 @@
 //! Budgeted semantic SAT sweeping using an isolated CDCL solver.  See
 //! Kissat 4.0.4 `sweep.c` and `kitten.c` for environment-based sweeping.
 
-use super::{ClauseRef, kitten::Kitten, Lit, Solver};
+use super::{ClauseRef, Lit, Solver, kitten::Kitten};
 #[cfg(test)]
 use crate::Config;
 use crate::stats::SweepRound;
@@ -33,7 +33,13 @@ impl SweepIndex {
         for v in 0..vars {
             members[solver.representatives[2 * v].var().index()].push(v);
         }
-        Self { clauses: Vec::new(), occurs: vec![Vec::new(); vars], connected: vec![Vec::new(); vars], ids: Vec::new(), members }
+        Self {
+            clauses: Vec::new(),
+            occurs: vec![Vec::new(); vars],
+            connected: vec![Vec::new(); vars],
+            ids: Vec::new(),
+            members,
+        }
     }
 
     fn add(&mut self, solver: &Solver, cref: ClauseRef) {
@@ -213,6 +219,7 @@ impl Solver {
     fn sweep_stopped(&self) -> bool {
         self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
     }
 
     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {
@@ -295,9 +302,7 @@ impl Solver {
                 let mut satisfied = false;
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-                    if self.stats.sweep_ticks.is_multiple_of(4096)
-                        && self.sweep_stopped()
-                    {
+                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
                         break 'expand;
                     }
                     if self.value(lit) > 0 {
@@ -339,7 +344,14 @@ impl Solver {
         Environment::delete_temporary(self, &temporary);
     }
 
-    fn sweep_process_inner(&mut self, env: &Environment, index: &mut SweepIndex, start: u64, budget: u64, temporary: &mut Vec<Vec<Lit>>) {
+    fn sweep_process_inner(
+        &mut self,
+        env: &Environment,
+        index: &mut SweepIndex,
+        start: u64,
+        budget: u64,
+        temporary: &mut Vec<Vec<Lit>>,
+    ) {
         let mut emitted = 0;
         let mut preserved = false;
         let remaining = self.sweep_remaining(start, budget);
@@ -448,11 +460,11 @@ impl Solver {
                     self.sweep_consequence(&[!a, b]);
                 }
                 self.stats.sweep_equivalences += 1;
-                if !preserved && self.proof.is_some() {
+                if !preserved && let Some(proof) = &mut self.proof {
                     // Preserve the original mini environment while main clauses are rewritten.
                     for clause in &env.clauses {
                         let global: Vec<_> = clause.iter().map(|&l| env.global(l)).collect();
-                        self.proof.as_mut().unwrap().add(&global);
+                        proof.add(&global);
                         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(global.len() as u64 + 1);
                         temporary.push(global);
                     }
@@ -495,7 +507,13 @@ impl Solver {
             self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.db.len(cref) as u64 + 1);
             index.remove(cref);
             let replacement = self.rewrite_substitution_clause(cref, |lit| {
-                if lit == source { target } else if lit == !source { !target } else { lit }
+                if lit == source {
+                    target
+                } else if lit == !source {
+                    !target
+                } else {
+                    lit
+                }
             });
             if let Some(replacement) = replacement {
                 index.add(self, replacement);
@@ -541,8 +559,8 @@ impl Solver {
             }
             index.add(self, cref);
         }
-        self.stats.sweep_extraction_ticks = self.stats.sweep_extraction_ticks
-            .saturating_add(self.stats.sweep_ticks.saturating_sub(index_start));
+        self.stats.sweep_extraction_ticks =
+            self.stats.sweep_extraction_ticks.saturating_add(self.stats.sweep_ticks.saturating_sub(index_start));
         index
     }
 
@@ -604,7 +622,9 @@ impl Solver {
         if self.sweep_pending.is_empty() {
             self.sweep_pending = (0..index.occurs.len())
                 .filter(|&v| {
-                    !index.occurs[v].is_empty() && self.vals[2 * v] == 0 && self.representatives[2 * v].var().index() == v
+                    !index.occurs[v].is_empty()
+                        && self.vals[2 * v] == 0
+                        && self.representatives[2 * v].var().index() == v
                 })
                 .collect();
             self.sweep_pending.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
@@ -619,7 +639,8 @@ impl Solver {
             {
                 let v = self.sweep_pending.pop().unwrap();
                 visited += 1;
-                if self.vals[2 * v] != 0 || self.representatives[2 * v].var().index() != v || index.occurs[v].is_empty() {
+                if self.vals[2 * v] != 0 || self.representatives[2 * v].var().index() != v || index.occurs[v].is_empty()
+                {
                     skipped_assigned += 1;
                     continue;
                 }
@@ -627,7 +648,9 @@ impl Solver {
                 let extraction_start = self.stats.sweep_ticks;
                 scratch.seen.resize(index.clauses.len(), 0);
                 let env = self.sweep_environment(v, &index.clauses, &index.occurs, &mut scratch);
-                self.stats.sweep_extraction_ticks = self.stats.sweep_extraction_ticks
+                self.stats.sweep_extraction_ticks = self
+                    .stats
+                    .sweep_extraction_ticks
                     .saturating_add(self.stats.sweep_ticks.saturating_sub(extraction_start));
                 self.stats.sweep_environments += 1;
                 self.stats.sweep_environment_vars += env.vars.len() as u64;
@@ -676,7 +699,11 @@ impl Solver {
                 environment_clauses: self.stats.sweep_environment_clauses - previous_environment_clauses,
                 equivalences: self.stats.sweep_equivalences - previous_equivalences,
                 depth,
-                mini_ticks: self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks).saturating_sub(start),
+                mini_ticks: self
+                    .stats
+                    .sweep_mini_ticks
+                    .saturating_add(self.stats.sweep_setup_ticks)
+                    .saturating_sub(start),
                 extraction_ticks: self.stats.sweep_extraction_ticks - previous_extraction,
             });
         }

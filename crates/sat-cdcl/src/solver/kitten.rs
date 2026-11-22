@@ -286,18 +286,22 @@ mod tests {
             let mut kitten = Kitten::new(vars, &clauses);
             for code in 0..(2 * vars + 1) {
                 for second in 0..(2 * vars + 1) {
-                let assumptions: Vec<_> = [code, second].into_iter().filter(|&c| c < 2 * vars).map(|c| Lit::from_code(c as u32)).collect();
-                let valid = |mask: usize, lit: Lit| ((mask >> lit.var().index()) & 1 != 0) != lit.is_negative();
-                let expected = (0..1 << vars).any(|mask| {
-                    assumptions.iter().all(|&l| valid(mask, l))
-                        && clauses.iter().all(|c| c.iter().any(|&l| valid(mask, l)))
-                });
-                let result = kitten.solve(&assumptions, 1_000_000, 1_000_000, |_| false);
-                assert_eq!(result == Status::Sat, expected, "clauses={clauses:?}, assumption={assumptions:?}");
-                if result == Status::Sat {
-                    let model = kitten.model();
-                    assert!(clauses.iter().all(|c| c.iter().any(|l| model[l.var().index()] != l.is_negative())));
-                }
+                    let assumptions: Vec<_> = [code, second]
+                        .into_iter()
+                        .filter(|&c| c < 2 * vars)
+                        .map(|c| Lit::from_code(c as u32))
+                        .collect();
+                    let valid = |mask: usize, lit: Lit| ((mask >> lit.var().index()) & 1 != 0) != lit.is_negative();
+                    let expected = (0..1 << vars).any(|mask| {
+                        assumptions.iter().all(|&l| valid(mask, l))
+                            && clauses.iter().all(|c| c.iter().any(|&l| valid(mask, l)))
+                    });
+                    let result = kitten.solve(&assumptions, 1_000_000, 1_000_000, |_| false);
+                    assert_eq!(result == Status::Sat, expected, "clauses={clauses:?}, assumption={assumptions:?}");
+                    if result == Status::Sat {
+                        let model = kitten.model();
+                        assert!(clauses.iter().all(|c| c.iter().any(|l| model[l.var().index()] != l.is_negative())));
+                    }
                 }
             }
         }
