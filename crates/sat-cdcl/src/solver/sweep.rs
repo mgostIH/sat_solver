@@ -319,7 +319,8 @@ impl Solver {
         if let Some(proof) = &mut self.proof {
             proof.add(clause);
         }
-        self.add_clause(clause);
+        // Environment literals already use the solver's internal variable IDs.
+        self.add_internal_clause(clause);
     }
 
     fn sweep_binary_known(&mut self, a: Lit, b: Lit) -> bool {
@@ -834,6 +835,41 @@ mod tests {
     use std::io::{self, Write};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn factored_extension_consequence_stays_in_internal_namespace() {
+        let mut solver = solver();
+        solver.config.factor = true;
+        for a in 0..3 {
+            for b in 3..6 {
+                solver.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
+            }
+        }
+        solver.factor();
+        assert!(solver.stats.factor_variables > 0);
+        let fresh = Var::from_index(6).positive();
+        let factor = solver
+            .db
+            .refs()
+            .filter(|&cref| !solver.db.is_deleted(cref))
+            .map(|cref| solver.db.lits(cref))
+            .find(|clause| clause.len() == 2 && clause.contains(&fresh))
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|&lit| lit != fresh)
+            .unwrap();
+        let other = Var::from_index(if factor.var().index() == 0 { 1 } else { 0 }).positive();
+        solver.add_internal_clause(&[!factor, other]);
+        solver.add_internal_clause(&[factor, !other]);
+        let mut index = solver.sweep_index(Solver::sweep_stopped).unwrap();
+        let count = solver.internal_num_vars();
+        let source = if factor.var().index() > other.var().index() { factor } else { other };
+        solver.sweep_consequence(&[fresh, source]);
+        solver.sweep_merge(&mut index, factor, other);
+        assert_eq!(solver.internal_num_vars(), count);
+        assert_eq!(solver.num_vars(), 6);
+    }
 
     #[test]
     fn interrupted_index_is_never_used_after_flag_clears() {

@@ -45,8 +45,36 @@ fn literal_reordering_does_not_emit_proof_lemma() {
 fn configs() -> Vec<(&'static str, Config)> {
     let stress =
         Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, shrink: false, ..Config::default() };
+    let all_passes = Config {
+        factor: true,
+        sweep: true,
+        sweep_int: 1,
+        sweep_min_effort: 100_000,
+        probe: true,
+        probe_int: 1,
+        probe_min_effort: 100_000,
+        substitute: true,
+        eliminate: true,
+        eliminate_int: 1,
+        eliminate_min_effort: 1_000_000,
+        eager_subsume: true,
+        inprocess_int: 1,
+        restart: RestartPolicy::Luby { unit: 1 },
+        ..stress.clone()
+    };
     vec![
         ("default", Config::default()),
+        ("all-passes", all_passes.clone()),
+        ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
+        (
+            "all-passes-kissat-vmtf",
+            Config {
+                focused_vmtf: true,
+                kissat_restarts: true,
+                mode: ModePolicy::Switch { mode_init: 1 },
+                ..all_passes
+            },
+        ),
         ("eager-subsume", Config { eager_subsume: true, ..stress.clone() }),
         (
             "eliminate-stress",
@@ -222,8 +250,12 @@ fn solve_certified(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> (S
             if expected_sat == Some(true) {
                 panic!("UNSAT claimed for SAT formula:\n{cnf:?}");
             }
-            check_drup(cnf, &buf.text())
-                .unwrap_or_else(|e| panic!("bad proof ({e}) for\n{cnf:?}\nproof:\n{}", buf.text()));
+            // Factoring emits RAT extension clauses, which the RUP-only
+            // checker cannot certify. External DRAT tests cover those proofs.
+            if solver.stats().factor_variables == 0 {
+                check_drup(cnf, &buf.text())
+                    .unwrap_or_else(|e| panic!("bad proof ({e}) for\n{cnf:?}\nproof:\n{}", buf.text()));
+            }
         }
         Status::Unknown => panic!("unknown without limits"),
     }
@@ -607,6 +639,7 @@ fn factor_incremental_user_variables_and_assumptions() {
         (true, false, false, false),
         (false, true, true, false),
         (false, false, false, true),
+        (true, true, true, true),
     ] {
         let mut solver = Solver::new(Config {
             factor: true,
@@ -614,6 +647,9 @@ fn factor_incremental_user_variables_and_assumptions() {
             probe,
             substitute,
             sweep,
+            eager_subsume: eliminate && probe && substitute && sweep,
+            focused_vmtf: eliminate && probe && substitute && sweep,
+            kissat_restarts: eliminate && probe && substitute && sweep,
             subsume: false,
             ..Config::default()
         });
@@ -665,6 +701,7 @@ fn factor_random_formulas_match_brute_force() {
             (true, false, false, false),
             (false, true, true, false),
             (false, false, false, true),
+            (true, true, true, true),
         ] {
             let mut solver = Solver::new(Config {
                 factor: true,
@@ -672,6 +709,9 @@ fn factor_random_formulas_match_brute_force() {
                 probe,
                 substitute,
                 sweep,
+                eager_subsume: eliminate && probe && substitute && sweep,
+                focused_vmtf: eliminate && probe && substitute && sweep,
+                kissat_restarts: eliminate && probe && substitute && sweep,
                 subsume: false,
                 ..Config::default()
             });
