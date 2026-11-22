@@ -52,6 +52,14 @@ pub struct Stats {
     pub vivify_units: u64,
     /// Vivification propagation and watch-list scan ticks.
     pub vivify_ticks: u64,
+    /// Root-level failed literal probing rounds, candidates, units, and effort.
+    pub probe_rounds: u64,
+    pub probe_candidates: u64,
+    pub probe_units: u64,
+    pub probe_ticks: u64,
+    pub substitute_rounds: u64,
+    pub substituted_vars: u64,
+    pub substitute_ticks: u64,
     pub reductions: u64,
     pub simplifications: u64,
     pub subsume_rounds: u64,
@@ -84,7 +92,7 @@ impl fmt::Display for Stats {
         } else {
             100.0 * (1.0 - self.learnt_literals as f64 / self.learnt_literals_raw as f64)
         };
-        let rows: [(&str, String); 43] = [
+        let rows: [(&str, String); 50] = [
             ("solves", self.solves.to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
@@ -108,6 +116,13 @@ impl fmt::Display for Stats {
             ("vivify_literals_removed", self.vivify_literals_removed.to_string()),
             ("vivify_units", self.vivify_units.to_string()),
             ("vivify_ticks", self.vivify_ticks.to_string()),
+            ("probe_rounds", self.probe_rounds.to_string()),
+            ("probe_candidates", self.probe_candidates.to_string()),
+            ("probe_units", self.probe_units.to_string()),
+            ("probe_ticks", self.probe_ticks.to_string()),
+            ("substitute_rounds", self.substitute_rounds.to_string()),
+            ("substituted_vars", self.substituted_vars.to_string()),
+            ("substitute_ticks", self.substitute_ticks.to_string()),
             ("reductions", self.reductions.to_string()),
             ("simplifications", self.simplifications.to_string()),
             ("subsume_rounds", self.subsume_rounds.to_string()),
