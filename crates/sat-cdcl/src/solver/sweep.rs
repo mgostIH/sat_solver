@@ -1,9 +1,10 @@
 //! Budgeted semantic SAT sweeping using an isolated CDCL solver.  See
 //! Kissat 4.0.4 `sweep.c` and `kitten.c` for environment-based sweeping.
 
-use super::{Lit, Solver};
+use super::{ClauseRef, Lit, Solver, kitten::Kitten};
+#[cfg(test)]
+use crate::Config;
 use crate::stats::SweepRound;
-use crate::{Config, ModePolicy, RestartPolicy};
 use sat_types::Status;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -15,16 +16,149 @@ struct Environment {
     clauses: Vec<Vec<Lit>>,
 }
 
+/// Intrusive pending queue. Moving a representative to the next position is O(1).
+#[derive(Default)]
+pub(super) struct SweepQueue {
+    next: Vec<Option<usize>>,
+    prev: Vec<Option<usize>>,
+    queued: Vec<bool>,
+    first: Option<usize>,
+    last: Option<usize>,
+    len: usize,
+}
+
+impl SweepQueue {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn schedule(&mut self, v: usize) {
+        if self.queued.len() <= v {
+            self.queued.resize(v + 1, false);
+            self.next.resize(v + 1, None);
+            self.prev.resize(v + 1, None);
+        }
+        if self.queued[v] {
+            let prev = self.prev[v];
+            let next = self.next[v];
+            if let Some(p) = prev {
+                self.next[p] = next;
+            } else {
+                self.first = next;
+            }
+            if let Some(n) = next {
+                self.prev[n] = prev;
+            } else {
+                self.last = prev;
+            }
+        } else {
+            self.queued[v] = true;
+            self.len += 1;
+        }
+        self.prev[v] = self.last;
+        self.next[v] = None;
+        if let Some(last) = self.last {
+            self.next[last] = Some(v);
+        } else {
+            self.first = Some(v);
+        }
+        self.last = Some(v);
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let v = self.last?;
+        self.last = self.prev[v];
+        if let Some(last) = self.last {
+            self.next[last] = None;
+        } else {
+            self.first = None;
+        }
+        self.prev[v] = None;
+        self.queued[v] = false;
+        self.len -= 1;
+        Some(v)
+    }
+}
+
+/// Append-only occurrence lists; deleted clause references are ignored on visit.
+/// Arena compaction is deferred until the round releases this index.
+struct SweepIndex {
+    clauses: Vec<Vec<Lit>>,
+    occurs: Vec<Vec<usize>>,
+    connected: Vec<Vec<ClauseRef>>,
+    ids: Vec<usize>,
+    members: Vec<Vec<usize>>,
+    initial_occurrences: usize,
+    dead_occurrences: usize,
+}
+
+impl SweepIndex {
+    fn new(solver: &Solver) -> Self {
+        let vars = solver.num_vars() as usize;
+        let mut members = vec![Vec::new(); vars];
+        for v in 0..vars {
+            members[solver.representatives[2 * v].var().index()].push(v);
+        }
+        Self {
+            clauses: Vec::new(),
+            occurs: vec![Vec::new(); vars],
+            connected: vec![Vec::new(); vars],
+            ids: Vec::new(),
+            members,
+            initial_occurrences: 0,
+            dead_occurrences: 0,
+        }
+    }
+
+    fn add(&mut self, solver: &Solver, cref: ClauseRef) {
+        if solver.db.is_deleted(cref) {
+            return;
+        }
+        let raw = cref.raw() as usize;
+        if self.ids.len() <= raw {
+            self.ids.resize(raw + 1, usize::MAX);
+        }
+        let eligible = !solver.db.is_learnt(cref) || solver.db.len(cref) == 2;
+        let id = self.clauses.len();
+        if eligible {
+            self.ids[raw] = id;
+            self.clauses.push(solver.db.lits(cref).to_vec());
+        }
+        for lit in solver.db.lits(cref) {
+            let v = lit.var().index();
+            self.connected[v].push(cref);
+            if eligible {
+                self.occurs[v].push(id);
+            }
+        }
+    }
+
+    fn remove(&mut self, cref: ClauseRef, size: usize) {
+        self.dead_occurrences = self.dead_occurrences.saturating_add(size);
+        let raw = cref.raw() as usize;
+        if raw < self.ids.len() && self.ids[raw] != usize::MAX {
+            drop(std::mem::take(&mut self.clauses[self.ids[raw]]));
+            self.ids[raw] = usize::MAX;
+        }
+    }
+
+    fn needs_rebuild(&self) -> bool {
+        self.dead_occurrences >= self.initial_occurrences.saturating_mul(8).max(1)
+    }
+}
+
 struct SweepScratch {
     ids: Vec<usize>,
     seen: Vec<u64>,
     epoch: u64,
-    limit: u64,
 }
 
 impl SweepScratch {
-    fn new(variables: usize, clauses: usize, limit: u64) -> Self {
-        Self { ids: vec![usize::MAX; variables], seen: vec![0; clauses], epoch: 0, limit }
+    fn new(variables: usize, clauses: usize) -> Self {
+        Self { ids: vec![usize::MAX; variables], seen: vec![0; clauses], epoch: 0 }
     }
 }
 
@@ -35,56 +169,41 @@ struct Answer {
 }
 
 impl Environment {
-    fn new_mini(&self, parent: &mut Solver) -> Solver {
-        let config = Config {
-            subsume: false,
-            probe: false,
-            substitute: false,
-            sweep: false,
-            vivify_int: 0,
-            walk_enabled: false,
-            rephase_int: 0,
-            mode: ModePolicy::Focused,
-            restart: RestartPolicy::Never,
-            ..Config::default()
-        };
-        let mut mini = Solver::new(config);
-        mini.ensure_vars(self.vars.len() as u32);
-        mini.terminate = parent.terminate.clone();
-        mini.deadline = parent.deadline;
-        mini.conflict_limit = Some(parent.config.sweep_query_conflicts);
-        if parent.proof.is_some() {
-            mini.sweep_lemmas = Some(Vec::new());
-        }
-        let mut setup = self.vars.len() as u64;
-        for clause in &self.clauses {
-            setup = setup.saturating_add(clause.len() as u64 + 1);
-            if !mini.add_clause(clause) {
-                break;
-            }
-        }
-        let work = setup.saturating_add(mini.stats.ticks);
-        parent.stats.sweep_setup_ticks = parent.stats.sweep_setup_ticks.saturating_add(work);
-        parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(work);
+    fn new_mini(&self, parent: &mut Solver) -> Kitten {
+        let mini = Kitten::new(self.vars.len(), &self.clauses);
+        parent.stats.sweep_setup_ticks = parent.stats.sweep_setup_ticks.saturating_add(mini.ticks);
+        parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(mini.ticks);
         mini
     }
 
-    fn query(&self, parent: &mut Solver, mini: &mut Solver, assumptions: &[Lit], remaining: u64) -> Answer {
-        let before = mini.stats.ticks;
-        mini.tick_limit = Some(before.saturating_add(remaining));
-        let status = mini.solve_with_assumptions(assumptions);
-        let work = mini.stats.ticks.saturating_sub(before).saturating_add(assumptions.len() as u64 + 1);
+    fn query(&self, parent: &mut Solver, mini: &mut Kitten, assumptions: &[Lit], remaining: u64) -> Answer {
+        let mut charged = mini.ticks;
+        let before = mini.ticks;
+        let conflict_limit = parent.config.sweep_query_conflicts;
+        let status = mini.solve(assumptions, remaining, conflict_limit, |ticks| {
+            let work = ticks.saturating_sub(charged);
+            charged = ticks;
+            parent.stats.sweep_mini_ticks = parent.stats.sweep_mini_ticks.saturating_add(work);
+            parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(work);
+            parent.sweep_stopped()
+        });
+        let work = mini.ticks.saturating_sub(charged).saturating_add(assumptions.len() as u64 + 1);
         parent.stats.sweep_mini_ticks = parent.stats.sweep_mini_ticks.saturating_add(work);
         parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(work);
         match status {
             Status::Sat => parent.stats.sweep_sat += 1,
             Status::Unsat => parent.stats.sweep_unsat += 1,
-            Status::Unknown => parent.stats.sweep_unknown += 1,
+            Status::Unknown => {
+                parent.stats.sweep_unknown += 1;
+                if mini.ticks.saturating_sub(before) >= remaining {
+                    parent.stats.sweep_unknown_ticks += 1;
+                }
+            }
         }
         Answer {
             status,
-            model: mini.model.take().unwrap_or_default(),
-            lemma_count: mini.sweep_lemmas.as_ref().map_or(0, Vec::len),
+            model: if status == Status::Sat { mini.model() } else { Vec::new() },
+            lemma_count: mini.lemmas.len(),
         }
     }
 
@@ -98,13 +217,13 @@ impl Environment {
     fn export(
         &self,
         parent: &mut Solver,
-        mini: &Solver,
+        mini: &Kitten,
         answer: &Answer,
         emitted: &mut usize,
         temporary: &mut Vec<Vec<Lit>>,
     ) {
         if let Some(proof) = &mut parent.proof {
-            let lemmas = mini.sweep_lemmas.as_deref().unwrap_or_default();
+            let lemmas = &mini.lemmas;
             for lemma in &lemmas[*emitted..answer.lemma_count] {
                 if lemma.is_empty() {
                     continue;
@@ -135,10 +254,12 @@ impl Environment {
         clause.iter().any(|lit| model[lit.var().index()] != lit.is_negative())
     }
 
-    /// A flip supplies a new valid model only when every affected clause remains true.
-    fn flip(&self, variable: usize, model: &mut [bool], ticks: &mut u64) -> bool {
+    /// Only clauses containing the literal made false can become unsatisfied.
+    fn flip(&self, variable: usize, model: &mut [bool], occurs: &[Vec<usize>], ticks: &mut u64) -> bool {
+        let formerly_true = 2 * variable + usize::from(!model[variable]);
         model[variable] = !model[variable];
-        for clause in &self.clauses {
+        for &id in &occurs[formerly_true] {
+            let clause = &self.clauses[id];
             *ticks = ticks.saturating_add(clause.len() as u64 + 1);
             if !self.satisfied(clause, model) {
                 model[variable] = !model[variable];
@@ -153,10 +274,12 @@ fn local_true(lit: Lit, model: &[bool]) -> bool {
     model[lit.var().index()] != lit.is_negative()
 }
 
-fn refine(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool]) {
+fn refine(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool], ticks: &mut u64) {
+    *ticks = ticks.saturating_add(backbone.len() as u64);
     backbone.retain(|&lit| local_true(lit, model));
     let mut split = Vec::new();
     for class in classes.drain(..) {
+        *ticks = ticks.saturating_add(class.len() as u64);
         let (yes, no): (Vec<_>, Vec<_>) = class.into_iter().partition(|&lit| local_true(lit, model));
         if yes.len() > 1 {
             split.push(yes);
@@ -172,10 +295,12 @@ impl Solver {
     fn sweep_stopped(&self) -> bool {
         self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.work_limit_reached()
     }
 
     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {
-        budget.saturating_sub(self.stats.sweep_ticks.saturating_sub(start))
+        let mini = self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks);
+        budget.saturating_sub(mini.saturating_sub(start))
     }
 
     /// Root facts used to shorten an environment must be present in the proof.
@@ -235,12 +360,15 @@ impl Solver {
                 continue;
             }
             for &id in &occurs[global] {
-                if local_clauses.len() >= clause_limit || self.stats.sweep_ticks >= scratch.limit {
+                if local_clauses.len() >= clause_limit {
                     break 'expand;
                 }
                 self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
                 if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
                     break 'expand;
+                }
+                if clauses[id].is_empty() {
+                    continue;
                 }
                 if scratch.seen[id] == scratch.epoch {
                     continue;
@@ -250,9 +378,7 @@ impl Solver {
                 let mut satisfied = false;
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-                    if self.stats.sweep_ticks.is_multiple_of(4096)
-                        && (self.stats.sweep_ticks >= scratch.limit || self.sweep_stopped())
-                    {
+                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
                         break 'expand;
                     }
                     if self.value(lit) > 0 {
@@ -288,14 +414,22 @@ impl Solver {
         Environment { vars, clauses: local_clauses }
     }
 
-    fn sweep_process(&mut self, env: &Environment, start: u64, budget: u64) {
+    fn sweep_process(&mut self, env: &Environment, index: &mut SweepIndex, start: u64, budget: u64) {
         let mut temporary = Vec::new();
-        self.sweep_process_inner(env, start, budget, &mut temporary);
+        self.sweep_process_inner(env, index, start, budget, &mut temporary);
         Environment::delete_temporary(self, &temporary);
     }
 
-    fn sweep_process_inner(&mut self, env: &Environment, start: u64, budget: u64, temporary: &mut Vec<Vec<Lit>>) {
+    fn sweep_process_inner(
+        &mut self,
+        env: &Environment,
+        index: &mut SweepIndex,
+        start: u64,
+        budget: u64,
+        temporary: &mut Vec<Vec<Lit>>,
+    ) {
         let mut emitted = 0;
+        let mut preserved = false;
         let remaining = self.sweep_remaining(start, budget);
         if remaining == 0 || self.sweep_stopped() {
             return;
@@ -318,13 +452,20 @@ impl Solver {
         let mut backbone: Vec<_> =
             (0..env.vars.len()).map(|v| Lit::from_code((2 * v + usize::from(!model[v])) as u32)).collect();
         let mut classes = vec![backbone.clone()];
+        let mut occurs = vec![Vec::new(); 2 * env.vars.len()];
+        for (id, clause) in env.clauses.iter().enumerate() {
+            for lit in clause {
+                occurs[lit.code()].push(id);
+                self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+            }
+        }
         for v in 0..model.len() {
             if self.sweep_remaining(start, budget) == 0 || self.sweep_stopped() {
                 break;
             }
-            if env.flip(v, &mut model, &mut self.stats.sweep_ticks) {
+            if env.flip(v, &mut model, &occurs, &mut self.stats.sweep_ticks) {
                 self.stats.sweep_flips += 1;
-                refine(&mut backbone, &mut classes, &model);
+                refine(&mut backbone, &mut classes, &model, &mut self.stats.sweep_ticks);
             }
         }
         while let Some(lit) = backbone.pop() {
@@ -342,7 +483,7 @@ impl Solver {
                         self.stats.sweep_units += 1;
                     }
                 }
-                Status::Sat => refine(&mut backbone, &mut classes, &answer.model),
+                Status::Sat => refine(&mut backbone, &mut classes, &answer.model, &mut self.stats.sweep_ticks),
                 Status::Unknown => {}
             }
         }
@@ -350,6 +491,14 @@ impl Solver {
             while class.len() > 1 {
                 let lit = class.pop().unwrap();
                 let repr = class[0];
+                let a = env.global(lit);
+                let b = env.global(repr);
+                if self.representatives[a.code()] == self.representatives[b.code()]
+                    || self.value(self.representatives[a.code()]) != 0
+                    || self.value(self.representatives[b.code()]) != 0
+                {
+                    continue;
+                }
                 let remaining = self.sweep_remaining(start, budget);
                 if remaining == 0 || self.sweep_stopped() || !self.ok {
                     return;
@@ -358,7 +507,7 @@ impl Solver {
                 if first.status == Status::Sat {
                     class.push(lit);
                     classes.push(class);
-                    refine(&mut backbone, &mut classes, &first.model);
+                    refine(&mut backbone, &mut classes, &first.model, &mut self.stats.sweep_ticks);
                     break;
                 }
                 if first.status != Status::Unsat {
@@ -372,14 +521,12 @@ impl Solver {
                 if second.status == Status::Sat {
                     class.push(lit);
                     classes.push(class);
-                    refine(&mut backbone, &mut classes, &second.model);
+                    refine(&mut backbone, &mut classes, &second.model, &mut self.stats.sweep_ticks);
                     break;
                 }
                 if second.status != Status::Unsat {
                     continue;
                 }
-                let a = env.global(lit);
-                let b = env.global(repr);
                 if !self.sweep_binary_known(a, !b) {
                     env.export(self, &mini, &first, &mut emitted, temporary);
                     self.sweep_consequence(&[a, !b]);
@@ -389,29 +536,148 @@ impl Solver {
                     self.sweep_consequence(&[!a, b]);
                 }
                 self.stats.sweep_equivalences += 1;
+                if !preserved && let Some(proof) = &mut self.proof {
+                    // Preserve the original mini environment while main clauses are rewritten.
+                    for clause in &env.clauses {
+                        let global: Vec<_> = clause.iter().map(|&l| env.global(l)).collect();
+                        proof.add(&global);
+                        self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(global.len() as u64 + 1);
+                        temporary.push(global);
+                    }
+                    preserved = true;
+                }
+                self.sweep_merge(index, a, b);
+                if index.needs_rebuild() {
+                    return;
+                }
             }
         }
+    }
+
+    /// Apply one proved pair to its connected clauses, retaining the ordinary
+    /// substitution representation used for incremental clauses and models.
+    fn sweep_merge(&mut self, index: &mut SweepIndex, a: Lit, b: Lit) {
+        let a = self.representatives[a.code()];
+        let b = self.representatives[b.code()];
+        if a == b || a.var() == b.var() {
+            return;
+        }
+        let (old, new) = if a.var().index() > b.var().index() { (a, b) } else { (b, a) };
+        let source = Lit::from_code((2 * old.var().index()) as u32);
+        let target = if old.is_negative() { !new } else { new };
+        if let Some(proof) = &mut self.proof {
+            proof.add(&[!source, target]);
+            proof.add(&[source, !target]);
+        }
+        let v = source.var().index();
+        let mut connected = std::mem::take(&mut index.connected[v]);
+        // The two new implication binaries were added after the index was built.
+        for code in [source.code(), (!source).code()] {
+            for watch in &self.watches[code] {
+                if watch.is_binary() {
+                    connected.push(watch.cref());
+                }
+            }
+        }
+        for cref in connected {
+            if self.db.is_deleted(cref) {
+                continue;
+            }
+            self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.db.len(cref) as u64 + 1);
+            index.remove(cref, self.db.len(cref));
+            let replacement = self.rewrite_substitution_clause(cref, |lit| {
+                if lit == source {
+                    target
+                } else if lit == !source {
+                    !target
+                } else {
+                    lit
+                }
+            });
+            if let Some(replacement) = replacement {
+                index.add(self, replacement);
+            }
+            if !self.ok {
+                break;
+            }
+        }
+        let moved = std::mem::take(&mut index.members[v]);
+        for &member in &moved {
+            let rep = self.representatives[2 * member];
+            let mapped = if rep == source { target } else { !target };
+            self.representatives[2 * member] = mapped;
+            self.representatives[2 * member + 1] = !mapped;
+        }
+        index.members[target.var().index()].extend(moved);
+        for lit in &mut self.assumptions {
+            if *lit == source {
+                *lit = target;
+            } else if *lit == !source {
+                *lit = !target;
+            }
+        }
+        self.stats.substituted_vars += 1;
+        self.stats.sweep_substituted_vars += 1;
+        let representative = target.var().index();
+        self.sweep_pending.schedule(representative);
+        self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+        // Propagation assumes all watches name live clauses.
+        self.remove_deleted_watches();
+        if self.ok && self.propagate().is_some() {
+            self.mark_unsat();
+        }
+    }
+
+    fn sweep_index(&mut self, mut stopped: impl FnMut(&Self) -> bool) -> Option<SweepIndex> {
+        let index_start = self.stats.sweep_ticks;
+        let mut index = SweepIndex::new(self);
+        let mut interrupted = false;
+        for cref in self.db.refs() {
+            self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.db.len(cref) as u64 + 1);
+            if stopped(self) {
+                interrupted = true;
+                break;
+            }
+            if !self.db.is_deleted(cref) {
+                index.initial_occurrences = index.initial_occurrences.saturating_add(self.db.len(cref));
+            }
+            index.add(self, cref);
+        }
+        self.stats.sweep_extraction_ticks =
+            self.stats.sweep_extraction_ticks.saturating_add(self.stats.sweep_ticks.saturating_sub(index_start));
+        if interrupted { None } else { Some(index) }
     }
 
     pub(super) fn sweep(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         debug_assert_eq!(self.qhead, self.trail.len());
         self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
+        // Kissat's sweep.c:1655 and kimits.c:179-183 skip delayed calls.
+        if self.sweep_delay_remaining != 0 {
+            self.sweep_delay_remaining -= 1;
+            return;
+        }
         if self.sweep_stopped() {
             return;
         }
         let now = Instant::now();
         let main_ticks = self.stats.ticks;
-        let start = self.stats.sweep_ticks;
+        let work_start = self.stats.sweep_ticks;
+        let start = self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks);
         let previous_equivalences = self.stats.sweep_equivalences;
+        let previous_units = self.stats.sweep_units;
+        let previous_extraction = self.stats.sweep_extraction_ticks;
+        let depth = self.config.sweep_depth.saturating_add(self.sweep_completed as usize).min(3);
         let previous_sat = self.stats.sweep_sat;
         let previous_unsat = self.stats.sweep_unsat;
         let previous_unknown = self.stats.sweep_unknown;
         let previous_environments = self.stats.sweep_environments;
+        let previous_unknown_ticks = self.stats.sweep_unknown_ticks;
+        let previous_environment_vars = self.stats.sweep_environment_vars;
+        let previous_environment_clauses = self.stats.sweep_environment_clauses;
         let mut visited = 0usize;
         let mut skipped_assigned = 0usize;
         let search = self.search_ticks();
-        let setup = (self.db.arena_words() as u64).saturating_add(self.num_vars() as u64);
         let mut budget = self.config.sweep_min_effort.max(
             search.saturating_sub(self.last_sweep_search_ticks).saturating_mul(self.config.sweep_effort_permille)
                 / 1000,
@@ -420,115 +686,118 @@ impl Solver {
             let literals = self.db.irredundant_literals() as u64;
             budget = budget.max(literals.saturating_mul(100));
         }
-        if budget < setup.saturating_mul(2) {
-            return;
-        }
         if self.stats.sweep_rounds == 0 {
             self.stats.sweep_first_conflict = self.stats.conflicts;
         }
         self.last_sweep_search_ticks = search;
         self.stats.sweep_rounds += 1;
         self.sweep_log_root_units();
-        let mut clauses = Vec::new();
-        let mut occurs = vec![Vec::new(); self.num_vars() as usize];
-        'index: for cref in self.db.refs() {
-            self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-            if self.stats.sweep_ticks.is_multiple_of(4096)
-                && (self.sweep_remaining(start, budget) == 0 || self.sweep_stopped())
-            {
-                break 'index;
-            }
-            if self.db.is_deleted(cref) || (self.db.is_learnt(cref) && self.db.len(cref) != 2) {
-                continue;
-            }
-            let mut copy = Vec::new();
-            for &lit in self.db.lits(cref) {
-                self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-                if self.stats.sweep_ticks.is_multiple_of(4096)
-                    && (self.sweep_remaining(start, budget) == 0 || self.sweep_stopped())
-                {
-                    break 'index;
-                }
-                if self.vals[lit.code()] > 0 {
-                    continue 'index;
-                }
-                if self.vals[lit.code()] == 0 {
-                    copy.push(lit);
-                }
-            }
-            let id = clauses.len();
-            for lit in &copy {
-                occurs[lit.var().index()].push(id);
-            }
-            clauses.push(copy);
-        }
+        let Some(mut index) = self.sweep_index(Self::sweep_stopped) else {
+            self.stats.sweep_seconds += now.elapsed().as_secs_f64();
+            return;
+        };
         if self.stats.sweep_rounds > 1 {
             // Kissat 4.0.4 kimits.c: N log10(N+9), scaled by the current
             // irredundant-plus-binary clause count.
             let count = self.stats.sweep_rounds as f64;
             let nlogn = count * (count + 9.0).log10();
-            let factor = ((clauses.len() as f64 + 2.0).log10() - 5.0).powi(2) * 4.5 + 25.0;
+            let factor = ((index.clauses.len() as f64 + 2.0).log10() - 5.0).powi(2) * 4.5 + 25.0;
             self.sweep_interval = (self.config.sweep_int as f64 * nlogn * factor) as u64;
             self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
         }
         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.num_vars() as u64);
-        let mut candidates: Vec<_> = (0..occurs.len())
-            .filter(|&v| {
-                !occurs[v].is_empty() && self.vals[2 * v] == 0 && self.representatives[2 * v].var().index() == v
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|&v| (occurs[v].len(), v));
-        if !candidates.is_empty() {
-            let mut scratch = SweepScratch::new(occurs.len(), clauses.len(), start.saturating_add(budget));
-            let begin = self.sweep_cursor % candidates.len();
-            visited = 0;
-            while visited < candidates.len()
+        if self.sweep_pending.is_empty() {
+            let mut candidates: Vec<_> = (0..index.occurs.len())
+                .filter(|&v| {
+                    !index.occurs[v].is_empty()
+                        && self.vals[2 * v] == 0
+                        && self.representatives[2 * v].var().index() == v
+                })
+                .collect();
+            candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
+            for candidate in candidates {
+                self.sweep_pending.schedule(candidate);
+            }
+        }
+        let candidates = self.sweep_pending.len();
+        if candidates != 0 {
+            let mut scratch = SweepScratch::new(index.occurs.len(), index.clauses.len());
+            while !self.sweep_pending.is_empty()
                 && self.sweep_remaining(start, budget) > 0
                 && !self.sweep_stopped()
                 && self.ok
             {
-                let v = candidates[(begin + visited) % candidates.len()];
+                let v = self.sweep_pending.pop().unwrap();
                 visited += 1;
-                if self.vals[2 * v] != 0 {
+                if self.vals[2 * v] != 0 || self.representatives[2 * v].var().index() != v || index.occurs[v].is_empty()
+                {
                     skipped_assigned += 1;
                     continue;
                 }
                 self.sweep_log_root_units();
-                let env = self.sweep_environment(v, &clauses, &occurs, &mut scratch);
+                let extraction_start = self.stats.sweep_ticks;
+                scratch.seen.resize(index.clauses.len(), 0);
+                let env = self.sweep_environment(v, &index.clauses, &index.occurs, &mut scratch);
+                self.stats.sweep_extraction_ticks = self
+                    .stats
+                    .sweep_extraction_ticks
+                    .saturating_add(self.stats.sweep_ticks.saturating_sub(extraction_start));
                 self.stats.sweep_environments += 1;
                 self.stats.sweep_environment_vars += env.vars.len() as u64;
                 self.stats.sweep_environment_clauses += env.clauses.len() as u64;
-                self.sweep_process(&env, start, budget);
+                self.sweep_process(&env, &mut index, start, budget);
+                if index.needs_rebuild() {
+                    break;
+                }
             }
-            self.sweep_cursor = (begin + visited) % candidates.len();
-            if visited == candidates.len() {
+            if self.sweep_pending.is_empty() {
                 self.sweep_completed = self.sweep_completed.saturating_add(1);
             }
         }
+        drop(index);
+        self.learnts.retain(|&cref| !self.db.is_deleted(cref));
+        self.remove_deleted_watches();
+        self.maybe_collect_garbage();
+        // Kissat sweep.c:1718-1721, kimits.c:155-173: low yield bumps
+        // the delay; a productive round halves it.
+        let found = self.stats.sweep_equivalences - previous_equivalences + self.stats.sweep_units - previous_units;
+        let swept = self.stats.sweep_environments - previous_environments;
+        if found.saturating_mul(1000) < swept {
+            self.sweep_delay = self.sweep_delay.saturating_add(1);
+        } else {
+            self.sweep_delay /= 2;
+        }
+        self.sweep_delay_remaining = self.sweep_delay;
         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.stats.ticks.saturating_sub(main_ticks));
         // Sweep work is tracked separately, like subsumption, so it does not
         // fund later search or inprocessing budgets.
         self.stats.ticks = main_ticks;
         self.stats.sweep_seconds += now.elapsed().as_secs_f64();
-        if self.ok && self.stats.sweep_equivalences > previous_equivalences {
-            let previous = self.stats.substituted_vars;
-            self.substitute();
-            self.stats.sweep_substituted_vars += self.stats.substituted_vars - previous;
-        }
         if self.config.sweep_trace {
             self.stats.sweep_timeline.push(SweepRound {
                 conflicts: self.stats.conflicts,
                 substituted_vars: self.stats.sweep_substituted_vars,
                 units: self.stats.sweep_units,
                 budget,
-                ticks: self.stats.sweep_ticks.saturating_sub(start),
-                candidates: candidates.len(),
+                ticks: self.stats.sweep_ticks.saturating_sub(work_start),
+                candidates,
                 visited,
                 environments: self.stats.sweep_environments - previous_environments,
                 skipped_assigned,
                 sat: self.stats.sweep_sat - previous_sat,
                 unsat: self.stats.sweep_unsat - previous_unsat,
                 unknown: self.stats.sweep_unknown - previous_unknown,
+                unknown_ticks: self.stats.sweep_unknown_ticks - previous_unknown_ticks,
+                environment_vars: self.stats.sweep_environment_vars - previous_environment_vars,
+                environment_clauses: self.stats.sweep_environment_clauses - previous_environment_clauses,
+                equivalences: self.stats.sweep_equivalences - previous_equivalences,
+                depth,
+                mini_ticks: self
+                    .stats
+                    .sweep_mini_ticks
+                    .saturating_add(self.stats.sweep_setup_ticks)
+                    .saturating_sub(start),
+                extraction_ticks: self.stats.sweep_extraction_ticks - previous_extraction,
             });
         }
     }
@@ -542,7 +811,78 @@ mod tests {
     use sat_types::Cnf;
     use sat_types::Var;
     use std::io::{self, Write};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn interrupted_index_is_never_used_after_flag_clears() {
+        let mut solver = solver();
+        let x = Lit::from_code(0);
+        let y = Lit::from_code(2);
+        let z = Lit::from_code(4);
+        let u = Lit::from_code(6);
+        let v = Lit::from_code(8);
+        for clause in [[!x, y, z], [!x, y, !z], [x, !y, z], [x, !y, !z], [y, u, v]] {
+            solver.add_clause(&clause);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        solver.terminate = Some(flag.clone());
+        let mut polls = 0;
+        let index = solver.sweep_index(|s| {
+            polls += 1;
+            if polls == 5 {
+                flag.store(true, Ordering::Relaxed);
+                let stopped = s.sweep_stopped();
+                flag.store(false, Ordering::Relaxed);
+                stopped
+            } else {
+                false
+            }
+        });
+        assert!(index.is_none());
+        assert_eq!(solver.solve_with_assumptions(&[!x, !u, !v]), Status::Unsat);
+    }
+
+    #[test]
+    fn rewritten_occurrences_trigger_bounded_index_rebuild() {
+        let mut solver = solver();
+        let mut long = Vec::new();
+        for i in 0..128 {
+            let x = Lit::from_code(4 * i);
+            let y = Lit::from_code(4 * i + 2);
+            solver.add_clause(&[!x, y]);
+            solver.add_clause(&[x, !y]);
+            long.push(y);
+        }
+        solver.add_clause(&long);
+        let mut index = solver.sweep_index(Solver::sweep_stopped).unwrap();
+        let mut merges = 0;
+        for i in 0..128 {
+            solver.sweep_merge(&mut index, Lit::from_code(4 * i), Lit::from_code(4 * i + 2));
+            merges += 1;
+            if index.needs_rebuild() {
+                break;
+            }
+        }
+        assert!(index.needs_rebuild());
+        assert!(merges < 128);
+        assert!(index.clauses.iter().filter(|c| c.is_empty()).all(|c| c.capacity() == 0));
+    }
+
+    #[test]
+    fn pending_queue_reprioritizes_without_duplicate_entries() {
+        let mut queue = SweepQueue::default();
+        for v in 0..40_000 {
+            queue.schedule(v);
+        }
+        for _ in 0..40_000 {
+            queue.schedule(0);
+        }
+        assert_eq!(queue.len(), 40_000);
+        assert_eq!(queue.pop(), Some(0));
+        assert_eq!(queue.pop(), Some(39_999));
+        assert_eq!(queue.len(), 39_998);
+    }
 
     #[derive(Clone, Default)]
     struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -570,6 +910,27 @@ mod tests {
             solver.add_clause(&clause);
         }
         (x, y, z)
+    }
+
+    #[test]
+    fn pending_candidates_complete_before_environment_growth() {
+        let mut solver = solver();
+        solver.config.sweep_trace = true;
+        solver.config.sweep_min_effort = 1;
+        solver.stats.sweep_rounds = 1;
+        let lits: Vec<_> = (0..4).map(|v| Lit::from_code(2 * v)).collect();
+        solver.add_clause(&lits[0..2]);
+        solver.add_clause(&lits[2..4]);
+        for remaining in (0..4).rev() {
+            solver.sweep_delay_remaining = 0;
+            solver.sweep();
+            assert_eq!(solver.sweep_pending.len(), remaining);
+            assert_eq!(solver.stats.sweep_timeline.last().unwrap().depth, 2);
+        }
+        assert_eq!(solver.sweep_completed, 1);
+        solver.sweep_delay_remaining = 0;
+        solver.sweep();
+        assert_eq!(solver.stats.sweep_timeline.last().unwrap().depth, 3);
     }
 
     #[test]
@@ -614,11 +975,12 @@ mod tests {
         let mut backbone = vec![x, y];
         let mut classes = vec![vec![x, y]];
         let mut ticks = 0;
-        assert!(env.flip(0, &mut model, &mut ticks));
-        refine(&mut backbone, &mut classes, &model);
+        let occurs = vec![vec![0], vec![], vec![0], vec![]];
+        assert!(env.flip(0, &mut model, &occurs, &mut ticks));
+        refine(&mut backbone, &mut classes, &model, &mut ticks);
         assert_eq!(backbone, vec![y]);
         assert!(classes.is_empty());
-        assert!(!env.flip(1, &mut model, &mut ticks));
+        assert!(!env.flip(1, &mut model, &occurs, &mut ticks));
     }
 
     #[test]
@@ -666,7 +1028,7 @@ mod tests {
         let w = Lit::from_code(6);
         let clauses = vec![vec![x, y, z], vec![x, w], vec![x, y]];
         let occurs = vec![vec![0, 1, 2], vec![0, 2], vec![0], vec![1]];
-        let mut scratch = SweepScratch::new(4, clauses.len(), u64::MAX);
+        let mut scratch = SweepScratch::new(4, clauses.len());
         let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
         assert_eq!(env.vars.len(), 2);
         assert_eq!(env.clauses.len(), 1);
@@ -699,11 +1061,13 @@ mod tests {
             solver.add_clause(clause);
         }
         let env = Environment { vars: vec![x, y, a, b], clauses };
-        let before = solver.representatives.clone();
-        solver.sweep_process(&env, 0, 1_000_000);
-        assert!(solver.stats.sweep_unsat > 0);
-        assert!(solver.stats.sweep_unknown > 0);
-        assert_eq!(solver.representatives, before);
+        let mut mini = env.new_mini(&mut solver);
+        assert_eq!(env.query(&mut solver, &mut mini, &[!x, y], 1_000_000).status, Status::Unsat);
+        assert_eq!(env.query(&mut solver, &mut mini, &[x, !y], 1_000_000).status, Status::Unknown);
+        // With no query budget, the pass must not turn an inconclusive pair into a merge.
+        solver.config.sweep_query_conflicts = 0;
+        let mut index = solver.sweep_index(Solver::sweep_stopped).unwrap();
+        solver.sweep_process(&env, &mut index, 0, 1_000_000);
         assert_eq!(solver.stats.sweep_equivalences, 0);
     }
 }

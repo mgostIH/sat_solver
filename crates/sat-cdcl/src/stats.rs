@@ -16,6 +16,13 @@ pub struct SweepRound {
     pub sat: u64,
     pub unsat: u64,
     pub unknown: u64,
+    pub unknown_ticks: u64,
+    pub environment_vars: u64,
+    pub environment_clauses: u64,
+    pub equivalences: u64,
+    pub depth: usize,
+    pub mini_ticks: u64,
+    pub extraction_ticks: u64,
 }
 
 /// Cumulative counters over all `solve` calls of a solver.
@@ -89,6 +96,7 @@ pub struct Stats {
     pub sweep_sat: u64,
     pub sweep_unsat: u64,
     pub sweep_unknown: u64,
+    pub sweep_unknown_ticks: u64,
     pub sweep_flips: u64,
     pub sweep_units: u64,
     pub sweep_equivalences: u64,
@@ -97,6 +105,8 @@ pub struct Stats {
     /// Mini-solver construction and search work, included in sweep ticks.
     pub sweep_setup_ticks: u64,
     pub sweep_mini_ticks: u64,
+    /// Occurrence-index and environment extraction work included in sweep ticks.
+    pub sweep_extraction_ticks: u64,
     pub sweep_ticks: u64,
     pub sweep_seconds: f64,
     /// Per-round conflict count, cumulative substituted variables and swept units.
@@ -200,6 +210,7 @@ impl fmt::Display for Stats {
             ("sweep_sat", self.sweep_sat.to_string()),
             ("sweep_unsat", self.sweep_unsat.to_string()),
             ("sweep_unknown", self.sweep_unknown.to_string()),
+            ("sweep_unknown_ticks", self.sweep_unknown_ticks.to_string()),
             ("sweep_flips", self.sweep_flips.to_string()),
             ("sweep_units", self.sweep_units.to_string()),
             ("sweep_equivalences", self.sweep_equivalences.to_string()),
@@ -207,7 +218,16 @@ impl fmt::Display for Stats {
             ("sweep_setup_ticks", self.sweep_setup_ticks.to_string()),
             ("sweep_mini_ticks", self.sweep_mini_ticks.to_string()),
             ("sweep_ticks", self.sweep_ticks.to_string()),
+            ("sweep_extraction_ticks", self.sweep_extraction_ticks.to_string()),
             ("sweep_seconds", format!("{:.6}", self.sweep_seconds)),
+            (
+                "sweep_queries_per_second",
+                format!(
+                    "{:.2}",
+                    (self.sweep_sat + self.sweep_unsat + self.sweep_unknown) as f64
+                        / self.sweep_seconds.max(f64::MIN_POSITIVE)
+                ),
+            ),
             ("eliminate_rounds", self.eliminate_rounds.to_string()),
             ("eliminated_vars", self.eliminated_vars.to_string()),
             ("eliminate_resolvents", self.eliminate_resolvents.to_string()),
@@ -250,7 +270,7 @@ impl fmt::Display for Stats {
         for round in &self.sweep_timeline {
             writeln!(
                 f,
-                "sweep_timeline {} {} {} {} {} {} {} {} {} {} {} {}",
+                "sweep_timeline {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
                 round.conflicts,
                 round.substituted_vars,
                 round.units,
@@ -262,7 +282,14 @@ impl fmt::Display for Stats {
                 round.skipped_assigned,
                 round.sat,
                 round.unsat,
-                round.unknown
+                round.unknown,
+                round.unknown_ticks,
+                round.environment_vars,
+                round.environment_clauses,
+                round.equivalences,
+                round.depth,
+                round.mini_ticks,
+                round.extraction_ticks
             )?;
         }
         for (i, mode) in ["focused", "stable"].iter().enumerate() {
