@@ -104,7 +104,11 @@ fn score(inc: &Value, arm: &Value, timeout: f64) -> Result<(f64, i8)> {
     }
     let (a, b) = (solved(inc), solved(arm));
     let (x, y) = (wall(inc)?, wall(arm)?);
-    let d = ((if a { x } else { 2.0 * timeout } + 1.0) / (if b { y } else { 2.0 * timeout } + 1.0)).ln();
+    // A capped challenger ran for at least its cap: score it censored there, not as a full
+    // timeout, so capping keeps the sign of the block without inflating the loss.
+    let capped = arm["race"]["capped"].as_bool() == Some(true);
+    let arm_time = if b || capped { y } else { 2.0 * timeout };
+    let d = ((if a { x } else { 2.0 * timeout } + 1.0) / (arm_time + 1.0)).ln();
     let sign = if !a && !b || a && b && (x - y).abs() <= 1.0_f64.max(0.1 * x) {
         0
     } else if !a || a && b && y < x {
@@ -619,8 +623,13 @@ mod tests {
                 let y = j as f64 / 10.0;
                 let arm = json!({"verdict":"sat_verified","wall_seconds":y});
                 if y > cap {
-                    let (capped, _) = truncate(&arm, cap).unwrap();
-                    assert_eq!(score(&inc, &arm, 100.0).unwrap().1, score(&inc, &capped, 100.0).unwrap().1);
+                    let (mut capped, _) = truncate(&arm, cap).unwrap();
+                    capped["race"] = json!({"capped": true});
+                    let (full_d, full_sign) = score(&inc, &arm, 100.0).unwrap();
+                    let (capped_d, capped_sign) = score(&inc, &capped, 100.0).unwrap();
+                    assert_eq!(full_sign, capped_sign);
+                    // Censored at the cap: still a loss, never larger than the true one.
+                    assert!(capped_d < 0.0 && capped_d >= full_d);
                 }
             }
         }
