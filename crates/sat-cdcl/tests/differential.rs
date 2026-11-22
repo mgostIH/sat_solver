@@ -124,6 +124,17 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("focused", Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Off, ..Config::default() }),
         ("focused-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..stress.clone() }),
         ("bump-reasons", Config { bump_reasons: true, ..stress.clone() }),
+        ("kissat-restarts", Config { kissat_restarts: true, mode: ModePolicy::Focused, ..stress.clone() }),
+        (
+            "kissat-restarts-vmtf",
+            Config {
+                kissat_restarts: true,
+                focused_vmtf: true,
+                bump_reasons: true,
+                mode: ModePolicy::Switch { mode_init: 1 },
+                ..stress.clone()
+            },
+        ),
         (
             "vmtf-reasons-switch",
             Config {

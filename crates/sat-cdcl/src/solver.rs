@@ -98,6 +98,34 @@ const REPHASE_CYCLE_NO_WALK: [Rephase; 4] = [Rephase::Best, Rephase::Original, R
 /// Cap on the stable-mode restart interval in conflicts (Kissat's `reluctantlim`).
 const RELUCTANT_LIMIT: u64 = 1 << 20;
 
+/// Kissat's bias-corrected exponential average (`smooth.c`).
+#[derive(Copy, Clone)]
+struct RestartAverage {
+    biased: f64,
+    exp: f64,
+    value: f64,
+}
+
+impl Default for RestartAverage {
+    fn default() -> Self {
+        Self { biased: 0.0, exp: 1.0, value: 0.0 }
+    }
+}
+
+impl RestartAverage {
+    fn update(&mut self, sample: f64, alpha: f64) {
+        self.biased += alpha * (sample - self.biased);
+        let next = self.exp * (1.0 - alpha);
+        if self.exp != 0.0 && next != self.exp {
+            self.exp = next;
+            self.value = self.biased / (1.0 - next);
+        } else {
+            self.exp = 0.0;
+            self.value = self.biased;
+        }
+    }
+}
+
 pub struct Solver {
     config: Config,
     ok: bool,
@@ -160,6 +188,10 @@ pub struct Solver {
     lbd_fast: f64,
     lbd_slow: f64,
     lbd_samples: u64,
+    kissat_fast: [RestartAverage; 2],
+    kissat_slow: [RestartAverage; 2],
+    kissat_next_restart: u64,
+    kissat_learned_glue: u32,
 
     // Search modes (stable/focused) and rephasing.
     stable: bool,
@@ -292,6 +324,10 @@ impl Solver {
             lbd_fast: 0.0,
             lbd_slow: 0.0,
             lbd_samples: 0,
+            kissat_fast: [RestartAverage::default(); 2],
+            kissat_slow: [RestartAverage::default(); 2],
+            kissat_next_restart: 1,
+            kissat_learned_glue: 0,
             stable,
             stable_luby_index: 0,
             mode_start_ticks: 0,
@@ -623,6 +659,7 @@ impl Solver {
         // Eliminated variables in the assumptions come back before any search.
         self.restore_literals(assumptions);
         if let Some(status) = self.preprocess_with_assumptions(assumptions) {
+            self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
             self.assumptions.clear();
             return status;
         }
@@ -633,6 +670,7 @@ impl Solver {
                 Episode::Done(status) => break status,
             }
         };
+        self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
         self.cancel_until(0);
         if status == Status::Unsat && !self.failed.is_empty() && self.stats.substituted_vars > 0 {
             let mut failed = vec![false; self.vals.len()];
@@ -1009,6 +1047,12 @@ impl Solver {
         }
         learnt[0] = !pivot.expect("UIP found");
         self.stats.learnt_literals_raw += learnt.len() as u64;
+        if self.config.kissat_restarts {
+            // Kissat records non-UIP levels during first-UIP deduction,
+            // before minimization and shrinking (deduce.c:51-67, learn.c:193).
+            self.stamp += 1;
+            self.kissat_learned_glue = count_levels(&self.level, &mut self.level_stamp, self.stamp, &learnt[1..]);
+        }
 
         // Every literal in learnt[1..] has `seen` set; minimisation may mark more.
         self.analyze_clear.clear();
@@ -1057,6 +1101,14 @@ impl Solver {
         self.stamp += 1;
         let lbd = count_levels(&self.level, &mut self.level_stamp, self.stamp, &learnt);
         self.stats.learnt_lbd_sum += u64::from(lbd);
+        let lbd_bucket = match lbd {
+            0..=1 => 0,
+            2 => 1,
+            3..=6 => 2,
+            7..=15 => 3,
+            _ => 4,
+        };
+        self.stats.learnt_lbd_histogram[lbd_bucket] += 1;
         debug_assert_eq!(backjump, learnt[1..].iter().map(|lit| self.level[lit.var().index()]).max().unwrap_or(0));
         self.learnt = learnt;
         (backjump, lbd)
@@ -1201,6 +1253,7 @@ impl Solver {
             self.stats.learnt_units += 1;
             self.assign(learnt[0], ClauseRef::NONE);
         } else {
+            self.stats.learnt_binaries += u64::from(learnt.len() == 2);
             let cref = self.db.alloc(&learnt, true, lbd);
             self.attach(cref);
             self.learnts.push(cref);
@@ -1253,6 +1306,7 @@ impl Solver {
             self.stats.mode_propagations[mode] += self.stats.propagations - propagations;
             if let Some(confl) = conflict {
                 self.stats.conflicts += 1;
+                self.stats.conflict_trail_literals += self.trail.len() as u64;
                 self.stats.mode_conflicts[mode] += 1;
                 self.conflicts_since_restart += 1;
                 if self.decision_level() == 0 {
@@ -1276,8 +1330,9 @@ impl Solver {
                 continue;
             }
 
-            let restart_due = self.restart_due();
-            if restart_due || self.phase_schedule_due() {
+            let scheduled = self.phase_schedule_due();
+            let restart_due = if self.config.kissat_restarts && scheduled { false } else { self.restart_due() };
+            if restart_due || scheduled {
                 let mode_switch_due = self.mode_switch_due();
                 let rephase_due = self.rephase_due();
                 self.stats.restarts += 1;
@@ -1285,13 +1340,25 @@ impl Solver {
                 self.stats.mode_forced_restarts[mode] += u64::from(!restart_due);
                 self.stats.restart_mode_switches += u64::from(mode_switch_due);
                 self.stats.restart_rephases += u64::from(rephase_due);
-                let root = self.trail_lim.first().copied().unwrap_or(self.trail.len());
-                self.stats.restart_literals[mode] += (self.trail.len() - root) as u64;
+                let reuse = if self.config.kissat_restarts && restart_due && !scheduled && !self.root_maintenance_due()
+                {
+                    self.restart_reuse_level()
+                } else {
+                    0
+                };
+                let retained =
+                    if reuse == self.decision_level() { self.trail.len() } else { self.trail_lim[reuse as usize] };
+                self.stats.restart_literals[mode] += (self.trail.len() - retained) as u64;
                 self.save_phase_prefix(self.trail.len());
                 self.conflicts_since_restart = 0;
-                self.cancel_until(0);
-                self.target_assigned = 0;
-                self.on_restart();
+                if self.config.kissat_restarts && restart_due && !self.stable {
+                    self.update_kissat_restart_limit();
+                }
+                self.cancel_until(reuse);
+                if reuse == 0 {
+                    self.target_assigned = 0;
+                    self.on_restart();
+                }
                 if !self.ok {
                     return Episode::Done(Status::Unsat);
                 }
@@ -1396,6 +1463,12 @@ impl Solver {
     }
 
     fn update_lbd_averages(&mut self, lbd: u32) {
+        if self.config.kissat_restarts {
+            let glue = f64::from(self.kissat_learned_glue);
+            let mode = usize::from(self.stable);
+            self.kissat_fast[mode].update(glue, 1.0 / 33.0);
+            self.kissat_slow[mode].update(glue, 1.0 / 100_000.0);
+        }
         if let RestartPolicy::Glucose { fast_alpha, slow_alpha, .. } = self.config.restart {
             self.lbd_samples += 1;
             // Averages with startup correction: alpha is at least 1/n for the first samples.
@@ -1556,6 +1629,9 @@ impl Solver {
         self.mode_budget = if self.mode_budget == 0 { elapsed.max(1) } else { self.mode_budget.saturating_mul(2) };
         self.mode_start_ticks = self.search_ticks();
         self.stable = !self.stable;
+        if self.config.kissat_restarts && !self.stable {
+            self.update_kissat_restart_limit();
+        }
         if self.config.focused_vmtf && !self.stable {
             self.vmtf.reset_cursor();
         }
@@ -1664,6 +1740,11 @@ impl Solver {
         if matches!(self.config.restart, RestartPolicy::Never) {
             return false;
         }
+        if self.config.kissat_restarts && !self.stable {
+            return self.decision_level() > 0
+                && self.stats.conflicts >= self.kissat_next_restart
+                && self.kissat_fast[0].value >= 1.1 * self.kissat_slow[0].value;
+        }
         if self.stable {
             // Reluctant doubling: Luby-scaled restart intervals in stable mode.
             let unit = self.config.stable_restart_unit;
@@ -1688,6 +1769,57 @@ impl Solver {
                 self.conflicts_since_restart >= min_conflicts && self.lbd_fast > margin * self.lbd_slow
             }
         }
+    }
+
+    fn update_kissat_restart_limit(&mut self) {
+        let forced: u64 = self.stats.mode_forced_restarts.iter().sum();
+        let restarts = self.stats.restarts - forced;
+        // Kissat's restart.c:39-47 uses 1 + log10(restarts + 9) - 1,
+        // truncated to an integer. The first interval is one conflict.
+        let interval = if restarts == 0 { 1 } else { ((restarts as f64 + 9.0).log10() as u64).max(1) };
+        self.kissat_next_restart = self.stats.conflicts.saturating_add(interval);
+    }
+
+    /// Root-only maintenance takes precedence over retaining a restart prefix.
+    fn root_maintenance_due(&self) -> bool {
+        (self.config.subsume && self.config.inprocess_int > 0 && self.stats.conflicts >= self.next_inprocess)
+            || (self.config.substitute && self.config.inprocess_int > 0 && self.stats.conflicts >= self.next_substitute)
+            || (self.config.eliminate && self.config.eliminate_int > 0 && self.stats.conflicts >= self.next_eliminate)
+            || (self.config.sweep && self.config.sweep_int > 0 && self.stats.conflicts >= self.next_sweep)
+    }
+
+    /// Keep decisions that outrank the next unassigned variable, as in Kissat
+    /// restart.c:52-106. Empty assumption levels cannot be reused as decisions.
+    fn restart_reuse_level(&mut self) -> u32 {
+        let vmtf = self.config.focused_vmtf && !self.stable;
+        let next = if vmtf {
+            self.vmtf.pick(&self.vals, &self.eliminated, &self.representatives)
+        } else {
+            while self.heap.len() > 0 {
+                let v = self.heap.at(0) as usize;
+                if self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v {
+                    break;
+                }
+                self.heap.pop_max(&self.activity);
+            }
+            (self.heap.len() > 0).then(|| self.heap.at(0) as usize)
+        };
+        let Some(next) = next else { return 0 };
+        let mut reuse = 0;
+        for (i, &start) in self.trail_lim.iter().enumerate() {
+            let Some(&decision) = self.trail.get(start) else { break };
+            let v = decision.var().index();
+            if self.level[v] != i as u32 + 1 || !self.reason[v].is_none() {
+                break;
+            }
+            let outranks =
+                if vmtf { self.vmtf.stamp(v) > self.vmtf.stamp(next) } else { self.activity[v] > self.activity[next] };
+            if !outranks {
+                break;
+            }
+            reuse += 1;
+        }
+        reuse
     }
 
     // ------------------------------------------------------------------
@@ -1859,6 +1991,42 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn restart_average_is_bias_corrected() {
+        let mut avg = RestartAverage::default();
+        avg.update(3.0, 1.0 / 33.0);
+        assert!((avg.value - 3.0).abs() < 1e-12);
+        avg.update(9.0, 1.0 / 33.0);
+        assert!((avg.value - (3.0 * 32.0 + 9.0 * 33.0) / 65.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn restart_reuses_only_higher_priority_decisions() {
+        for vmtf in [false, true] {
+            let mut s = Solver::new(Config { kissat_restarts: true, focused_vmtf: vmtf, ..Config::default() });
+            s.ensure_vars(3);
+            let decisions = if vmtf { [2, 1] } else { [0, 1] };
+            if !vmtf {
+                for (v, score) in [3.0, 2.0, 1.0].into_iter().enumerate() {
+                    s.activity[v] = score;
+                    s.heap.increased(v as u32, &s.activity);
+                }
+            }
+            for v in decisions {
+                s.new_decision_level();
+                s.assign(Var::from_index(v).positive(), ClauseRef::NONE);
+            }
+            assert_eq!(s.restart_reuse_level(), 2);
+            if vmtf {
+                s.vmtf.bump(0, true);
+            } else {
+                s.activity[2] = 2.5;
+                s.heap.increased(2, &s.activity);
+            }
+            assert_eq!(s.restart_reuse_level(), if vmtf { 0 } else { 1 });
+        }
     }
 
     #[test]

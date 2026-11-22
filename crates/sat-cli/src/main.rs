@@ -71,6 +71,9 @@ struct Args {
     conflicts: Option<u64>,
     #[arg(long, value_enum, default_value_t = Restart::Glucose)]
     restart: Restart,
+    /// Use Kissat's focused restart trigger and decision-trail reuse.
+    #[arg(long)]
+    kissat_restarts: bool,
     /// Conflicts per Luby unit.
     #[arg(long, default_value_t = 100)]
     luby_unit: u64,
@@ -222,6 +225,7 @@ fn config(args: &Args) -> Config {
         },
         focused_vmtf: args.focused_vmtf,
         bump_reasons: args.bump_reasons,
+        kissat_restarts: args.kissat_restarts,
         target_phases: match args.target_phases {
             Target::Off => TargetPhases::Off,
             Target::Stable => TargetPhases::Stable,

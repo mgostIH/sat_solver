@@ -139,6 +139,13 @@ pub struct Stats {
     pub garbage_collections: u64,
     pub learnt_clauses: u64,
     pub learnt_units: u64,
+    pub learnt_binaries: u64,
+    /// Live non-unit learnt clauses at the end of the latest solve.
+    pub learnt_live: u64,
+    /// Learnt LBD histogram: 1, 2, 3-6, 7-15, and 16 or more.
+    pub learnt_lbd_histogram: [u64; 5],
+    /// Sum of trail lengths at conflicts, including root conflicts.
+    pub conflict_trail_literals: u64,
     /// Learnt literal totals before shrinking, after shrinking, and after minimisation.
     pub learnt_literals_raw: u64,
     pub learnt_literals_shrunk: u64,
@@ -255,6 +262,14 @@ impl fmt::Display for Stats {
             ("garbage_collections", self.garbage_collections.to_string()),
             ("learnt_clauses", self.learnt_clauses.to_string()),
             ("learnt_units", self.learnt_units.to_string()),
+            ("learnt_binaries", self.learnt_binaries.to_string()),
+            ("learnt_live", self.learnt_live.to_string()),
+            ("conflict_trail_literals", self.conflict_trail_literals.to_string()),
+            ("learnt_lbd_1", self.learnt_lbd_histogram[0].to_string()),
+            ("learnt_lbd_2", self.learnt_lbd_histogram[1].to_string()),
+            ("learnt_lbd_3_6", self.learnt_lbd_histogram[2].to_string()),
+            ("learnt_lbd_7_15", self.learnt_lbd_histogram[3].to_string()),
+            ("learnt_lbd_16_plus", self.learnt_lbd_histogram[4].to_string()),
             ("learnt_literals_raw", self.learnt_literals_raw.to_string()),
             ("learnt_literals_shrunk", self.learnt_literals_shrunk.to_string()),
             ("learnt_literals", self.learnt_literals.to_string()),
