@@ -184,6 +184,11 @@ impl ClauseDb {
         self.irredundant_lits
     }
 
+    /// Arena words scanned by database maintenance, including deleted clauses.
+    pub fn arena_words(&self) -> usize {
+        self.words.len()
+    }
+
     /// All clause references in arena order, including deleted ones.
     pub fn refs(&self) -> impl Iterator<Item = ClauseRef> + '_ {
         let mut at = 0usize;
