@@ -152,32 +152,27 @@ def write_tsv(path: Path, rows: list[list]) -> None:
 
 
 def quick(args: argparse.Namespace) -> None:
-    """A fast A/B subset of a set, chosen from a baseline run of our own solver.
+    """A fast A/B subset of a set: one instance per family, in seeded hash order, among
+    those the reference solver decided within `--reference-max` seconds.
 
-    Keeps every instance ours solved in [min, max] seconds (regression detection)
-    plus up to `--hard` instances ours timed out on while the reference solved them
-    within `--reference-max` seconds (where improvements should show first)."""
+    The choice deliberately ignores our own solver. Picking instances by how a given
+    build of ours fares (e.g. "solved in 0.5-60 s") biases every later A/B toward
+    that build: on SAT instances its lucky fast solves are lost by almost any change."""
     rows = read_tsv(Path(args.set))
-    runs = defaultdict(dict)
-    for line in Path(args.baseline).read_text().splitlines():
-        rec = json.loads(line)
-        name = Path(rec["instance"]["path"]).name.split(".")[0]
-        runs[rec["solver"]["name"]][name] = (rec["verdict"], rec["wall_seconds"])
-    ours, reference = runs[args.ours], runs[args.reference]
-    solved, hard = [], []
+    column = f"{args.reference}_seconds"
+    by_family = defaultdict(list)
     for row in rows:
-        verdict, seconds = ours.get(row["hash"], (None, None))
-        ref_verdict, ref_seconds = reference.get(row["hash"], (None, None))
-        if verdict in ("sat_verified", "unsat_unchecked", "unsat_proof_verified") and args.min <= seconds <= args.max:
-            solved.append(row)
-        elif verdict == "timeout" and ref_verdict != "timeout" and ref_seconds is not None:
-            if ref_seconds <= args.reference_max:
-                hard.append(row)
-    hard.sort(key=lambda r: digest(args.seed, r["hash"]))
-    chosen = solved + hard[: args.hard]
+        if float(row[column]) <= args.reference_max:
+            by_family[row["family"]].append(row)
+    chosen = [min(members, key=lambda r: digest(args.seed, r["hash"])) for members in by_family.values()]
+    chosen.sort(key=lambda r: (r["family"], r["hash"]))
     header = list(rows[0].keys())
     write_tsv(Path(args.out), [header] + [[r[k] for k in header] for r in chosen])
-    print(f"{args.out}: {len(solved)} solved by {args.ours} + {min(len(hard), args.hard)} hard", file=sys.stderr)
+    results = defaultdict(int)
+    for row in chosen:
+        results[row["result"]] += 1
+    families = len({row["family"] for row in rows})
+    print(f"{args.out}: {len(chosen)} instances from {families} families, {dict(results)}", file=sys.stderr)
 
 
 def main() -> None:
@@ -202,13 +197,8 @@ def main() -> None:
     f.add_argument("--out-dir", default=str(ROOT / "benchmarks" / "sets"))
     q = sub.add_parser("quick")
     q.add_argument("--set", required=True, help="set TSV to draw from, e.g. benchmarks/sets/dev.tsv")
-    q.add_argument("--baseline", required=True, help="sat-bench JSONL containing both solvers on that set")
-    q.add_argument("--ours", default="ours")
     q.add_argument("--reference", default="kissat")
-    q.add_argument("--min", type=float, default=0.5)
-    q.add_argument("--max", type=float, default=60.0)
-    q.add_argument("--hard", type=int, default=10)
-    q.add_argument("--reference-max", type=float, default=15.0)
+    q.add_argument("--reference-max", type=float, default=20.0)
     q.add_argument("--seed", default="2026-11")
     q.add_argument("--out", required=True)
     args = p.parse_args()

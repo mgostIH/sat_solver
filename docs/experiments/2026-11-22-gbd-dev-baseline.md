@@ -48,3 +48,4 @@ Number of instances solved within each time:
   - `dev-quick`: 35 instances, 60 s timeout, for every change;
   - `dev` at 100 s, for changes that pass the quick check.
 - Next: diagnose the worst ratios (conflict counts vs time per conflict), then the subsumption + vivification A/B.
+- Correction (same day): the 35-instance `dev-quick` above kept instances this build solved, which biased later A/B runs toward it. It was rebuilt from kissat timings only (36 instances, one per family); see `benchmarks/README.md`. Merge decisions now use `dev` with three seeds.

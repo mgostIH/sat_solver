@@ -4,16 +4,22 @@
 #   scripts/ab.sh [--full] NAME='COMMAND {input}' [NAME='COMMAND {input}' ...]
 #   scripts/ab.sh [--full] --refs        # (re)record kissat and cadical for that set
 #
-# Default: benchmarks/gbd/dev-quick (35 instances, 60 s timeout, about 1-2 min per
-# variant at 16 jobs). --full: benchmarks/gbd/dev (80 instances, 100 s timeout, about
-# 6-10 min per variant today). Kissat solves every dev instance in under 80 s, so
-# 100 s is the bar for "within reach of kissat"; see 2026-11-22-gbd-dev-baseline.md.
+# Default: benchmarks/gbd/dev-quick (36 instances, one per family, chosen by kissat time
+# only; 60 s timeout, about 1-3 min per variant at 16 jobs). --full: benchmarks/gbd/dev
+# (80 instances, 100 s timeout, about 6-10 min per variant today). Kissat solves every
+# dev instance in under 80 s, so 100 s is the bar for "within reach of kissat"; see
+# 2026-11-22-gbd-dev-baseline.md.
 # Pinned reference solvers only need running again when the set, timeout, job count
 # or machine changes; their records live in docs/experiments/reference-<set>.jsonl
 # and are summarized together with the new run.
 #
 # Timings at 16 parallel jobs are exploratory (AGENTS.md); headline numbers need
 # --jobs 1. Do not rebuild a binary while a run uses it.
+#
+# One run per instance is dominated by luck on SAT instances: a different seed can
+# turn a 2 s solve into a timeout. For merge decisions set REPEAT=N and put `{seed}`
+# in each command (e.g. 'main=BIN -q --seed {seed} {input}'); seeds are 0..N-1 and
+# the summary's counts are totals over all N repeats.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -50,7 +56,7 @@ else
 fi
 
 "$BENCH" run "${solvers[@]}" --instances "$INSTANCES" --timeout "$TIMEOUT" --jobs "${JOBS:-16}" \
-  --out "$OUT" --tag "ab-$SET" >&2
+  --repeat "${REPEAT:-1}" --out "$OUT" --tag "ab-$SET" >&2
 inputs=("$OUT")
 if [[ "$OUT" != "$REFERENCE" && -f "$REFERENCE" ]]; then
   inputs+=("$REFERENCE")

@@ -20,7 +20,7 @@ target/release/sat-bench run ... --instances benchmarks/gbd/dev ...
 | Set | Instances | Families | SAT / UNSAT | Kissat time (calibration) | Use |
 |---|---:|---:|---|---|---|
 | `dev` | 80 | 47 | 49 / 31 | 0.5–60 s | development, full A/B tests (100 s timeout) |
-| `dev-quick` | 35 | 26 | subset of `dev` | 25 we solve in 0.5–60 s + 10 we time out on but kissat solves in ≤ 15 s | quick A/B per change (60 s timeout) |
+| `dev-quick` | 36 | 36 | 21 / 15 | ≤ 20 s; one per family, seeded hash order (`select-gbd.py quick`) | quick A/B per change (60 s timeout) |
 | `dev-wide` | 73 | 73 | 38 / 35 | any; 38 kissat timeouts, 3 under 0.5 s | startup costs, hard cases |
 | `heldout` | 38 | 26 | 24 / 14 | 0.5–60 s | milestones only |
 | `heldout-wide` | 55 | 55 | 24 / 31 | any; 29 kissat timeouts | milestones only |
@@ -37,7 +37,10 @@ The source is the [Global Benchmark Database](https://benchmark-database.de) (GB
 
 The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not a sample of the main track. Say so when reporting results, and confirm milestone results on the wide sets.
 
+`dev-quick` is chosen from kissat timings only. Its first version kept instances *our* solver of the day solved in 0.5–60 s. That biased every later A/B toward that build, because on SAT instances its lucky fast solves are lost by almost any change; subsumption + vivification looked like 25 → 14 solved on it.
+
 ## Rules
 
 - Develop and tune on `dev`/`dev-wide` only. Run `heldout*` for milestone results, and do not inspect per-instance held-out results while developing (AGENTS.md, "Avoid overfitting"). Once a held-out result has influenced a decision, the set is no longer fresh; say so.
 - Family results are not general results. Report per-family counts next to totals.
+- One run per instance is a lottery on SAT instances: the same build with another `--seed` turned a 1.8 s solve into a 30 s timeout. Base merge decisions on `REPEAT=3 scripts/ab.sh --full` with `--seed {seed}` in each command, and compare totals over the repeats.

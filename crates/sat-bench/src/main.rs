@@ -58,7 +58,8 @@ enum Action {
 }
 #[derive(Parser, Clone)]
 struct RunArgs {
-    /// Solver NAME='COMMAND {input} [{proof}]'; shell-style quoting, no shell.
+    /// Solver NAME='COMMAND {input} [{proof}] [{seed}]'; shell-style quoting, no shell.
+    /// `{seed}` expands to the repeat index (0, 1, ...), so `--repeat N` can vary the seed.
     #[arg(long, required = true)]
     solver: Vec<String>,
     /// CNF files or directories recursively searched for .cnf and .cnf.xz.
@@ -85,7 +86,7 @@ struct RunArgs {
     /// Retain generated proof files and report their directory.
     #[arg(long)]
     keep_proofs: bool,
-    /// Number of repetitions per solver and instance.
+    /// Number of repetitions per solver and instance; use `{seed}` to make them differ.
     #[arg(long, default_value_t = 1)]
     repeat: usize,
     /// Optional label recorded with every run.
@@ -343,11 +344,16 @@ fn classify(p: &Process, status: Option<Status>, parsed_ok: bool, model_ok: bool
         Status::Unknown => "unknown",
     }
 }
-fn solver_command(solver: &Solver, instance: &Instance, proof: &Path) -> Command {
+fn solver_command(solver: &Solver, instance: &Instance, proof: &Path, seed: usize) -> Command {
     let input = instance.plain.to_string_lossy();
     let proof = proof.to_string_lossy();
+    let seed = seed.to_string();
     let mut command = Command::new(&solver.exe);
-    command.args(solver.words[1..].iter().map(|word| word.replace("{input}", &input).replace("{proof}", &proof)));
+    command.args(
+        solver.words[1..]
+            .iter()
+            .map(|word| word.replace("{input}", &input).replace("{proof}", &proof).replace("{seed}", &seed)),
+    );
     command
 }
 
@@ -493,7 +499,7 @@ fn build_record(
 
 fn run_one(args: &RunArgs, solver: &Solver, instance: &Instance, index: usize, temp: &Path, meta: &Value) -> Value {
     let proof = temp.join(format!("proof-{index}.drat"));
-    let mut command = solver_command(solver, instance, &proof);
+    let mut command = solver_command(solver, instance, &proof, index % args.repeat);
     let result = match process(&mut command, args.timeout) {
         Err(error) => RunResult {
             process: Process::default(),
