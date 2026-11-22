@@ -97,6 +97,11 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   weight. Before spending fresh instances, estimate the pass probability from
   pilot data with a family-level simulation and size the cohort for 80%
   power at the smallest useful effect.
+- Replay with `sat-bench confirm --incumbent base --candidate reasons
+  --set benchmarks/sets/dev-confirm.tsv --control benchmarks/sets/dev-control.tsv
+  runs/confirm-reasons.jsonl`. Replace the candidate and file for another run.
+  Incomplete records never qualify for promotion. The default randomization
+  uses seed 927225.
 - The race observes blocks in their fixed random order, never in completion
   order (fast blocks finish first and would bias decisions toward easy
   instances), and applies the stopping rule only after each complete wave of
