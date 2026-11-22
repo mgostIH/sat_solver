@@ -20,6 +20,7 @@ use crate::config::{Config, ModePolicy, RestartPolicy, TargetPhases};
 use crate::heap::VarHeap;
 use crate::proof::{ProofFormat, ProofWriter};
 use crate::stats::Stats;
+use crate::vmtf::Vmtf;
 use crate::walk::Walker;
 use sat_types::{Cnf, Lit, Model, Status, Var};
 use std::io::Write;
@@ -123,6 +124,14 @@ pub struct Solver {
     seen: Vec<bool>,
     heap: VarHeap,
     var_inc: f64,
+    vmtf: Vmtf,
+    bumped: Vec<usize>,
+    bumped_mark: Vec<bool>,
+    reason_delay: u32,
+    reason_delay_count: u32,
+    decision_rate_biased: [f64; 2],
+    decision_rate_exp: [f64; 2],
+    decision_rate_saved: [u64; 2],
 
     trail: Vec<Lit>,
     trail_lim: Vec<usize>,
@@ -255,6 +264,14 @@ impl Solver {
             seen: Vec::new(),
             heap: VarHeap::default(),
             var_inc: 1.0,
+            vmtf: Vmtf::default(),
+            bumped: Vec::new(),
+            bumped_mark: Vec::new(),
+            reason_delay: 0,
+            reason_delay_count: 0,
+            decision_rate_biased: [0.0; 2],
+            decision_rate_exp: [1.0; 2],
+            decision_rate_saved: [0; 2],
             trail: Vec::new(),
             trail_lim: Vec::new(),
             qhead: 0,
@@ -400,6 +417,12 @@ impl Solver {
         self.target.resize(n, None);
         self.best.resize(n, None);
         self.seen.resize(n, false);
+        if self.config.focused_vmtf {
+            self.vmtf.grow(n);
+        }
+        if self.config.focused_vmtf || self.config.bump_reasons {
+            self.bumped_mark.resize(n, false);
+        }
         if self.level_stamp.len() < n + 1 {
             self.level_stamp.resize(n + 1, 0);
         }
@@ -688,6 +711,9 @@ impl Solver {
             self.vals[(!lit).code()] = 0;
             self.reason[v] = ClauseRef::NONE;
             self.phase[v] = lit.is_positive();
+            if self.config.focused_vmtf {
+                self.vmtf.unassign(v);
+            }
             if !self.heap.contains(v as u32) {
                 self.heap.insert(v as u32, &self.activity);
             }
@@ -845,6 +871,76 @@ impl Solver {
         heap.increased(v as u32, activity);
     }
 
+    // Kissat analyze.c:130-212: one reason edge from each learnt literal,
+    // abandoning additions when they exceed ten times the analyzed set.
+    fn bump_analyzed(&mut self, learnt: &[Lit]) {
+        let mode = usize::from(self.stable);
+        if self.config.bump_reasons {
+            let decisions = self.stats.decisions - self.decision_rate_saved[mode];
+            self.decision_rate_saved[mode] = self.stats.decisions;
+            self.decision_rate_biased[mode] += 0.00001 * (decisions as f64 - self.decision_rate_biased[mode]);
+            self.decision_rate_exp[mode] *= 0.99999;
+        }
+        let rate = if self.decision_rate_exp[mode] == 1.0 {
+            0.0
+        } else {
+            self.decision_rate_biased[mode] / (1.0 - self.decision_rate_exp[mode])
+        };
+        if self.config.bump_reasons {
+            if self.reason_delay_count > 0 {
+                self.reason_delay_count -= 1;
+            } else if rate < 10.0 {
+                let saved = self.bumped.len();
+                let limit = saved.saturating_mul(10);
+                for &lit in learnt {
+                    let v = lit.var().index();
+                    let reason = self.reason[v];
+                    if reason.is_none() {
+                        continue;
+                    }
+                    self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(reason) as u64);
+                    for &other in self.db.lits(reason) {
+                        let u = other.var().index();
+                        if u != v && self.level[u] > 0 && !self.bumped_mark[u] {
+                            self.bumped_mark[u] = true;
+                            self.bumped.push(u);
+                            if self.bumped.len() > limit {
+                                break;
+                            }
+                        }
+                    }
+                    if self.bumped.len() > limit {
+                        break;
+                    }
+                }
+                if self.bumped.len() > limit {
+                    for v in self.bumped.drain(saved..) {
+                        self.bumped_mark[v] = false;
+                    }
+                    self.reason_delay = self.reason_delay.saturating_add(1);
+                } else {
+                    self.reason_delay /= 2;
+                }
+                self.reason_delay_count = self.reason_delay;
+            }
+        }
+        if self.config.focused_vmtf && !self.stable {
+            self.bumped.sort_unstable_by_key(|&v| self.vmtf.stamp(v));
+            for &v in &self.bumped {
+                if !self.eliminated[v] && self.representatives[2 * v].var().index() == v {
+                    self.vmtf.bump(v, self.vals[2 * v] == 0);
+                }
+            }
+        } else {
+            for &v in &self.bumped {
+                Self::bump_var(v, &mut self.activity, &mut self.var_inc, &mut self.heap);
+            }
+        }
+        for v in self.bumped.drain(..) {
+            self.bumped_mark[v] = false;
+        }
+    }
+
     /// First-UIP analysis. Leaves the learnt clause in `self.learnt` with the
     /// asserting literal first and a highest-level other literal second;
     /// returns `(backjump_level, lbd)`.
@@ -879,7 +975,14 @@ impl Solver {
                 if !self.seen[v] && self.level[v] > 0 {
                     debug_assert!(self.vals[q.code()] < 0);
                     self.seen[v] = true;
-                    Self::bump_var(v, &mut self.activity, &mut self.var_inc, &mut self.heap);
+                    if self.config.focused_vmtf || self.config.bump_reasons {
+                        if !self.bumped_mark[v] {
+                            self.bumped_mark[v] = true;
+                            self.bumped.push(v);
+                        }
+                    } else {
+                        Self::bump_var(v, &mut self.activity, &mut self.var_inc, &mut self.heap);
+                    }
                     if self.level[v] >= current {
                         path_count += 1;
                     } else {
@@ -929,6 +1032,9 @@ impl Solver {
                 }
             }
             learnt.truncate(kept);
+        }
+        if self.config.focused_vmtf || self.config.bump_reasons {
+            self.bump_analyzed(&learnt);
         }
         for i in 0..self.analyze_clear.len() {
             let v = self.analyze_clear[i].var().index();
@@ -1160,7 +1266,9 @@ impl Solver {
                 self.stats.backjump_literals[mode] += (self.trail.len() - self.trail_lim[backjump as usize]) as u64;
                 self.cancel_until(backjump);
                 self.learn(lbd);
-                self.var_inc /= self.config.var_decay;
+                if !self.config.focused_vmtf || self.stable {
+                    self.var_inc /= self.config.var_decay;
+                }
                 self.update_lbd_averages(lbd);
                 if self.limit_reached(start_conflicts, true) {
                     return Episode::Done(Status::Unknown);
@@ -1271,6 +1379,11 @@ impl Solver {
                     return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
                 }
             }
+        }
+        if self.config.focused_vmtf && !self.stable {
+            let v = self.vmtf.pick(&self.vals, &self.eliminated, &self.representatives)?;
+            self.stats.decisions += 1;
+            return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
         }
         while let Some(v) = self.heap.pop_max(&self.activity) {
             let v = v as usize;
@@ -1443,6 +1556,9 @@ impl Solver {
         self.mode_budget = if self.mode_budget == 0 { elapsed.max(1) } else { self.mode_budget.saturating_mul(2) };
         self.mode_start_ticks = self.search_ticks();
         self.stable = !self.stable;
+        if self.config.focused_vmtf && !self.stable {
+            self.vmtf.reset_cursor();
+        }
         self.stats.mode_switches += 1;
     }
 

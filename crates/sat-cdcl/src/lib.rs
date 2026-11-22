@@ -13,6 +13,7 @@ mod heap;
 mod proof;
 mod solver;
 mod stats;
+mod vmtf;
 mod walk;
 
 pub use config::{Config, ModePolicy, RestartPolicy, TargetPhases};
