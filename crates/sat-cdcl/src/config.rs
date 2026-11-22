@@ -45,6 +45,8 @@ pub struct Config {
     pub tier2: u32,
     /// Enable block-UIP learnt-clause shrinking (Fleury and Biere, 2021).
     pub shrink: bool,
+    /// Resume long-clause replacement scans at their previous position (changes search trajectory).
+    pub watch_saved_position: bool,
     /// Probability of *attempting* a random decision (MiniSat semantics): a heap
     /// slot is drawn uniformly, and if that variable is already assigned the
     /// decision falls back to VSIDS. 0 disables random decisions.
@@ -130,6 +132,7 @@ impl Default for Config {
             tier1: 2,
             tier2: 2,
             shrink: false,
+            watch_saved_position: false,
             random_var_freq: 0.0,
             seed: 0,
             initial_phase: false,

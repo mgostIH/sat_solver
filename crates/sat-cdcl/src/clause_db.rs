@@ -1,4 +1,4 @@
-//! Clause arena: all clauses live in one `Vec<u32>` as `[len, meta, lits...]`.
+//! Clause arena: clauses are `[len, meta, lits..., optional search position]`.
 //!
 //! A [`ClauseRef`] is the word offset of a clause header. References stay valid
 //! until [`ClauseDb::compact`], which returns a [`Relocation`] that every holder
@@ -35,6 +35,9 @@ impl ClauseRef {
 
 const HEADER: usize = 2;
 
+/// Clauses shorter than this use the ordinary linear scan and no cursor word.
+pub(crate) const SAVED_POSITION_MIN_LEN: usize = 16;
+
 const LEARNT: u32 = 1 << 0;
 const DELETED: u32 = 1 << 1;
 const USED_SHIFT: u32 = 2;
@@ -48,6 +51,8 @@ pub(crate) const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 #[derive(Default)]
 pub(crate) struct ClauseDb {
     words: Vec<u32>,
+    /// Whether eligible clauses have an extra cursor word after their literals.
+    saved_positions: bool,
     /// Words occupied by deleted clauses, reclaimed by `compact`.
     wasted: usize,
     /// Literals in live irredundant (original) clauses.
@@ -74,10 +79,22 @@ impl Relocation {
 }
 
 impl ClauseDb {
+    pub fn new(saved_positions: bool) -> Self {
+        Self { saved_positions, ..Self::default() }
+    }
+
+    #[inline]
+    fn clause_words(&self, len: usize) -> usize {
+        HEADER + len + usize::from(self.saved_positions && len >= SAVED_POSITION_MIN_LEN)
+    }
+
     pub fn alloc(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> ClauseRef {
         debug_assert!(lits.len() >= 2);
         let offset = self.words.len();
-        assert!(offset + HEADER + lits.len() <= ClauseRef::MAX_OFFSET as usize, "clause arena exceeds 2^31 words");
+        assert!(
+            offset + self.clause_words(lits.len()) <= ClauseRef::MAX_OFFSET as usize,
+            "clause arena exceeds 2^31 words"
+        );
         self.words.push(lits.len() as u32);
         let mut meta = lbd.min(LBD_MAX) << LBD_SHIFT;
         if learnt {
@@ -88,6 +105,9 @@ impl ClauseDb {
             self.irredundant_lits += lits.len();
         }
         self.words.extend(lits.iter().map(|l| l.code() as u32));
+        if self.saved_positions && lits.len() >= SAVED_POSITION_MIN_LEN {
+            self.words.push(2);
+        }
         ClauseRef(offset as u32)
     }
 
@@ -117,6 +137,20 @@ impl ClauseDb {
         let words = &mut self.words[start..end];
         // SAFETY: as in `lits`; every `u32` is a valid `Lit` bit pattern.
         unsafe { &mut *(words as *mut [u32] as *mut [Lit]) }
+    }
+
+    /// The cursor is an index in `2..len`; swaps of watches never change clause length.
+    #[inline]
+    pub fn saved_position(&self, cref: ClauseRef) -> usize {
+        debug_assert!(self.saved_positions && self.len(cref) >= SAVED_POSITION_MIN_LEN);
+        self.words[cref.raw() as usize + HEADER + self.len(cref)] as usize
+    }
+
+    #[inline]
+    pub fn set_saved_position(&mut self, cref: ClauseRef, position: usize) {
+        let len = self.len(cref);
+        debug_assert!(self.saved_positions && len >= SAVED_POSITION_MIN_LEN && (2..len).contains(&position));
+        self.words[cref.raw() as usize + HEADER + len] = position as u32;
     }
 
     #[inline]
@@ -187,7 +221,7 @@ impl ClauseDb {
     pub fn delete(&mut self, cref: ClauseRef) {
         debug_assert!(!self.is_deleted(cref));
         *self.meta_mut(cref) |= DELETED;
-        self.wasted += HEADER + self.len(cref);
+        self.wasted += self.clause_words(self.len(cref));
         if !self.is_learnt(cref) {
             self.irredundant_lits -= self.len(cref);
         }
@@ -205,7 +239,7 @@ impl ClauseDb {
 
     /// Offset immediately after this clause, even if it has been deleted.
     pub fn next_offset(&self, cref: ClauseRef) -> usize {
-        cref.raw() as usize + HEADER + self.len(cref)
+        cref.raw() as usize + self.clause_words(self.len(cref))
     }
 
     /// All clause references in arena order, including deleted ones.
@@ -214,7 +248,7 @@ impl ClauseDb {
         std::iter::from_fn(move || {
             (at < self.words.len()).then(|| {
                 let cref = ClauseRef(at as u32);
-                at += HEADER + self.words[at] as usize;
+                at += self.clause_words(self.words[at] as usize);
                 cref
             })
         })
@@ -231,7 +265,7 @@ impl ClauseDb {
         let mut at = 0usize;
         while at < old.len() {
             let len = old[at] as usize;
-            let size = HEADER + len;
+            let size = self.clause_words(len);
             if old[at + 1] & DELETED == 0 {
                 let new_at = new.len() as u32;
                 new.extend_from_slice(&old[at..at + size]);
@@ -269,6 +303,25 @@ mod tests {
         assert!(db.is_learnt(c2) && db.used(c2) == 2 && db.lbd(c2) == 3);
         assert_eq!(db.refs().collect::<Vec<_>>(), [a2, c2]);
         assert_eq!(db.wasted_fraction(), 0.0);
+    }
+
+    #[test]
+    fn cursor_layout_and_compaction_preserve_positions() {
+        let mut db = ClauseDb::new(true);
+        let short = db.alloc(&lits(&[1, 2]), false, 0);
+        let long_lits = lits(&(1..=SAVED_POSITION_MIN_LEN as i32).collect::<Vec<_>>());
+        let long = db.alloc(&long_lits, true, 2);
+        let other = db.alloc(&lits(&[3, 4, 5]), true, 3);
+        assert_eq!(long.raw() as usize, HEADER + 2);
+        assert_eq!(other.raw() as usize, long.raw() as usize + HEADER + long_lits.len() + 1);
+        db.set_saved_position(long, 9);
+        db.delete(short);
+        assert_eq!(db.refs().collect::<Vec<_>>(), [short, long, other]);
+        let reloc = db.compact();
+        let moved = reloc.get(long);
+        assert_eq!(db.saved_position(moved), 9);
+        assert_eq!(db.lits(moved), long_lits);
+        assert_eq!(db.refs().collect::<Vec<_>>(), [moved, reloc.get(other)]);
     }
 
     #[test]

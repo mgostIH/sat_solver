@@ -70,6 +70,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("vivify", vivify_stress()),
         ("stress", stress.clone()),
         ("shrink-stress", Config { shrink: true, ..stress.clone() }),
+        ("saved-position", Config { watch_saved_position: true, ..stress.clone() }),
         ("shrink-tiers", Config { shrink: true, tier2: 3, ..stress.clone() }),
         ("tiers", Config { tier2: 3, ..stress.clone() }),
         ("stress-luby", Config { restart: RestartPolicy::Luby { unit: 1 }, ..stress }),

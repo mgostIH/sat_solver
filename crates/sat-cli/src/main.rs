@@ -106,6 +106,9 @@ struct Args {
     /// Disable learnt-clause vivification.
     #[arg(long)]
     no_vivify: bool,
+    /// Resume long-clause watch replacement scans at their saved positions.
+    #[arg(long)]
+    watch_saved_position: bool,
     #[arg(long, default_value_t = 0.0)]
     random_freq: f64,
     #[arg(long, default_value_t = 0)]
@@ -174,6 +177,7 @@ fn config(args: &Args) -> Config {
         subsume_min_effort: args.subsume_min_effort,
         subsume_effort_permille: args.subsume_effort_permille,
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
+        watch_saved_position: args.watch_saved_position,
         random_var_freq: args.random_freq,
         seed: args.seed,
         minimize: !args.no_minimize,

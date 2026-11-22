@@ -8,6 +8,8 @@ pub struct Stats {
     pub random_decisions: u64,
     /// Literals dequeued by unit propagation.
     pub propagations: u64,
+    /// Candidate literals inspected while searching for replacement watches.
+    pub watch_replacement_probes: u64,
     pub conflicts: u64,
     pub restarts: u64,
     /// Search counters indexed by mode: focused (0), stable (1).
@@ -82,11 +84,12 @@ impl fmt::Display for Stats {
         } else {
             100.0 * (1.0 - self.learnt_literals as f64 / self.learnt_literals_raw as f64)
         };
-        let rows: [(&str, String); 42] = [
+        let rows: [(&str, String); 43] = [
             ("solves", self.solves.to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
             ("propagations", self.propagations.to_string()),
+            ("watch_replacement_probes", self.watch_replacement_probes.to_string()),
             ("conflicts", self.conflicts.to_string()),
             ("restarts", self.restarts.to_string()),
             ("ticks", self.ticks.to_string()),

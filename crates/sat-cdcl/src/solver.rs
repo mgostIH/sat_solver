@@ -15,7 +15,7 @@
 //! - Target and best phase snapshots contain only literals from conflict-free trail prefixes.
 //!   Their assigned counts are lengths of those prefixes, not counts of set phase entries.
 
-use crate::clause_db::{ClauseDb, ClauseRef};
+use crate::clause_db::{ClauseDb, ClauseRef, SAVED_POSITION_MIN_LEN};
 use crate::config::{Config, ModePolicy, RestartPolicy, TargetPhases};
 use crate::heap::VarHeap;
 use crate::proof::{ProofFormat, ProofWriter};
@@ -204,6 +204,7 @@ impl Solver {
         let stable = matches!(config.mode, ModePolicy::Stable);
         let next_rephase = config.rephase_int;
         let next_inprocess = config.inprocess_int;
+        let saved_positions = config.watch_saved_position;
         Solver {
             config,
             ok: true,
@@ -224,7 +225,7 @@ impl Solver {
             trail: Vec::new(),
             trail_lim: Vec::new(),
             qhead: 0,
-            db: ClauseDb::default(),
+            db: ClauseDb::new(saved_positions),
             learnts: Vec::new(),
             learnt: Vec::new(),
             analyze_stack: Vec::new(),
@@ -582,6 +583,8 @@ impl Solver {
                 }
                 let cref = w.cref();
                 self.stats.ticks += 1;
+                let saved = self.config.watch_saved_position && self.db.len(cref) >= SAVED_POSITION_MIN_LEN;
+                let start = if saved { self.db.saved_position(cref) } else { 2 };
                 let lits = self.db.lits_mut(cref);
                 if lits[0] == false_lit {
                     lits.swap(0, 1);
@@ -594,15 +597,33 @@ impl Solver {
                     j += 1;
                     continue;
                 }
-                for k in 2..lits.len() {
+                for k in start..lits.len() {
                     let candidate = lits[k];
                     if self.vals[candidate.code()] >= 0 {
                         lits[1] = candidate;
                         lits[k] = false_lit;
+                        self.stats.watch_replacement_probes += (k - start + 1) as u64;
+                        if saved {
+                            let next = if k + 1 == lits.len() { 2 } else { k + 1 };
+                            self.db.set_saved_position(cref, next);
+                        }
                         self.watches[candidate.code()].push(kept);
                         continue 'next_watch;
                     }
                 }
+                // Wrap only for saved-position scans. Each candidate is visited at most once.
+                for k in 2..start {
+                    let candidate = lits[k];
+                    if self.vals[candidate.code()] >= 0 {
+                        lits[1] = candidate;
+                        lits[k] = false_lit;
+                        self.stats.watch_replacement_probes += (lits.len() - start + k - 1) as u64;
+                        self.db.set_saved_position(cref, k + 1);
+                        self.watches[candidate.code()].push(kept);
+                        continue 'next_watch;
+                    }
+                }
+                self.stats.watch_replacement_probes += (lits.len() - 2) as u64;
                 ws[j] = kept;
                 j += 1;
                 if self.vals[first.code()] < 0 {
@@ -1441,6 +1462,22 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn saved_watch_position_wraps_and_advances() {
+        let mut s = Solver::new(Config { watch_saved_position: true, ..Config::default() });
+        s.ensure_vars(SAVED_POSITION_MIN_LEN as u32);
+        let clause = lits(&(1..=SAVED_POSITION_MIN_LEN as i32).collect::<Vec<_>>());
+        let cref = s.db.alloc(&clause, false, 0);
+        s.attach(cref);
+        s.db.set_saved_position(cref, SAVED_POSITION_MIN_LEN - 1);
+        s.assign(lits(&[-(SAVED_POSITION_MIN_LEN as i32)])[0], ClauseRef::NONE);
+        s.assign(lits(&[-1])[0], ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        assert!(s.db.lits(cref)[..2].contains(&lits(&[3])[0]));
+        assert_eq!(s.db.saved_position(cref), 3);
+        assert_eq!(s.stats.watch_replacement_probes, 2);
     }
 
     #[test]
