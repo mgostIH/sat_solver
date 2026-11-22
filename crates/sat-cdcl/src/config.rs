@@ -41,7 +41,7 @@ pub struct Config {
     pub eliminate: bool,
     /// Initial conflict interval between elimination rounds; zero disables later rounds.
     pub eliminate_int: u64,
-    /// Maximum occurrences of either polarity considered for elimination.
+    /// Maximum combined occurrences of a non-pure pivot, or occurrences of a pure pivot.
     pub eliminate_occ_limit: usize,
     /// Maximum length of a generated resolvent.
     pub eliminate_clause_limit: usize,

@@ -5,7 +5,8 @@
 
 use super::{ClauseRef, Lit, Solver};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -132,17 +133,32 @@ impl Solver {
             {
                 continue;
             }
-            let pos: Vec<_> = occurrences[2 * v].iter().copied().filter(|&c| !self.db.is_deleted(c)).collect();
-            let neg: Vec<_> = occurrences[2 * v + 1].iter().copied().filter(|&c| !self.db.is_deleted(c)).collect();
-            ticks = ticks.saturating_add((occurrences[2 * v].len() + occurrences[2 * v + 1].len()) as u64);
+            let mut pos = Vec::new();
+            let mut neg = Vec::new();
+            for (code, collected) in [(2 * v, &mut pos), (2 * v + 1, &mut neg)] {
+                for &cref in &occurrences[code] {
+                    ticks = ticks.saturating_add(1);
+                    if ticks >= budget || interrupted(ticks) {
+                        break 'candidates;
+                    }
+                    if !self.db.is_deleted(cref) {
+                        collected.push(cref);
+                        if collected.len() > self.config.eliminate_occ_limit {
+                            continue 'candidates;
+                        }
+                    }
+                }
+            }
             if pos.len() + neg.len() == 0
-                || pos.len() > self.config.eliminate_occ_limit
-                || neg.len() > self.config.eliminate_occ_limit
+                || (!pos.is_empty()
+                    && !neg.is_empty()
+                    && pos.len().saturating_add(neg.len()) > self.config.eliminate_occ_limit)
             {
                 continue;
             }
             let max_resolvents = (pos.len() + neg.len()).saturating_add(bound);
             let mut resolvents = Vec::new();
+            let mut resolvent_hashes = HashSet::new();
             for &a in &pos {
                 for &b in &neg {
                     ticks = ticks.saturating_add((self.db.len(a) + self.db.len(b)) as u64);
@@ -177,6 +193,39 @@ impl Solver {
                     }
                     if tautology {
                         continue;
+                    }
+                    resolvent.sort_unstable();
+                    if let Some(least) = resolvent.iter().min_by_key(|lit| occurrences[lit.code()].len()) {
+                        let mut already_present = false;
+                        for &cref in &occurrences[least.code()] {
+                            ticks = ticks.saturating_add(1);
+                            if ticks >= budget || interrupted(ticks) {
+                                break 'candidates;
+                            }
+                            if self.db.is_deleted(cref) || self.db.len(cref) != resolvent.len() {
+                                continue;
+                            }
+                            ticks = ticks.saturating_add(self.db.len(cref) as u64);
+                            if self.db.lits(cref).iter().all(|lit| marks[lit.code()] == stamp) {
+                                already_present = true;
+                                break;
+                            }
+                        }
+                        if already_present {
+                            continue;
+                        }
+                    }
+                    let mut hasher = DefaultHasher::new();
+                    resolvent.hash(&mut hasher);
+                    let hash = hasher.finish();
+                    if !resolvent_hashes.insert(hash) {
+                        ticks = ticks.saturating_add((resolvents.len() as u64).saturating_mul(resolvent.len() as u64));
+                        if ticks >= budget || interrupted(ticks) {
+                            break 'candidates;
+                        }
+                        if resolvents.contains(&resolvent) {
+                            continue;
+                        }
                     }
                     if resolvent.len() > self.config.eliminate_clause_limit || resolvents.len() >= max_resolvents {
                         continue 'candidates;
@@ -316,6 +365,21 @@ impl Solver {
         }
         if self.stats.eliminated_vars == self.stats.eliminate_restored {
             self.extension.clear();
+        } else {
+            let live = (self.stats.eliminated_vars - self.stats.eliminate_restored) as usize;
+            let dead = self.extension.len() - live;
+            if dead >= 64 && dead >= live {
+                let mut next = 0;
+                self.extension.retain(|record| {
+                    if let Some(record) = record {
+                        self.elimination_index[record.variable] = next;
+                        next += 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
         }
         for clause in clauses {
             if !self.add_clause(&clause) {
@@ -412,5 +476,70 @@ mod tests {
         assert!(!solver.eliminated[0] && !solver.eliminated[1]);
         check_model(&cnf, &solver.model().unwrap()).unwrap();
         assert_eq!(solver.model_value(!x), Some(true));
+    }
+
+    #[test]
+    fn re_elimination_deduplicates_and_compacts_extension() {
+        let lits: Vec<_> = (0..6).map(|v| Var::from_index(v).positive()).collect();
+        let [x, y, z, t, w, u] = lits[..] else { unreachable!() };
+        let mut solver = Solver::new(Config {
+            eliminate: true,
+            eliminate_min_effort: 1_000_000,
+            subsume: false,
+            ..Config::default()
+        });
+        let mut cnf = Cnf::with_vars(6);
+        for clause in [&[x, y][..], &[!x, z][..], &[t, w][..], &[!t, u][..]] {
+            cnf.add_clause(clause);
+            solver.add_clause(clause);
+        }
+        solver.assumptions = vec![y, z, w, u];
+        solver.eliminate();
+        assert!(solver.eliminated[0] && solver.eliminated[3]);
+        assert_eq!(solver.stats.eliminate_resolvents, 2);
+        for _ in 0..160 {
+            solver.restore_literals(&[x]);
+            assert!(solver.eliminated[3]);
+            solver.eliminate();
+            assert_eq!(solver.stats.eliminate_resolvents, 2);
+            assert!(solver.extension.len() <= 65);
+        }
+        let live = solver.db.refs().filter(|&c| !solver.db.is_deleted(c) && !solver.db.is_learnt(c)).count();
+        assert_eq!(live, 2);
+        solver.restore_literals(&[x, t]);
+        assert!(solver.extension.is_empty());
+        solver.assumptions.clear();
+        assert_eq!(solver.solve(), Status::Sat);
+        check_model(&cnf, &solver.model().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn duplicate_resolvents_in_one_batch_are_added_once() {
+        let x = Var::from_index(0).positive();
+        let a = Var::from_index(1).positive();
+        let b = Var::from_index(2).positive();
+        let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::default() });
+        for clause in [&[x, a, b][..], &[x, a][..], &[!x, b][..]] {
+            solver.add_clause(clause);
+        }
+        solver.assumptions = vec![a, b];
+        solver.eliminate();
+        assert!(solver.eliminated[0]);
+        assert_eq!(solver.stats.eliminate_resolvents, 1);
+    }
+
+    #[test]
+    fn occurrence_limit_counts_both_polarities() {
+        let x = Var::from_index(0).positive();
+        let a = Var::from_index(1).positive();
+        let b = Var::from_index(2).positive();
+        let mut solver =
+            Solver::new(Config { eliminate: true, eliminate_occ_limit: 3, subsume: false, ..Config::default() });
+        for clause in [&[x, a][..], &[x, b][..], &[!x, a][..], &[!x, b][..]] {
+            solver.add_clause(clause);
+        }
+        solver.assumptions = vec![a, b];
+        solver.eliminate();
+        assert!(!solver.eliminated[0]);
     }
 }
