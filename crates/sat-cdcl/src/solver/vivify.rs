@@ -127,6 +127,7 @@ impl Solver {
         self.vivify_candidates = candidates;
         self.vivify_clause = clause;
         if shortened {
+            self.remove_deleted_watches();
             self.maybe_collect_garbage();
         }
     }
