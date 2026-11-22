@@ -47,3 +47,18 @@ On the sign statistic, which capping preserves exactly, no arm is distinguishabl
 ## Decision
 
 None of these opt-in features shows an effect at a 20 s-equivalent budget on `dev-race`. Keep them opt-in, and race nothing further from this group without a mechanism-level reason to expect a change.
+
+## Combined opt-ins (later the same day)
+
+Mechanism reason: kissat's `--probe=false` ablation, which switches off a whole bundle (congruence, substitution, backbone, vivification, sweeping, factoring), timed out on 37 of our 81 lost instances, and `--factor --eliminate` was worse than either flag alone on 8 probe instances, so interactions mattered more than single features.
+
+The first attempt (salt 9, `main-3f1a537`) aborted on a crash: `--sweep --factor` inserted sweep consequences through the external clause API, which remaps literals once factoring creates extension variables. Fixed in `5ddb443`, with differential configurations that combine all opt-in passes; the full combination then ran over all 292 `dev-race` instances with no crash or wrong answer.
+
+Tick race, salt 10, `main-5ddb443`, 292 blocks, 69 families, against the default:
+
+| Arm | Flags | W/L/T | Net wins/block (95% CI) | Log-ratio bounds | Solved (arm/default, capped) |
+|---|---|---:|---:|---:|---:|
+| bundle | `--eliminate --probe --substitute --sweep --factor --eager-subsume` | 50/31/211 | +0.065 [−0.010, 0.140] | [+0.053, +0.124] | 222/218 |
+| noelim | same without `--eliminate` | 51/35/206 | +0.055 [−0.020, 0.130] | [+0.069, +0.132] | 225/218 |
+
+Both undecided, both more positive than any single opt-in so far. Candidate for a pre-registered confirmation once the factoring/elimination integration (FactorElim) is settled.
