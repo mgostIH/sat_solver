@@ -2,9 +2,9 @@
 
 ## Method
 
-The mechanism and outcome measurements below are for the original
-implementation at commit `2f1f92415e`, before the subsequent review fixes to
-budget accounting and interruption. They do not measure the revised pass.
+The mechanism and original outcome tables below are for commit `2f1f92415e`,
+before the subsequent review fixes. The final-code outcome replay is reported
+in the review follow-up.
 
 The opt-in root pass follows the occurrence-ordered candidate and quotient-growth
 scheme in Kissat 4.0.4 `src/factor.c:151–175,211–235,325–497`. Like its
@@ -71,7 +71,7 @@ hit the 100-million-tick pass budget. Raw records:
 [`native`](2026-11-22-factor-native-mechanism.jsonl) and
 [`Kissat`](2026-11-22-factor-native-kissat.jsonl).
 
-## Tick-budgeted outcome
+## Original tick-budgeted outcome
 
 Paired sequential arms, four concurrent pairs, seed 0, 5,300,000,000
 work-ticks per arm and a 900-second safety timeout. The 81 lost inputs are
@@ -151,3 +151,40 @@ factor-sensitive `4fdcf424` and `758f9ed6` proofs all returned explicit
 UNKNOWN in 0.540 seconds under shared load; `--tick-limit 3597001` stopped with
 3,597,001 total work-ticks and one factoring tick. Timing is a responsiveness
 observation, not a performance comparison.
+
+A further review found that scan-cap exhaustion discarded the best completed
+matrix. Commit `cacb27cc57` reserves its installation work when the snapshot
+is recorded; deadline, termination and user-limit checks still guard the
+atomic rewrite. On the 1,200-variable clique, the revised pass spent exactly
+100,000,000 factoring ticks, introduced one variable and removed 25,871
+clauses; `1ea68d00` again introduced two and removed 16,374. The cap-expiry
+and external-interruption paths have regression tests.
+Fmt, clippy, release tests and the four default-trajectory replays passed
+again. The generated proof and the `4fdcf424` and `758f9ed6` proofs were
+rechecked with explicit `s VERIFIED` and exit 0.
+The measurement binary SHA-256 was
+`2d3cf43986cc83fc042234369214326d168704572d8788793826772c5f1bd704`.
+The final clique deadline and work-limit replays returned UNKNOWN in 0.547 s
+and at 3,597,001 work-ticks respectively, with no replacement in either run.
+
+### Final-code tick-budgeted outcome
+
+The paired 5.3-billion-work-tick, seed-0 experiment was rerun on code commit
+`cacb27cc57` with the same 81 lost and 40 `dev-control` instances, commands,
+four-worker concurrency and 900-second safety timeout as above. There were no
+wall timeouts, missing tick counts or paired status disagreements. The CLI
+checked SAT models; UNSAT claims in this table are unchecked.
+
+| Cohort | Arm | SAT | UNSAT unchecked | Solved | Total work-ticks | Median solved work-ticks |
+|---|---|---:|---:|---:|---:|---:|
+| Lost (81) | default | 2 | 0 | 2 | 426773703485 | 4036050029.5 |
+| Lost (81) | factor | 8 | 11 | 19 | 366846082921 | 1906428027 |
+| Control (40) | default | 10 | 19 | 29 | 78192003316 | 100742550 |
+| Control (40) | factor | 10 | 20 | 30 | 69447190255 | 57482318.5 |
+
+The final replay again has 17 gains and no losses on lost, one gain and no
+losses on controls. Among the two lost and 29 control instances solved by both
+arms, median factor/default tick ratios were 0.993 and 1.003 respectively.
+These tick-capped results are not directly comparable to the SBVA transfer
+table's 60-second wall limits. Raw records:
+[`factor-native-final-ticks.jsonl`](2026-11-22-factor-native-final-ticks.jsonl).
