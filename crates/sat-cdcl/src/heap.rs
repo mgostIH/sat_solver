@@ -57,10 +57,11 @@ impl VarHeap {
 
     fn sift_up(&mut self, mut i: usize, activity: &[f64]) {
         let var = self.heap[i];
+        let score = activity[var as usize];
         while i > 0 {
             let parent = (i - 1) / 2;
             let p = self.heap[parent];
-            if activity[p as usize] >= activity[var as usize] {
+            if activity[p as usize] >= score {
                 break;
             }
             self.heap[i] = p;
@@ -73,20 +74,24 @@ impl VarHeap {
 
     fn sift_down(&mut self, mut i: usize, activity: &[f64]) {
         let var = self.heap[i];
+        let score = activity[var as usize];
         let n = self.heap.len();
         loop {
             let left = 2 * i + 1;
             if left >= n {
                 break;
             }
+            let left_var = self.heap[left];
+            let left_score = activity[left_var as usize];
             let right = left + 1;
-            let child = if right < n && activity[self.heap[right] as usize] > activity[self.heap[left] as usize] {
-                right
+            let (child, c, child_score) = if right < n {
+                let right_var = self.heap[right];
+                let right_score = activity[right_var as usize];
+                if right_score > left_score { (right, right_var, right_score) } else { (left, left_var, left_score) }
             } else {
-                left
+                (left, left_var, left_score)
             };
-            let c = self.heap[child];
-            if activity[c as usize] <= activity[var as usize] {
+            if child_score <= score {
                 break;
             }
             self.heap[i] = c;

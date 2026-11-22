@@ -731,15 +731,15 @@ impl Solver {
     // ------------------------------------------------------------------
     // Conflict analysis
 
-    fn bump_var(&mut self, v: usize) {
-        self.activity[v] += self.var_inc;
-        if self.activity[v] > 1e100 {
-            for a in &mut self.activity {
+    fn bump_var(v: usize, activity: &mut [f64], var_inc: &mut f64, heap: &mut VarHeap) {
+        activity[v] += *var_inc;
+        if activity[v] > 1e100 {
+            for a in activity.iter_mut() {
                 *a *= 1e-100;
             }
-            self.var_inc *= 1e-100;
+            *var_inc *= 1e-100;
         }
-        self.heap.increased(v as u32, &self.activity);
+        heap.increased(v as u32, activity);
     }
 
     /// First-UIP analysis. Leaves the learnt clause in `self.learnt` with the
@@ -767,16 +767,15 @@ impl Solver {
                 let used = if self.db.lbd(confl) <= self.config.tier2 { 2 } else { 1 };
                 self.db.set_used(confl, used);
             }
-            for k in 0..self.db.len(confl) {
-                let q = self.db.lit(confl, k);
+            for &q in self.db.lits(confl) {
                 if pivot.is_some_and(|p| p.var() == q.var()) {
                     continue;
                 }
                 let v = q.var().index();
                 if !self.seen[v] && self.level[v] > 0 {
-                    debug_assert!(self.value(q) < 0);
+                    debug_assert!(self.vals[q.code()] < 0);
                     self.seen[v] = true;
-                    self.bump_var(v);
+                    Self::bump_var(v, &mut self.activity, &mut self.var_inc, &mut self.heap);
                     if self.level[v] >= current {
                         path_count += 1;
                     } else {
@@ -867,8 +866,7 @@ impl Solver {
         while let Some(q) = self.analyze_stack.pop() {
             let reason = self.reason[q.var().index()];
             debug_assert!(!reason.is_none());
-            for k in 0..self.db.len(reason) {
-                let l = self.db.lit(reason, k);
+            for &l in self.db.lits(reason) {
                 if l.var() == q.var() {
                     continue;
                 }
