@@ -6,7 +6,7 @@ Where does the first CDCL implementation stand against pinned Kissat and CaDiCaL
 
 ## Setup
 
-- **Commit:** `2a86c27` (clean tree, recorded in every JSONL record).
+- **Commit:** `2dac1b6` (clean tree). The JSONL records `2a86c27`, the same tree before PDFs were removed from history. Code is identical.
 - **Host:** AMD Ryzen 9 9950X with the `powersave` cpufreq governor (amd-pstate) and THP `madvise`. No other benchmark or build jobs ran during the run.
 - **Tools:**
 

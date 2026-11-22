@@ -6,7 +6,7 @@ Every solver here (ours, kissat, cadical) is single-threaded. On this 16-core/32
 
 ## Setup
 
-- **Commit:** `f81d0ea` (clean tree).
+- **Commit:** `892ac2c` (clean tree). The JSONL records `f81d0ea`, the same tree before PDFs were removed from history. Code is identical.
 - **Host:** Ryzen 9 9950X, `powersave` governor, otherwise idle. Tool versions as in [2026-11-22-dev-baseline](2026-11-22-dev-baseline.md).
 - **Solvers:** kissat and cadical on the 29-instance dev suite, 30 s timeout, no proofs. SAT models are still checked.
 - **Concurrency:** `--jobs` 1 (2 repeats), and 8, 16, 32 (4 repeats each, so the machine stays loaded).
