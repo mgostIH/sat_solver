@@ -58,6 +58,7 @@ fn configs() -> Vec<(&'static str, Config)> {
             },
         ),
         ("switch-walk", switch_walk()),
+        ("vivify", vivify_stress()),
         ("stress", stress.clone()),
         ("stress-luby", Config { restart: RestartPolicy::Luby { unit: 1 }, ..stress }),
     ]
@@ -73,6 +74,16 @@ fn switch_walk() -> Config {
         // Above twice the setup cost of every test formula, so walks are not skipped.
         walk_min_effort: 20_000,
         walk_effort_permille: 0,
+        ..Config::default()
+    }
+}
+
+fn vivify_stress() -> Config {
+    Config {
+        vivify_int: 1,
+        vivify_lbd: u32::MAX,
+        vivify_min_effort: 100_000,
+        vivify_effort_permille: 0,
         ..Config::default()
     }
 }
@@ -130,6 +141,18 @@ fn phase_machinery_runs_on_small_formulas() {
     assert!(total.mode_switches > 0, "{total}");
     assert!(total.rephase_original > 0 && total.rephase_inverted > 0 && total.rephase_best > 0, "{total}");
     assert!(total.rephase_walk > total.walks_skipped && total.walk_flips > 0, "{total}");
+}
+
+#[test]
+fn vivification_shortens_generated_clauses() {
+    let mut rng = Rng::new(77);
+    let mut shortened = 0;
+    for _ in 0..20 {
+        let cnf = generate::random_ksat(&mut rng, 40, 170, 3).unwrap();
+        let (_, stats) = solve_certified(&cnf, &vivify_stress(), None);
+        shortened += stats.vivify_shortened;
+    }
+    assert!(shortened > 0, "vivification did not shorten any clauses");
 }
 
 #[test]
