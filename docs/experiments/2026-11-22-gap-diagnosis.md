@@ -22,6 +22,8 @@ On the 8 dev instances with the worst time ratio to kissat ([baseline](2026-11-2
 
 In the ablation column, each factor is how many more conflicts kissat needs with that one feature switched off.
 
+Correction (same day): kissat 4.0.4 has no failed-literal probing. Its `--probe` switch gates a probing phase (`src/probe.c`) that runs congruence closure, equivalent-literal substitution, the binary-clause backbone, vivification and SAT sweeping. "probe ×N" therefore measures that bundle. Our failed-literal probing and binary-graph substitution did not reduce conflicts on ad9eb9 or 65138a ([probe/ELS note](2026-11-22-probe-els.md)), so the ad9eb9 gap points to sweeping and congruence closure (sweep alone ×12).
+
 | Instance (family, result) | Time ÷ kissat | Conflicts ÷ kissat | Time per conflict ÷ kissat | Ours ÷ plain kissat (conflicts / time) | Largest kissat ablation effects |
 |---|---:|---:|---:|---|---|
 | ad9eb9 (termination analysis, UNSAT) | 49× | 21.8× | 2.3× | 1.2× / 1.4× | probe ×15, sweep ×12, simplify ×14 |
