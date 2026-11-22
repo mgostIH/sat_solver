@@ -1,5 +1,23 @@
 use std::fmt;
 
+/// One completed sweep round. `skipped_assigned` counts candidates assigned
+/// since scheduling; `candidates - visited` remain unvisited in this round.
+#[derive(Clone, Debug)]
+pub struct SweepRound {
+    pub conflicts: u64,
+    pub substituted_vars: u64,
+    pub units: u64,
+    pub budget: u64,
+    pub ticks: u64,
+    pub candidates: usize,
+    pub visited: usize,
+    pub environments: u64,
+    pub skipped_assigned: usize,
+    pub sat: u64,
+    pub unsat: u64,
+    pub unknown: u64,
+}
+
 /// Cumulative counters over all `solve` calls of a solver.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -60,6 +78,27 @@ pub struct Stats {
     pub substitute_rounds: u64,
     pub substituted_vars: u64,
     pub substitute_ticks: u64,
+    pub sweep_rounds: u64,
+    /// Conflict count when the first sweep started.
+    pub sweep_first_conflict: u64,
+    pub sweep_environments: u64,
+    pub sweep_environment_vars: u64,
+    pub sweep_environment_clauses: u64,
+    pub sweep_sat: u64,
+    pub sweep_unsat: u64,
+    pub sweep_unknown: u64,
+    pub sweep_flips: u64,
+    pub sweep_units: u64,
+    pub sweep_equivalences: u64,
+    /// Variables merged by substitution immediately following a sweeping round.
+    pub sweep_substituted_vars: u64,
+    /// Mini-solver construction and search work, included in sweep ticks.
+    pub sweep_setup_ticks: u64,
+    pub sweep_mini_ticks: u64,
+    pub sweep_ticks: u64,
+    pub sweep_seconds: f64,
+    /// Per-round conflict count, cumulative substituted variables and swept units.
+    pub sweep_timeline: Vec<SweepRound>,
     pub eliminate_rounds: u64,
     pub eliminated_vars: u64,
     pub eliminate_resolvents: u64,
@@ -107,7 +146,7 @@ impl fmt::Display for Stats {
         } else {
             100.0 * (1.0 - self.learnt_literals as f64 / self.learnt_literals_raw as f64)
         };
-        let rows: [(&str, String); 65] = [
+        let rows = [
             ("solves", self.solves.to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
@@ -138,6 +177,22 @@ impl fmt::Display for Stats {
             ("substitute_rounds", self.substitute_rounds.to_string()),
             ("substituted_vars", self.substituted_vars.to_string()),
             ("substitute_ticks", self.substitute_ticks.to_string()),
+            ("sweep_rounds", self.sweep_rounds.to_string()),
+            ("sweep_first_conflict", self.sweep_first_conflict.to_string()),
+            ("sweep_environments", self.sweep_environments.to_string()),
+            ("sweep_environment_vars", self.sweep_environment_vars.to_string()),
+            ("sweep_environment_clauses", self.sweep_environment_clauses.to_string()),
+            ("sweep_sat", self.sweep_sat.to_string()),
+            ("sweep_unsat", self.sweep_unsat.to_string()),
+            ("sweep_unknown", self.sweep_unknown.to_string()),
+            ("sweep_flips", self.sweep_flips.to_string()),
+            ("sweep_units", self.sweep_units.to_string()),
+            ("sweep_equivalences", self.sweep_equivalences.to_string()),
+            ("sweep_substituted_vars", self.sweep_substituted_vars.to_string()),
+            ("sweep_setup_ticks", self.sweep_setup_ticks.to_string()),
+            ("sweep_mini_ticks", self.sweep_mini_ticks.to_string()),
+            ("sweep_ticks", self.sweep_ticks.to_string()),
+            ("sweep_seconds", format!("{:.6}", self.sweep_seconds)),
             ("eliminate_rounds", self.eliminate_rounds.to_string()),
             ("eliminated_vars", self.eliminated_vars.to_string()),
             ("eliminate_resolvents", self.eliminate_resolvents.to_string()),
@@ -176,6 +231,24 @@ impl fmt::Display for Stats {
         ];
         for (name, value) in rows {
             writeln!(f, "{name:<20} {value}")?;
+        }
+        for round in &self.sweep_timeline {
+            writeln!(
+                f,
+                "sweep_timeline {} {} {} {} {} {} {} {} {} {} {} {}",
+                round.conflicts,
+                round.substituted_vars,
+                round.units,
+                round.budget,
+                round.ticks,
+                round.candidates,
+                round.visited,
+                round.environments,
+                round.skipped_assigned,
+                round.sat,
+                round.unsat,
+                round.unknown
+            )?;
         }
         for (i, mode) in ["focused", "stable"].iter().enumerate() {
             for (name, values) in [

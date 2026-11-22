@@ -31,6 +31,7 @@ mod eliminate;
 mod probe;
 mod substitute;
 mod subsume;
+mod sweep;
 
 const BINARY_FLAG: u32 = 1 << 31;
 
@@ -184,6 +185,15 @@ pub struct Solver {
     inprocess_count: u64,
     next_substitute: u64,
     substitute_count: u64,
+    next_sweep: u64,
+    sweep_interval: u64,
+    last_sweep_search_ticks: u64,
+    sweep_cursor: usize,
+    sweep_completed: u32,
+
+    /// Optional derivation collector for isolated sweeping queries.
+    sweep_lemmas: Option<Vec<Vec<Lit>>>,
+    tick_limit: Option<u64>,
     next_eliminate: u64,
     last_eliminate_search_ticks: u64,
 
@@ -222,6 +232,7 @@ impl Solver {
         let next_inprocess = config.inprocess_int;
         let next_eliminate = config.eliminate_int;
         let saved_positions = config.watch_saved_position;
+        let next_sweep = config.sweep_int;
         Solver {
             config,
             ok: true,
@@ -290,6 +301,13 @@ impl Solver {
             inprocess_count: 0,
             next_substitute: next_inprocess,
             substitute_count: 0,
+            next_sweep,
+            sweep_interval: next_sweep,
+            last_sweep_search_ticks: 0,
+            sweep_cursor: 0,
+            sweep_completed: 0,
+            sweep_lemmas: None,
+            tick_limit: None,
             next_eliminate,
             last_eliminate_search_ticks: 0,
             proof: None,
@@ -447,6 +465,96 @@ impl Solver {
         self.ok
     }
 
+    /// Runs enabled root preprocessing without entering search.
+    ///
+    /// Returns a definite UNSAT or an interruption; `None` means preprocessing
+    /// completed without deciding satisfiability.
+    pub fn preprocess(&mut self) -> Option<Status> {
+        self.preprocess_with_assumptions(&[])
+    }
+
+    fn preprocess_with_assumptions(&mut self, assumptions: &[Lit]) -> Option<Status> {
+        debug_assert_eq!(self.decision_level(), 0);
+        self.model = None;
+        self.failed.clear();
+        if !self.ok {
+            return Some(Status::Unsat);
+        }
+        if self.propagate().is_some() {
+            self.mark_unsat();
+            return Some(Status::Unsat);
+        }
+        self.limit_polls = 0;
+        if self.limit_reached(self.stats.conflicts, true) {
+            return Some(Status::Unknown);
+        }
+        if self.config.subsume && (self.subsume_dirty || self.trail.len() != self.subsume_trail_len) {
+            self.try_simplify_round();
+            if !self.ok {
+                return Some(Status::Unsat);
+            }
+        }
+        if self.config.probe && self.stats.probe_rounds == 0 {
+            self.probe();
+            if !self.ok {
+                return Some(Status::Unsat);
+            }
+        }
+        if self.config.substitute && self.stats.substitute_rounds == 0 {
+            self.substitute();
+            if !self.ok {
+                return Some(Status::Unsat);
+            }
+        }
+        if self.config.sweep && self.stats.sweep_rounds == 0 {
+            self.sweep();
+            if !self.ok {
+                return Some(Status::Unsat);
+            }
+        }
+        self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
+        if self.config.eliminate && self.stats.eliminate_rounds == 0 {
+            self.eliminate();
+            if !self.ok {
+                self.assumptions.clear();
+                return Some(Status::Unsat);
+            }
+        }
+        if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Some(Status::Unknown);
+        }
+        None
+    }
+
+    /// Exports the current root formula, preserving variable numbers. The
+    /// resulting CNF is equisatisfiable, but models of eliminated variables
+    /// require this solver's representative mapping to reconstruct.
+    pub fn simplified_cnf(&self) -> Cnf {
+        debug_assert_eq!(self.decision_level(), 0);
+        let mut cnf = Cnf::with_vars(self.num_vars());
+        if !self.ok {
+            cnf.add_clause(&[]);
+            return cnf;
+        }
+        for &lit in &self.trail {
+            cnf.add_clause(&[lit]);
+        }
+        for cref in self.db.refs() {
+            if self.db.is_deleted(cref) || self.db.is_learnt(cref) {
+                continue;
+            }
+            let clause = self.db.lits(cref);
+            if clause.iter().any(|&lit| self.value(lit) > 0) {
+                continue;
+            }
+            let remaining: Vec<_> = clause.iter().copied().filter(|&lit| self.value(lit) == 0).collect();
+            cnf.add_clause(&remaining);
+        }
+        cnf
+    }
+
     pub fn solve(&mut self) -> Status {
         self.solve_with_assumptions(&[])
     }
@@ -463,43 +571,11 @@ impl Solver {
         if !self.ok {
             return Status::Unsat;
         }
+        // Eliminated variables in the assumptions come back before any search.
         self.restore_literals(assumptions);
-        if !self.ok {
-            return Status::Unsat;
-        }
-        if self.propagate().is_some() {
-            self.mark_unsat();
-            return Status::Unsat;
-        }
-        // A reused solver may be called with an already expired deadline.
-        self.limit_polls = 0;
-        if self.limit_reached(self.stats.conflicts, true) {
-            return Status::Unknown;
-        }
-        if self.config.subsume && (self.subsume_dirty || self.trail.len() != self.subsume_trail_len) {
-            self.try_simplify_round();
-            if !self.ok {
-                return Status::Unsat;
-            }
-        }
-        if self.config.probe && self.stats.probe_rounds == 0 {
-            self.probe();
-            if !self.ok {
-                return Status::Unsat;
-            }
-        }
-        if self.config.substitute && self.stats.substitute_rounds == 0 {
-            self.substitute();
-            if !self.ok {
-                return Status::Unsat;
-            }
-        }
-        self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
-        if self.config.eliminate && self.stats.eliminate_rounds == 0 {
-            self.eliminate();
-            if !self.ok {
-                return Status::Unsat;
-            }
+        if let Some(status) = self.preprocess_with_assumptions(assumptions) {
+            self.assumptions.clear();
+            return status;
         }
         let start_conflicts = self.stats.conflicts;
         let status = loop {
@@ -598,6 +674,9 @@ impl Solver {
     fn mark_unsat(&mut self) {
         if self.ok {
             self.ok = false;
+            if let Some(lemmas) = &mut self.sweep_lemmas {
+                lemmas.push(Vec::new());
+            }
             if let Some(p) = &mut self.proof {
                 p.add(&[]);
             }
@@ -971,6 +1050,9 @@ impl Solver {
     /// Adds `self.learnt` (after backjumping) and assigns its asserting literal.
     fn learn(&mut self, lbd: u32) {
         let learnt = std::mem::take(&mut self.learnt);
+        if let Some(lemmas) = &mut self.sweep_lemmas {
+            lemmas.push(learnt.clone());
+        }
         if let Some(p) = &mut self.proof {
             p.add(&learnt);
         }
@@ -1119,6 +1201,9 @@ impl Solver {
     }
 
     fn limit_reached(&self, start_conflicts: u64, check_clock: bool) -> bool {
+        if self.tick_limit.is_some_and(|limit| self.stats.ticks >= limit) {
+            return true;
+        }
         if self.conflict_limit.is_some_and(|limit| self.stats.conflicts - start_conflicts >= limit) {
             return true;
         }
@@ -1269,6 +1354,9 @@ impl Solver {
         }
         if self.ok && self.probe_due() {
             self.probe();
+        }
+        if self.ok && self.config.sweep && self.config.sweep_int > 0 && self.stats.conflicts >= self.next_sweep {
+            self.sweep();
         }
     }
 
