@@ -43,7 +43,8 @@ fn literal_reordering_does_not_emit_proof_lemma() {
 /// Configurations that exercise different code paths. `stress` reduces the
 /// learnt database and collects garbage after a handful of conflicts.
 fn configs() -> Vec<(&'static str, Config)> {
-    let stress = Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, ..Config::default() };
+    let stress =
+        Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, shrink: false, ..Config::default() };
     vec![
         ("default", Config::default()),
         (

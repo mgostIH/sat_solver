@@ -152,6 +152,33 @@ nice -n 19 target/release/sat-bench summarize /tmp/shrink/generated-spot.jsonl
 
 Shrinking alone reduced average final learnt length on all eight inputs, dramatically on 65138a, cb2e8b, and a38aff; reductions on 02066c and 2d0c04 were small. Shrinking raised propagations/conflict on ce4345 even as clause length fell. Tier-2 protection alone had mixed effects, including more propagation on ad9eb96 and little benefit elsewhere; the measurements do not support enabling it by default. Times are included only as exploratory context.
 
+## Seeded A/B on `dev` (added after the decision above)
+
+```sh
+B=/tmp/ab-bins/main-shrink   # main at 8151fb8
+REPEAT=3 scripts/ab.sh --full "base=$B -q --seed {seed} {input}" "shrink=$B -q --shrink --seed {seed} {input}" \
+  "tiers=$B -q --tier2 6 --seed {seed} {input}" "both=$B -q --shrink --tier2 6 --seed {seed} {input}"
+```
+
+80 instances, 100 s, 16 jobs, seeds 0–2; raw: `runs/ab-dev-20261122T151431Z.jsonl`.
+
+| Arm | Solved per seed | Total of 240 | SAT | UNSAT | PAR-2 all / SAT / UNSAT (s) |
+|---|---|---:|---:|---:|---|
+| base | 34, 36, 40 | 110 | 72 | 38 | 124.3 / 116.0 / 137.3 |
+| shrink | 40, 39, 40 | 119 | 84 | 35 | 116.9 / 102.5 / 139.6 |
+| tiers | 35, 39, 38 | 112 | 77 | 35 | 121.7 / 109.7 / 140.6 |
+| both | 39, 42, 39 | 120 | 84 | 36 | 116.1 / 103.4 / 136.1 |
+
+Instance-seed pairs solved by only one arm:
+
+| Status | both ahead | base ahead | shrink ahead | base ahead (vs shrink) |
+|---|---:|---:|---:|---:|
+| SAT | 18 | 6 | 17 | 5 |
+| UNSAT | 5 | 7 | 3 | 6 |
+
+- Consistent losses and gains over all 3 seeds: c76f3c6c (UNSAT) went from 3/3 to 0/3 under both shrinking arms, while ec84eecb went from 1/3 to 3/3.
+- cb2e8b, the single-seed concern above, was solved only by base with seed 2 (93 s); every other run timed out at 100 s.
+
 ## Decision
 
-Keep shrinking opt-in (`--shrink`): on cb2e8b the baseline finished (unchecked UNSAT) with seed 0 while shrinking timed out, and both arms timed out with seeds 1 and 2, so shorter clauses did not yet translate into better completion. Default tier2 to tier1 (2). Expose `--tier2 6` for further experiments. The shrink gain on 65138a and the cb2e8b result are single-seed, loaded, proof-unchecked runs; run the full repeated A/B separately before enabling either feature by default.
+Superseded by the seeded A/B: shrinking and `tier2 = 6` are now on by default ("both" arm: +10 solved over 240 runs, PAR-2 −8.2 s). The gain is on SAT instances; UNSAT is roughly neutral (36 vs 38), so check c76f3c6c when tuning shrinking. The first decision, kept for the record: shrinking stayed opt-in because cb2e8b's seed-0 baseline finished while shrinking timed out, and tier2 defaulted to tier1.
