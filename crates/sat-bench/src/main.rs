@@ -4,6 +4,7 @@
 //! invalid models, and failed proofs are reported as wrong rather than solved.
 //! Wall times are observed with a 1 ms wait4 polling interval, plus scheduler delay.
 
+mod race;
 mod summary;
 
 use clap::{Parser, Subcommand};
@@ -46,6 +47,8 @@ enum Action {
     /// Verdicts distinguish verified SAT/proofs, unchecked UNSAT, invalid
     /// models/proofs, inconsistent answers, timeouts, crashes, and unknowns.
     Run(RunArgs),
+    /// Run a paired sequential race, or replay recorded runs.
+    Race(race::RaceArgs),
     /// Print Markdown statistics and disagreements; exit nonzero for wrong answers.
     Summarize {
         /// JSONL result files to aggregate.
@@ -633,6 +636,7 @@ fn run(args: RunArgs) -> Result<()> {
 fn main() {
     let result: Result<bool> = match Cli::parse().action {
         Action::Run(args) => run(args).map(|()| false),
+        Action::Race(args) => race::race(args).map(|()| false),
         Action::Summarize { files, timeout } => summary::summarize(&files, timeout).map_err(|e| e.to_string().into()),
     };
     match result {
