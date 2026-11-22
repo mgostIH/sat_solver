@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Usage: scripts/race.sh --incumbent NAME --arm 'NAME=COMMAND {input}' ... [race options]
+# Timings at 16 jobs are exploratory; headline measurements require an idle machine.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BENCH="$ROOT/target/release/sat-bench"
+INSTANCES="$ROOT/benchmarks/gbd/dev-race"
+SET="$ROOT/benchmarks/sets/dev-race.tsv"
+[[ -x "$BENCH" ]] || (cd "$ROOT" && cargo build --release -q -p sat-bench)
+[[ -d "$INSTANCES" ]] || "$ROOT/scripts/fetch-gbd.sh" "$SET" "$INSTANCES"
+mkdir -p "$ROOT/runs"
+OUT="$ROOT/runs/race-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+exec "$BENCH" race --instances "$INSTANCES" --set "$SET" --timeout 20 --jobs "${JOBS:-16}" \
+  --out "$OUT" --cache "$ROOT/runs/race-cache.jsonl" --cache-dir /tmp/sat-bench-cache "$@"

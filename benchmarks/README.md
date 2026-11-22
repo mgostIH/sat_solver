@@ -13,7 +13,8 @@ scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev       # likewise
 target/release/sat-bench run ... --instances benchmarks/gbd/dev ...
 ```
 
-`sat-bench` reads `.cnf.xz` directly and caches decompressed copies in `.cache/sat-bench`.
+`sat-bench` reads `.cnf.xz` directly. Races use `--cache-dir /tmp/sat-bench-cache`
+for decompressed copies, avoiding bulk SSD writes.
 
 ## Sets
 
@@ -43,4 +44,28 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
 
 - Develop and tune on `dev`/`dev-wide` only. Run `heldout*` for milestone results, and do not inspect per-instance held-out results while developing (AGENTS.md, "Avoid overfitting"). Once a held-out result has influenced a decision, the set is no longer fresh; say so.
 - Family results are not general results. Report per-family counts next to totals.
-- One run per instance is a lottery on SAT instances: the same build with another `--seed` turned a 1.8 s solve into a 30 s timeout. Base merge decisions on `REPEAT=3 scripts/ab.sh --full` with `--seed {seed}` in each command, and compare totals over the repeats.
+- Use paired sequential races instead of a fixed three-seed A/B for screening:
+  `scripts/race.sh --incumbent base --arm 'base=BIN -q --seed {seed} {input}' --arm 'new=NEWBIN -q --seed {seed} {input}'`.
+  The default is the kissat-selected `dev-race` set, 20 s and 16 jobs. Each
+  instance has one deterministic seed shared by both arms; families are
+  shuffled and interleaved. Supply `--set TSV` for family clustering when
+  invoking `sat-bench race` directly. GBD TSVs identify compressed files by
+  `hash` filename; JSONL records hash the decompressed CNF instead.
+- After each completed block the race tests the family-clustered mean
+  log-ratio; `z=3` is a conservative constant boundary for repeated looks, not
+  a formal anytime-valid guarantee. A 95% interval within ±0.05 gives an
+  equivalence decision. An undecided race is not evidence of equivalence.
+  Capped timeouts count as unsolved at the full timeout's penalty. The
+  incumbent cache keys the binary hash, complete command, instance hash,
+  seed, timeout and job count. Timing is exploratory and UNSAT without a proof
+  is explicitly unchecked. Confirm promoted changes at 100 s on the
+  incumbent's 20 s unsolved frontier and use proof-checked sweeps for
+  correctness.
+- Replay past records with `sat-bench race --incumbent NAME --timeout 100
+  --set benchmarks/sets/dev.tsv --replay FILE.jsonl`; recorded `repeat` is
+  the paired seed. Simulated capping uses recorded wall times and cannot
+  predict what a solver would have done after a different timeout. The table
+  reports wall-clock core-seconds for one-core solvers; incumbent cost is
+  attributed to each pair, so costs across arms must not be summed. Live cap
+  savings are saved timeout budget, not measured runtime; replay savings use
+  observed full-run durations.

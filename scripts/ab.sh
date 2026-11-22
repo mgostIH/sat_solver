@@ -16,10 +16,8 @@
 # Timings at 16 parallel jobs are exploratory (AGENTS.md); headline numbers need
 # --jobs 1. Do not rebuild a binary while a run uses it.
 #
-# One run per instance is dominated by luck on SAT instances: a different seed can
-# turn a 2 s solve into a timeout. For merge decisions set REPEAT=N and put `{seed}`
-# in each command (e.g. 'main=BIN -q --seed {seed} {input}'); seeds are 0..N-1 and
-# the summary's counts are totals over all N repeats.
+# Fixed-budget reference comparisons can use REPEAT=N and `{seed}` in each
+# command; merge screening uses scripts/race.sh instead.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
