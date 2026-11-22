@@ -24,7 +24,7 @@ tools/bin/drat-trim /tmp/php9.cnf /tmp/php9.drat                         # s VER
 | Path | Contents |
 |---|---|
 | `crates/sat-types` | Literals, CNF, DIMACS I/O, solver-output parser, independent model checker |
-| `crates/sat-cdcl` | CDCL solver library: 2WL with blocking literals, binary watches, 1UIP + recursive minimisation, VSIDS + phase saving, Glucose/Luby restarts, LBD-tiered reduction, DRAT, assumptions |
+| `crates/sat-cdcl` | CDCL solver library: 2WL with blocking literals, binary watches, 1UIP + recursive minimisation, VSIDS + phase saving, focused/stable mode switching, target/best phases, rephasing with a ProbSAT walk, Glucose/Luby/reluctant-doubling restarts, LBD-tiered reduction, DRAT, assumptions |
 | `crates/sat-cli` | `sat-solver` binary |
 | `crates/sat-testkit` | `sat-gen` generators, brute-force oracle, naive DRUP checker, metamorphic transforms |
 | `crates/sat-bench` | `sat-bench` harness: supervised runs, model/proof verification, JSONL, PAR-2 summaries |

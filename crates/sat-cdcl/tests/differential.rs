@@ -1,7 +1,7 @@
 //! Differential and metamorphic tests: the solver against a brute-force oracle,
 //! an independent model checker and an independent naive DRUP checker.
 
-use sat_cdcl::{Config, ProofFormat, RestartPolicy, Solver};
+use sat_cdcl::{Config, ModePolicy, ProofFormat, RestartPolicy, Solver, Stats, TargetPhases};
 use sat_testkit::oracle::{brute_force, brute_force_under};
 use sat_testkit::rup::check_drup;
 use sat_testkit::transform::scramble;
@@ -40,14 +40,50 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("never", Config { restart: RestartPolicy::Never, ..Config::default() }),
         ("no-minimize", Config { minimize: false, ..Config::default() }),
         ("random", Config { random_var_freq: 0.2, seed: 11, initial_phase: true, ..Config::default() }),
+        ("focused", Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Off, ..Config::default() }),
+        (
+            "focused-target-always",
+            Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Always, ..Config::default() },
+        ),
+        (
+            "stable-rephase",
+            Config {
+                mode: ModePolicy::Stable,
+                target_phases: TargetPhases::Always,
+                stable_restart_unit: 1,
+                rephase_int: 1,
+                walk_min_effort: 20_000,
+                walk_effort_permille: 0,
+                ..Config::default()
+            },
+        ),
+        ("switch-walk", switch_walk()),
         ("stress", stress.clone()),
         ("stress-luby", Config { restart: RestartPolicy::Luby { unit: 1 }, ..stress }),
     ]
 }
 
+/// Mode switches, every rephase kind and real walks within a few dozen conflicts.
+fn switch_walk() -> Config {
+    Config {
+        mode: ModePolicy::Switch { mode_init: 1 },
+        restart: RestartPolicy::Luby { unit: 1 },
+        stable_restart_unit: 1,
+        rephase_int: 1,
+        // Above twice the setup cost of every test formula, so walks are not skipped.
+        walk_min_effort: 20_000,
+        walk_effort_permille: 0,
+        ..Config::default()
+    }
+}
+
 /// Solves `cnf` with a proof, then checks the answer against the oracle and
 /// certifies it: SAT by model check, UNSAT by the naive DRUP checker.
 fn solve_and_certify(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> Status {
+    solve_certified(cnf, config, expected_sat).0
+}
+
+fn solve_certified(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> (Status, Stats) {
     let buf = SharedBuf::default();
     let mut solver = Solver::new(config.clone());
     solver.set_proof(Box::new(buf.clone()), ProofFormat::Text);
@@ -71,7 +107,29 @@ fn solve_and_certify(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> 
         }
         Status::Unknown => panic!("unknown without limits"),
     }
-    status
+    (status, solver.stats().clone())
+}
+
+#[test]
+fn phase_machinery_runs_on_small_formulas() {
+    // Guards the stress configuration above: if its thresholds drift, the random
+    // tests silently stop covering mode switches, rephasing and walking.
+    let mut rng = Rng::new(77);
+    let mut total = Stats::default();
+    for _ in 0..20 {
+        let cnf = generate::random_ksat(&mut rng, 40, 170, 3).unwrap();
+        let (_, stats) = solve_certified(&cnf, &switch_walk(), None);
+        total.mode_switches += stats.mode_switches;
+        total.rephase_original += stats.rephase_original;
+        total.rephase_inverted += stats.rephase_inverted;
+        total.rephase_best += stats.rephase_best;
+        total.rephase_walk += stats.rephase_walk;
+        total.walk_flips += stats.walk_flips;
+        total.walks_skipped += stats.walks_skipped;
+    }
+    assert!(total.mode_switches > 0, "{total}");
+    assert!(total.rephase_original > 0 && total.rephase_inverted > 0 && total.rephase_best > 0, "{total}");
+    assert!(total.rephase_walk > total.walks_skipped && total.walk_flips > 0, "{total}");
 }
 
 #[test]

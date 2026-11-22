@@ -13,8 +13,9 @@ mod heap;
 mod proof;
 mod solver;
 mod stats;
+mod walk;
 
-pub use config::{Config, RestartPolicy};
+pub use config::{Config, ModePolicy, RestartPolicy, TargetPhases};
 pub use proof::ProofFormat;
 pub use solver::Solver;
 pub use stats::Stats;

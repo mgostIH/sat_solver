@@ -12,12 +12,15 @@
 //!   literals false, or `NONE` for decisions and root-level facts.
 //! - Root-level (level 0) assignments are permanent consequences of the clause
 //!   database; assumptions are decisions at levels `1..=assumptions.len()`.
+//! - Target and best phase snapshots contain only literals from conflict-free trail prefixes.
+//!   Their assigned counts are lengths of those prefixes, not counts of set phase entries.
 
 use crate::clause_db::{ClauseDb, ClauseRef};
-use crate::config::{Config, RestartPolicy};
+use crate::config::{Config, ModePolicy, RestartPolicy, TargetPhases};
 use crate::heap::VarHeap;
 use crate::proof::{ProofFormat, ProofWriter};
 use crate::stats::Stats;
+use crate::walk::Walker;
 use sat_types::{Cnf, Lit, Model, Status, Var};
 use std::io::Write;
 use std::sync::Arc;
@@ -64,6 +67,27 @@ enum Episode {
     Restart,
 }
 
+/// Phase resets applied by rephasing (Biere & Fleury 2020).
+#[derive(Copy, Clone, Debug)]
+enum Rephase {
+    /// Every saved phase becomes `initial_phase`.
+    Original,
+    /// Every saved phase becomes `!initial_phase`.
+    Inverted,
+    /// Saved phases become the best phases (longest conflict-free trail).
+    Best,
+    /// Saved phases become the best assignment found by local search.
+    Walk,
+}
+
+/// After an initial `Original`, `Inverted`, rephasing cycles through these (CaDiCaL's order).
+const REPHASE_CYCLE: [Rephase; 6] =
+    [Rephase::Best, Rephase::Walk, Rephase::Original, Rephase::Best, Rephase::Walk, Rephase::Inverted];
+const REPHASE_CYCLE_NO_WALK: [Rephase; 4] = [Rephase::Best, Rephase::Original, Rephase::Best, Rephase::Inverted];
+
+/// Cap on the stable-mode restart interval in conflicts (Kissat's `reluctantlim`).
+const RELUCTANT_LIMIT: u64 = 1 << 20;
+
 pub struct Solver {
     config: Config,
     ok: bool,
@@ -77,6 +101,10 @@ pub struct Solver {
     reason: Vec<ClauseRef>,
     activity: Vec<f64>,
     phase: Vec<bool>,
+    target: Vec<Option<bool>>,
+    best: Vec<Option<bool>>,
+    target_assigned: usize,
+    best_assigned: usize,
     seen: Vec<bool>,
     heap: VarHeap,
     var_inc: f64,
@@ -106,6 +134,18 @@ pub struct Solver {
     lbd_fast: f64,
     lbd_slow: f64,
     lbd_samples: u64,
+
+    // Search modes (stable/focused) and rephasing.
+    stable: bool,
+    stable_luby_index: u32,
+    /// Ticks at the start of the current mode phase.
+    mode_start_ticks: u64,
+    /// Tick budget of the current mode phase; 0 during the initial focused phase.
+    mode_budget: u64,
+    next_rephase: u64,
+    rephase_count: u64,
+    /// Ticks at the end of the last walk; the next walk's budget is relative to the search since.
+    last_walk_ticks: u64,
 
     // Learnt clause reduction and root simplification.
     next_reduce: u64,
@@ -140,6 +180,8 @@ impl Solver {
         }
         let next_reduce = config.reduce_first;
         let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
+        let stable = matches!(config.mode, ModePolicy::Stable);
+        let next_rephase = config.rephase_int;
         Solver {
             config,
             ok: true,
@@ -149,6 +191,10 @@ impl Solver {
             reason: Vec::new(),
             activity: Vec::new(),
             phase: Vec::new(),
+            target: Vec::new(),
+            best: Vec::new(),
+            target_assigned: 0,
+            best_assigned: 0,
             seen: Vec::new(),
             heap: VarHeap::default(),
             var_inc: 1.0,
@@ -170,6 +216,13 @@ impl Solver {
             lbd_fast: 0.0,
             lbd_slow: 0.0,
             lbd_samples: 0,
+            stable,
+            stable_luby_index: 0,
+            mode_start_ticks: 0,
+            mode_budget: 0,
+            next_rephase,
+            rephase_count: 0,
+            last_walk_ticks: 0,
             next_reduce,
             reduce_interval: next_reduce,
             simplified_trail_len: 0,
@@ -244,6 +297,8 @@ impl Solver {
         self.reason.resize(n, ClauseRef::NONE);
         self.activity.resize(n, 0.0);
         self.phase.resize(n, self.config.initial_phase);
+        self.target.resize(n, None);
+        self.best.resize(n, None);
         self.seen.resize(n, false);
         if self.level_stamp.len() < n + 1 {
             self.level_stamp.resize(n + 1, 0);
@@ -458,6 +513,7 @@ impl Solver {
             let p = self.trail[self.qhead];
             self.qhead += 1;
             self.stats.propagations += 1;
+            self.stats.ticks += 1;
             let false_lit = !p;
             let mut ws = std::mem::take(&mut self.watches[false_lit.code()]);
             let n = ws.len();
@@ -482,6 +538,7 @@ impl Solver {
                     continue;
                 }
                 let cref = w.cref();
+                self.stats.ticks += 1;
                 let lits = self.db.lits_mut(cref);
                 if lits[0] == false_lit {
                     lits.swap(0, 1);
@@ -744,6 +801,8 @@ impl Solver {
                     self.mark_unsat();
                     return Episode::Done(Status::Unsat);
                 }
+                let conflict_free = self.trail_lim[self.decision_level() as usize - 1];
+                self.save_phase_prefix(conflict_free);
                 let (backjump, lbd) = self.analyze(confl);
                 self.cancel_until(backjump);
                 self.learn(lbd);
@@ -755,10 +814,13 @@ impl Solver {
                 continue;
             }
 
-            if self.restart_due() {
+            if self.restart_due() || self.phase_schedule_due() {
                 self.stats.restarts += 1;
+                self.save_phase_prefix(self.trail.len());
                 self.conflicts_since_restart = 0;
                 self.cancel_until(0);
+                self.target_assigned = 0;
+                self.on_restart();
                 return Episode::Restart;
             }
             if self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len {
@@ -833,7 +895,7 @@ impl Solver {
                 if self.vals[2 * v] == 0 {
                     self.stats.decisions += 1;
                     self.stats.random_decisions += 1;
-                    return Some(Var::from_index(v as u32).lit(self.phase[v]));
+                    return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
                 }
             }
         }
@@ -841,7 +903,7 @@ impl Solver {
             let v = v as usize;
             if self.vals[2 * v] == 0 {
                 self.stats.decisions += 1;
-                return Some(Var::from_index(v as u32).lit(self.phase[v]));
+                return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
             }
         }
         None
@@ -858,7 +920,181 @@ impl Solver {
         }
     }
 
+    /// Records the conflict-free trail prefix `trail[..len]` as target and best phases
+    /// (Biere & Fleury 2020, "Chasing Target Phases"). The target is the longest
+    /// conflict-free assignment since the last restart; the best is the longest since
+    /// the last `Best` rephase. Targets are only tracked while decisions use them.
+    fn save_phase_prefix(&mut self, len: usize) {
+        if self.uses_target_phases() && len > self.target_assigned {
+            for &lit in &self.trail[..len] {
+                self.target[lit.var().index()] = Some(lit.is_positive());
+            }
+            self.target_assigned = len;
+        }
+        if self.config.rephase_int > 0 && len > self.best_assigned {
+            for &lit in &self.trail[..len] {
+                self.best[lit.var().index()] = Some(lit.is_positive());
+            }
+            self.best_assigned = len;
+        }
+    }
+
+    /// Whether decisions in the current mode prefer target phases over saved phases.
+    fn uses_target_phases(&self) -> bool {
+        match self.config.target_phases {
+            TargetPhases::Off => false,
+            TargetPhases::Stable => self.stable,
+            TargetPhases::Always => true,
+        }
+    }
+
+    fn branch_phase(&self, v: usize) -> bool {
+        match self.target[v] {
+            Some(target) if self.uses_target_phases() => target,
+            _ => self.phase[v],
+        }
+    }
+
+    /// Mode switches and rephases happen only at level 0, so a due one forces a restart
+    /// even when the restart policy would not fire (e.g. Glucose with flat LBDs).
+    /// `RestartPolicy::Never` disables both.
+    fn phase_schedule_due(&self) -> bool {
+        if matches!(self.config.restart, RestartPolicy::Never) {
+            return false;
+        }
+        self.mode_switch_due() || self.rephase_due()
+    }
+
+    /// Runs at decision level 0 after every restart.
+    fn on_restart(&mut self) {
+        if self.mode_switch_due() {
+            self.switch_mode();
+        }
+        if self.rephase_due() {
+            self.rephase();
+        }
+    }
+
+    fn rephase_due(&self) -> bool {
+        self.config.rephase_int > 0 && self.stats.conflicts >= self.next_rephase
+    }
+
+    /// CaDiCaL-style mode switching. The first focused phase lasts `mode_init`
+    /// conflicts. Every later phase gets a tick budget that starts at the ticks spent
+    /// in that first phase and doubles at each switch. Budgeting in ticks rather than
+    /// conflicts gives both modes comparable work, since stable mode has far fewer
+    /// conflicts per second.
+    fn mode_switch_due(&self) -> bool {
+        let ModePolicy::Switch { mode_init } = self.config.mode else {
+            return false;
+        };
+        if self.mode_budget == 0 {
+            self.stats.conflicts >= mode_init
+        } else {
+            self.stats.ticks - self.mode_start_ticks >= self.mode_budget
+        }
+    }
+
+    fn switch_mode(&mut self) {
+        let elapsed = self.stats.ticks - self.mode_start_ticks;
+        self.mode_budget = if self.mode_budget == 0 { elapsed.max(1) } else { self.mode_budget.saturating_mul(2) };
+        self.mode_start_ticks = self.stats.ticks;
+        self.stable = !self.stable;
+        self.stats.mode_switches += 1;
+    }
+
+    /// Resets saved phases to escape a persistent assignment (Biere & Fleury 2020).
+    /// Rephases are spaced arithmetically: the k-th is followed by `k + 1` intervals.
+    fn rephase(&mut self) {
+        let index = self.rephase_count as usize;
+        let kind = match index {
+            0 => Rephase::Original,
+            1 => Rephase::Inverted,
+            _ if self.config.walk_enabled => REPHASE_CYCLE[(index - 2) % REPHASE_CYCLE.len()],
+            _ => REPHASE_CYCLE_NO_WALK[(index - 2) % REPHASE_CYCLE_NO_WALK.len()],
+        };
+        match kind {
+            Rephase::Original => {
+                self.phase.fill(self.config.initial_phase);
+                self.stats.rephase_original += 1;
+            }
+            Rephase::Inverted => {
+                self.phase.fill(!self.config.initial_phase);
+                self.stats.rephase_inverted += 1;
+            }
+            Rephase::Best => {
+                for (phase, best) in self.phase.iter_mut().zip(&self.best) {
+                    if let Some(best) = *best {
+                        *phase = best;
+                    }
+                }
+                self.best_assigned = 0;
+                self.stats.rephase_best += 1;
+            }
+            Rephase::Walk => {
+                self.walk();
+                self.stats.rephase_walk += 1;
+            }
+        }
+        self.target.fill(None);
+        self.target_assigned = 0;
+        self.rephase_count += 1;
+        self.next_rephase = self.stats.conflicts + self.config.rephase_int * (self.rephase_count + 1);
+    }
+
+    /// Imports the best assignment that ProbSAT (Balint & Schöning 2012) finds on the
+    /// irredundant clauses, starting from the saved phases, as new saved phases. The
+    /// walk only produces hints: it never adds clauses or decides satisfiability, so
+    /// completeness, proofs and assumptions are unaffected.
+    ///
+    /// The budget is a fraction of the search ticks since the last walk. A walk is
+    /// skipped (and the budget keeps accumulating) while setup would eat more than
+    /// half of it, so large formulas are not rebuilt for a handful of flips.
+    fn walk(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        let search_ticks = self.stats.ticks - self.last_walk_ticks;
+        let scaled = search_ticks.saturating_mul(self.config.walk_effort_permille) / 1000;
+        let budget = self.config.walk_min_effort.max(scaled);
+        let setup_ticks = 2 * self.db.irredundant_literals() as u64 + self.num_vars() as u64;
+        if budget < 2 * setup_ticks {
+            self.stats.walks_skipped += 1;
+            return;
+        }
+        let seed = self.next_random();
+        let mut walker = Walker::new(self.num_vars(), &self.vals);
+        for cref in self.db.refs() {
+            if !self.db.is_deleted(cref) && !self.db.is_learnt(cref) {
+                walker.add_clause(self.db.lits(cref));
+            }
+        }
+        // Captures only the limit fields, so `self.phase` can be lent to the walker.
+        let mut stop = || {
+            let terminated = self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+            terminated || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        };
+        let outcome = walker.run(&mut self.phase, seed, budget, &mut stop);
+        self.last_walk_ticks = self.stats.ticks;
+        self.stats.walk_flips += outcome.flips;
+        self.stats.walk_ticks += outcome.ticks;
+        if outcome.best_unsat < outcome.initial_unsat {
+            self.stats.walk_improvements += 1;
+        }
+    }
+
     fn restart_due(&mut self) -> bool {
+        if matches!(self.config.restart, RestartPolicy::Never) {
+            return false;
+        }
+        if self.stable {
+            // Reluctant doubling: Luby-scaled restart intervals in stable mode.
+            let unit = self.config.stable_restart_unit;
+            let interval = unit.saturating_mul(luby(self.stable_luby_index)).min(RELUCTANT_LIMIT);
+            if self.conflicts_since_restart < interval {
+                return false;
+            }
+            self.stable_luby_index += 1;
+            return true;
+        }
         match self.config.restart {
             RestartPolicy::Never => false,
             RestartPolicy::Luby { unit } => {

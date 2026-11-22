@@ -44,7 +44,7 @@ Python is allowed only where it is clearly the better tool, for example plotting
 ## Correctness gates before committing solver changes
 
 - `cargo test --workspace` passes. Its differential tests cover:
-  - random tiny formulas against brute force, under seven configurations including reduction/GC stress;
+  - random tiny formulas against brute force, under eleven configurations, including reduction/GC stress and mode/rephase/walk stress (`phase_machinery_runs_on_small_formulas` checks that the latter really runs);
   - proofs checked by the independent naive DRUP checker;
   - assumption sessions with failed-set validation;
   - scrambled (renamed, permuted) formulas.

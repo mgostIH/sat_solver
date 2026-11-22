@@ -47,6 +47,8 @@ pub(crate) struct ClauseDb {
     words: Vec<u32>,
     /// Words occupied by deleted clauses, reclaimed by `compact`.
     wasted: usize,
+    /// Literals in live irredundant (original) clauses.
+    irredundant_lits: usize,
 }
 
 /// Maps references in the pre-compaction arena to the compacted arena.
@@ -79,6 +81,9 @@ impl ClauseDb {
             meta |= LEARNT;
         }
         self.words.push(meta);
+        if !learnt {
+            self.irredundant_lits += lits.len();
+        }
         self.words.extend(lits.iter().map(|l| l.code() as u32));
         ClauseRef(offset as u32)
     }
@@ -169,6 +174,14 @@ impl ClauseDb {
         debug_assert!(!self.is_deleted(cref));
         *self.meta_mut(cref) |= DELETED;
         self.wasted += HEADER + self.len(cref);
+        if !self.is_learnt(cref) {
+            self.irredundant_lits -= self.len(cref);
+        }
+    }
+
+    /// Literals in live irredundant clauses.
+    pub fn irredundant_literals(&self) -> usize {
+        self.irredundant_lits
     }
 
     /// All clause references in arena order, including deleted ones.

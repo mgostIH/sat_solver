@@ -10,6 +10,26 @@ pub struct Stats {
     pub propagations: u64,
     pub conflicts: u64,
     pub restarts: u64,
+    /// Search effort: dequeued literals plus long-clause visits in propagation.
+    pub ticks: u64,
+    /// Transitions between focused and stable search.
+    pub mode_switches: u64,
+    /// Rephasings to the original phase.
+    pub rephase_original: u64,
+    /// Rephasings to the inverted original phase.
+    pub rephase_inverted: u64,
+    /// Rephasings to the best phases.
+    pub rephase_best: u64,
+    /// Rephasings by local search, including skipped walks.
+    pub rephase_walk: u64,
+    /// Walks skipped because their budget would not cover twice the setup cost.
+    pub walks_skipped: u64,
+    /// Variable flips during local search.
+    pub walk_flips: u64,
+    /// Local-search effort, including setup.
+    pub walk_ticks: u64,
+    /// Walks that ended with fewer unsatisfied clauses than they started with.
+    pub walk_improvements: u64,
     pub reductions: u64,
     pub simplifications: u64,
     pub garbage_collections: u64,
@@ -30,13 +50,23 @@ impl fmt::Display for Stats {
         } else {
             100.0 * (1.0 - self.learnt_literals as f64 / self.learnt_literals_raw as f64)
         };
-        let rows: [(&str, String); 15] = [
+        let rows: [(&str, String); 25] = [
             ("solves", self.solves.to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
             ("propagations", self.propagations.to_string()),
             ("conflicts", self.conflicts.to_string()),
             ("restarts", self.restarts.to_string()),
+            ("ticks", self.ticks.to_string()),
+            ("mode_switches", self.mode_switches.to_string()),
+            ("rephase_original", self.rephase_original.to_string()),
+            ("rephase_inverted", self.rephase_inverted.to_string()),
+            ("rephase_best", self.rephase_best.to_string()),
+            ("rephase_walk", self.rephase_walk.to_string()),
+            ("walks_skipped", self.walks_skipped.to_string()),
+            ("walk_flips", self.walk_flips.to_string()),
+            ("walk_ticks", self.walk_ticks.to_string()),
+            ("walk_improvements", self.walk_improvements.to_string()),
             ("reductions", self.reductions.to_string()),
             ("simplifications", self.simplifications.to_string()),
             ("garbage_collections", self.garbage_collections.to_string()),

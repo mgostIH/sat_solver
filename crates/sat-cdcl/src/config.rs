@@ -5,6 +5,20 @@ pub struct Config {
     /// VSIDS decay factor applied after every conflict.
     pub var_decay: f64,
     pub restart: RestartPolicy,
+    /// Search mode and optional alternation.
+    pub mode: ModePolicy,
+    /// When to prefer target phases over saved phases.
+    pub target_phases: TargetPhases,
+    /// Conflicts per stable-mode restart unit.
+    pub stable_restart_unit: u64,
+    /// Rephase interval in conflicts; zero disables rephasing.
+    pub rephase_int: u64,
+    /// Enable local search during rephasing.
+    pub walk_enabled: bool,
+    /// Minimum local-search effort.
+    pub walk_min_effort: u64,
+    /// Local-search effort as permille of search ticks.
+    pub walk_effort_permille: u64,
     /// Conflicts before the first learnt-clause reduction.
     pub reduce_first: u64,
     /// Growth of the reduction interval after each reduction.
@@ -20,6 +34,28 @@ pub struct Config {
     pub initial_phase: bool,
     /// Recursive learnt-clause minimisation.
     pub minimize: bool,
+}
+
+/// Policy for focused and stable search modes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModePolicy {
+    /// Use focused search throughout.
+    Focused,
+    /// Use stable search throughout.
+    Stable,
+    /// Alternate modes, starting in focused mode with this initial conflict budget.
+    Switch { mode_init: u64 },
+}
+
+/// When target phases are used for decisions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TargetPhases {
+    /// Do not use target phases.
+    Off,
+    /// Use target phases only in stable mode.
+    Stable,
+    /// Use target phases in both modes.
+    Always,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -54,6 +90,13 @@ impl Default for Config {
         Config {
             var_decay: 0.95,
             restart: RestartPolicy::glucose(),
+            mode: ModePolicy::Switch { mode_init: 1000 },
+            target_phases: TargetPhases::Stable,
+            stable_restart_unit: 1024,
+            rephase_int: 1000,
+            walk_enabled: true,
+            walk_min_effort: 1000,
+            walk_effort_permille: 50,
             reduce_first: 2000,
             reduce_increment: 300,
             keep_lbd: 2,
@@ -73,6 +116,12 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&self.random_var_freq) {
             return Err(format!("random_var_freq must be in [0, 1], got {}", self.random_var_freq));
+        }
+        if matches!(self.mode, ModePolicy::Switch { mode_init: 0 }) {
+            return Err("mode_init must be at least 1 conflict".into());
+        }
+        if self.stable_restart_unit == 0 {
+            return Err("stable_restart_unit must be at least 1 conflict".into());
         }
         match self.restart {
             RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),

@@ -6,7 +6,7 @@
 //! check is reported as an internal error, never as an answer.
 
 use clap::{Parser, ValueEnum};
-use sat_cdcl::{Config, ProofFormat, RestartPolicy, Solver};
+use sat_cdcl::{Config, ModePolicy, ProofFormat, RestartPolicy, Solver, TargetPhases};
 use sat_types::dimacs::{ParseOptions, parse_dimacs, write_solution};
 use sat_types::{Status, check_model};
 use std::fs::File;
@@ -22,6 +22,20 @@ enum Restart {
     Glucose,
     Luby,
     Never,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Mode {
+    Focused,
+    Stable,
+    Switch,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Target {
+    Off,
+    Stable,
+    Always,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -53,6 +67,30 @@ struct Args {
     /// Conflicts per Luby unit.
     #[arg(long, default_value_t = 100)]
     luby_unit: u64,
+    /// Search mode policy.
+    #[arg(long, value_enum, default_value_t = Mode::Switch)]
+    mode: Mode,
+    /// Initial conflict budget for switching modes.
+    #[arg(long, default_value_t = 1000)]
+    mode_init: u64,
+    /// When to use target phases.
+    #[arg(long, value_enum, default_value_t = Target::Stable)]
+    target_phases: Target,
+    /// Conflicts per stable-mode restart unit.
+    #[arg(long, default_value_t = 1024)]
+    stable_restart_unit: u64,
+    /// Rephase interval in conflicts; 0 disables rephasing.
+    #[arg(long, default_value_t = 1000)]
+    rephase_int: u64,
+    /// Disable local search during rephasing.
+    #[arg(long)]
+    no_walk: bool,
+    /// Minimum local-search effort.
+    #[arg(long, default_value_t = 1000)]
+    walk_min_effort: u64,
+    /// Local-search effort as permille of search ticks.
+    #[arg(long, default_value_t = 50)]
+    walk_effort_permille: u64,
     #[arg(long, default_value_t = 0.0)]
     random_freq: f64,
     #[arg(long, default_value_t = 0)]
@@ -89,6 +127,21 @@ fn config(args: &Args) -> Config {
             Restart::Luby => RestartPolicy::Luby { unit: args.luby_unit },
             Restart::Never => RestartPolicy::Never,
         },
+        mode: match args.mode {
+            Mode::Focused => ModePolicy::Focused,
+            Mode::Stable => ModePolicy::Stable,
+            Mode::Switch => ModePolicy::Switch { mode_init: args.mode_init },
+        },
+        target_phases: match args.target_phases {
+            Target::Off => TargetPhases::Off,
+            Target::Stable => TargetPhases::Stable,
+            Target::Always => TargetPhases::Always,
+        },
+        stable_restart_unit: args.stable_restart_unit,
+        rephase_int: args.rephase_int,
+        walk_enabled: !args.no_walk,
+        walk_min_effort: args.walk_min_effort,
+        walk_effort_permille: args.walk_effort_permille,
         random_var_freq: args.random_freq,
         seed: args.seed,
         minimize: !args.no_minimize,
