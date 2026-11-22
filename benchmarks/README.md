@@ -70,6 +70,13 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   is input-dependent and may include a complete propagation, clause-database
   maintenance operation, atomic rewrite, or sweep round. Input loading is
   completed before the first limit check.
+- Which budget: race **algorithmic** changes (inprocessing, heuristics,
+  restarts, clause management) in tick mode, but **per-operation cost** changes
+  (data layout, watch schemes, bounds checks, build flags) in wall-time mode.
+  Ticks charge each literal scanned as one unit, so a change that trades scans
+  for extra memory traffic looks better in ticks than in time:
+  `--watch-saved-position` runs at 0.86× the default's ticks per second.
+  Confirm every promotion in wall time (`dev-confirm`, 100 s).
 - After each completed block the race tests the family-clustered mean
   log-ratio; `z=3` is a conservative constant boundary for repeated looks, not
   a formal anytime-valid guarantee. A 95% interval within ±0.05 gives an
