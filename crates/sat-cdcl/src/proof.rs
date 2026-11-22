@@ -1,5 +1,5 @@
-//! DRAT proof output (text or binary). The solver only emits RUP lemmas and
-//! deletions, so the proof is also a valid DRUP proof.
+//! DRAT proof output (text or binary). Most solver lemmas are RUP; structured
+//! variable addition also emits RAT definitions on fresh variables.
 
 use sat_types::Lit;
 use std::io::{self, BufWriter, Write};

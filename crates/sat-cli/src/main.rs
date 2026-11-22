@@ -110,6 +110,9 @@ struct Args {
     /// Subsumption effort as permille of search ticks.
     #[arg(long, default_value_t = 20)]
     subsume_effort_permille: u64,
+    /// Enable experimental structured bounded variable addition.
+    #[arg(long)]
+    factor: bool,
     /// Enable experimental failed-literal probing.
     #[arg(long)]
     probe: bool,
@@ -228,6 +231,7 @@ fn config(args: &Args) -> Config {
         inprocess_int: args.inprocess_int,
         subsume_min_effort: args.subsume_min_effort,
         subsume_effort_permille: args.subsume_effort_permille,
+        factor: args.factor,
         probe: args.probe,
         probe_int: args.probe_int,
         probe_min_effort: args.probe_min_effort,

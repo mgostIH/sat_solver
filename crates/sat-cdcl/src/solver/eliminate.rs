@@ -103,7 +103,7 @@ impl Solver {
         ticks = ticks.max(work);
         self.last_eliminate_search_ticks = search_ticks;
         self.stats.eliminate_rounds += 1;
-        let mut protected = vec![false; self.num_vars() as usize];
+        let mut protected = vec![false; self.internal_num_vars() as usize];
         for &lit in &self.assumptions {
             protected[lit.var().index()] = true;
         }
@@ -385,7 +385,7 @@ impl Solver {
             }
         }
         for clause in clauses {
-            if !self.add_clause(&clause) {
+            if !self.add_internal_clause(&clause) {
                 break;
             }
         }
@@ -396,9 +396,11 @@ impl Solver {
     /// still active or was eliminated later and has already been reconstructed.
     pub(super) fn extend_model(&self) -> Vec<bool> {
         if self.stats.eliminated_vars == self.stats.eliminate_restored {
-            return (0..self.num_vars() as usize).map(|v| self.vals[self.representatives[2 * v].code()] > 0).collect();
+            return (0..self.internal_num_vars() as usize)
+                .map(|v| self.vals[self.representatives[2 * v].code()] > 0)
+                .collect();
         }
-        let mut values: Vec<_> = (0..self.num_vars() as usize).map(|v| self.vals[2 * v] > 0).collect();
+        let mut values: Vec<_> = (0..self.internal_num_vars() as usize).map(|v| self.vals[2 * v] > 0).collect();
         for record in self.extension.iter().rev().flatten() {
             for (witness, clause) in &record.clauses {
                 if !clause.iter().any(|lit| {

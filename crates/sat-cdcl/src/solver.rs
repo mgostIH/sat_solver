@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 mod eliminate;
+mod factor;
 mod kitten;
 mod probe;
 mod substitute;
@@ -100,6 +101,9 @@ const RELUCTANT_LIMIT: u64 = 1 << 20;
 pub struct Solver {
     config: Config,
     ok: bool,
+    /// None while external and internal variable indices coincide.
+    external_to_internal: Option<Vec<u32>>,
+    external_vars: u32,
 
     // Per literal.
     vals: Vec<i8>,
@@ -237,6 +241,8 @@ impl Solver {
         Solver {
             config,
             ok: true,
+            external_to_internal: None,
+            external_vars: 0,
             vals: Vec::new(),
             watches: Vec::new(),
             dirty_watches: Vec::new(),
@@ -377,12 +383,33 @@ impl Solver {
         &self.stats
     }
 
+    /// Number of user-visible variables (excluding internal extension variables).
     pub fn num_vars(&self) -> u32 {
+        self.external_vars
+    }
+
+    fn internal_num_vars(&self) -> u32 {
         self.level.len() as u32
     }
 
-    /// Makes variables `0..num_vars` available.
+    /// Makes user variables `0..num_vars` available.
     pub fn ensure_vars(&mut self, num_vars: u32) {
+        if num_vars <= self.external_vars {
+            return;
+        }
+        if let Some(map) = &mut self.external_to_internal {
+            let start = self.level.len() as u32;
+            let count = num_vars - self.external_vars;
+            map.extend(start..start + count);
+            self.external_vars = num_vars;
+            self.ensure_internal_vars(start + count);
+        } else {
+            self.external_vars = num_vars;
+            self.ensure_internal_vars(num_vars);
+        }
+    }
+
+    fn ensure_internal_vars(&mut self, num_vars: u32) {
         let old = self.level.len();
         let n = num_vars as usize;
         if n <= old {
@@ -409,6 +436,13 @@ impl Solver {
         }
     }
 
+    fn internal_lit(&self, lit: Lit) -> Lit {
+        match &self.external_to_internal {
+            None => lit,
+            Some(map) => Lit::from_code(2 * map[lit.var().index()] + u32::from(lit.is_negative())),
+        }
+    }
+
     pub fn new_var(&mut self) -> Var {
         let v = self.num_vars();
         self.ensure_vars(v + 1);
@@ -428,15 +462,24 @@ impl Solver {
     /// Duplicate literals are removed, tautologies ignored, and literals false
     /// at the root level dropped.
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
+            self.ensure_vars(max);
+        }
+        if self.external_to_internal.is_some() {
+            let mapped: Vec<_> = lits.iter().map(|&lit| self.internal_lit(lit)).collect();
+            self.add_internal_clause(&mapped)
+        } else {
+            self.add_internal_clause(lits)
+        }
+    }
+
+    fn add_internal_clause(&mut self, lits: &[Lit]) -> bool {
         debug_assert_eq!(self.decision_level(), 0, "add_clause only between solves");
         if !self.ok {
             return false;
         }
         self.stats.work_extra =
             self.stats.work_extra.saturating_add((lits.len() as u64).saturating_mul(2).saturating_add(1));
-        if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
-            self.ensure_vars(max);
-        }
         self.restore_literals(lits);
         if !self.ok {
             return false;
@@ -510,6 +553,12 @@ impl Solver {
         if self.work_limit_reached() {
             return Some(Status::Unknown);
         }
+        if self.config.factor && self.stats.factor_ticks == 0 {
+            self.factor();
+        }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
+        }
         if self.config.probe && self.stats.probe_rounds == 0 {
             self.probe();
             if !self.ok {
@@ -559,13 +608,35 @@ impl Solver {
     /// require this solver's representative mapping to reconstruct.
     pub fn simplified_cnf(&self) -> Cnf {
         debug_assert_eq!(self.decision_level(), 0);
-        let mut cnf = Cnf::with_vars(self.num_vars());
+        let mut cnf = Cnf::with_vars(self.internal_num_vars());
+        let mut output_vars = vec![0; self.internal_num_vars() as usize];
+        if let Some(map) = &self.external_to_internal {
+            for (external, &internal) in map.iter().enumerate() {
+                output_vars[internal as usize] = external as u32;
+            }
+            let mut next = self.external_vars;
+            let mut is_external = vec![false; output_vars.len()];
+            for &internal in map {
+                is_external[internal as usize] = true;
+            }
+            for (internal, external) in output_vars.iter_mut().enumerate() {
+                if !is_external[internal] {
+                    *external = next;
+                    next += 1;
+                }
+            }
+        } else {
+            for (v, out) in output_vars.iter_mut().enumerate() {
+                *out = v as u32;
+            }
+        }
+        let output_lit = |lit: Lit| Lit::from_code(2 * output_vars[lit.var().index()] + u32::from(lit.is_negative()));
         if !self.ok {
             cnf.add_clause(&[]);
             return cnf;
         }
         for &lit in &self.trail {
-            cnf.add_clause(&[lit]);
+            cnf.add_clause(&[output_lit(lit)]);
         }
         for cref in self.db.refs() {
             if self.db.is_deleted(cref) || self.db.is_learnt(cref) {
@@ -575,7 +646,8 @@ impl Solver {
             if clause.iter().any(|&lit| self.value(lit) > 0) {
                 continue;
             }
-            let remaining: Vec<_> = clause.iter().copied().filter(|&lit| self.value(lit) == 0).collect();
+            let remaining: Vec<_> =
+                clause.iter().copied().filter(|&lit| self.value(lit) == 0).map(output_lit).collect();
             cnf.add_clause(&remaining);
         }
         cnf
@@ -597,9 +669,10 @@ impl Solver {
         if !self.ok {
             return Status::Unsat;
         }
+        let internal_assumptions: Vec<_> = assumptions.iter().map(|&lit| self.internal_lit(lit)).collect();
         // Eliminated variables in the assumptions come back before any search.
-        self.restore_literals(assumptions);
-        if let Some(status) = self.preprocess_with_assumptions(assumptions) {
+        self.restore_literals(&internal_assumptions);
+        if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
             self.assumptions.clear();
             return status;
         }
@@ -611,13 +684,14 @@ impl Solver {
             }
         };
         self.cancel_until(0);
-        if status == Status::Unsat && !self.failed.is_empty() && self.stats.substituted_vars > 0 {
+        if status == Status::Unsat && !self.failed.is_empty() {
             let mut failed = vec![false; self.vals.len()];
             for lit in self.failed.drain(..) {
                 failed[lit.code()] = true;
             }
-            self.failed
-                .extend(assumptions.iter().copied().filter(|lit| failed[self.representatives[lit.code()].code()]));
+            self.failed.extend(assumptions.iter().zip(&internal_assumptions).filter_map(|(&external, &internal)| {
+                failed[self.representatives[internal.code()].code()].then_some(external)
+            }));
         }
         self.assumptions.clear();
         if let Some(p) = &mut self.proof {
@@ -628,12 +702,19 @@ impl Solver {
 
     /// Value of `lit` in the model of the last satisfiable `solve`.
     pub fn model_value(&self, lit: Lit) -> Option<bool> {
-        self.model.as_ref()?.get(lit.var().index()).map(|&v| v != lit.is_negative())
+        if lit.var().index() >= self.external_vars as usize {
+            return None;
+        }
+        self.model.as_ref()?.get(self.internal_lit(lit).var().index()).map(|&v| v != lit.is_negative())
     }
 
     /// The model of the last satisfiable `solve`, total over all solver variables.
     pub fn model(&self) -> Option<Model> {
-        self.model.as_ref().map(|m| Model::from_values(m.iter().copied()))
+        self.model.as_ref().map(|m| {
+            Model::from_values(
+                (0..self.external_vars).map(|v| m[self.internal_lit(Var::from_index(v).positive()).var().index()]),
+            )
+        })
     }
 
     /// Assumptions of the last unsatisfiable `solve` that suffice for unsatisfiability.
@@ -1517,13 +1598,13 @@ impl Solver {
         let search_ticks = self.search_ticks() - self.last_walk_ticks;
         let scaled = search_ticks.saturating_mul(self.config.walk_effort_permille) / 1000;
         let budget = self.config.walk_min_effort.max(scaled);
-        let setup_ticks = 2 * self.db.irredundant_literals() as u64 + self.num_vars() as u64;
+        let setup_ticks = 2 * self.db.irredundant_literals() as u64 + self.internal_num_vars() as u64;
         if budget < 2 * setup_ticks {
             self.stats.walks_skipped += 1;
             return;
         }
         let seed = self.next_random();
-        let mut walker = Walker::new(self.num_vars(), &self.vals);
+        let mut walker = Walker::new(self.internal_num_vars(), &self.vals);
         for cref in self.db.refs() {
             if !self.db.is_deleted(cref) && !self.db.is_learnt(cref) {
                 walker.add_clause(self.db.lits(cref));

@@ -27,6 +27,8 @@ pub struct Config {
     pub subsume_min_effort: u64,
     /// Effort as permille of search ticks since the previous round.
     pub subsume_effort_permille: u64,
+    /// Enable bounded structured variable addition.
+    pub factor: bool,
     /// Enable root-level failed literal probing.
     pub probe: bool,
     /// Initial interval between probing rounds in conflicts.
@@ -164,6 +166,7 @@ impl Default for Config {
             inprocess_int: 10_000,
             subsume_min_effort: 10_000,
             subsume_effort_permille: 20,
+            factor: false,
             probe: false,
             probe_int: 2000,
             probe_min_effort: 1000,
