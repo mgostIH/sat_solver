@@ -23,6 +23,7 @@ pub struct SweepRound {
     pub depth: usize,
     pub mini_ticks: u64,
     pub extraction_ticks: u64,
+    pub rewrite_ticks: u64,
 }
 
 /// Cumulative counters over all `solve` calls of a solver.
@@ -107,6 +108,8 @@ pub struct Stats {
     pub sweep_mini_ticks: u64,
     /// Occurrence-index and environment extraction work included in sweep ticks.
     pub sweep_extraction_ticks: u64,
+    /// Connected rewriting and its root propagation, included in sweep ticks.
+    pub sweep_rewrite_ticks: u64,
     pub sweep_ticks: u64,
     pub sweep_seconds: f64,
     /// Per-round conflict count, cumulative substituted variables and swept units.
@@ -219,6 +222,7 @@ impl fmt::Display for Stats {
             ("sweep_mini_ticks", self.sweep_mini_ticks.to_string()),
             ("sweep_ticks", self.sweep_ticks.to_string()),
             ("sweep_extraction_ticks", self.sweep_extraction_ticks.to_string()),
+            ("sweep_rewrite_ticks", self.sweep_rewrite_ticks.to_string()),
             ("sweep_seconds", format!("{:.6}", self.sweep_seconds)),
             (
                 "sweep_queries_per_second",
@@ -270,7 +274,7 @@ impl fmt::Display for Stats {
         for round in &self.sweep_timeline {
             writeln!(
                 f,
-                "sweep_timeline {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                "sweep_timeline {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
                 round.conflicts,
                 round.substituted_vars,
                 round.units,
@@ -289,7 +293,8 @@ impl fmt::Display for Stats {
                 round.equivalences,
                 round.depth,
                 round.mini_ticks,
-                round.extraction_ticks
+                round.extraction_ticks,
+                round.rewrite_ticks
             )?;
         }
         for (i, mode) in ["focused", "stable"].iter().enumerate() {
