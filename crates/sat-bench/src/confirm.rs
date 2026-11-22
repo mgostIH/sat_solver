@@ -103,10 +103,11 @@ fn random(state: &mut u64) -> u64 {
 }
 
 fn p_value(groups: &[(usize, f64)], draws: usize, state: &mut u64) -> f64 {
-    if groups.iter().all(|g| g.1 == 0.0) {
+    let observed = statistic(groups).2;
+    // All-zero scores, or fewer than two families (no clustered SE), carry no evidence.
+    if observed.is_nan() || groups.iter().all(|g| g.1 == 0.0) {
         return 1.0;
     }
-    let observed = statistic(groups).2;
     let mut flipped = groups.to_vec();
     let mut extreme = 0;
     for _ in 0..draws {
@@ -352,6 +353,7 @@ mod tests {
         let p = p_value(&symmetric, 99999, &mut 1);
         assert!((0.65..0.72).contains(&p), "{p}");
         assert_eq!(p_value(&[(2, 0.0), (2, 0.0)], 99, &mut 1), 1.0);
+        assert_eq!(p_value(&[(4, 4.0)], 99, &mut 1), 1.0);
     }
     #[test]
     fn invalid_records_are_rejected() {
