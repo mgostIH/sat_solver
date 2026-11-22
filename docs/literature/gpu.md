@@ -20,7 +20,7 @@ The PDF marker refers to an archived paper in `papers/`; core notes are in `pape
 | 2012-balint-probsat | Choosing Probability Distributions for Stochastic Local Search and the Role of Make versus Break | SAT 2012 | core | ✓ | SLS, break counts |
 | 2022-cai-deepcooperation | Deep Cooperation of CDCL and Local Search for SAT | IJCAI 2022 extended abstract of SAT 2021 | core | ✓ | phases, conflict frequency |
 | 2022-cai-targetphases | Better Decision Heuristics in CDCL through Local Search and Target Phases | JAIR 2022 | core | ✓ | phases, CDCL, SLS |
-| 2015-cai-ccanr | CCAnr: A Configuration Checking Based Local Search Solver for Non-random Satisfiability | SAT 2015 | background | ✗ | SLS for structured instances; integrated with Glucose and Maple in Cai–Zhang, whose §2.4 supplies the description. [unverified] Original full text not read. |
+| 2015-cai-ccanr | CCAnr: A Configuration Checking Based Local Search Solver for Non-random Satisfiability | SAT 2015 | core | ✓ (supplied by the user) | SLS for structured instances; integrated with Glucose and Maple in Cai–Zhang. See the core note. |
 | 2019-selsam-neurosat | Learning a SAT Solver from Single-Bit Supervision | ICLR 2019 | background | ✓ | GNN classification and model extraction; NeuroCore §1 contrasts toy-problem end-to-end prediction with solver guidance. |
 | 2019-selsam-neurocore | Guiding High-Performance SAT Solvers with Unsat-Core Predictions | SAT 2019 | core | ✓ | GNN, branching, random control |
 | 2023-guo-survey | Machine Learning Methods in Solving the Boolean Satisfiability Problem | Machine Intelligence Research 2023 | background | ✓ | Survey of ML methods for SAT. [unverified] Full survey not read. |
@@ -81,7 +81,7 @@ Observed HEAD via `git ls-remote` (not cloned): [FastFourierSAT](https://github.
 
 ## Download failures
 
-- `2015-cai-ccanr`: [Springer PDF](https://link.springer.com/content/pdf/10.1007/978-3-319-24318-4_1.pdf) returned HTML, not a PDF. Original paper is not archived; background summary is based on the JAIR/extended-abstract description.
+- `2015-cai-ccanr`: the [Springer PDF](https://link.springer.com/content/pdf/10.1007/978-3-319-24318-4_1.pdf) returned HTML; the user later supplied the paper (manifest source `manual`).
 - `2015-dalpalu-cudasat`: [publisher PDF](https://www.tandfonline.com/doi/pdf/10.1080/0952813X.2014.954274) returned HTTP 403. Background summary is from GPAP's related-work discussion; no paywall bypass attempted.
 
 The initially supplied Freiburg URLs for target phases and ParaFROST timed out, but the same papers were retrieved from JAIR and Eindhoven's open institutional repository respectively.

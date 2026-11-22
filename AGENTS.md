@@ -92,9 +92,10 @@ Python is allowed only where it is clearly the better tool, for example plotting
 
 ## Papers
 
-- `papers/<YYYY-firstauthor-keyword>.pdf` and `papers/notes/<slug>.md` hold the notes. Notes use the sections Citation, Problem, Method, Claims, Evidence & setup, Limitations, Relevance, Reproduction idea. BibTeX is in `papers/bib/{cpu,gpu}.bib`.
+- Run `scripts/fetch-papers.sh` to download the PDFs into `papers/<YYYY-firstauthor-keyword>.pdf`. They are gitignored and pinned by sha256 in `papers/manifest.tsv`. New papers need a manifest row.
+- Notes are in `papers/notes/<slug>.md`, with the sections Citation, Problem, Method, Claims, Evidence & setup, Limitations, Relevance, Reproduction idea. BibTeX is in `papers/bib/{cpu,gpu}.bib`.
 - Overviews are in `docs/literature/README.md` (start here), `cpu.md` and `gpu.md`. Notes separate the authors' claims from verified facts. Mark anything not read as `[unverified]` and your own extrapolation as `[INFERENCE]`.
-- Never bypass paywalls. List unobtainable papers in `papers/README.md` so the user can fetch them.
+- Never bypass paywalls, and never commit PDFs: most aren't ours to redistribute. List unobtainable papers in `papers/README.md` so the user can fetch them.
 
 ## Environment
 

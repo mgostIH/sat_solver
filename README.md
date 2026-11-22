@@ -8,6 +8,7 @@ Status, 2026-11-22: a baseline CDCL solver (MiniSat/Glucose class) exists. Its o
 
 ```sh
 scripts/fetch-tools.sh          # kissat 4.0.4, cadical 3.1.0, drat-trim (pinned) -> tools/bin
+scripts/fetch-papers.sh         # paper archive (gitignored PDFs, sha256-pinned in papers/manifest.tsv)
 cargo build --release
 cargo test --workspace
 
