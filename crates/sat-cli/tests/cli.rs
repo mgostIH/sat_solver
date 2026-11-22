@@ -127,3 +127,20 @@ fn exports_preprocessed_formula_without_overwriting_input() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(std::fs::read_to_string(&input).unwrap(), original);
 }
+
+#[test]
+fn exports_after_initial_elimination() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.cnf");
+    let reduced = dir.path().join("reduced.cnf");
+    std::fs::write(&input, "p cnf 3 2\n1 2 0\n-2 3 0\n").unwrap();
+    let out = solver()
+        .args(["--eliminate", "--no-subsume", "--write-simplified"])
+        .arg(&reduced)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let cnf = parse_dimacs(&std::fs::read(&reduced).unwrap(), ParseOptions::default()).unwrap().cnf;
+    assert!(cnf.num_clauses() < 2);
+}

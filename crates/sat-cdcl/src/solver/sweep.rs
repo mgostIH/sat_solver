@@ -19,11 +19,12 @@ struct SweepScratch {
     ids: Vec<usize>,
     seen: Vec<u64>,
     epoch: u64,
+    limit: u64,
 }
 
 impl SweepScratch {
-    fn new(variables: usize, clauses: usize) -> Self {
-        Self { ids: vec![usize::MAX; variables], seen: vec![0; clauses], epoch: 0 }
+    fn new(variables: usize, clauses: usize, limit: u64) -> Self {
+        Self { ids: vec![usize::MAX; variables], seen: vec![0; clauses], epoch: 0, limit }
     }
 }
 
@@ -94,11 +95,17 @@ impl Environment {
 
     /// Mini assumptions are decisions, so its learned clauses are unconditional.
     /// Replay them in order before the negated-assumption consequence.
-    fn export(&self, parent: &mut Solver, mini: &Solver, answer: &Answer) -> Vec<Vec<Lit>> {
-        let mut temporary = Vec::new();
+    fn export(
+        &self,
+        parent: &mut Solver,
+        mini: &Solver,
+        answer: &Answer,
+        emitted: &mut usize,
+        temporary: &mut Vec<Vec<Lit>>,
+    ) {
         if let Some(proof) = &mut parent.proof {
             let lemmas = mini.sweep_lemmas.as_deref().unwrap_or_default();
-            for lemma in &lemmas[..answer.lemma_count] {
+            for lemma in &lemmas[*emitted..answer.lemma_count] {
                 if lemma.is_empty() {
                     continue;
                 }
@@ -112,7 +119,7 @@ impl Environment {
                 }
             }
         }
-        temporary
+        *emitted = answer.lemma_count;
     }
 
     fn delete_temporary(parent: &mut Solver, clauses: &[Vec<Lit>]) {
@@ -190,6 +197,19 @@ impl Solver {
         self.add_clause(clause);
     }
 
+    fn sweep_binary_known(&mut self, a: Lit, b: Lit) -> bool {
+        if self.value(a) > 0 || self.value(b) > 0 {
+            return true;
+        }
+        for watch in &self.watches[a.code()] {
+            self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+            if watch.is_binary() && watch.blocker == b && !self.db.is_deleted(watch.cref()) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn sweep_environment(
         &mut self,
         seed: usize,
@@ -207,7 +227,7 @@ impl Solver {
         scratch.ids[seed] = 0;
         let mut local_clauses = Vec::new();
         let mut head = 0;
-        while head < vars.len() && local_clauses.len() < clause_limit {
+        'expand: while head < vars.len() && local_clauses.len() < clause_limit {
             let global = vars[head].var().index();
             let level = depth[head];
             head += 1;
@@ -215,14 +235,32 @@ impl Solver {
                 continue;
             }
             for &id in &occurs[global] {
+                if local_clauses.len() >= clause_limit || self.stats.sweep_ticks >= scratch.limit {
+                    break 'expand;
+                }
                 self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+                if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
+                    break 'expand;
+                }
                 if scratch.seen[id] == scratch.epoch {
                     continue;
                 }
                 scratch.seen[id] = scratch.epoch;
                 let clause = &clauses[id];
-                self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(clause.len() as u64);
-                if clause.iter().any(|&lit| self.value(lit) > 0) {
+                let mut satisfied = false;
+                for &lit in clause {
+                    self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+                    if self.stats.sweep_ticks.is_multiple_of(4096)
+                        && (self.stats.sweep_ticks >= scratch.limit || self.sweep_stopped())
+                    {
+                        break 'expand;
+                    }
+                    if self.value(lit) > 0 {
+                        satisfied = true;
+                        break;
+                    }
+                }
+                if satisfied {
                     continue;
                 }
                 let active = clause.iter().copied().filter(|&lit| self.value(lit) == 0);
@@ -251,6 +289,13 @@ impl Solver {
     }
 
     fn sweep_process(&mut self, env: &Environment, start: u64, budget: u64) {
+        let mut temporary = Vec::new();
+        self.sweep_process_inner(env, start, budget, &mut temporary);
+        Environment::delete_temporary(self, &temporary);
+    }
+
+    fn sweep_process_inner(&mut self, env: &Environment, start: u64, budget: u64, temporary: &mut Vec<Vec<Lit>>) {
+        let mut emitted = 0;
         let remaining = self.sweep_remaining(start, budget);
         if remaining == 0 || self.sweep_stopped() {
             return;
@@ -262,9 +307,8 @@ impl Solver {
         }
         let first = env.query(self, &mut mini, &[], remaining);
         if first.status == Status::Unsat {
-            let temporary = env.export(self, &mini, &first);
+            env.export(self, &mini, &first, &mut emitted, temporary);
             self.mark_unsat();
-            Environment::delete_temporary(self, &temporary);
             return;
         }
         if first.status != Status::Sat {
@@ -291,13 +335,12 @@ impl Solver {
             let answer = env.query(self, &mut mini, &[!lit], remaining);
             match answer.status {
                 Status::Unsat => {
-                    let temporary = env.export(self, &mini, &answer);
                     let global = env.global(lit);
                     if self.value(global) <= 0 {
+                        env.export(self, &mini, &answer, &mut emitted, temporary);
                         self.sweep_consequence(&[global]);
                         self.stats.sweep_units += 1;
                     }
-                    Environment::delete_temporary(self, &temporary);
                 }
                 Status::Sat => refine(&mut backbone, &mut classes, &answer.model),
                 Status::Unknown => {}
@@ -335,12 +378,16 @@ impl Solver {
                 if second.status != Status::Unsat {
                     continue;
                 }
-                let first_temporary = env.export(self, &mini, &first);
-                self.sweep_consequence(&[env.global(lit), !env.global(repr)]);
-                Environment::delete_temporary(self, &first_temporary);
-                let second_temporary = env.export(self, &mini, &second);
-                self.sweep_consequence(&[!env.global(lit), env.global(repr)]);
-                Environment::delete_temporary(self, &second_temporary);
+                let a = env.global(lit);
+                let b = env.global(repr);
+                if !self.sweep_binary_known(a, !b) {
+                    env.export(self, &mini, &first, &mut emitted, temporary);
+                    self.sweep_consequence(&[a, !b]);
+                }
+                if !self.sweep_binary_known(!a, b) {
+                    env.export(self, &mini, &second, &mut emitted, temporary);
+                    self.sweep_consequence(&[!a, b]);
+                }
                 self.stats.sweep_equivalences += 1;
             }
         }
@@ -384,20 +431,35 @@ impl Solver {
         self.sweep_log_root_units();
         let mut clauses = Vec::new();
         let mut occurs = vec![Vec::new(); self.num_vars() as usize];
-        for cref in self.db.refs() {
+        'index: for cref in self.db.refs() {
+            self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+            if self.stats.sweep_ticks.is_multiple_of(4096)
+                && (self.sweep_remaining(start, budget) == 0 || self.sweep_stopped())
+            {
+                break 'index;
+            }
             if self.db.is_deleted(cref) || (self.db.is_learnt(cref) && self.db.len(cref) != 2) {
                 continue;
             }
-            let clause = self.db.lits(cref);
-            if clause.iter().any(|&lit| self.vals[lit.code()] > 0) {
-                continue;
+            let mut copy = Vec::new();
+            for &lit in self.db.lits(cref) {
+                self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
+                if self.stats.sweep_ticks.is_multiple_of(4096)
+                    && (self.sweep_remaining(start, budget) == 0 || self.sweep_stopped())
+                {
+                    break 'index;
+                }
+                if self.vals[lit.code()] > 0 {
+                    continue 'index;
+                }
+                if self.vals[lit.code()] == 0 {
+                    copy.push(lit);
+                }
             }
             let id = clauses.len();
-            let copy: Vec<_> = clause.iter().copied().filter(|&lit| self.vals[lit.code()] == 0).collect();
             for lit in &copy {
                 occurs[lit.var().index()].push(id);
             }
-            self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(copy.len() as u64 + 1);
             clauses.push(copy);
         }
         if self.stats.sweep_rounds > 1 {
@@ -417,7 +479,7 @@ impl Solver {
             .collect();
         candidates.sort_unstable_by_key(|&v| (occurs[v].len(), v));
         if !candidates.is_empty() {
-            let mut scratch = SweepScratch::new(occurs.len(), clauses.len());
+            let mut scratch = SweepScratch::new(occurs.len(), clauses.len(), start.saturating_add(budget));
             let begin = self.sweep_cursor % candidates.len();
             visited = 0;
             while visited < candidates.len()
@@ -578,7 +640,12 @@ mod tests {
         let answer = env.query(&mut solver, &mut mini, &[!x], 100_000);
         assert_eq!(answer.status, Status::Unsat);
         assert!(answer.lemma_count > 0, "query must require conflict learning");
-        let temporary = env.export(&mut solver, &mini, &answer);
+        let mut temporary = Vec::new();
+        let mut emitted = 0;
+        env.export(&mut solver, &mini, &answer, &mut emitted, &mut temporary);
+        let count = temporary.len();
+        env.export(&mut solver, &mini, &answer, &mut emitted, &mut temporary);
+        assert_eq!(temporary.len(), count, "the same lemma prefix must not be replayed");
         solver.sweep_consequence(&[x]);
         Environment::delete_temporary(&mut solver, &temporary);
         cnf.add_clause(&[!x]);
@@ -599,7 +666,7 @@ mod tests {
         let w = Lit::from_code(6);
         let clauses = vec![vec![x, y, z], vec![x, w], vec![x, y]];
         let occurs = vec![vec![0, 1, 2], vec![0, 2], vec![0], vec![1]];
-        let mut scratch = SweepScratch::new(4, clauses.len());
+        let mut scratch = SweepScratch::new(4, clauses.len(), u64::MAX);
         let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
         assert_eq!(env.vars.len(), 2);
         assert_eq!(env.clauses.len(), 1);
@@ -621,14 +688,22 @@ mod tests {
     #[test]
     fn unknown_second_implication_does_not_establish_equivalence() {
         let mut solver = solver();
+        solver.config.sweep_query_conflicts = 1;
         let x = Lit::from_code(0);
         let y = Lit::from_code(2);
-        let env = Environment { vars: vec![x, y], clauses: vec![vec![x, !y], vec![!x, y]] };
-        let mut mini = env.new_mini(&mut solver);
-        assert_eq!(env.query(&mut solver, &mut mini, &[!x, y], 1000).status, Status::Unsat);
-        mini.conflict_limit = Some(0);
-        assert_eq!(env.query(&mut solver, &mut mini, &[x, !y], 1000).status, Status::Unknown);
+        let a = Lit::from_code(4);
+        let b = Lit::from_code(6);
+        let clauses = vec![vec![x, !y], vec![!x, y, a, b], vec![!x, y, a, !b], vec![!x, y, !a, b], vec![!x, y, !a, !b]];
+        solver.ensure_vars(4);
+        for clause in &clauses {
+            solver.add_clause(clause);
+        }
+        let env = Environment { vars: vec![x, y, a, b], clauses };
+        let before = solver.representatives.clone();
+        solver.sweep_process(&env, 0, 1_000_000);
+        assert!(solver.stats.sweep_unsat > 0);
+        assert!(solver.stats.sweep_unknown > 0);
+        assert_eq!(solver.representatives, before);
         assert_eq!(solver.stats.sweep_equivalences, 0);
-        assert_eq!(solver.stats.substituted_vars, 0);
     }
 }

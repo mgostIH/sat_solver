@@ -470,6 +470,10 @@ impl Solver {
     /// Returns a definite UNSAT or an interruption; `None` means preprocessing
     /// completed without deciding satisfiability.
     pub fn preprocess(&mut self) -> Option<Status> {
+        self.preprocess_with_assumptions(&[])
+    }
+
+    fn preprocess_with_assumptions(&mut self, assumptions: &[Lit]) -> Option<Status> {
         debug_assert_eq!(self.decision_level(), 0);
         self.model = None;
         self.failed.clear();
@@ -505,6 +509,14 @@ impl Solver {
         if self.config.sweep && self.stats.sweep_rounds == 0 {
             self.sweep();
             if !self.ok {
+                return Some(Status::Unsat);
+            }
+        }
+        self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
+        if self.config.eliminate && self.stats.eliminate_rounds == 0 {
+            self.eliminate();
+            if !self.ok {
+                self.assumptions.clear();
                 return Some(Status::Unsat);
             }
         }
@@ -561,15 +573,9 @@ impl Solver {
         }
         // Eliminated variables in the assumptions come back before any search.
         self.restore_literals(assumptions);
-        if let Some(status) = self.preprocess() {
+        if let Some(status) = self.preprocess_with_assumptions(assumptions) {
+            self.assumptions.clear();
             return status;
-        }
-        self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
-        if self.config.eliminate && self.stats.eliminate_rounds == 0 {
-            self.eliminate();
-            if !self.ok {
-                return Status::Unsat;
-            }
         }
         let start_conflicts = self.stats.conflicts;
         let status = loop {
