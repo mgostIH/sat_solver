@@ -16,6 +16,73 @@ struct Environment {
     clauses: Vec<Vec<Lit>>,
 }
 
+/// Intrusive pending queue. Moving a representative to the next position is O(1).
+#[derive(Default)]
+pub(super) struct SweepQueue {
+    next: Vec<Option<usize>>,
+    prev: Vec<Option<usize>>,
+    queued: Vec<bool>,
+    first: Option<usize>,
+    last: Option<usize>,
+    len: usize,
+}
+
+impl SweepQueue {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn schedule(&mut self, v: usize) {
+        if self.queued.len() <= v {
+            self.queued.resize(v + 1, false);
+            self.next.resize(v + 1, None);
+            self.prev.resize(v + 1, None);
+        }
+        if self.queued[v] {
+            let prev = self.prev[v];
+            let next = self.next[v];
+            if let Some(p) = prev {
+                self.next[p] = next;
+            } else {
+                self.first = next;
+            }
+            if let Some(n) = next {
+                self.prev[n] = prev;
+            } else {
+                self.last = prev;
+            }
+        } else {
+            self.queued[v] = true;
+            self.len += 1;
+        }
+        self.prev[v] = self.last;
+        self.next[v] = None;
+        if let Some(last) = self.last {
+            self.next[last] = Some(v);
+        } else {
+            self.first = Some(v);
+        }
+        self.last = Some(v);
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let v = self.last?;
+        self.last = self.prev[v];
+        if let Some(last) = self.last {
+            self.next[last] = None;
+        } else {
+            self.first = None;
+        }
+        self.prev[v] = None;
+        self.queued[v] = false;
+        self.len -= 1;
+        Some(v)
+    }
+}
+
 /// Append-only occurrence lists; deleted clause references are ignored on visit.
 /// Arena compaction is deferred until the round releases this index.
 struct SweepIndex {
@@ -24,6 +91,8 @@ struct SweepIndex {
     connected: Vec<Vec<ClauseRef>>,
     ids: Vec<usize>,
     members: Vec<Vec<usize>>,
+    initial_occurrences: usize,
+    dead_occurrences: usize,
 }
 
 impl SweepIndex {
@@ -39,6 +108,8 @@ impl SweepIndex {
             connected: vec![Vec::new(); vars],
             ids: Vec::new(),
             members,
+            initial_occurrences: 0,
+            dead_occurrences: 0,
         }
     }
 
@@ -65,12 +136,17 @@ impl SweepIndex {
         }
     }
 
-    fn remove(&mut self, cref: ClauseRef) {
+    fn remove(&mut self, cref: ClauseRef, size: usize) {
+        self.dead_occurrences = self.dead_occurrences.saturating_add(size);
         let raw = cref.raw() as usize;
         if raw < self.ids.len() && self.ids[raw] != usize::MAX {
-            self.clauses[self.ids[raw]].clear();
+            drop(std::mem::take(&mut self.clauses[self.ids[raw]]));
             self.ids[raw] = usize::MAX;
         }
+    }
+
+    fn needs_rebuild(&self) -> bool {
+        self.dead_occurrences >= self.initial_occurrences.saturating_mul(8).max(1)
     }
 }
 
@@ -471,6 +547,9 @@ impl Solver {
                     preserved = true;
                 }
                 self.sweep_merge(index, a, b);
+                if index.needs_rebuild() {
+                    return;
+                }
             }
         }
     }
@@ -505,7 +584,7 @@ impl Solver {
                 continue;
             }
             self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.db.len(cref) as u64 + 1);
-            index.remove(cref);
+            index.remove(cref, self.db.len(cref));
             let replacement = self.rewrite_substitution_clause(cref, |lit| {
                 if lit == source {
                     target
@@ -540,8 +619,8 @@ impl Solver {
         self.stats.substituted_vars += 1;
         self.stats.sweep_substituted_vars += 1;
         let representative = target.var().index();
-        self.sweep_pending.retain(|&candidate| candidate != representative);
-        self.sweep_pending.push(representative);
+        self.sweep_pending.schedule(representative);
+        self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
         // Propagation assumes all watches name live clauses.
         self.remove_deleted_watches();
         if self.ok && self.propagate().is_some() {
@@ -549,19 +628,24 @@ impl Solver {
         }
     }
 
-    fn sweep_index(&mut self) -> SweepIndex {
+    fn sweep_index(&mut self, mut stopped: impl FnMut(&Self) -> bool) -> Option<SweepIndex> {
         let index_start = self.stats.sweep_ticks;
         let mut index = SweepIndex::new(self);
+        let mut interrupted = false;
         for cref in self.db.refs() {
             self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.db.len(cref) as u64 + 1);
-            if self.sweep_stopped() {
+            if stopped(self) {
+                interrupted = true;
                 break;
+            }
+            if !self.db.is_deleted(cref) {
+                index.initial_occurrences = index.initial_occurrences.saturating_add(self.db.len(cref));
             }
             index.add(self, cref);
         }
         self.stats.sweep_extraction_ticks =
             self.stats.sweep_extraction_ticks.saturating_add(self.stats.sweep_ticks.saturating_sub(index_start));
-        index
+        if interrupted { None } else { Some(index) }
     }
 
     pub(super) fn sweep(&mut self) {
@@ -608,7 +692,10 @@ impl Solver {
         self.last_sweep_search_ticks = search;
         self.stats.sweep_rounds += 1;
         self.sweep_log_root_units();
-        let mut index = self.sweep_index();
+        let Some(mut index) = self.sweep_index(Self::sweep_stopped) else {
+            self.stats.sweep_seconds += now.elapsed().as_secs_f64();
+            return;
+        };
         if self.stats.sweep_rounds > 1 {
             // Kissat 4.0.4 kimits.c: N log10(N+9), scaled by the current
             // irredundant-plus-binary clause count.
@@ -620,14 +707,17 @@ impl Solver {
         }
         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.num_vars() as u64);
         if self.sweep_pending.is_empty() {
-            self.sweep_pending = (0..index.occurs.len())
+            let mut candidates: Vec<_> = (0..index.occurs.len())
                 .filter(|&v| {
                     !index.occurs[v].is_empty()
                         && self.vals[2 * v] == 0
                         && self.representatives[2 * v].var().index() == v
                 })
                 .collect();
-            self.sweep_pending.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
+            candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
+            for candidate in candidates {
+                self.sweep_pending.schedule(candidate);
+            }
         }
         let candidates = self.sweep_pending.len();
         if candidates != 0 {
@@ -656,6 +746,9 @@ impl Solver {
                 self.stats.sweep_environment_vars += env.vars.len() as u64;
                 self.stats.sweep_environment_clauses += env.clauses.len() as u64;
                 self.sweep_process(&env, &mut index, start, budget);
+                if index.needs_rebuild() {
+                    break;
+                }
             }
             if self.sweep_pending.is_empty() {
                 self.sweep_completed = self.sweep_completed.saturating_add(1);
@@ -718,7 +811,78 @@ mod tests {
     use sat_types::Cnf;
     use sat_types::Var;
     use std::io::{self, Write};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn interrupted_index_is_never_used_after_flag_clears() {
+        let mut solver = solver();
+        let x = Lit::from_code(0);
+        let y = Lit::from_code(2);
+        let z = Lit::from_code(4);
+        let u = Lit::from_code(6);
+        let v = Lit::from_code(8);
+        for clause in [[!x, y, z], [!x, y, !z], [x, !y, z], [x, !y, !z], [y, u, v]] {
+            solver.add_clause(&clause);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        solver.terminate = Some(flag.clone());
+        let mut polls = 0;
+        let index = solver.sweep_index(|s| {
+            polls += 1;
+            if polls == 5 {
+                flag.store(true, Ordering::Relaxed);
+                let stopped = s.sweep_stopped();
+                flag.store(false, Ordering::Relaxed);
+                stopped
+            } else {
+                false
+            }
+        });
+        assert!(index.is_none());
+        assert_eq!(solver.solve_with_assumptions(&[!x, !u, !v]), Status::Unsat);
+    }
+
+    #[test]
+    fn rewritten_occurrences_trigger_bounded_index_rebuild() {
+        let mut solver = solver();
+        let mut long = Vec::new();
+        for i in 0..128 {
+            let x = Lit::from_code(4 * i);
+            let y = Lit::from_code(4 * i + 2);
+            solver.add_clause(&[!x, y]);
+            solver.add_clause(&[x, !y]);
+            long.push(y);
+        }
+        solver.add_clause(&long);
+        let mut index = solver.sweep_index(Solver::sweep_stopped).unwrap();
+        let mut merges = 0;
+        for i in 0..128 {
+            solver.sweep_merge(&mut index, Lit::from_code(4 * i), Lit::from_code(4 * i + 2));
+            merges += 1;
+            if index.needs_rebuild() {
+                break;
+            }
+        }
+        assert!(index.needs_rebuild());
+        assert!(merges < 128);
+        assert!(index.clauses.iter().filter(|c| c.is_empty()).all(|c| c.capacity() == 0));
+    }
+
+    #[test]
+    fn pending_queue_reprioritizes_without_duplicate_entries() {
+        let mut queue = SweepQueue::default();
+        for v in 0..40_000 {
+            queue.schedule(v);
+        }
+        for _ in 0..40_000 {
+            queue.schedule(0);
+        }
+        assert_eq!(queue.len(), 40_000);
+        assert_eq!(queue.pop(), Some(0));
+        assert_eq!(queue.pop(), Some(39_999));
+        assert_eq!(queue.len(), 39_998);
+    }
 
     #[derive(Clone, Default)]
     struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -902,7 +1066,7 @@ mod tests {
         assert_eq!(env.query(&mut solver, &mut mini, &[x, !y], 1_000_000).status, Status::Unknown);
         // With no query budget, the pass must not turn an inconclusive pair into a merge.
         solver.config.sweep_query_conflicts = 0;
-        let mut index = solver.sweep_index();
+        let mut index = solver.sweep_index(Solver::sweep_stopped).unwrap();
         solver.sweep_process(&env, &mut index, 0, 1_000_000);
         assert_eq!(solver.stats.sweep_equivalences, 0);
     }
