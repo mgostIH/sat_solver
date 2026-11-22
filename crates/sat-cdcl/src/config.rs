@@ -159,7 +159,7 @@ impl Default for Config {
         Config {
             var_decay: 0.95,
             focused_vmtf: false,
-            bump_reasons: false,
+            bump_reasons: true,
             kissat_restarts: false,
             restart: RestartPolicy::glucose(),
             mode: ModePolicy::Switch { mode_init: 1000 },

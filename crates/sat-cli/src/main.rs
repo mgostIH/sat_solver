@@ -83,9 +83,12 @@ struct Args {
     /// Use move-to-front branching in focused mode.
     #[arg(long)]
     focused_vmtf: bool,
-    /// Bump reason-side variables during conflict analysis.
-    #[arg(long)]
+    /// Bump reason-side variables during conflict analysis (default).
+    #[arg(long, conflicts_with = "no_bump_reasons")]
     bump_reasons: bool,
+    /// Disable reason-side bumping.
+    #[arg(long)]
+    no_bump_reasons: bool,
     /// Initial conflict budget for switching modes.
     #[arg(long, default_value_t = 1000)]
     mode_init: u64,
@@ -224,7 +227,7 @@ fn config(args: &Args) -> Config {
             Mode::Switch => ModePolicy::Switch { mode_init: args.mode_init },
         },
         focused_vmtf: args.focused_vmtf,
-        bump_reasons: args.bump_reasons,
+        bump_reasons: if args.no_bump_reasons { false } else { args.bump_reasons || defaults.bump_reasons },
         kissat_restarts: args.kissat_restarts,
         target_phases: match args.target_phases {
             Target::Off => TargetPhases::Off,
