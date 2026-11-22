@@ -120,6 +120,8 @@ pub struct Solver {
     learnt: Vec<Lit>,
     analyze_stack: Vec<Lit>,
     analyze_clear: Vec<Lit>,
+    shrink_seen: Vec<bool>,
+    shrink_marks: Vec<Lit>,
     level_stamp: Vec<u64>,
     stamp: u64,
 
@@ -206,6 +208,8 @@ impl Solver {
             learnt: Vec::new(),
             analyze_stack: Vec::new(),
             analyze_clear: Vec::new(),
+            shrink_seen: Vec::new(),
+            shrink_marks: Vec::new(),
             level_stamp: vec![0],
             stamp: 0,
             assumptions: Vec::new(),
@@ -611,15 +615,16 @@ impl Solver {
         loop {
             debug_assert!(!confl.is_none());
             if self.db.is_learnt(confl) {
-                self.db.set_used(confl, true);
                 // Glucose-style dynamic LBD: keep the smallest LBD seen in conflicts.
-                if self.db.lbd(confl) > self.config.keep_lbd {
+                if self.db.lbd(confl) > self.config.tier1 {
                     self.stamp += 1;
                     let lbd = count_levels(&self.level, &mut self.level_stamp, self.stamp, self.db.lits(confl));
                     if lbd < self.db.lbd(confl) {
                         self.db.set_lbd(confl, lbd);
                     }
                 }
+                let used = if self.db.lbd(confl) <= self.config.tier2 { 2 } else { 1 };
+                self.db.set_used(confl, used);
             }
             for k in 0..self.db.len(confl) {
                 let q = self.db.lit(confl, k);
@@ -661,6 +666,14 @@ impl Solver {
         // Every literal in learnt[1..] has `seen` set; minimisation may mark more.
         self.analyze_clear.clear();
         self.analyze_clear.extend_from_slice(&learnt[1..]);
+        if self.config.shrink && learnt.len() > 2 {
+            self.shrink_clause(&mut learnt);
+        }
+        debug_assert_eq!(self.level[learnt[0].var().index()], current);
+        debug_assert!(learnt.iter().all(|&lit| self.value(lit) < 0));
+        debug_assert!(learnt[1..].iter().all(|lit| self.level[lit.var().index()] < current));
+        debug_assert!(self.shrink_marks.is_empty() && self.shrink_seen.iter().all(|&marked| !marked));
+        self.stats.learnt_literals_shrunk += learnt.len() as u64;
         if self.config.minimize {
             let abstract_levels = learnt[1..].iter().fold(0u32, |acc, l| acc | self.abstract_level(l.var().index()));
             let mut kept = 1;
@@ -693,6 +706,25 @@ impl Solver {
         };
         self.stamp += 1;
         let lbd = count_levels(&self.level, &mut self.level_stamp, self.stamp, &learnt);
+        self.stats.learnt_lbd_sum += u64::from(lbd);
+        debug_assert!(self.seen.iter().all(|&marked| !marked));
+        debug_assert_eq!(backjump, learnt[1..].iter().map(|lit| self.level[lit.var().index()]).max().unwrap_or(0));
+        debug_assert_eq!(
+            lbd as usize,
+            learnt
+                .iter()
+                .enumerate()
+                .filter(|(i, lit)| {
+                    let level = self.level[lit.var().index()];
+                    !learnt[..*i].iter().any(|previous| self.level[previous.var().index()] == level)
+                })
+                .count()
+        );
+        // Stamps are epochs, not cleared bits: only this clause's levels may
+        // carry the freshly allocated epoch.
+        debug_assert!(self.level_stamp.iter().enumerate().all(|(level, &stamp)| {
+            stamp != self.stamp || learnt.iter().any(|lit| self.level[lit.var().index()] as usize == level)
+        }));
         self.learnt = learnt;
         (backjump, lbd)
     }
@@ -735,6 +767,93 @@ impl Solver {
             }
         }
         true
+    }
+
+    /// Replace same-level blocks by a block UIP before recursive minimisation
+    /// (Fleury and Biere, 2021). Lower-level reason literals must already be
+    /// represented by the clause or recursively redundant with respect to it.
+    fn shrink_clause(&mut self, learnt: &mut Vec<Lit>) {
+        learnt[1..].sort_unstable_by_key(|lit| self.level[lit.var().index()]);
+        self.shrink_seen.resize(self.seen.len(), false);
+        let abstract_levels = learnt[1..].iter().fold(0u32, |acc, l| acc | self.abstract_level(l.var().index()));
+        let mut start = 1;
+        let mut out = 1;
+        while start < learnt.len() {
+            let level = self.level[learnt[start].var().index()];
+            let mut end = start + 1;
+            while end < learnt.len() && self.level[learnt[end].var().index()] == level {
+                end += 1;
+            }
+            let mut replacement = None;
+            if end - start > 1 {
+                let mut open = end - start;
+                for &lit in &learnt[start..end] {
+                    self.shrink_seen[lit.var().index()] = true;
+                    self.shrink_marks.push(lit);
+                }
+                let mut index = self.trail_lim[level as usize];
+                let mut failed = false;
+                while open > 0 {
+                    index -= 1;
+                    let p = self.trail[index];
+                    let v = p.var().index();
+                    if !self.shrink_seen[v] {
+                        continue;
+                    }
+                    open -= 1;
+                    if open == 0 {
+                        replacement = Some(!p);
+                        break;
+                    }
+                    let reason = self.reason[v];
+                    if reason.is_none() {
+                        break;
+                    }
+                    for k in 0..self.db.len(reason) {
+                        let lit = self.db.lit(reason, k);
+                        let u = lit.var().index();
+                        if u == v || self.level[u] == 0 {
+                            continue;
+                        }
+                        if self.level[u] == level {
+                            if !self.shrink_seen[u] {
+                                self.shrink_seen[u] = true;
+                                self.shrink_marks.push(lit);
+                                open += 1;
+                            }
+                        } else if !self.seen[u]
+                            && (!self.config.minimize
+                                || self.reason[u].is_none()
+                                || !self.lit_redundant(lit, abstract_levels))
+                        {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                for lit in self.shrink_marks.drain(..) {
+                    self.shrink_seen[lit.var().index()] = false;
+                }
+            }
+            if let Some(lit) = replacement {
+                let v = lit.var().index();
+                if !self.seen[v] {
+                    self.seen[v] = true;
+                    self.analyze_clear.push(lit);
+                }
+                learnt[out] = lit;
+                out += 1;
+                self.stats.shrunken_blocks += 1;
+            } else {
+                learnt.copy_within(start..end, out);
+                out += end - start;
+            }
+            start = end;
+        }
+        learnt.truncate(out);
     }
 
     /// Adds `self.learnt` (after backjumping) and assigns its asserting literal.
@@ -1129,11 +1248,12 @@ impl Solver {
         }
         let mut candidates = Vec::new();
         for &cref in &self.learnts {
-            if self.db.is_locked(cref) || self.db.lbd(cref) <= self.config.keep_lbd {
+            if self.db.is_locked(cref) || self.db.lbd(cref) <= self.config.tier1 {
                 continue;
             }
-            if self.db.is_used(cref) {
-                self.db.set_used(cref, false);
+            let used = self.db.used(cref);
+            if used > 0 {
+                self.db.set_used(cref, used - 1);
                 continue;
             }
             candidates.push(cref);

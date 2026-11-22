@@ -23,8 +23,12 @@ pub struct Config {
     pub reduce_first: u64,
     /// Growth of the reduction interval after each reduction.
     pub reduce_increment: u64,
-    /// Learnt clauses with LBD at most this are never reduced.
-    pub keep_lbd: u32,
+    /// Learnt clauses at or below this LBD are permanently retained.
+    pub tier1: u32,
+    /// Learnt clauses at or below this LBD receive longer use protection.
+    pub tier2: u32,
+    /// Enable block-UIP learnt-clause shrinking (Fleury and Biere, 2021).
+    pub shrink: bool,
     /// Probability of *attempting* a random decision (MiniSat semantics): a heap
     /// slot is drawn uniformly, and if that variable is already assigned the
     /// decision falls back to VSIDS. 0 disables random decisions.
@@ -99,7 +103,9 @@ impl Default for Config {
             walk_effort_permille: 50,
             reduce_first: 2000,
             reduce_increment: 300,
-            keep_lbd: 2,
+            tier1: 2,
+            tier2: 2,
+            shrink: false,
             random_var_freq: 0.0,
             seed: 0,
             initial_phase: false,
@@ -122,6 +128,9 @@ impl Config {
         }
         if self.stable_restart_unit == 0 {
             return Err("stable_restart_unit must be at least 1 conflict".into());
+        }
+        if self.tier2 < self.tier1 {
+            return Err("tier2 must be at least tier1".into());
         }
         match self.restart {
             RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),

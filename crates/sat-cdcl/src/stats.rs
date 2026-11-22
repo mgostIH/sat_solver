@@ -35,9 +35,13 @@ pub struct Stats {
     pub garbage_collections: u64,
     pub learnt_clauses: u64,
     pub learnt_units: u64,
-    /// Learnt literals before and after minimisation.
+    /// Learnt literal totals before shrinking, after shrinking, and after minimisation.
     pub learnt_literals_raw: u64,
+    pub learnt_literals_shrunk: u64,
     pub learnt_literals: u64,
+    /// Sum of LBD values of all learnt clauses, including units.
+    pub learnt_lbd_sum: u64,
+    pub shrunken_blocks: u64,
     pub deleted_learnts: u64,
     pub deleted_satisfied: u64,
 }
@@ -45,12 +49,12 @@ pub struct Stats {
 impl fmt::Display for Stats {
     /// One `name value` pair per line, ready to be prefixed with `c ` by a CLI.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let minimised = if self.learnt_literals_raw == 0 {
+        let reduced = if self.learnt_literals_raw == 0 {
             0.0
         } else {
             100.0 * (1.0 - self.learnt_literals as f64 / self.learnt_literals_raw as f64)
         };
-        let rows: [(&str, String); 25] = [
+        let rows: [(&str, String); 29] = [
             ("solves", self.solves.to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
@@ -72,8 +76,12 @@ impl fmt::Display for Stats {
             ("garbage_collections", self.garbage_collections.to_string()),
             ("learnt_clauses", self.learnt_clauses.to_string()),
             ("learnt_units", self.learnt_units.to_string()),
+            ("learnt_literals_raw", self.learnt_literals_raw.to_string()),
+            ("learnt_literals_shrunk", self.learnt_literals_shrunk.to_string()),
             ("learnt_literals", self.learnt_literals.to_string()),
-            ("minimised_percent", format!("{minimised:.1}")),
+            ("learnt_lbd_sum", self.learnt_lbd_sum.to_string()),
+            ("shrunken_blocks", self.shrunken_blocks.to_string()),
+            ("reduced_percent", format!("{reduced:.1}")),
             ("deleted_learnts", self.deleted_learnts.to_string()),
             ("deleted_satisfied", self.deleted_satisfied.to_string()),
         ];
