@@ -102,7 +102,7 @@ def finalize(args: argparse.Namespace) -> None:
         if verdict in ("timeout", "unknown"):
             continue
         # Allowlist: a printed status only counts if the harness accepted it (sat-bench verdicts).
-        if verdict not in ("sat_verified", "unsat_unchecked", "unsat_proof_verified"):
+        if verdict not in ("sat_verified", "unsat_unchecked", "unsat_proof_verified", "unsat_proof_inconclusive"):
             sys.exit(f"reference solver run has verdict {verdict} on {rec['instance']['path']}")
         timings[Path(rec["instance"]["path"]).name.split(".")[0]] = (rec["claimed_status"], rec["wall_seconds"])
 

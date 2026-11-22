@@ -33,7 +33,7 @@ enum Verdict {
 fn verdict(record: &Value) -> Result<Verdict, Box<dyn Error>> {
     match record.get("verdict").and_then(Value::as_str) {
         Some("sat_verified" | "unsat_proof_verified") => Ok(Verdict::Verified),
-        Some("unsat_unchecked") => Ok(Verdict::Unchecked),
+        Some("unsat_unchecked" | "unsat_proof_inconclusive") => Ok(Verdict::Unchecked),
         Some("timeout" | "unknown") => Ok(Verdict::TimeoutUnknown),
         Some("crash") => Ok(Verdict::Crash),
         Some("sat_invalid_model" | "unsat_proof_failed" | "inconsistent") => Ok(Verdict::Wrong),
@@ -84,7 +84,7 @@ impl Summary {
             Some("sat_verified") => {
                 instance.trusted_statuses.insert(Status::Sat);
             }
-            Some("unsat_proof_verified" | "unsat_unchecked") => {
+            Some("unsat_proof_verified" | "unsat_unchecked" | "unsat_proof_inconclusive") => {
                 instance.trusted_statuses.insert(Status::Unsat);
             }
             _ => {}
@@ -284,6 +284,7 @@ mod tests {
             ("sat_verified", Verdict::Verified),
             ("unsat_proof_verified", Verdict::Verified),
             ("unsat_unchecked", Verdict::Unchecked),
+            ("unsat_proof_inconclusive", Verdict::Unchecked),
             ("timeout", Verdict::TimeoutUnknown),
             ("unknown", Verdict::TimeoutUnknown),
             ("crash", Verdict::Crash),

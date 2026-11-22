@@ -214,3 +214,31 @@ fn empty_clause_verifies_unsat_without_checker_or_proof() {
         serde_json::json!({"verified": true, "trivial": "input contains the empty clause"})
     );
 }
+
+#[test]
+fn checker_timeout_is_inconclusive_not_wrong() {
+    // drat-trim reports its own time limit as `s TIMEOUT` with exit code 0. That says
+    // nothing about the proof, so it must not be classified as a failed proof.
+    let temp = TempDir::new();
+    let input = temp.0.join("unsat.cnf");
+    fs::write(&input, "p cnf 1 2\n1 0\n-1 0\n").unwrap();
+    let solver = temp.0.join("solver.sh");
+    fs::write(&solver, "printf '0\\n' > \"$2\"\nprintf 's UNSATISFIABLE\\n'\nexit 20\n").unwrap();
+    let solver = format!("fake=/bin/sh {} {{input}} {{proof}}", quote(&solver));
+    let checker = temp.0.join("checker.sh");
+    fs::write(&checker, "#!/bin/sh\nprintf 's TIMEOUT\\n'\nexit 0\n").unwrap();
+    Command::new("chmod").arg("+x").arg(&checker).status().unwrap();
+    let results = temp.0.join("results.jsonl");
+    let run = Command::new(env!("CARGO_BIN_EXE_sat-bench"))
+        .args(["run", "--solver", &solver, "--instances"])
+        .arg(input)
+        .args(["--timeout", "5", "--out"])
+        .arg(&results)
+        .args(["--proof-check", "--drat-trim"])
+        .arg(&checker)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let record: Value = serde_json::from_str(fs::read_to_string(results).unwrap().trim()).unwrap();
+    assert_eq!(record["verdict"], "unsat_proof_inconclusive");
+}

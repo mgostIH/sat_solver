@@ -4,7 +4,7 @@ Research SAT solver in Rust. We explore CPU CDCL techniques, GPU-assisted compon
 
 ## Non-negotiables
 
-1. **No unverified answers.** Every SAT answer is checked against the original input formula, which `sat-cli` and `sat-bench` both already do. Every UNSAT claim used as evidence comes from a run whose DRAT proof `drat-trim` verified, or is explicitly labelled `unsat_unchecked`.
+1. **No unverified answers.** Every SAT answer is checked against the original input formula, which `sat-cli` and `sat-bench` both already do. Every UNSAT claim used as evidence comes from a run whose DRAT proof `drat-trim` verified, or is explicitly labelled `unsat_unchecked` (no proof checked) or `unsat_proof_inconclusive` (the checker timed out or could not run). Only `unsat_proof_failed` means drat-trim rejected the proof.
 2. **No undefended performance claims.** See "Benchmarking and claims". A number without its setup is not a result.
 3. **New inference must be provable.** Any change that derives or deletes clauses must emit proof lines that `drat-trim` accepts, or be explicitly off when proofs are requested. This covers learning, inprocessing, GPU-derived clauses and imported clauses. GPU and heuristic results are hints until the CPU validates them. Never add a "probably implied" clause as a permanent fact.
 4. **Incremental soundness.** Assumptions are decisions, never root units. Anything learnt under assumptions must still be valid without them. Inprocessing must stay correct when clauses are added later. Compare against fresh solves.

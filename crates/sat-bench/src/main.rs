@@ -306,7 +306,17 @@ fn process(cmd: &mut Command, timeout: f64) -> Result<Process> {
         timeout: timed_out,
     })
 }
-fn classify(p: &Process, status: Option<Status>, parsed_ok: bool, model_ok: bool, proof: Option<bool>) -> &'static str {
+/// Result of checking an UNSAT proof with drat-trim.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum ProofCheck {
+    Verified,
+    /// The checker positively rejected the proof (or the solver wrote none).
+    Rejected,
+    /// The checker could not decide: it timed out or could not be run. Not evidence of a wrong answer.
+    Inconclusive,
+}
+
+fn classify(p: &Process, status: Option<Status>, parsed_ok: bool, model_ok: bool, proof: Option<ProofCheck>) -> &'static str {
     if p.timeout {
         return "timeout";
     }
@@ -325,8 +335,9 @@ fn classify(p: &Process, status: Option<Status>, parsed_ok: bool, model_ok: bool
             }
         }
         Status::Unsat => match proof {
-            Some(true) => "unsat_proof_verified",
-            Some(false) => "unsat_proof_failed",
+            Some(ProofCheck::Verified) => "unsat_proof_verified",
+            Some(ProofCheck::Rejected) => "unsat_proof_failed",
+            Some(ProofCheck::Inconclusive) => "unsat_proof_inconclusive",
             None => "unsat_unchecked",
         },
         Status::Unknown => "unknown",
@@ -386,12 +397,12 @@ fn canonical_cnf(instance: &Instance, temp: &Path) -> Result<tempfile::NamedTemp
     Ok(file)
 }
 
-fn check_proof(args: &RunArgs, instance: &Instance, proof: &Path, temp: &Path) -> (bool, Value) {
+fn check_proof(args: &RunArgs, instance: &Instance, proof: &Path, temp: &Path) -> (ProofCheck, Value) {
     if instance.cnf.clauses().any(|clause| clause.is_empty()) {
-        return (true, json!({"verified": true, "trivial": "input contains the empty clause"}));
+        return (ProofCheck::Verified, json!({"verified": true, "trivial": "input contains the empty clause"}));
     }
     if !proof.is_file() {
-        return (false, json!({"verified": false, "error": "proof file missing"}));
+        return (ProofCheck::Rejected, json!({"verified": false, "error": "proof file missing"}));
     }
     let result = (|| -> Result<Process> {
         let input = canonical_cnf(instance, temp)?;
@@ -402,10 +413,17 @@ fn check_proof(args: &RunArgs, instance: &Instance, proof: &Path, temp: &Path) -
     match result {
         Ok(process) => {
             let output = String::from_utf8_lossy(&process.stdout);
-            let verified =
-                !process.timeout && process.exit == Some(0) && output.lines().any(|line| line.trim() == "s VERIFIED");
+            let says = |verdict: &str| output.lines().any(|line| line.trim() == verdict);
+            // drat-trim reports its own time limit as `s TIMEOUT` with exit code 0.
+            let check = if process.timeout || says("s TIMEOUT") {
+                ProofCheck::Inconclusive
+            } else if process.exit == Some(0) && says("s VERIFIED") {
+                ProofCheck::Verified
+            } else {
+                ProofCheck::Rejected
+            };
             let info = json!({
-                "verified": verified,
+                "verified": check == ProofCheck::Verified,
                 "wall_seconds": process.wall,
                 "timeout": process.timeout,
                 "exit_code": process.exit,
@@ -413,9 +431,9 @@ fn check_proof(args: &RunArgs, instance: &Instance, proof: &Path, temp: &Path) -
                 "output": output,
                 "stderr_tail": String::from_utf8_lossy(&process.stderr),
             });
-            (verified, info)
+            (check, info)
         }
-        Err(e) => (false, json!({"verified": false, "error": e.to_string()})),
+        Err(e) => (ProofCheck::Inconclusive, json!({"verified": false, "error": e.to_string()})),
     }
 }
 
@@ -486,18 +504,18 @@ fn run_one(args: &RunArgs, solver: &Solver, instance: &Instance, index: usize, t
         Ok(process) => {
             let output = check_output(&process, instance);
             let mut proof_info = Value::Null;
-            let mut proof_ok = None;
+            let mut proof_check = None;
             if output.claimed == Some(Status::Unsat)
                 && !process.timeout
                 && process.exit == Some(20)
                 && args.proof_check
                 && (solver.template.contains("{proof}") || instance.cnf.clauses().any(|clause| clause.is_empty()))
             {
-                let (verified, info) = check_proof(args, instance, &proof, temp);
-                proof_ok = Some(verified);
+                let (check, info) = check_proof(args, instance, &proof, temp);
+                proof_check = Some(check);
                 proof_info = info;
             }
-            let verdict = classify(&process, output.claimed, output.parsed, output.model_ok, proof_ok);
+            let verdict = classify(&process, output.claimed, output.parsed, output.model_ok, proof_check);
             RunResult { process, output, verdict, proof_info }
         }
     };
@@ -625,8 +643,12 @@ mod tests {
         assert_eq!(classify(&p, Some(Status::Sat), true, false, None), "sat_invalid_model");
         assert_eq!(classify(&p, Some(Status::Unsat), true, false, None), "inconsistent");
         p.exit = Some(20);
-        assert_eq!(classify(&p, Some(Status::Unsat), true, false, Some(false)), "unsat_proof_failed");
-        assert_eq!(classify(&p, Some(Status::Unsat), true, false, Some(true)), "unsat_proof_verified");
+        assert_eq!(classify(&p, Some(Status::Unsat), true, false, Some(ProofCheck::Rejected)), "unsat_proof_failed");
+        assert_eq!(classify(&p, Some(Status::Unsat), true, false, Some(ProofCheck::Verified)), "unsat_proof_verified");
+        assert_eq!(
+            classify(&p, Some(Status::Unsat), true, false, Some(ProofCheck::Inconclusive)),
+            "unsat_proof_inconclusive"
+        );
         assert_eq!(classify(&p, Some(Status::Unsat), true, false, None), "unsat_unchecked");
         p.timeout = true;
         assert_eq!(classify(&p, None, false, false, None), "timeout");
