@@ -19,7 +19,11 @@ struct FactorLimit {
 
 impl FactorLimit {
     fn interrupted(&mut self, ticks: u64, force: bool) -> bool {
-        if self.stopped || ticks >= self.budget {
+        ticks >= self.budget || self.cancelled(ticks, force)
+    }
+
+    fn cancelled(&mut self, ticks: u64, force: bool) -> bool {
+        if self.stopped {
             return true;
         }
         if !force && ticks < self.next_poll {
@@ -30,6 +34,10 @@ impl FactorLimit {
             || self.deadline.is_some_and(|d| Instant::now() >= d);
         self.stopped
     }
+
+    fn allow_commit(&mut self, ticks: u64, user_budget: Option<u64>) -> bool {
+        !self.cancelled(ticks, true) && user_budget.is_none_or(|n| ticks < n)
+    }
 }
 
 fn snapshot_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) -> u64 {
@@ -38,12 +46,23 @@ fn snapshot_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) 
         .fold(factors as u64, |cost, (remainder, row)| cost.saturating_add((remainder.len() + row.len() + 1) as u64))
 }
 
+fn commit_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) -> u64 {
+    quotient.iter().fold((factors as u64).saturating_mul(4), |cost, (remainder, row)| {
+        let clause = remainder.len() as u64 + 1;
+        cost.saturating_add(clause.saturating_mul(row.len() as u64 + 1)).saturating_add(row.len() as u64 + 4)
+    })
+}
+
 impl Solver {
     pub(super) fn factor(&mut self) {
+        self.factor_with_budget(100_000_000);
+    }
+
+    fn factor_with_budget(&mut self, pass_budget: u64) {
         // The setup and all candidate scans count towards the global work limit.
         let mut ticks = 1u64;
-        let budget =
-            100_000_000u64.min(self.work_limit.map_or(u64::MAX, |n| n.saturating_sub(self.stats.work_ticks())));
+        let user_budget = self.work_limit.map(|n| n.saturating_sub(self.stats.work_ticks()));
+        let budget = pass_budget.min(user_budget.unwrap_or(u64::MAX));
         let mut limit = FactorLimit {
             budget,
             next_poll: 0,
@@ -106,12 +125,13 @@ impl Solver {
             let mut factors = vec![first_lit];
             factor_marks[first] = true;
             let mut best = None;
+            let mut reserved = 0u64;
             loop {
                 let mut matches = BTreeMap::<Lit, BTreeMap<Vec<Lit>, ClauseRef>>::new();
                 for remainder in quotient.keys() {
                     let Some(&anchor) = remainder.iter().min_by_key(|l| occurrences[l.code()].len()) else { continue };
                     for &cref in &occurrences[anchor.code()] {
-                        ticks = ticks.saturating_add(self.db.len(cref) as u64 + 1);
+                        ticks = ticks.saturating_add(self.db.len(cref) as u64 + 1).min(limit.budget);
                         if limit.interrupted(ticks, false) {
                             break;
                         }
@@ -162,22 +182,27 @@ impl Solver {
                 let saving = before.saturating_sub(after);
                 if saving > best.as_ref().map_or(0, |(saving, _, _)| *saving) {
                     let cost = snapshot_cost(factors.len(), &quotient);
-                    if cost >= budget.saturating_sub(ticks) {
-                        ticks = budget;
+                    let new_reserve = commit_cost(factors.len(), &quotient);
+                    if cost.saturating_add(new_reserve) > budget.saturating_sub(ticks) {
                         break;
                     }
                     ticks += cost;
+                    reserved = new_reserve;
+                    limit.budget = budget - reserved;
                     best = Some((saving, factors.clone(), quotient.clone()));
                 }
             }
             for factor in &factors {
                 factor_marks[factor.code()] = false;
             }
-            // A replacement is atomic: no proof or database edits after interruption.
-            if limit.interrupted(ticks, true) {
+            // The scan cap leaves room to install the best snapshot. External
+            // interruption still aborts before any proof or database edit.
+            if !limit.allow_commit(ticks, user_budget) {
                 break;
             }
             let Some((_, factors, quotient)) = best else { continue };
+            ticks = ticks.saturating_add(reserved);
+            limit.budget = budget;
             if self.internal_num_vars() > sat_types::Var::MAX_INDEX {
                 break;
             }
@@ -280,6 +305,23 @@ mod tests {
         assert!(solver.stats.factor_ticks <= 83);
         assert_eq!(solver.stats.factor_variables, 0);
         assert!(solver.stats.factor_ticks >= 60);
+    }
+
+    #[test]
+    fn scan_cap_commits_best_but_external_interrupt_does_not() {
+        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
+        clique(&mut solver, 30);
+        solver.factor_with_budget(5_000);
+        assert_eq!(solver.stats.factor_ticks, 5_000);
+        assert!(solver.stats.factor_variables > 0);
+        assert!(solver.stats.factor_clauses_removed > 0);
+
+        let mut limit = FactorLimit { budget: 10, next_poll: 0, stopped: false, terminate: None, deadline: None };
+        assert!(limit.interrupted(10, false));
+        assert!(limit.allow_commit(10, None));
+        assert!(!limit.allow_commit(10, Some(10)));
+        limit.deadline = Some(Instant::now());
+        assert!(!limit.allow_commit(10, None));
     }
 
     #[test]
