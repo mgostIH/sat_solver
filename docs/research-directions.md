@@ -1,0 +1,139 @@
+# Research directions (v0, 2026-11-22)
+
+These are opinions informed by the literature archive (`docs/literature/README.md`) and the first baseline runs (`docs/experiments/`). They are a starting agenda, not a plan of record. Revise them as results arrive, and keep the reasons for discarding a direction.
+
+## Summary
+
+1. **Make the CPU solver a credible host before claiming anything with it.** Improvements to a weak solver are cheap and rarely transfer. Close the obvious gap to Kissat/CaDiCaL with the standard techniques: inprocessing with reconstruction and proofs, rephasing/target phases, mode switching. Wherever possible, check that a technique's effect also shows up in a strong solver: as a preprocessor in front of kissat, or through IPASIR-UP in CaDiCaL.
+2. **Build one GPU primitive first: exact batched clause evaluation/propagation over many assignments.** The same kernel serves:
+   - probing and short-clause mining (exact; the CPU rechecks by RUP);
+   - local search (discrete, with continuous as a variant);
+   - checking many candidate models or sibling queries in concolic execution.
+
+   This is the GPU direction with the best evidence (GPAP), it fits 8 GB, and it needs no FP64.
+3. **Prefer "stronger reasoning" research over heuristic tuning.** Symmetry breaking (2026 competition winner), structure recovery, Gauss–Jordan and PR/SDCL give exponential separations on the families where CDCL is provably weak. Heuristic evolution by LLMs is proven but crowded and compute-hungry, as AESAT, SATLUTION and Lymphosat show.
+4. **Keep incremental solving first-class.** Concolic execution lives on assumption-heavy query streams. Competitions under-weight that workload, which is good for us: less crowded, and directly useful for the end goal.
+5. **Hold every hybrid claim to resource-matched controls.** Compare 1 GPU + k cores against k cores. Don't pre-classify SAT/UNSAT. Include random-hint and CPU-helper controls. Most published GPU SAT speedups do not survive these.
+
+## 1. Positioning
+
+| Area | State of the art | Crowding | Our angle |
+|---|---|---|---|
+| Sequential CDCL heuristics | Kissat lineage + LLM-evolved variants (AE-Kissat-MAB won 2025) | Very high | Use, don't compete. Evolve only our own components, on held-out families. |
+| Family-specific solvers | Lymphosat: 100+ LLM-generated per-family solvers (2026 AI track) | Rising fast; generalisation questioned | Only for families we actually care about (concolic queries). |
+| Structure/simplification | CaDiCaL 3.0 congruence/sweeping/BVA; satsuma symmetry (2026 winner) | Medium | Proof-producing structure reasoning; GPU-assisted detection/probing. |
+| Strong proof systems | SDCL/PR research prototypes; MaxSAT-guided PR (2023/2025) | Low | Practical pruning checks, possibly batched on GPU. |
+| GPU SAT | Heavy-resource papers (GaloisSAT, TurboSAT), exact BCP for sampling (GPAP) | Medium, weak evidence | Honest single-consumer-GPU evaluation; exact bounded GPU work. |
+| Incremental / concolic | CaDiCaL (IPASIR, IPASIR-UP, LIDRUPE proofs), backtrackable inprocessing | Low–medium | Query-stream benchmarks, assumption-aware simplification, batched query pre-filtering. |
+
+## 2. Phase 0: infrastructure (in progress)
+
+Done in the first session:
+- correctness-first workspace with differential, metamorphic and proof-checking tests;
+- pinned baselines (kissat 4.0.4, cadical 3.1.0, drat-trim);
+- a harness with model and proof verification;
+- a generated dev suite;
+- the paper archive.
+
+Still missing, in priority order:
+
+1. **Real benchmark sets.**
+   - Fetch a family-labelled subset of SAT Competition 2025/2026 instances from GBD into a dev set.
+   - Build a separate held-out set, split by family, that agents do not tune on.
+   - Record hashes in a manifest.
+2. **Incremental benchmarks and API.**
+   - An IPASIR C ABI.
+   - Incremental fuzzing against fresh solves at larger scale.
+   - Eventually, recorded query traces from a concolic engine (e.g. KLEE/SymCC via an IPASIR shim) as the realistic workload.
+3. **Profiling setup.** `perf stat`/`perf record` recipes for propagation counters (cache/TLB misses, IPC), and a deterministic "ticks" counter in the solver so work can be compared independently of timing noise.
+
+## 3. CPU track
+
+**C1. Baseline completeness (next).** Ordered by expected impact per effort, per the literature:
+- rephasing with target/best phases plus stable/focused mode switching (Cai et al. JAIR 2022; Kissat practice);
+- a simplification framework: a reconstruction stack plus proof logging for subsumption, BVE and equivalent-literal substitution, then vivification;
+- failed-literal probing;
+- chronological backtracking only later, with its revised invariants (Möhle & Biere 2019).
+
+Each item gets its own `configs()` stress entry in the differential tests and a dev-suite sweep.
+
+**C2. Data layout and memory (good agent work, measurable).** Experiments:
+- inline binary watches (already present) and ternary special-casing;
+- clause-arena layout: headers, literal packing, and reordering clauses by first use or by community;
+- prefetching in watch-list traversal;
+- THP via `madvise` on the arena and watch storage. Fichte et al. measured ≈19% for Glucose; check whether it holds for a Rust allocator setup;
+- variable renumbering by community structure (Ansótegui et al.).
+
+Hypothesis: 10–30% on propagation-bound industrial instances. Use perf counters to attribute the effect. Hold the solver's decisions fixed (same search path) when comparing layouts, so measurements isolate memory effects. Zhang & Malik used this "same search path" methodology.
+
+**C3. Structure-aware reasoning (research).**
+- Symmetry: first reproduce the satsuma + kissat effect with the external tool on symmetric families. Then study proof-producing symmetry handling. Static breaking needs dominance/PR proofs: VeriPB and dpr-trim are accepted checkers as of 2026.
+- XOR/Gauss–Jordan for parity families. Our Tseitin generator is a ready-made hard family.
+- Factoring learned clauses / extended resolution (SAT 2026), one carefully specified rule at a time.
+
+**C4. SDCL/PR.** This is the user-suggested "top pick" for agents. It is theoretically the most exciting, and practically hard: pruning checks are SAT calls on reducts.
+- Start with pigeonhole/mutilated-chessboard-style families. Check the PR proofs with dpr-trim.
+- Measure what fraction of time goes into reduct checks.
+- Batching the reduct checks with the GPU propagation primitive is a speculative link to the GPU track [INFERENCE].
+
+## 4. GPU track
+
+**G1. The primitive: batched exact clause evaluation and propagation** (Experiment A of the guidance).
+- Data layout: shared CSR occurrence lists of the formula, plus per-candidate assignment bitsets and per-clause counters, packed as in GPAP.
+- Operations:
+  - evaluate B full assignments (unsat-clause counts and break/make scores);
+  - propagate B partial assignments to a fixpoint or a conflict.
+- Validation: every GPU conclusion is rechecked on the CPU. Failed literals and binary implications are rechecked by RUP before import.
+- Memory model: ≈ 4·m_nonbinary·B + B·(n/4 + 4n) bytes plus the formula. Size B from the 8 GB budget and from measured useful throughput, not from what fits.
+- Baselines:
+  - CPU watched-literal propagation of the same B assumption sets, on 1 and on k threads;
+  - GPAP's OpenCL backend through its C ABI, as an external reference implementation.
+- Continue if GPU throughput beats CPU k-thread throughput at equal host cores **and** the end-to-end effect is positive. Measure it as the downstream solve-time effect of the mined clauses, with mining time included, under the same total time budget.
+
+**G2. Local search on the GPU as a phase adviser** (Experiments B/C).
+- First implement bounded CPU local search (probSAT-style) and rephasing in our CDCL; it is the control.
+- Then compare GPU discrete local search against GPU continuous search, using the product formulation in FP32. The cardinality DP from the guidance is a later variant. Use the same assignment-evaluation kernels.
+- Interface: asynchronous; the GPU returns best assignments, the CDCL imports them as phases (never as facts) and verifies any full model.
+- Controls: random phases, the CPU local search with the same wall-clock, and the same helper attached to kissat (by passing phases) so a weak host doesn't inflate the result.
+- Expected: helps on satisfiable random/crafted families and does nothing for UNSAT. That is fine, provided we report it that way.
+
+**G3. Later:** clause-sharing screening in the style of GpuShareSat (needs a CPU portfolio first), and GPU inprocessing in the style of ParaFROST (a heavy engineering investment; only if C1 shows simplification dominates on our workloads).
+
+## 5. Toward concolic execution and SMT
+
+The order from the earlier discussion still looks right:
+1. Incremental SAT done properly: IPASIR semantics, assumption-aware simplification, query traces.
+2. Bit-vector SMT via bit-blasting on top, where SAT speed transfers directly.
+3. MaxSAT / PB / model counting when a concrete need appears.
+
+IPASIR-UP-style external propagators are the route to theory reasoning without becoming a full SMT solver.
+
+There is a GPU synergy specific to concolic execution [INFERENCE]: engines issue many sibling queries $F \wedge \neg b_i$ and keep caches of earlier models, as KLEE's counterexample cache does. G1's kernel can evaluate every cached model against every new query, and propagate every sibling query, in one batch. Queries refuted by propagation, or satisfied by an old model, never reach CDCL. This is exactly the workload where a batched exact GPU primitive could pay, and it needs no claims about general SAT.
+
+## 6. Not recommended now
+
+- **Full CDCL on the GPU.** Conflict analysis and learning are sequential and data-dependent. Prior GPU CDCL work compares against weak CPU propagators.
+- **LLM evolution of Kissat heuristics.** Crowded, compute-heavy, and prone to overfitting the instance database. If we evolve anything, evolve our own policies (restart, phase, inprocessing schedule) and validate on held-out families.
+- **Continuous solvers as complete solvers,** and any "GPU speedup" measured against single-threaded baselines while using many CPU threads.
+
+## 7. GPU tooling choice
+
+| Option | For | Against |
+|---|---|---|
+| **HIP C++ kernels + thin C ABI, called from Rust** (recommended start) | Installed (HIP 7.2), mature; integer atomics and wave intrinsics; rocprof/rocgdb; offline compile with hipcc or runtime HIPRTC | C++ kernels in a Rust project; ROCm-only |
+| AMD Loom (`hrx-loom`) | Used successfully here before (SigLIP BF16, `loom_test/REPORT.md`): fixtures (`check.case`), benchmark reports, ISA metadata | Technology preview; MLIR-like IR rather than a high-level language; our kernels are integer/atomic/irregular, unlike the dense matrix work it was proven on; Rust integration (hrx-rs) untested here |
+| CubeCL (Rust kernels → HIP or Vulkan) | Kernels written in Rust; one source for HIP and Vulkan (used in `Rust/ROCm_test`) | Weak results on some non-matmul paths in that assessment; atomics/irregular-access maturity unverified for our use |
+| OpenCL via GPAP | An existing, exact, batched propagation engine with a C ABI | External code; sampling unsupported on OpenCL; validate on gfx1201 first |
+| wgpu/WGSL (Vulkan) | Portable to any consumer GPU | No 64-bit atomics guarantee; less tooling |
+
+Proposal: write G1's two kernels (batched evaluation, batched propagation with atomics) in HIP first. Put them behind a `gpu` cargo feature in a `sat-gpu` crate that selects the device by PCI bus ID. Port the evaluation kernel to Loom and CubeCL only as a measured comparison. Use one GPU for development, keep the other free for timing runs, and record which is which.
+
+## 8. Next milestones (proposed)
+
+1. GBD dev/held-out sets plus the first real-instance baseline (ours vs kissat vs cadical, 1 thread, proofs checked).
+2. C1 part 1: rephasing and mode switching, then the simplification framework with BVE and proofs.
+3. IPASIR C ABI and incremental fuzzing at scale.
+4. The `sat-gpu` crate with G1 kernels: correctness tests against the CPU, throughput measurements, the GPAP comparison.
+5. G1 end-to-end experiment: GPU probing within a fixed time budget, against CPU probing and no probing.
+
+Each milestone ends with an experiment note and a reviewed commit.

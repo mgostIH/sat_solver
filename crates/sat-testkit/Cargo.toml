@@ -1,0 +1,14 @@
+[package]
+name = "sat-testkit"
+description = "Instance generators, brute-force oracle and an independent RUP proof checker for testing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sat-types.workspace = true
+
+[[bin]]
+name = "sat-gen"
+path = "src/bin/sat-gen.rs"

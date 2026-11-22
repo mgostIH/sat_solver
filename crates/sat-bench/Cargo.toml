@@ -1,0 +1,15 @@
+[package]
+name = "sat-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sat-types.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+libc.workspace = true
+shell-words.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,1091 @@
+//! The CDCL search engine.
+//!
+//! Invariants (checked by `debug_assert!`s and the differential tests):
+//! - `vals[l]` is `1`/`-1`/`0` for true/false/unassigned and `vals[!l] == -vals[l]`.
+//! - Every assigned variable appears exactly once on `trail`; `trail_lim[d]` is
+//!   the trail length when decision level `d + 1` began.
+//! - Every live clause of length ≥ 2 is watched by its literals at positions 0
+//!   and 1, in the watch lists of those literals; binary clauses use binary watches.
+//! - After `propagate` returns without conflict, no live clause is unit or
+//!   falsified under the current assignment (watch invariant + complete queue).
+//! - `reason[v]` is a live clause containing `v`'s true literal with all other
+//!   literals false, or `NONE` for decisions and root-level facts.
+//! - Root-level (level 0) assignments are permanent consequences of the clause
+//!   database; assumptions are decisions at levels `1..=assumptions.len()`.
+
+use crate::clause_db::{ClauseDb, ClauseRef};
+use crate::config::{Config, RestartPolicy};
+use crate::heap::VarHeap;
+use crate::proof::{ProofFormat, ProofWriter};
+use crate::stats::Stats;
+use sat_types::{Cnf, Lit, Model, Status, Var};
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const BINARY_FLAG: u32 = 1 << 31;
+
+/// Entry in the watch list of literal `l`: a clause watching `l`, visited when `l` becomes false.
+#[derive(Copy, Clone, Debug)]
+struct Watch {
+    /// Some other literal of the clause; if it is true the clause is skipped.
+    /// For binary clauses this is the other literal, so the clause is never loaded.
+    blocker: Lit,
+    /// Clause offset; the top bit marks binary clauses.
+    tagged: u32,
+}
+
+impl Watch {
+    #[inline]
+    fn long(blocker: Lit, cref: ClauseRef) -> Watch {
+        Watch { blocker, tagged: cref.raw() }
+    }
+
+    #[inline]
+    fn binary(other: Lit, cref: ClauseRef) -> Watch {
+        Watch { blocker: other, tagged: cref.raw() | BINARY_FLAG }
+    }
+
+    #[inline]
+    fn is_binary(self) -> bool {
+        self.tagged & BINARY_FLAG != 0
+    }
+
+    #[inline]
+    fn cref(self) -> ClauseRef {
+        ClauseRef::from_raw(self.tagged & !BINARY_FLAG)
+    }
+}
+
+/// Outcome of one restart-bounded search episode.
+enum Episode {
+    Done(Status),
+    Restart,
+}
+
+pub struct Solver {
+    config: Config,
+    ok: bool,
+
+    // Per literal.
+    vals: Vec<i8>,
+    watches: Vec<Vec<Watch>>,
+
+    // Per variable.
+    level: Vec<u32>,
+    reason: Vec<ClauseRef>,
+    activity: Vec<f64>,
+    phase: Vec<bool>,
+    seen: Vec<bool>,
+    heap: VarHeap,
+    var_inc: f64,
+
+    trail: Vec<Lit>,
+    trail_lim: Vec<usize>,
+    qhead: usize,
+
+    db: ClauseDb,
+    learnts: Vec<ClauseRef>,
+
+    // Conflict analysis scratch.
+    learnt: Vec<Lit>,
+    analyze_stack: Vec<Lit>,
+    analyze_clear: Vec<Lit>,
+    level_stamp: Vec<u64>,
+    stamp: u64,
+
+    assumptions: Vec<Lit>,
+    failed: Vec<Lit>,
+    /// Model of the last `solve`, present only if it returned SAT.
+    model: Option<Vec<bool>>,
+
+    // Restarts.
+    conflicts_since_restart: u64,
+    luby_index: u32,
+    lbd_fast: f64,
+    lbd_slow: f64,
+    lbd_samples: u64,
+
+    // Learnt clause reduction and root simplification.
+    next_reduce: u64,
+    reduce_interval: u64,
+    simplified_trail_len: usize,
+
+    proof: Option<ProofWriter>,
+    /// Root-trail prefix whose literals have been written to the proof as units.
+    proof_units: usize,
+
+    stats: Stats,
+    terminate: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+    conflict_limit: Option<u64>,
+    /// Decision points visited in the current `solve` call; the clock is read every 64th.
+    limit_polls: u64,
+    rng: u64,
+}
+
+impl Default for Solver {
+    fn default() -> Solver {
+        Solver::new(Config::default())
+    }
+}
+
+impl Solver {
+    /// # Panics
+    /// If `config` is invalid (see [`Config::validate`]).
+    pub fn new(config: Config) -> Solver {
+        if let Err(problem) = config.validate() {
+            panic!("invalid solver configuration: {problem}");
+        }
+        let next_reduce = config.reduce_first;
+        let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
+        Solver {
+            config,
+            ok: true,
+            vals: Vec::new(),
+            watches: Vec::new(),
+            level: Vec::new(),
+            reason: Vec::new(),
+            activity: Vec::new(),
+            phase: Vec::new(),
+            seen: Vec::new(),
+            heap: VarHeap::default(),
+            var_inc: 1.0,
+            trail: Vec::new(),
+            trail_lim: Vec::new(),
+            qhead: 0,
+            db: ClauseDb::default(),
+            learnts: Vec::new(),
+            learnt: Vec::new(),
+            analyze_stack: Vec::new(),
+            analyze_clear: Vec::new(),
+            level_stamp: vec![0],
+            stamp: 0,
+            assumptions: Vec::new(),
+            failed: Vec::new(),
+            model: None,
+            conflicts_since_restart: 0,
+            luby_index: 0,
+            lbd_fast: 0.0,
+            lbd_slow: 0.0,
+            lbd_samples: 0,
+            next_reduce,
+            reduce_interval: next_reduce,
+            simplified_trail_len: 0,
+            proof: None,
+            proof_units: 0,
+            stats: Stats::default(),
+            terminate: None,
+            deadline: None,
+            conflict_limit: None,
+            limit_polls: 0,
+            rng,
+        }
+    }
+
+    /// Writes a DRAT proof of every derived clause to `out`.
+    ///
+    /// Must be called before any clause is added. The proof refers to the
+    /// clauses exactly as passed to [`Solver::add_clause`]; it certifies
+    /// unsatisfiability of a single non-assumption `solve`, not of an
+    /// incremental session.
+    pub fn set_proof(&mut self, out: Box<dyn Write + Send>, format: ProofFormat) {
+        assert!(self.db.refs().next().is_none() && self.trail.is_empty() && self.ok, "set_proof after adding clauses");
+        self.proof = Some(ProofWriter::new(out, format));
+    }
+
+    /// Flushes the proof; returns the first I/O error encountered while writing it.
+    pub fn finish_proof(&mut self) -> std::io::Result<()> {
+        match &mut self.proof {
+            None => Ok(()),
+            Some(p) => {
+                p.flush();
+                match p.error() {
+                    None => Ok(()),
+                    Some(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+                }
+            }
+        }
+    }
+
+    /// Cooperative interruption: `solve` returns `Unknown` soon after the flag is set.
+    pub fn set_terminate_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.terminate = Some(flag);
+    }
+
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Limit on conflicts per `solve` call.
+    pub fn set_conflict_limit(&mut self, limit: Option<u64>) {
+        self.conflict_limit = limit;
+    }
+
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    pub fn num_vars(&self) -> u32 {
+        self.level.len() as u32
+    }
+
+    /// Makes variables `0..num_vars` available.
+    pub fn ensure_vars(&mut self, num_vars: u32) {
+        let old = self.level.len();
+        let n = num_vars as usize;
+        if n <= old {
+            return;
+        }
+        self.vals.resize(2 * n, 0);
+        self.watches.resize_with(2 * n, Vec::new);
+        self.level.resize(n, 0);
+        self.reason.resize(n, ClauseRef::NONE);
+        self.activity.resize(n, 0.0);
+        self.phase.resize(n, self.config.initial_phase);
+        self.seen.resize(n, false);
+        if self.level_stamp.len() < n + 1 {
+            self.level_stamp.resize(n + 1, 0);
+        }
+        self.heap.grow(n);
+        for v in old..n {
+            self.heap.insert(v as u32, &self.activity);
+        }
+    }
+
+    pub fn new_var(&mut self) -> Var {
+        let v = self.num_vars();
+        self.ensure_vars(v + 1);
+        Var::from_index(v)
+    }
+
+    pub fn add_cnf(&mut self, cnf: &Cnf) -> bool {
+        self.ensure_vars(cnf.num_vars());
+        for clause in cnf.clauses() {
+            self.add_clause(clause);
+        }
+        self.ok
+    }
+
+    /// Adds a permanent clause. Returns `false` once the formula is known unsatisfiable.
+    ///
+    /// Duplicate literals are removed, tautologies ignored, and literals false
+    /// at the root level dropped.
+    pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        debug_assert_eq!(self.decision_level(), 0, "add_clause only between solves");
+        if !self.ok {
+            return false;
+        }
+        if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
+            self.ensure_vars(max);
+        }
+        let mut clause = lits.to_vec();
+        clause.sort_unstable();
+        clause.dedup();
+        // Sorting puts `x` and `-x` next to each other.
+        if clause.windows(2).any(|w| w[0].var() == w[1].var()) {
+            return true;
+        }
+        if clause.iter().any(|&l| self.value(l) > 0) {
+            return true;
+        }
+        clause.retain(|&l| self.value(l) == 0);
+        // A shortened clause is RUP (its removed literals are false by root propagation).
+        // An empty result is logged once by `mark_unsat`.
+        if !clause.is_empty()
+            && clause.len() != lits.len()
+            && let Some(p) = &mut self.proof
+        {
+            p.add(&clause);
+        }
+        match clause.len() {
+            0 => self.mark_unsat(),
+            1 => {
+                self.assign(clause[0], ClauseRef::NONE);
+                if self.propagate().is_some() {
+                    self.mark_unsat();
+                }
+            }
+            _ => {
+                let cref = self.db.alloc(&clause, false, 0);
+                self.attach(cref);
+            }
+        }
+        self.ok
+    }
+
+    pub fn solve(&mut self) -> Status {
+        self.solve_with_assumptions(&[])
+    }
+
+    /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
+    pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
+        debug_assert_eq!(self.decision_level(), 0);
+        self.stats.solves += 1;
+        self.model = None;
+        self.failed.clear();
+        if let Some(max) = assumptions.iter().map(|l| l.var().index() as u32 + 1).max() {
+            self.ensure_vars(max);
+        }
+        if !self.ok {
+            return Status::Unsat;
+        }
+        if self.propagate().is_some() {
+            self.mark_unsat();
+            return Status::Unsat;
+        }
+        // A reused solver may be called with an already expired deadline.
+        self.limit_polls = 0;
+        if self.limit_reached(self.stats.conflicts, true) {
+            return Status::Unknown;
+        }
+        self.assumptions = assumptions.to_vec();
+        let start_conflicts = self.stats.conflicts;
+        let status = loop {
+            match self.search(start_conflicts) {
+                Episode::Restart => continue,
+                Episode::Done(status) => break status,
+            }
+        };
+        self.cancel_until(0);
+        self.assumptions.clear();
+        if let Some(p) = &mut self.proof {
+            p.flush();
+        }
+        status
+    }
+
+    /// Value of `lit` in the model of the last satisfiable `solve`.
+    pub fn model_value(&self, lit: Lit) -> Option<bool> {
+        self.model.as_ref()?.get(lit.var().index()).map(|&v| v != lit.is_negative())
+    }
+
+    /// The model of the last satisfiable `solve`, total over all solver variables.
+    pub fn model(&self) -> Option<Model> {
+        self.model.as_ref().map(|m| Model::from_values(m.iter().copied()))
+    }
+
+    /// Assumptions of the last unsatisfiable `solve` that suffice for unsatisfiability.
+    ///
+    /// Empty if the formula is unsatisfiable without assumptions. Not necessarily minimal.
+    pub fn failed_assumptions(&self) -> &[Lit] {
+        &self.failed
+    }
+
+    // ------------------------------------------------------------------
+    // Assignment and trail
+
+    #[inline]
+    fn value(&self, lit: Lit) -> i8 {
+        self.vals[lit.code()]
+    }
+
+    #[inline]
+    fn decision_level(&self) -> u32 {
+        self.trail_lim.len() as u32
+    }
+
+    #[inline]
+    fn assign(&mut self, lit: Lit, reason: ClauseRef) {
+        debug_assert_eq!(self.value(lit), 0);
+        let v = lit.var().index();
+        self.vals[lit.code()] = 1;
+        self.vals[(!lit).code()] = -1;
+        self.level[v] = self.decision_level();
+        self.reason[v] = reason;
+        self.trail.push(lit);
+    }
+
+    fn new_decision_level(&mut self) {
+        self.trail_lim.push(self.trail.len());
+        // Already-true assumptions open empty levels, so the level count can exceed
+        // the variable count; LBD stamps are indexed by level.
+        if self.level_stamp.len() <= self.trail_lim.len() {
+            self.level_stamp.push(0);
+        }
+    }
+
+    fn cancel_until(&mut self, level: u32) {
+        if self.decision_level() <= level {
+            return;
+        }
+        let lim = self.trail_lim[level as usize];
+        for i in (lim..self.trail.len()).rev() {
+            let lit = self.trail[i];
+            let v = lit.var().index();
+            self.vals[lit.code()] = 0;
+            self.vals[(!lit).code()] = 0;
+            self.reason[v] = ClauseRef::NONE;
+            self.phase[v] = lit.is_positive();
+            if !self.heap.contains(v as u32) {
+                self.heap.insert(v as u32, &self.activity);
+            }
+        }
+        self.trail.truncate(lim);
+        self.trail_lim.truncate(level as usize);
+        self.qhead = lim;
+    }
+
+    fn mark_unsat(&mut self) {
+        if self.ok {
+            self.ok = false;
+            if let Some(p) = &mut self.proof {
+                p.add(&[]);
+            }
+        }
+    }
+
+    fn attach(&mut self, cref: ClauseRef) {
+        let lits = self.db.lits(cref);
+        let (a, b) = (lits[0], lits[1]);
+        if lits.len() == 2 {
+            self.watches[a.code()].push(Watch::binary(b, cref));
+            self.watches[b.code()].push(Watch::binary(a, cref));
+        } else {
+            self.watches[a.code()].push(Watch::long(b, cref));
+            self.watches[b.code()].push(Watch::long(a, cref));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Propagation
+
+    /// Unit propagation over the queue; returns a falsified clause on conflict.
+    fn propagate(&mut self) -> Option<ClauseRef> {
+        let mut conflict = None;
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            self.stats.propagations += 1;
+            let false_lit = !p;
+            let mut ws = std::mem::take(&mut self.watches[false_lit.code()]);
+            let n = ws.len();
+            let (mut i, mut j) = (0, 0);
+            'next_watch: while i < n {
+                let w = ws[i];
+                i += 1;
+                let blocker_value = self.vals[w.blocker.code()];
+                if blocker_value > 0 {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                if w.is_binary() {
+                    ws[j] = w;
+                    j += 1;
+                    if blocker_value < 0 {
+                        conflict = Some(w.cref());
+                        break;
+                    }
+                    self.assign(w.blocker, w.cref());
+                    continue;
+                }
+                let cref = w.cref();
+                let lits = self.db.lits_mut(cref);
+                if lits[0] == false_lit {
+                    lits.swap(0, 1);
+                }
+                debug_assert_eq!(lits[1], false_lit);
+                let first = lits[0];
+                let kept = Watch::long(first, cref);
+                if first != w.blocker && self.vals[first.code()] > 0 {
+                    ws[j] = kept;
+                    j += 1;
+                    continue;
+                }
+                for k in 2..lits.len() {
+                    let candidate = lits[k];
+                    if self.vals[candidate.code()] >= 0 {
+                        lits[1] = candidate;
+                        lits[k] = false_lit;
+                        self.watches[candidate.code()].push(kept);
+                        continue 'next_watch;
+                    }
+                }
+                ws[j] = kept;
+                j += 1;
+                if self.vals[first.code()] < 0 {
+                    conflict = Some(cref);
+                    break;
+                }
+                self.assign(first, cref);
+            }
+            if conflict.is_some() {
+                ws.copy_within(i..n, j);
+                j += n - i;
+            }
+            ws.truncate(j);
+            debug_assert!(self.watches[false_lit.code()].is_empty());
+            self.watches[false_lit.code()] = ws;
+            if conflict.is_some() {
+                self.qhead = self.trail.len();
+                break;
+            }
+        }
+        conflict
+    }
+
+    // ------------------------------------------------------------------
+    // Conflict analysis
+
+    fn bump_var(&mut self, v: usize) {
+        self.activity[v] += self.var_inc;
+        if self.activity[v] > 1e100 {
+            for a in &mut self.activity {
+                *a *= 1e-100;
+            }
+            self.var_inc *= 1e-100;
+        }
+        self.heap.increased(v as u32, &self.activity);
+    }
+
+    /// First-UIP analysis. Leaves the learnt clause in `self.learnt` with the
+    /// asserting literal first and a highest-level other literal second;
+    /// returns `(backjump_level, lbd)`.
+    fn analyze(&mut self, mut confl: ClauseRef) -> (u32, u32) {
+        let mut learnt = std::mem::take(&mut self.learnt);
+        learnt.clear();
+        learnt.push(Lit::from_code(0)); // asserting literal, set below
+        let current = self.decision_level();
+        let mut path_count = 0u32;
+        let mut pivot: Option<Lit> = None;
+        let mut index = self.trail.len();
+        loop {
+            debug_assert!(!confl.is_none());
+            if self.db.is_learnt(confl) {
+                self.db.set_used(confl, true);
+                // Glucose-style dynamic LBD: keep the smallest LBD seen in conflicts.
+                if self.db.lbd(confl) > self.config.keep_lbd {
+                    self.stamp += 1;
+                    let lbd = count_levels(&self.level, &mut self.level_stamp, self.stamp, self.db.lits(confl));
+                    if lbd < self.db.lbd(confl) {
+                        self.db.set_lbd(confl, lbd);
+                    }
+                }
+            }
+            for k in 0..self.db.len(confl) {
+                let q = self.db.lit(confl, k);
+                if pivot.is_some_and(|p| p.var() == q.var()) {
+                    continue;
+                }
+                let v = q.var().index();
+                if !self.seen[v] && self.level[v] > 0 {
+                    debug_assert!(self.value(q) < 0);
+                    self.seen[v] = true;
+                    self.bump_var(v);
+                    if self.level[v] >= current {
+                        path_count += 1;
+                    } else {
+                        learnt.push(q);
+                    }
+                }
+            }
+            debug_assert!(path_count > 0, "conflict without a current-level literal");
+            loop {
+                index -= 1;
+                if self.seen[self.trail[index].var().index()] {
+                    break;
+                }
+            }
+            let p = self.trail[index];
+            let v = p.var().index();
+            self.seen[v] = false;
+            pivot = Some(p);
+            confl = self.reason[v];
+            path_count -= 1;
+            if path_count == 0 {
+                break;
+            }
+        }
+        learnt[0] = !pivot.expect("UIP found");
+        self.stats.learnt_literals_raw += learnt.len() as u64;
+
+        // Every literal in learnt[1..] has `seen` set; minimisation may mark more.
+        self.analyze_clear.clear();
+        self.analyze_clear.extend_from_slice(&learnt[1..]);
+        if self.config.minimize {
+            let abstract_levels = learnt[1..].iter().fold(0u32, |acc, l| acc | self.abstract_level(l.var().index()));
+            let mut kept = 1;
+            for i in 1..learnt.len() {
+                let lit = learnt[i];
+                if self.reason[lit.var().index()].is_none() || !self.lit_redundant(lit, abstract_levels) {
+                    learnt[kept] = lit;
+                    kept += 1;
+                }
+            }
+            learnt.truncate(kept);
+        }
+        for i in 0..self.analyze_clear.len() {
+            let v = self.analyze_clear[i].var().index();
+            self.seen[v] = false;
+        }
+        self.stats.learnt_literals += learnt.len() as u64;
+
+        let backjump = if learnt.len() == 1 {
+            0
+        } else {
+            let mut max_i = 1;
+            for i in 2..learnt.len() {
+                if self.level[learnt[i].var().index()] > self.level[learnt[max_i].var().index()] {
+                    max_i = i;
+                }
+            }
+            learnt.swap(1, max_i);
+            self.level[learnt[1].var().index()]
+        };
+        self.stamp += 1;
+        let lbd = count_levels(&self.level, &mut self.level_stamp, self.stamp, &learnt);
+        self.learnt = learnt;
+        (backjump, lbd)
+    }
+
+    #[inline]
+    fn abstract_level(&self, v: usize) -> u32 {
+        1 << (self.level[v] & 31)
+    }
+
+    /// Whether `lit` (false, in the learnt clause) is implied by other learnt
+    /// literals through reason clauses (MiniSat's recursive minimisation).
+    fn lit_redundant(&mut self, lit: Lit, abstract_levels: u32) -> bool {
+        self.analyze_stack.clear();
+        self.analyze_stack.push(lit);
+        let top = self.analyze_clear.len();
+        while let Some(q) = self.analyze_stack.pop() {
+            let reason = self.reason[q.var().index()];
+            debug_assert!(!reason.is_none());
+            for k in 0..self.db.len(reason) {
+                let l = self.db.lit(reason, k);
+                if l.var() == q.var() {
+                    continue;
+                }
+                let v = l.var().index();
+                if self.seen[v] || self.level[v] == 0 {
+                    continue;
+                }
+                if !self.reason[v].is_none() && self.abstract_level(v) & abstract_levels != 0 {
+                    self.seen[v] = true;
+                    self.analyze_stack.push(l);
+                    self.analyze_clear.push(l);
+                } else {
+                    for i in top..self.analyze_clear.len() {
+                        let u = self.analyze_clear[i].var().index();
+                        self.seen[u] = false;
+                    }
+                    self.analyze_clear.truncate(top);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Adds `self.learnt` (after backjumping) and assigns its asserting literal.
+    fn learn(&mut self, lbd: u32) {
+        let learnt = std::mem::take(&mut self.learnt);
+        if let Some(p) = &mut self.proof {
+            p.add(&learnt);
+        }
+        if learnt.len() == 1 {
+            debug_assert_eq!(self.decision_level(), 0);
+            self.stats.learnt_units += 1;
+            self.assign(learnt[0], ClauseRef::NONE);
+        } else {
+            let cref = self.db.alloc(&learnt, true, lbd);
+            self.attach(cref);
+            self.learnts.push(cref);
+            self.stats.learnt_clauses += 1;
+            self.assign(learnt[0], cref);
+        }
+        self.learnt = learnt;
+    }
+
+    /// Computes the failed assumptions given that assumption `!p` is false (`p` is true).
+    fn analyze_final(&mut self, p: Lit) {
+        self.failed.clear();
+        self.failed.push(!p);
+        if self.decision_level() == 0 {
+            return;
+        }
+        self.seen[p.var().index()] = true;
+        for i in (self.trail_lim[0]..self.trail.len()).rev() {
+            let lit = self.trail[i];
+            let x = lit.var().index();
+            if !self.seen[x] {
+                continue;
+            }
+            let reason = self.reason[x];
+            if reason.is_none() {
+                debug_assert!(self.level[x] > 0);
+                // Decisions below the assumption count are assumptions.
+                self.failed.push(lit);
+            } else {
+                for k in 0..self.db.len(reason) {
+                    let l = self.db.lit(reason, k);
+                    if l.var().index() != x && self.level[l.var().index()] > 0 {
+                        self.seen[l.var().index()] = true;
+                    }
+                }
+            }
+            self.seen[x] = false;
+        }
+        self.seen[p.var().index()] = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Search
+
+    fn search(&mut self, start_conflicts: u64) -> Episode {
+        loop {
+            if let Some(confl) = self.propagate() {
+                self.stats.conflicts += 1;
+                self.conflicts_since_restart += 1;
+                if self.decision_level() == 0 {
+                    self.mark_unsat();
+                    return Episode::Done(Status::Unsat);
+                }
+                let (backjump, lbd) = self.analyze(confl);
+                self.cancel_until(backjump);
+                self.learn(lbd);
+                self.var_inc /= self.config.var_decay;
+                self.update_lbd_averages(lbd);
+                if self.limit_reached(start_conflicts, true) {
+                    return Episode::Done(Status::Unknown);
+                }
+                continue;
+            }
+
+            if self.restart_due() {
+                self.stats.restarts += 1;
+                self.conflicts_since_restart = 0;
+                self.cancel_until(0);
+                return Episode::Restart;
+            }
+            if self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len {
+                self.simplify();
+            }
+            if self.stats.conflicts >= self.next_reduce {
+                self.reduce_db();
+            }
+            // Limits are also polled before every decision so conflict-free stretches
+            // (e.g. huge easy formulas) stay interruptible; the clock is read every 64th time.
+            let check_clock = self.limit_polls.is_multiple_of(64);
+            self.limit_polls += 1;
+            if self.limit_reached(start_conflicts, check_clock) {
+                return Episode::Done(Status::Unknown);
+            }
+
+            let mut next = None;
+            while (self.decision_level() as usize) < self.assumptions.len() {
+                let a = self.assumptions[self.decision_level() as usize];
+                match self.value(a) {
+                    1 => self.new_decision_level(),
+                    -1 => {
+                        self.analyze_final(!a);
+                        return Episode::Done(Status::Unsat);
+                    }
+                    _ => {
+                        next = Some(a);
+                        break;
+                    }
+                }
+            }
+            let next = match next {
+                Some(a) => a,
+                None => match self.pick_branch_lit() {
+                    Some(lit) => lit,
+                    None => {
+                        self.model = Some((0..self.num_vars() as usize).map(|v| self.vals[2 * v] > 0).collect());
+                        return Episode::Done(Status::Sat);
+                    }
+                },
+            };
+            self.new_decision_level();
+            self.assign(next, ClauseRef::NONE);
+        }
+    }
+
+    fn limit_reached(&self, start_conflicts: u64, check_clock: bool) -> bool {
+        if self.conflict_limit.is_some_and(|limit| self.stats.conflicts - start_conflicts >= limit) {
+            return true;
+        }
+        if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return true;
+        }
+        check_clock && self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // SplitMix64.
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn pick_branch_lit(&mut self) -> Option<Lit> {
+        if self.config.random_var_freq > 0.0 && self.heap.len() > 0 {
+            let r = (self.next_random() >> 11) as f64 / (1u64 << 53) as f64;
+            if r < self.config.random_var_freq {
+                let slot = (self.next_random() % self.heap.len() as u64) as usize;
+                let v = self.heap.at(slot) as usize;
+                if self.vals[2 * v] == 0 {
+                    self.stats.decisions += 1;
+                    self.stats.random_decisions += 1;
+                    return Some(Var::from_index(v as u32).lit(self.phase[v]));
+                }
+            }
+        }
+        while let Some(v) = self.heap.pop_max(&self.activity) {
+            let v = v as usize;
+            if self.vals[2 * v] == 0 {
+                self.stats.decisions += 1;
+                return Some(Var::from_index(v as u32).lit(self.phase[v]));
+            }
+        }
+        None
+    }
+
+    fn update_lbd_averages(&mut self, lbd: u32) {
+        if let RestartPolicy::Glucose { fast_alpha, slow_alpha, .. } = self.config.restart {
+            self.lbd_samples += 1;
+            // Averages with startup correction: alpha is at least 1/n for the first samples.
+            let n = self.lbd_samples as f64;
+            let x = f64::from(lbd);
+            self.lbd_fast += fast_alpha.max(1.0 / n) * (x - self.lbd_fast);
+            self.lbd_slow += slow_alpha.max(1.0 / n) * (x - self.lbd_slow);
+        }
+    }
+
+    fn restart_due(&mut self) -> bool {
+        match self.config.restart {
+            RestartPolicy::Never => false,
+            RestartPolicy::Luby { unit } => {
+                if self.conflicts_since_restart >= unit * luby(self.luby_index) {
+                    self.luby_index += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            RestartPolicy::Glucose { margin, min_conflicts, .. } => {
+                self.conflicts_since_restart >= min_conflicts && self.lbd_fast > margin * self.lbd_slow
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Clause database maintenance
+
+    /// Deletes about half of the reducible learnt clauses (high LBD, not
+    /// recently used, not a reason). Runs after propagation without conflict.
+    fn reduce_db(&mut self) {
+        self.stats.reductions += 1;
+        self.reduce_interval += self.config.reduce_increment;
+        self.next_reduce = self.stats.conflicts + self.reduce_interval;
+
+        for i in 0..self.trail.len() {
+            let reason = self.reason[self.trail[i].var().index()];
+            if !reason.is_none() {
+                self.db.set_locked(reason, true);
+            }
+        }
+        let mut candidates = Vec::new();
+        for &cref in &self.learnts {
+            if self.db.is_locked(cref) || self.db.lbd(cref) <= self.config.keep_lbd {
+                continue;
+            }
+            if self.db.is_used(cref) {
+                self.db.set_used(cref, false);
+                continue;
+            }
+            candidates.push(cref);
+        }
+        // Worst first: higher LBD, then longer.
+        candidates.sort_by_key(|&c| std::cmp::Reverse((self.db.lbd(c), self.db.len(c))));
+        for &cref in &candidates[..candidates.len() / 2] {
+            self.delete_clause(cref);
+            self.stats.deleted_learnts += 1;
+        }
+        for i in 0..self.trail.len() {
+            let reason = self.reason[self.trail[i].var().index()];
+            if !reason.is_none() {
+                self.db.set_locked(reason, false);
+            }
+        }
+        self.learnts.retain(|&c| !self.db.is_deleted(c));
+        self.remove_deleted_watches();
+        self.maybe_collect_garbage();
+    }
+
+    /// Removes clauses satisfied by root-level assignments. Only at level 0 after propagation.
+    fn simplify(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        debug_assert_eq!(self.qhead, self.trail.len());
+        self.stats.simplifications += 1;
+        // Root literals implied by clauses become explicit units in the proof,
+        // so deleting their (satisfied) reason clauses keeps them derivable.
+        if let Some(p) = &mut self.proof {
+            for &lit in &self.trail[self.proof_units..] {
+                if !self.reason[lit.var().index()].is_none() {
+                    p.add(&[lit]);
+                }
+            }
+        }
+        self.proof_units = self.trail.len();
+        for i in 0..self.trail.len() {
+            self.reason[self.trail[i].var().index()] = ClauseRef::NONE;
+        }
+
+        let refs: Vec<ClauseRef> = self.db.refs().collect();
+        for cref in refs {
+            if !self.db.is_deleted(cref) && self.db.lits(cref).iter().any(|&l| self.vals[l.code()] > 0) {
+                self.delete_clause(cref);
+                self.stats.deleted_satisfied += 1;
+            }
+        }
+        self.learnts.retain(|&c| !self.db.is_deleted(c));
+        self.remove_deleted_watches();
+        self.maybe_collect_garbage();
+        self.simplified_trail_len = self.trail.len();
+    }
+
+    fn delete_clause(&mut self, cref: ClauseRef) {
+        if let Some(p) = &mut self.proof {
+            p.delete(self.db.lits(cref));
+        }
+        self.db.delete(cref);
+    }
+
+    fn remove_deleted_watches(&mut self) {
+        let db = &self.db;
+        for ws in &mut self.watches {
+            ws.retain(|w| !db.is_deleted(w.cref()));
+        }
+    }
+
+    fn maybe_collect_garbage(&mut self) {
+        if self.db.wasted_fraction() <= 0.2 {
+            return;
+        }
+        self.stats.garbage_collections += 1;
+        let reloc = self.db.compact();
+        for ws in &mut self.watches {
+            for w in ws.iter_mut() {
+                let moved = reloc.get(w.cref());
+                *w = if w.is_binary() { Watch::binary(w.blocker, moved) } else { Watch::long(w.blocker, moved) };
+            }
+        }
+        for i in 0..self.trail.len() {
+            let v = self.trail[i].var().index();
+            if !self.reason[v].is_none() {
+                self.reason[v] = reloc.get(self.reason[v]);
+            }
+        }
+        for cref in &mut self.learnts {
+            *cref = reloc.get(*cref);
+        }
+    }
+}
+
+/// Number of distinct decision levels among `lits` (the LBD / glue).
+/// `stamp` must be fresh: larger than every value already in `stamps`.
+fn count_levels(level: &[u32], stamps: &mut [u64], stamp: u64, lits: &[Lit]) -> u32 {
+    let mut count = 0;
+    for lit in lits {
+        let l = level[lit.var().index()] as usize;
+        if stamps[l] != stamp {
+            stamps[l] = stamp;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The Luby sequence 1, 1, 2, 1, 1, 2, 4, ... (0-based index).
+fn luby(index: u32) -> u64 {
+    let mut i = u64::from(index) + 1;
+    loop {
+        // Find k with 2^(k-1) <= i < 2^k.
+        let k = 64 - i.leading_zeros();
+        if i == (1u64 << k) - 1 {
+            return 1u64 << (k - 1);
+        }
+        i -= (1u64 << (k - 1)) - 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lits(ns: &[i32]) -> Vec<Lit> {
+        ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn luby_prefix() {
+        let seq: Vec<u64> = (0..15).map(luby).collect();
+        assert_eq!(seq, [1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn trivial_cases() {
+        let mut s = Solver::default();
+        assert_eq!(s.solve(), Status::Sat);
+        assert!(s.add_clause(&lits(&[1, 2])));
+        assert!(s.add_clause(&lits(&[-1])));
+        assert_eq!(s.solve(), Status::Sat);
+        assert_eq!(s.model_value(Lit::from_dimacs(2).unwrap()), Some(true));
+        assert!(!s.add_clause(&lits(&[-2])));
+        assert_eq!(s.solve(), Status::Unsat);
+    }
+
+    #[test]
+    fn assumptions_and_failed_core() {
+        let mut s = Solver::default();
+        s.add_clause(&lits(&[-1, 2]));
+        s.add_clause(&lits(&[-2, 3]));
+        assert_eq!(s.solve_with_assumptions(&lits(&[1, -3, 4])), Status::Unsat);
+        let mut failed = s.failed_assumptions().to_vec();
+        failed.sort();
+        assert_eq!(failed, lits(&[1, -3]));
+        assert_eq!(s.solve_with_assumptions(&lits(&[1])), Status::Sat);
+        assert_eq!(s.solve_with_assumptions(&lits(&[4, -4])), Status::Unsat);
+        assert_eq!(s.solve(), Status::Sat);
+    }
+
+    #[test]
+    fn repeated_true_assumptions_open_more_levels_than_variables() {
+        // Review regression: four empty levels for the repeated `1`, then a conflict at
+        // level 5 with only 3 variables used to overflow the LBD stamp array.
+        let mut s = Solver::default();
+        s.add_clause(&lits(&[2, 3]));
+        s.add_clause(&lits(&[2, -3]));
+        assert_eq!(s.solve_with_assumptions(&lits(&[1, 1, 1, 1, -2])), Status::Unsat);
+        assert_eq!(s.failed_assumptions(), lits(&[-2]).as_slice());
+    }
+
+    #[test]
+    fn zero_conflict_budget_stops_before_branching() {
+        let mut s = Solver::default();
+        s.ensure_vars(100);
+        s.set_conflict_limit(Some(0));
+        assert_eq!(s.solve(), Status::Unknown);
+        assert_eq!(s.stats().decisions, 0);
+        s.set_conflict_limit(None);
+        assert_eq!(s.solve(), Status::Sat);
+    }
+
+    #[test]
+    fn reused_solver_honours_an_expired_deadline() {
+        // Review regression: the clock was only sampled every 64 cumulative decisions.
+        let mut s = Solver::default();
+        s.ensure_vars(1);
+        assert_eq!(s.solve(), Status::Sat);
+        s.set_deadline(Some(Instant::now()));
+        assert_eq!(s.solve_with_assumptions(&lits(&[1])), Status::Unknown);
+        assert_eq!(s.solve(), Status::Unknown);
+    }
+}

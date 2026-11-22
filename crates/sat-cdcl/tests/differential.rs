@@ -1,0 +1,206 @@
+//! Differential and metamorphic tests: the solver against a brute-force oracle,
+//! an independent model checker and an independent naive DRUP checker.
+
+use sat_cdcl::{Config, ProofFormat, RestartPolicy, Solver};
+use sat_testkit::oracle::{brute_force, brute_force_under};
+use sat_testkit::rup::check_drup;
+use sat_testkit::transform::scramble;
+use sat_testkit::{Rng, generate};
+use sat_types::{Cnf, Lit, Status, Var, check_model};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SharedBuf {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Configurations that exercise different code paths. `stress` reduces the
+/// learnt database and collects garbage after a handful of conflicts.
+fn configs() -> Vec<(&'static str, Config)> {
+    let stress = Config { reduce_first: 4, reduce_increment: 1, keep_lbd: 0, ..Config::default() };
+    vec![
+        ("default", Config::default()),
+        ("luby", Config { restart: RestartPolicy::Luby { unit: 4 }, ..Config::default() }),
+        ("never", Config { restart: RestartPolicy::Never, ..Config::default() }),
+        ("no-minimize", Config { minimize: false, ..Config::default() }),
+        ("random", Config { random_var_freq: 0.2, seed: 11, initial_phase: true, ..Config::default() }),
+        ("stress", stress.clone()),
+        ("stress-luby", Config { restart: RestartPolicy::Luby { unit: 1 }, ..stress }),
+    ]
+}
+
+/// Solves `cnf` with a proof, then checks the answer against the oracle and
+/// certifies it: SAT by model check, UNSAT by the naive DRUP checker.
+fn solve_and_certify(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> Status {
+    let buf = SharedBuf::default();
+    let mut solver = Solver::new(config.clone());
+    solver.set_proof(Box::new(buf.clone()), ProofFormat::Text);
+    solver.add_cnf(cnf);
+    let status = solver.solve();
+    solver.finish_proof().unwrap();
+    match status {
+        Status::Sat => {
+            if expected_sat == Some(false) {
+                panic!("SAT claimed for UNSAT formula:\n{cnf:?}");
+            }
+            let model = solver.model().expect("model after SAT");
+            check_model(cnf, &model).unwrap_or_else(|e| panic!("invalid model ({e}) for\n{cnf:?}"));
+        }
+        Status::Unsat => {
+            if expected_sat == Some(true) {
+                panic!("UNSAT claimed for SAT formula:\n{cnf:?}");
+            }
+            check_drup(cnf, &buf.text())
+                .unwrap_or_else(|e| panic!("bad proof ({e}) for\n{cnf:?}\nproof:\n{}", buf.text()));
+        }
+        Status::Unknown => panic!("unknown without limits"),
+    }
+    status
+}
+
+#[test]
+fn random_small_formulas_match_brute_force() {
+    let mut rng = Rng::new(2024);
+    let (mut sat, mut unsat) = (0, 0);
+    for round in 0..1500 {
+        let n = 1 + rng.below(12) as u32;
+        let m = rng.below(u64::from(6 * n) + 1) as usize;
+        let max_len = 1 + rng.below(5) as usize;
+        let cnf = generate::messy(&mut rng, n, m, max_len);
+        let expected = brute_force(&cnf).is_some();
+        for (name, config) in configs() {
+            let status = std::panic::catch_unwind(|| solve_and_certify(&cnf, &config, Some(expected)))
+                .unwrap_or_else(|_| panic!("round {round}, config {name}"));
+            assert_eq!(status == Status::Sat, expected);
+        }
+        if expected { sat += 1 } else { unsat += 1 }
+    }
+    // The generator must produce a useful mix, or the test proves little.
+    assert!(sat > 300 && unsat > 300, "sat {sat}, unsat {unsat}");
+}
+
+#[test]
+fn hard_combinatorial_families_have_valid_proofs() {
+    let mut rng = Rng::new(5);
+    let mut cases = vec![generate::pigeonhole(5, 4), generate::pigeonhole(6, 5)];
+    for _ in 0..4 {
+        cases.push(generate::tseitin(&mut rng, 10, 5, false).unwrap());
+    }
+    for cnf in &cases {
+        for (_, config) in configs() {
+            assert_eq!(solve_and_certify(cnf, &config, Some(false)), Status::Unsat);
+        }
+    }
+    for _ in 0..4 {
+        let cnf = generate::tseitin(&mut rng, 10, 5, true).unwrap();
+        assert_eq!(solve_and_certify(&cnf, &Config::default(), Some(true)), Status::Sat);
+    }
+}
+
+fn random_assumptions(rng: &mut Rng, num_vars: u32, max: u64) -> Vec<Lit> {
+    (0..rng.below(max + 1)).map(|_| Var::from_index(rng.below(u64::from(num_vars)) as u32).lit(rng.bool())).collect()
+}
+
+/// Checks one assumption query against the oracle, including the failed set.
+/// `Unknown` is acceptable only when a conflict limit was set.
+fn check_query(solver: &mut Solver, cnf: &Cnf, assumptions: &[Lit], limited: bool, context: &str) {
+    let status = solver.solve_with_assumptions(assumptions);
+    let expected = brute_force_under(cnf, assumptions);
+    match status {
+        Status::Sat => {
+            assert!(expected.is_some(), "{context}: SAT claimed, oracle UNSAT");
+            let model = solver.model().unwrap();
+            check_model(cnf, &model).unwrap_or_else(|e| panic!("{context}: {e}"));
+            for &a in assumptions {
+                assert_eq!(model.lit_value(a), Some(true), "{context}: assumption {a} violated");
+            }
+        }
+        Status::Unsat => {
+            assert!(expected.is_none(), "{context}: UNSAT claimed, oracle SAT");
+            let failed = solver.failed_assumptions();
+            for f in failed {
+                assert!(assumptions.contains(f), "{context}: failed literal {f} is not an assumption");
+            }
+            assert!(brute_force_under(cnf, failed).is_none(), "{context}: failed set {failed:?} is satisfiable");
+        }
+        Status::Unknown => {
+            assert!(limited, "{context}: unknown without limits");
+            assert!(solver.model().is_none(), "{context}: model after unknown");
+        }
+    }
+}
+
+#[test]
+fn incremental_assumption_sessions_match_brute_force() {
+    let mut rng = Rng::new(77);
+    for session in 0..300 {
+        let n = 2 + rng.below(11) as u32;
+        let (_, config) = configs().swap_remove(rng.below(configs().len() as u64) as usize);
+        let mut solver = Solver::new(config);
+        let mut cnf = Cnf::with_vars(n);
+        solver.ensure_vars(n);
+        for step in 0..12 {
+            // Grow the permanent formula a little, then query under fresh assumptions.
+            let count = rng.below(u64::from(n)) as usize;
+            let extra = generate::messy(&mut rng, n, count, 4);
+            for clause in extra.clauses() {
+                cnf.add_clause(clause);
+                solver.add_clause(clause);
+            }
+            for query in 0..3 {
+                // Sometimes many (repeated) assumptions, so empty decision levels
+                // outnumber variables; sometimes a tiny conflict budget, so the
+                // next additions and queries start from an interrupted search.
+                let max = if rng.chance(0.2) { u64::from(3 * n) } else { 4 };
+                let assumptions = random_assumptions(&mut rng, n, max);
+                let limit = rng.chance(0.25).then(|| rng.below(3));
+                solver.set_conflict_limit(limit);
+                let context = format!("session {session} step {step} query {query}");
+                check_query(&mut solver, &cnf, &assumptions, limit.is_some(), &context);
+            }
+            solver.set_conflict_limit(None);
+        }
+    }
+}
+
+#[test]
+fn scrambled_formulas_agree() {
+    let mut rng = Rng::new(99);
+    for _ in 0..40 {
+        let n = 60 + rng.below(60) as u32;
+        let cnf = generate::random_ksat(&mut rng, n, (f64::from(n) * 4.26) as usize, 3).unwrap();
+        let base = solve_and_certify(&cnf, &Config::default(), None);
+        for _ in 0..3 {
+            let (scrambled, _) = scramble(&mut rng, &cnf);
+            assert_eq!(solve_and_certify(&scrambled, &Config::default(), None), base);
+        }
+    }
+}
+
+#[test]
+fn conflict_limit_yields_unknown_and_solver_stays_usable() {
+    let cnf = generate::pigeonhole(8, 7);
+    let mut solver = Solver::default();
+    solver.add_cnf(&cnf);
+    solver.set_conflict_limit(Some(10));
+    assert_eq!(solver.solve(), Status::Unknown);
+    assert!(solver.model().is_none());
+    solver.set_conflict_limit(None);
+    assert_eq!(solver.solve(), Status::Unsat);
+}

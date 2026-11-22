@@ -1,0 +1,94 @@
+/// Search parameters. Defaults follow MiniSat/Glucose-era practice; they are
+/// a starting point for experiments, not tuned values.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// VSIDS decay factor applied after every conflict.
+    pub var_decay: f64,
+    pub restart: RestartPolicy,
+    /// Conflicts before the first learnt-clause reduction.
+    pub reduce_first: u64,
+    /// Growth of the reduction interval after each reduction.
+    pub reduce_increment: u64,
+    /// Learnt clauses with LBD at most this are never reduced.
+    pub keep_lbd: u32,
+    /// Probability of *attempting* a random decision (MiniSat semantics): a heap
+    /// slot is drawn uniformly, and if that variable is already assigned the
+    /// decision falls back to VSIDS. 0 disables random decisions.
+    pub random_var_freq: f64,
+    pub seed: u64,
+    /// Value tried first for variables without a saved phase.
+    pub initial_phase: bool,
+    /// Recursive learnt-clause minimisation.
+    pub minimize: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum RestartPolicy {
+    /// Luby sequence scaled by `unit` conflicts.
+    Luby {
+        unit: u64,
+    },
+    /// Glucose-style: restart when the fast LBD average exceeds `margin`
+    /// times the slow average, at least `min_conflicts` after the last restart.
+    Glucose {
+        fast_alpha: f64,
+        slow_alpha: f64,
+        margin: f64,
+        min_conflicts: u64,
+    },
+    Never,
+}
+
+impl RestartPolicy {
+    pub fn luby() -> RestartPolicy {
+        RestartPolicy::Luby { unit: 100 }
+    }
+
+    pub fn glucose() -> RestartPolicy {
+        RestartPolicy::Glucose { fast_alpha: 1.0 / 32.0, slow_alpha: 1.0 / 4096.0, margin: 1.25, min_conflicts: 50 }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            var_decay: 0.95,
+            restart: RestartPolicy::glucose(),
+            reduce_first: 2000,
+            reduce_increment: 300,
+            keep_lbd: 2,
+            random_var_freq: 0.0,
+            seed: 0,
+            initial_phase: false,
+            minimize: true,
+        }
+    }
+}
+
+impl Config {
+    /// Rejects parameter values that would make search loop forever or misbehave.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.var_decay > 0.0 && self.var_decay < 1.0) {
+            return Err(format!("var_decay must be in (0, 1), got {}", self.var_decay));
+        }
+        if !(0.0..=1.0).contains(&self.random_var_freq) {
+            return Err(format!("random_var_freq must be in [0, 1], got {}", self.random_var_freq));
+        }
+        match self.restart {
+            RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),
+            RestartPolicy::Glucose { fast_alpha, slow_alpha, margin, min_conflicts } => {
+                // With min_conflicts = 0 the averages never change between restarts,
+                // so a satisfied restart condition would repeat forever.
+                if min_conflicts == 0 {
+                    return Err("Glucose min_conflicts must be at least 1".into());
+                }
+                let valid_alpha = |a: f64| a > 0.0 && a <= 1.0;
+                if !valid_alpha(fast_alpha) || !valid_alpha(slow_alpha) || !margin.is_finite() {
+                    return Err("Glucose alphas must be in (0, 1] and the margin finite".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
