@@ -15,6 +15,35 @@ These are opinions informed by the literature archive (`docs/literature/README.m
 4. **Keep incremental solving first-class.** Concolic execution lives on assumption-heavy query streams. Competitions under-weight that workload, which is good for us: less crowded, and directly useful for the end goal.
 5. **Hold every hybrid claim to resource-matched controls.** The definition agreed with the user: same CPU, same thread count (host threads feeding the GPU included), plus one consumer GPU that would otherwise be idle; the measure is the wall-clock improvement over the CPU-only baseline. Don't pre-classify SAT/UNSAT. Include random-hint and CPU-helper controls. Most published GPU SAT speedups do not survive these: they add 100+ CPU threads and datacenter GPUs, and compare against single-threaded baselines.
 
+## 0. Status at the end of 2026-11-22
+
+Evidence-based changes to the agenda below; details are in `docs/experiments/`.
+
+- **Benchmarks and method.** The GBD `dev`/`heldout` sets exist; the quick set is chosen by kissat time only. A single run per instance is a lottery on SAT instances (same build, another seed: 1.8 s versus a timeout). Merge decisions use `REPEAT=3 scripts/ab.sh --full`.
+- **On by default:**
+  - C1 (mode switching, target/best phases, rephasing with a walk);
+  - root subsumption and vivification;
+  - block-UIP shrinking and three LBD tiers;
+  - watch cleanup proportional to deletions.
+
+  On `dev` at 100 s, the current defaults solve 120 of 240 runs (3 seeds, about 40/80 per seed); kissat solves all 80. At 200 s, the solver before C1 solved 30/80 and C1 50/80.
+- **Opt-in, proof-checked, awaiting evidence:**
+  - failed-literal probing;
+  - equivalent-literal substitution, with model reconstruction and incremental mapping;
+  - BVE with incremental restoration;
+  - SAT sweeping;
+  - saved-position watch scans.
+- **Corrections:**
+  - Kissat 4.0.4 has no failed-literal probing. Its `--probe` bundle is congruence, substitution, backbone, vivification and sweeping.
+  - On ad9eb9, kissat's ×12 comes from sweeping during search, not from elimination.
+  - Our sweeping reaches kissat's reduction before search starts, but finds 250 substitutions by 30k conflicts where kissat finds 750 by 19k. Each mini-solver query costs too much. A kitten-style mini solver is the next step there.
+  - Inprocessing must not force restarts: forced vivification restarts cut stable-mode runs short, measured on ec84eecb.
+- **GPU track re-ranked.** CPU failed-literal probing did not reduce conflicts on our instances, so G1's first use case, batched GPU probing, lost its motivation. Better-founded GPU uses now:
+  - bit-parallel random simulation of extracted gates, to produce sweeping/equivalence candidates (after gate extraction exists);
+  - batched screening of sibling queries and cached models for concolic execution (section 5).
+
+  Per-formula kernel specialisation (JIT) would use HIPRTC from Rust, and only if simulation turns out to dominate.
+
 ## 1. Positioning
 
 | Area | State of the art | Crowding | Our angle |
@@ -128,12 +157,12 @@ There is a GPU synergy specific to concolic execution [INFERENCE]: engines issue
 
 Proposal: write G1's two kernels (batched evaluation, batched propagation with atomics) in HIP first. Put them behind a `gpu` cargo feature in a `sat-gpu` crate that selects the device by PCI bus ID. Port the evaluation kernel to Loom and CubeCL only as a measured comparison. Use one GPU for development, keep the other free for timing runs, and record which is which.
 
-## 8. Next milestones (proposed)
+## 8. Next milestones (revised 2026-11-22)
 
-1. GBD dev/held-out sets plus the first real-instance baseline (ours vs kissat vs cadical, 1 thread, proofs checked).
-2. C1 part 1: rephasing and mode switching, then the simplification framework with BVE and proofs.
-3. IPASIR C ABI and incremental fuzzing at scale.
-4. The `sat-gpu` crate with G1 kernels: correctness tests against the CPU, throughput measurements, the GPAP comparison.
-5. G1 end-to-end experiment: GPU probing within a fixed time budget, against CPU probing and no probing.
+1. Merge the remaining opt-in features after review. Choose defaults from seeded `dev` A/Bs: vivification without forced restarts, saved-position watches, probing and substitution, BVE.
+2. Safe-Rust hot-path pass (bounds checks, release profile), trajectory-preserving.
+3. Sweeping v2: a kitten-style mini solver and a persistent re-sweep queue; then gate extraction and congruence closure.
+4. IPASIR C ABI and incremental fuzzing at scale.
+5. `sat-gpu` crate, starting with bit-parallel gate simulation for equivalence candidates, measured against CPU simulation at the same thread count.
 
 Each milestone ends with an experiment note and a reviewed commit.
