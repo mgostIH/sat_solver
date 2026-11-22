@@ -27,6 +27,16 @@ pub struct Config {
     pub subsume_min_effort: u64,
     /// Effort as permille of search ticks since the previous round.
     pub subsume_effort_permille: u64,
+    /// Enable root-level failed literal probing.
+    pub probe: bool,
+    /// Initial interval between probing rounds in conflicts.
+    pub probe_int: u64,
+    /// Minimum probing budget in ticks.
+    pub probe_min_effort: u64,
+    /// Probing effort in permille of search ticks.
+    pub probe_effort_permille: u64,
+    /// Enable equivalent-literal substitution.
+    pub substitute: bool,
     /// Vivification interval in conflicts; zero disables it.
     pub vivify_int: u64,
     /// Maximum LBD of vivification candidates.
@@ -121,6 +131,11 @@ impl Default for Config {
             inprocess_int: 10_000,
             subsume_min_effort: 10_000,
             subsume_effort_permille: 20,
+            probe: false,
+            probe_int: 2000,
+            probe_min_effort: 1000,
+            probe_effort_permille: 100,
+            substitute: false,
             vivify_int: 2000,
             vivify_lbd: 6,
             vivify_min_effort: 1000,
@@ -155,6 +170,9 @@ impl Config {
         }
         if self.subsume && self.subsume_min_effort == 0 && self.subsume_effort_permille == 0 {
             return Err("subsume effort must be nonzero when enabled".into());
+        }
+        if self.probe && self.probe_min_effort == 0 && self.probe_effort_permille == 0 {
+            return Err("enabled probing needs a nonzero effort budget".into());
         }
         if self.vivify_int > 0 && self.vivify_min_effort == 0 && self.vivify_effort_permille == 0 {
             return Err("enabled vivification needs a nonzero effort budget".into());

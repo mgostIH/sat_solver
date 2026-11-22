@@ -103,6 +103,21 @@ struct Args {
     /// Subsumption effort as permille of search ticks.
     #[arg(long, default_value_t = 20)]
     subsume_effort_permille: u64,
+    /// Enable experimental failed-literal probing.
+    #[arg(long)]
+    probe: bool,
+    /// Initial probing interval in conflicts; zero disables later rounds.
+    #[arg(long, default_value_t = 2000)]
+    probe_int: u64,
+    /// Minimum propagation-tick budget per probing round.
+    #[arg(long, default_value_t = 1000)]
+    probe_min_effort: u64,
+    /// Probing effort in permille of search ticks.
+    #[arg(long, default_value_t = 100)]
+    probe_effort_permille: u64,
+    /// Enable experimental equivalent-literal substitution.
+    #[arg(long)]
+    substitute: bool,
     /// Disable learnt-clause vivification.
     #[arg(long)]
     no_vivify: bool,
@@ -173,6 +188,11 @@ fn config(args: &Args) -> Config {
         inprocess_int: args.inprocess_int,
         subsume_min_effort: args.subsume_min_effort,
         subsume_effort_permille: args.subsume_effort_permille,
+        probe: args.probe,
+        probe_int: args.probe_int,
+        probe_min_effort: args.probe_min_effort,
+        probe_effort_permille: args.probe_effort_permille,
+        substitute: args.substitute,
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         random_var_freq: args.random_freq,
         seed: args.seed,

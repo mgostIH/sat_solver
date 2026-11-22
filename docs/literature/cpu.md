@@ -19,6 +19,7 @@ PDFs reside in `papers/`, detailed core notes in `papers/notes/`, and citations 
 | 2020-li-vivification | Clause Vivification by Unit Propagation in CDCL SAT Solvers | Artificial Intelligence 279, 2020 | background | ✓ | inprocessing, vivification, propagation |
 | 2017-luo-vivification | An Effective Learnt Clause Minimization Approach for CDCL SAT Solvers | IJCAI 2017 | background | ✓ | learned clauses, inprocessing, vivification |
 | 2005-een-biere-satelite | Effective Preprocessing in SAT through Variable and Clause Elimination | SAT 2005 | core | ✓ | BVE, subsumption, reconstruction |
+| 2011-heule-binary | Efficient CNF Simplification based on Binary Implication Graphs | SAT 2011 | core | ✓ | binary implications, probing, equivalent literals |
 | 2012-jarvisalo-inprocessing | Inprocessing Rules | IJCAR 2012 | core | ✓ | inprocessing, RAT, reconstruction |
 | 2023-haberlandt-sbva | Effective Auxiliary Variables via Structured Reencoding | SAT 2023 | core | ✓ | SBVA, reencoding |
 | 2024-biere-congruence | Clausal Congruence Closure | SAT 2024 | core | ✓ | gates, congruence, proofs |

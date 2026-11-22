@@ -24,3 +24,8 @@ Manifest rows marked `manual` have no public direct download. They were obtained
 4. For a core paper, also write a note.
 
 Mark anything you did not read as `[unverified]`.
+
+## Referenced papers without a local copy
+
+- Lynce and Marques-Silva, *Probing-Based Preprocessing Techniques for Propositional Satisfiability* (ICTAI 2003): [publisher page](https://www.computer.org/csdl/proceedings-article/ictai/2003/20380105/12OmNBNM8Ox); no public PDF located. [unverified]
+- Van Gelder, *Toward leaner binary-clause reasoning in a satisfiability solver* (2005): [publisher page](https://link.springer.com/article/10.1007/s10472-005-0433-5); no public PDF located. [unverified]

@@ -37,6 +37,28 @@ fn configs() -> Vec<(&'static str, Config)> {
     vec![
         ("default", Config::default()),
         (
+            "probe-stress",
+            Config {
+                probe: true,
+                probe_int: 1,
+                probe_min_effort: 100_000,
+                subsume: false,
+                restart: RestartPolicy::Luby { unit: 1 },
+                ..Config::default()
+            },
+        ),
+        (
+            "substitute-stress",
+            Config {
+                probe: true,
+                substitute: true,
+                inprocess_int: 1,
+                subsume: false,
+                restart: RestartPolicy::Luby { unit: 1 },
+                ..Config::default()
+            },
+        ),
+        (
             "subsume-stress",
             Config {
                 restart: RestartPolicy::Luby { unit: 1 },
@@ -131,6 +153,72 @@ fn solve_certified(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> (S
         Status::Unknown => panic!("unknown without limits"),
     }
     (status, solver.stats().clone())
+}
+#[test]
+fn failed_literal_probing_derives_root_unit() {
+    let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::default() });
+    let x = Var::from_index(0).positive();
+    let y = Var::from_index(1).positive();
+    solver.add_clause(&[!x, y]);
+    solver.add_clause(&[!x, !y]);
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().probe_units > 0);
+    assert_eq!(solver.model_value(x), Some(false));
+    assert_eq!(solver.solve_with_assumptions(&[x]), Status::Unsat);
+    assert_eq!(solver.failed_assumptions(), &[x]);
+}
+
+#[test]
+fn probing_derives_common_implication() {
+    let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::default() });
+    let x = Var::from_index(0).positive();
+    let a = Var::from_index(1).positive();
+    let b = Var::from_index(2).positive();
+    solver.add_clause(&[!x, a]);
+    solver.add_clause(&[x, a, !b]);
+    solver.add_clause(&[b]);
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().probe_units > 0);
+    assert_eq!(solver.solve_with_assumptions(&[!a]), Status::Unsat);
+    assert_eq!(solver.failed_assumptions(), &[!a]);
+}
+#[test]
+fn common_implication_has_a_drup_proof() {
+    let mut cnf = Cnf::new();
+    for clause in [&[-1, 2][..], &[1, 2, -4], &[4]] {
+        cnf.add_dimacs_clause(clause);
+    }
+    for bits in 0..8 {
+        let clause: Vec<_> = (5..=7).map(|v| if bits & (1 << (v - 5)) == 0 { v } else { -v }).collect();
+        cnf.add_dimacs_clause(&clause);
+    }
+    let config = Config { probe: true, subsume: false, ..Config::default() };
+    let (status, stats) = solve_certified(&cnf, &config, Some(false));
+    assert_eq!(status, Status::Unsat);
+    assert!(stats.probe_units > 0);
+}
+
+#[test]
+fn substitution_preserves_incremental_assumptions_and_models() {
+    let mut solver = Solver::new(Config { substitute: true, subsume: false, ..Config::default() });
+    let x = Var::from_index(0).positive();
+    let y = Var::from_index(1).positive();
+    let z = Var::from_index(2).positive();
+    solver.add_clause(&[!x, y]);
+    solver.add_clause(&[x, !y]);
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().substituted_vars > 0);
+    assert_eq!(solver.model_value(x), solver.model_value(y));
+    solver.add_clause(&[y, z]);
+    assert_eq!(solver.solve_with_assumptions(&[!y]), Status::Sat);
+    assert_eq!(solver.model_value(x), Some(false));
+    assert_eq!(solver.model_value(y), Some(false));
+    assert_eq!(solver.model_value(z), Some(true));
+    assert_eq!(solver.solve_with_assumptions(&[!y, !z]), Status::Unsat);
+    assert!(solver.failed_assumptions().contains(&!y));
+    assert!(solver.failed_assumptions().contains(&!z));
+    assert_eq!(solver.solve_with_assumptions(&[y]), Status::Sat);
+    assert_eq!(solver.model_value(x), Some(true));
 }
 
 #[test]

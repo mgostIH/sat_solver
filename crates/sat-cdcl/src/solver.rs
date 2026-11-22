@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod probe;
+mod substitute;
 mod subsume;
 
 const BINARY_FLAG: u32 = 1 << 31;
@@ -99,6 +101,7 @@ pub struct Solver {
     // Per literal.
     vals: Vec<i8>,
     watches: Vec<Vec<Watch>>,
+    representatives: Vec<Lit>,
 
     // Per variable.
     level: Vec<u32>,
@@ -158,6 +161,10 @@ pub struct Solver {
     next_vivify: u64,
     vivify_interval: u64,
     last_vivify_search_ticks: u64,
+    next_probe: u64,
+    probe_interval: u64,
+    last_probe_search_ticks: u64,
+    probe_cursor: usize,
     vivify_candidates: Vec<ClauseRef>,
     vivify_clause: Vec<Lit>,
     reduce_interval: u64,
@@ -169,6 +176,8 @@ pub struct Solver {
     subsume_cursor: usize,
     next_inprocess: u64,
     inprocess_count: u64,
+    next_substitute: u64,
+    substitute_count: u64,
 
     proof: Option<ProofWriter>,
     /// Root-trail prefix whose literals have been written to the proof as units.
@@ -199,6 +208,7 @@ impl Solver {
         let next_reduce = config.reduce_first;
         let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
         let next_vivify = config.vivify_int;
+        let next_probe = config.probe_int;
         let stable = matches!(config.mode, ModePolicy::Stable);
         let next_rephase = config.rephase_int;
         let next_inprocess = config.inprocess_int;
@@ -207,6 +217,7 @@ impl Solver {
             ok: true,
             vals: Vec::new(),
             watches: Vec::new(),
+            representatives: Vec::new(),
             level: Vec::new(),
             reason: Vec::new(),
             activity: Vec::new(),
@@ -246,6 +257,10 @@ impl Solver {
             next_vivify,
             vivify_interval: next_vivify,
             last_vivify_search_ticks: 0,
+            next_probe,
+            probe_interval: next_probe,
+            last_probe_search_ticks: 0,
+            probe_cursor: 0,
             vivify_candidates: Vec::new(),
             vivify_clause: Vec::new(),
             rephase_count: 0,
@@ -259,6 +274,8 @@ impl Solver {
             subsume_cursor: 0,
             next_inprocess,
             inprocess_count: 0,
+            next_substitute: next_inprocess,
+            substitute_count: 0,
             proof: None,
             proof_units: 0,
             stats: Stats::default(),
@@ -326,6 +343,7 @@ impl Solver {
         }
         self.vals.resize(2 * n, 0);
         self.watches.resize_with(2 * n, Vec::new);
+        self.representatives.extend((2 * old..2 * n).map(|code| Lit::from_code(code as u32)));
         self.level.resize(n, 0);
         self.reason.resize(n, ClauseRef::NONE);
         self.activity.resize(n, 0.0);
@@ -368,7 +386,7 @@ impl Solver {
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
             self.ensure_vars(max);
         }
-        let mut clause = lits.to_vec();
+        let mut clause: Vec<_> = lits.iter().map(|lit| self.representatives[lit.code()]).collect();
         clause.sort_unstable();
         clause.dedup();
         // Sorting puts `x` and `-x` next to each other.
@@ -379,10 +397,10 @@ impl Solver {
             return true;
         }
         clause.retain(|&l| self.value(l) == 0);
-        // A shortened clause is RUP (its removed literals are false by root propagation).
+        // Root shortening and representative substitution produce RUP clauses.
         // An empty result is logged once by `mark_unsat`.
         if !clause.is_empty()
-            && clause.len() != lits.len()
+            && clause != lits
             && let Some(p) = &mut self.proof
         {
             p.add(&clause);
@@ -435,7 +453,19 @@ impl Solver {
                 return Status::Unsat;
             }
         }
-        self.assumptions = assumptions.to_vec();
+        if self.config.probe && self.stats.probe_rounds == 0 {
+            self.probe();
+            if !self.ok {
+                return Status::Unsat;
+            }
+        }
+        if self.config.substitute && self.stats.substitute_rounds == 0 {
+            self.substitute();
+            if !self.ok {
+                return Status::Unsat;
+            }
+        }
+        self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
         let start_conflicts = self.stats.conflicts;
         let status = loop {
             match self.search(start_conflicts) {
@@ -444,6 +474,11 @@ impl Solver {
             }
         };
         self.cancel_until(0);
+        if status == Status::Unsat && !self.failed.is_empty() {
+            let mapped = std::mem::take(&mut self.failed);
+            self.failed =
+                assumptions.iter().copied().filter(|lit| mapped.contains(&self.representatives[lit.code()])).collect();
+        }
         self.assumptions.clear();
         if let Some(p) = &mut self.proof {
             p.flush();
@@ -1014,7 +1049,14 @@ impl Solver {
                 None => match self.pick_branch_lit() {
                     Some(lit) => lit,
                     None => {
-                        self.model = Some((0..self.num_vars() as usize).map(|v| self.vals[2 * v] > 0).collect());
+                        self.model = Some(
+                            (0..self.num_vars() as usize)
+                                .map(|v| {
+                                    let rep = self.representatives[2 * v];
+                                    self.vals[rep.code()] > 0
+                                })
+                                .collect(),
+                        );
                         return Episode::Done(Status::Sat);
                     }
                 },
@@ -1050,7 +1092,7 @@ impl Solver {
             if r < self.config.random_var_freq {
                 let slot = (self.next_random() % self.heap.len() as u64) as usize;
                 let v = self.heap.at(slot) as usize;
-                if self.vals[2 * v] == 0 {
+                if self.vals[2 * v] == 0 && self.representatives[2 * v].var().index() == v {
                     self.stats.decisions += 1;
                     self.stats.random_decisions += 1;
                     return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
@@ -1059,7 +1101,7 @@ impl Solver {
         }
         while let Some(v) = self.heap.pop_max(&self.activity) {
             let v = v as usize;
-            if self.vals[2 * v] == 0 {
+            if self.vals[2 * v] == 0 && self.representatives[2 * v].var().index() == v {
                 self.stats.decisions += 1;
                 return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
             }
@@ -1120,7 +1162,7 @@ impl Solver {
         if matches!(self.config.restart, RestartPolicy::Never) {
             return false;
         }
-        self.mode_switch_due() || self.rephase_due() || self.vivify_due()
+        self.mode_switch_due() || self.rephase_due() || self.vivify_due() || self.probe_due()
     }
 
     /// Runs at decision level 0 after every restart.
@@ -1140,15 +1182,32 @@ impl Solver {
         if self.vivify_due() {
             self.vivify();
         }
+        if self.ok
+            && self.config.substitute
+            && self.config.inprocess_int > 0
+            && self.stats.conflicts >= self.next_substitute
+        {
+            self.substitute();
+            self.substitute_count = self.substitute_count.saturating_add(1);
+            let interval = self.config.inprocess_int.saturating_mul(self.substitute_count.saturating_add(1));
+            self.next_substitute = self.stats.conflicts.saturating_add(interval);
+        }
+        if self.ok && self.probe_due() {
+            self.probe();
+        }
     }
 
     fn rephase_due(&self) -> bool {
         self.config.rephase_int > 0 && self.stats.conflicts >= self.next_rephase
     }
 
-    /// Propagation and watch-scan ticks attributable to search, excluding vivification.
+    /// Propagation and watch-scan ticks attributable to search, excluding inprocessing.
     fn search_ticks(&self) -> u64 {
-        self.stats.ticks - self.stats.vivify_ticks
+        self.stats
+            .ticks
+            .saturating_sub(self.stats.vivify_ticks)
+            .saturating_sub(self.stats.probe_ticks)
+            .saturating_sub(self.stats.substitute_ticks)
     }
 
     /// CaDiCaL-style mode switching. The first focused phase lasts `mode_init`
