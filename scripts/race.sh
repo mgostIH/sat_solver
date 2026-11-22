@@ -11,7 +11,7 @@ SET="$ROOT/benchmarks/sets/dev-race.tsv"
 mkdir -p "$ROOT/runs"
 OUT="$ROOT/runs/race-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 if [[ "${BUDGET:-time}" == ticks ]]; then
-  exec "$BENCH" race --instances "$INSTANCES" --set "$SET" --timeout "${TIMEOUT:-120}" \
+  exec "$BENCH" race --instances "$INSTANCES" --set "$SET" --timeout "${TIMEOUT:-400}" \
     --tick-limit "${TICKS:-5300000000}" --jobs "${JOBS:-32}" \
     --out "$OUT" --cache "$ROOT/runs/race-cache.jsonl" --cache-dir /tmp/sat-bench-cache "$@"
 fi

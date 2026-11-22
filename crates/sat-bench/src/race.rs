@@ -66,8 +66,13 @@ struct Block {
 #[derive(Default)]
 struct Stats {
     blocks: usize,
+    /// Sum of block signs (+1 win, -1 loss, 0 tie): the decision statistic.
     sum: f64,
+    /// Per family: blocks and sign sum, for the cluster-robust standard error.
     groups: HashMap<String, (usize, f64)>,
+    /// Log-ratio sums with capped challengers scored as unsolved (low) or at their cap (high).
+    log_low: f64,
+    log_high: f64,
     wins: usize,
     losses: usize,
     ties: usize,
@@ -78,6 +83,16 @@ struct Stats {
     cache_saved: f64,
     decision: Option<&'static str>,
     wall_timeouts: usize,
+}
+
+/// One block's comparison. A capped challenger is only known to need more than its cap:
+/// scoring it at the cap understates its loss and scoring it as unsolved (2T) overstates
+/// it, so the true log-ratio lies in `[log_low, log_high]`. Only the sign is exact under
+/// capping, which is why decisions use it.
+struct BlockScore {
+    sign: i8,
+    log_low: f64,
+    log_high: f64,
 }
 
 fn solved(record: &Value) -> bool {
@@ -95,7 +110,7 @@ fn wall(record: &Value) -> Result<f64> {
     Ok(t)
 }
 
-fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Result<(f64, i8)> {
+fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Result<BlockScore> {
     for record in [inc, arm] {
         if !solved(record) && !matches!(record["verdict"].as_str(), Some("timeout" | "unknown")) {
             return Err(format!("invalid race verdict: {}", record["verdict"]).into());
@@ -121,17 +136,14 @@ fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Res
     let smoothing = tick_limit.map_or(1.0, |n| n as f64 / 20.0);
     let x = if a { metric(inc)? } else { 2.0 * limit };
     let y = if b { metric(arm)? } else { 2.0 * limit };
-    // A capped challenger ran for at least its cap: score it censored there, not as a full
-    // timeout, so capping keeps the sign of the block without inflating the loss.
     let capped = arm["race"]["capped"].as_bool() == Some(true);
-    let arm_time = if b {
+    let cap = if !capped {
         y
-    } else if capped {
-        if tick_limit.is_some() { arm["race"]["cap"].as_f64().ok_or("missing tick cap")? } else { wall(arm)? }
+    } else if tick_limit.is_some() {
+        arm["race"]["cap"].as_f64().ok_or("missing tick cap")?
     } else {
-        2.0 * limit
+        wall(arm)?
     };
-    let d = ((x + smoothing) / (arm_time + smoothing)).ln();
     let sign = if !a && !b || a && b && (x - y).abs() <= smoothing.max(0.1 * x) {
         0
     } else if !a || a && b && y < x {
@@ -139,7 +151,11 @@ fn score(inc: &Value, arm: &Value, timeout: f64, tick_limit: Option<u64>) -> Res
     } else {
         -1
     };
-    Ok((d, sign))
+    Ok(BlockScore {
+        sign,
+        log_low: ((x + smoothing) / (y + smoothing)).ln(),
+        log_high: ((x + smoothing) / (cap + smoothing)).ln(),
+    })
 }
 
 impl Stats {
@@ -161,12 +177,15 @@ impl Stats {
         cached: bool,
         cap_saved: f64,
     ) -> Result<()> {
-        let (d, sign) = score(inc, arm, args.timeout, args.tick_limit)?;
+        let block = score(inc, arm, args.timeout, args.tick_limit)?;
+        let sign = block.sign;
         self.blocks += 1;
-        self.sum += d;
+        self.sum += f64::from(sign);
+        self.log_low += block.log_low;
+        self.log_high += block.log_high;
         let cluster = self.groups.entry(family.to_owned()).or_default();
         cluster.0 += 1;
-        cluster.1 += d;
+        cluster.1 += f64::from(sign);
         match sign {
             1 => self.wins += 1,
             -1 => self.losses += 1,
@@ -376,13 +395,14 @@ fn truncate_ticks(record: &Value, limit: f64) -> Result<(Value, f64)> {
 
 fn report(stats: &BTreeMap<String, Stats>) {
     println!(
-        "| Arm | Blocks | Families | W/L/T | Mean log-ratio (95% CI) | Decision | Solved (arm/inc) | Core-s spent | Cap saved | Cache saved |"
+        "| Arm | Blocks | Families | W/L/T | Net wins/block (95% CI) | Mean log-ratio [capped as unsolved, at cap] | Decision | Solved (arm/inc) | Core-s spent | Cap saved (s or ticks) | Cache saved |"
     );
-    println!("|---|---:|---:|---:|---:|---|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|");
     for (name, s) in stats {
         let (families, mean, se) = s.interval();
+        let n = s.blocks.max(1) as f64;
         println!(
-            "| {} | {} | {} | {}/{}/{} | {:.4} [{:.4}, {:.4}] | {} | {}/{} | {:.1} | {:.1} | {:.1} |",
+            "| {} | {} | {} | {}/{}/{} | {:.4} [{:.4}, {:.4}] | [{:.4}, {:.4}] | {} | {}/{} | {:.1} | {:.1} | {:.1} |",
             name.replace('|', "\\|"),
             s.blocks,
             families,
@@ -392,6 +412,8 @@ fn report(stats: &BTreeMap<String, Stats>) {
             mean,
             mean - 1.96 * se,
             mean + 1.96 * se,
+            s.log_low / n,
+            s.log_high / n,
             s.decision.unwrap_or("undecided"),
             s.solved,
             s.incumbent_solved,
@@ -715,11 +737,13 @@ mod tests {
                 if y > cap {
                     let (mut capped, _) = truncate(&arm, cap).unwrap();
                     capped["race"] = json!({"capped": true});
-                    let (full_d, full_sign) = score(&inc, &arm, 100.0, None).unwrap();
-                    let (capped_d, capped_sign) = score(&inc, &capped, 100.0, None).unwrap();
-                    assert_eq!(full_sign, capped_sign);
-                    // Censored at the cap: still a loss, never larger than the true one.
-                    assert!(capped_d < 0.0 && capped_d >= full_d);
+                    let full = score(&inc, &arm, 100.0, None).unwrap();
+                    let capped = score(&inc, &capped, 100.0, None).unwrap();
+                    assert_eq!(full.sign, capped.sign);
+                    // The uncapped run's log-ratio lies between the capped bounds.
+                    assert_eq!(full.log_low, full.log_high);
+                    assert!(capped.log_low <= full.log_low && full.log_low <= capped.log_high);
+                    assert!(capped.log_high < 0.0);
                 }
             }
         }
@@ -730,10 +754,10 @@ mod tests {
         let inc = json!({"verdict":"sat_verified","work_ticks":100,"wall_seconds":8});
         let arm = json!({"verdict":"sat_verified","work_ticks":800,"wall_seconds":1});
         let censored = json!({"verdict":"unknown","work_ticks":205,"wall_seconds":3,"race":{"capped":true,"cap":200}});
-        let (full, sign) = score(&inc, &arm, 20.0, Some(1000)).unwrap();
-        let (capped, cap_sign) = score(&inc, &censored, 20.0, Some(1000)).unwrap();
-        assert_eq!(sign, cap_sign);
-        assert!(full < capped && capped < 0.0);
+        let full = score(&inc, &arm, 20.0, Some(1000)).unwrap();
+        let capped = score(&inc, &censored, 20.0, Some(1000)).unwrap();
+        assert_eq!(full.sign, capped.sign);
+        assert!(capped.log_low <= full.log_low && full.log_low <= capped.log_high && capped.log_high < 0.0);
     }
 
     #[test]

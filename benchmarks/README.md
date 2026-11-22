@@ -59,7 +59,7 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   `--tick-limit {ticks}` in every solver arm. This mode defaults to 32 jobs.
   The default budget is 5.3 billion ticks (about 20 s at the measured
   `dev-quick` median); `TICKS` overrides it and `TIMEOUT` overrides the
-  120 s safety timeout. See `docs/experiments/2026-11-22-tick-budgets.md`
+  400 s safety timeout (generous, so oversubscription cannot cut runs short). See `docs/experiments/2026-11-22-tick-budgets.md`
   for the broad rate spread and shared-load calibration.
   `--timeout` remains a wall-clock safety limit, whose expirations are warned
   about and treated as unsolved. Tick scores compare measured work, not wall
@@ -77,12 +77,15 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
   for extra memory traffic looks better in ticks than in time:
   `--watch-saved-position` runs at 0.86× the default's ticks per second.
   Confirm every promotion in wall time (`dev-confirm`, 100 s).
-- After each completed block the race tests the family-clustered mean
-  log-ratio; `z=3` is a conservative constant boundary for repeated looks, not
-  a formal anytime-valid guarantee. A 95% interval within ±0.05 gives an
-  equivalence decision. An undecided race is not evidence of equivalence.
-  A capped challenger is a loss scored at its cap (censored), not at the full
-  timeout's 2T penalty, which would exaggerate the loss. The
+- After each completed block the race tests the family-clustered mean block
+  sign (+1 win, −1 loss, 0 tie: net wins per block); `z=3` is a conservative
+  constant boundary for repeated looks, not a formal anytime-valid guarantee.
+  A 95% interval within ±0.05 net wins per block gives an equivalence
+  decision. An undecided race is not evidence of equivalence. The sign is the
+  decision statistic because capping preserves it exactly, while a capped
+  run's runtime is unknown: the log-ratio is reported only as bounds, with
+  capped challengers scored as unsolved (low) and at their cap (high). Using
+  either bound alone biased the first races by up to ±0.07. The
   incumbent cache keys the binary hash, complete command, instance hash,
   seed, timeout and job count. Timing is exploratory and UNSAT without a proof
   is explicitly unchecked. Confirm promoted changes at 100 s on the

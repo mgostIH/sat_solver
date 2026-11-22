@@ -26,3 +26,24 @@ Where the information is: the incumbent solved 132 blocks in under 1 s and left 
 - No decision. probe-els is the only arm whose 95% interval excludes zero, but z = 2.6 is below the sequential boundary, and the earlier fixed-seed A/B on `dev` also showed nothing (111 vs 116 of 240, within noise).
 - savedpos and bve are not distinguishable from the default at this size; savedpos is a per-operation cost change and must stay in wall-time races (ticks over-credit it by about 15%).
 - Next: a second pass with fresh seeds (salt 1) in tick mode at 32 jobs for probe-els, vivnoforce and bve; savedpos stays in wall-time mode. A promoted arm still needs wall-time confirmation on `dev-confirm` at 100 s.
+
+## Second race: tick mode, new seeds, plus CoreEngine arms
+
+`BUDGET=ticks scripts/race.sh --salt 1` (5.3 billion ticks, 32 jobs), incumbent `core-11273a0` (branch `core`, defaults equal to main), arms `--focused-vmtf`, `--bump-reasons`, both, `--probe --substitute`, `--eliminate`, and vivnoforce rebuilt on main. Raw records: `runs/race-20261122T184858Z.jsonl`.
+
+The race reported positive mean log-ratios for every arm (+0.04 to +0.08), as did the first race (+0.04 to +0.10). That uniform shift is an artefact of capping. A capped challenger's runtime is unknown: scoring it at its cap (the rule then in force) understates its loss, scoring it as unsolved overstates it. With 7–13 capped blocks per arm, the two scorings differ by 0.04–0.07 in the mean, which is the whole shift.
+
+| Arm | Capped blocks | Log-ratio, capped at cap | Log-ratio, capped as unsolved | Net wins/block [95% CI] | z |
+|---|---:|---:|---:|---:|---:|
+| both (`--focused-vmtf --bump-reasons`) | 10 | +0.083 | +0.027 | +0.007 [−0.062, +0.076] | 0.19 |
+| bve | 13 | +0.037 | −0.036 | +0.014 [−0.049, +0.076] | 0.43 |
+| probe-els | 7 | +0.070 | +0.033 | +0.010 [−0.037, +0.057] | 0.43 |
+| reasons (`--bump-reasons`) | 11 | +0.078 | +0.019 | +0.017 [−0.047, +0.081] | 0.52 |
+| vivnoforce | 8 | +0.067 | +0.026 | +0.041 [−0.015, +0.097] | 1.44 |
+| vmtf (`--focused-vmtf`) | 11 | +0.068 | +0.011 | +0.000 [−0.077, +0.077] | 0.00 |
+
+On the sign statistic, which capping preserves exactly, no arm is distinguishable from the default. The harness now decides on the sign and reports the log-ratio only as the bounds above. Ten incumbent runs hit the 120 s wall safety timeout under oversubscription (32 race jobs + 16 kissat jobs); the tick-mode safety timeout is now 400 s.
+
+## Decision
+
+None of these opt-in features shows an effect at a 20 s-equivalent budget on `dev-race`. Keep them opt-in, and race nothing further from this group without a mechanism-level reason to expect a change.
