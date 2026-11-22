@@ -1344,6 +1344,11 @@ impl Solver {
                 None
             };
             if restart_due || scheduled {
+                if restart_due {
+                    // Only a committed policy restart advances the Luby schedules; a vetoed
+                    // one (no branch candidate left) must not consume an interval.
+                    self.advance_restart_schedule();
+                }
                 let mode_switch_due = self.mode_switch_due();
                 let rephase_due = self.rephase_due();
                 self.stats.restarts += 1;
@@ -1758,7 +1763,9 @@ impl Solver {
         }
     }
 
-    fn restart_due(&mut self) -> bool {
+    /// Whether the restart policy asks for a restart now. Pure: the schedule advances in
+    /// `advance_restart_schedule` once the restart is actually performed.
+    fn restart_due(&self) -> bool {
         if matches!(self.config.restart, RestartPolicy::Never) {
             return false;
         }
@@ -1771,25 +1778,26 @@ impl Solver {
             // Reluctant doubling: Luby-scaled restart intervals in stable mode.
             let unit = self.config.stable_restart_unit;
             let interval = unit.saturating_mul(luby(self.stable_luby_index)).min(RELUCTANT_LIMIT);
-            if self.conflicts_since_restart < interval {
-                return false;
-            }
-            self.stable_luby_index += 1;
-            return true;
+            return self.conflicts_since_restart >= interval;
         }
         match self.config.restart {
             RestartPolicy::Never => false,
-            RestartPolicy::Luby { unit } => {
-                if self.conflicts_since_restart >= unit * luby(self.luby_index) {
-                    self.luby_index += 1;
-                    true
-                } else {
-                    false
-                }
-            }
+            RestartPolicy::Luby { unit } => self.conflicts_since_restart >= unit * luby(self.luby_index),
             RestartPolicy::Glucose { margin, min_conflicts, .. } => {
                 self.conflicts_since_restart >= min_conflicts && self.lbd_fast > margin * self.lbd_slow
             }
+        }
+    }
+
+    /// Consumes one interval of whichever Luby schedule `restart_due` consulted.
+    fn advance_restart_schedule(&mut self) {
+        if self.config.kissat_restarts && !self.stable {
+            return;
+        }
+        if self.stable {
+            self.stable_luby_index += 1;
+        } else if matches!(self.config.restart, RestartPolicy::Luby { .. }) {
+            self.luby_index += 1;
         }
     }
 
@@ -2033,6 +2041,34 @@ mod tests {
             assert_eq!(s.stats.restarts, 0);
             assert_eq!(s.model_value(Var::from_index(0).positive()), Some(true));
         }
+    }
+
+    #[test]
+    fn vetoed_restart_does_not_consume_luby_interval() {
+        // A completed query re-run before adding a variable must not change the stable
+        // Luby schedule: the vetoed restart (no branch candidate) used to advance it.
+        let restarts = |extra_completed_query: bool| {
+            let mut s = Solver::new(Config {
+                kissat_restarts: true,
+                mode: ModePolicy::Stable,
+                stable_restart_unit: 1,
+                subsume: false,
+                rephase_int: 0,
+                vivify_int: 0,
+                ..Config::default()
+            });
+            for clause in [[1, 2], [1, -2], [-1, 2]] {
+                s.add_clause(&lits(&clause));
+            }
+            assert_eq!(s.solve(), Status::Sat);
+            if extra_completed_query {
+                assert_eq!(s.solve(), Status::Sat);
+            }
+            s.ensure_vars(3);
+            assert_eq!(s.solve(), Status::Sat);
+            s.stats.restarts
+        };
+        assert_eq!(restarts(false), restarts(true));
     }
 
     #[test]
