@@ -23,7 +23,7 @@ pub struct Stats {
     pub restart_literals: [u64; 2],
     pub restart_mode_switches: u64,
     pub restart_rephases: u64,
-    /// Search effort: dequeued literals plus long-clause visits in propagation.
+    /// Propagation ticks plus vivification watch-list scans; includes `vivify_ticks`.
     pub ticks: u64,
     /// Transitions between focused and stable search.
     pub mode_switches: u64,
@@ -43,8 +43,23 @@ pub struct Stats {
     pub walk_ticks: u64,
     /// Walks that ended with fewer unsatisfied clauses than they started with.
     pub walk_improvements: u64,
+    pub vivify_rounds: u64,
+    pub vivify_candidates: u64,
+    pub vivify_shortened: u64,
+    pub vivify_literals_removed: u64,
+    pub vivify_units: u64,
+    /// Vivification propagation and watch-list scan ticks.
+    pub vivify_ticks: u64,
     pub reductions: u64,
     pub simplifications: u64,
+    pub subsume_rounds: u64,
+    pub subsume_skipped: u64,
+    pub subsumed: u64,
+    pub strengthened: u64,
+    pub subsume_units: u64,
+    pub subsume_ticks: u64,
+    /// Wall-clock time spent in subsumption rounds.
+    pub subsume_seconds: f64,
     pub garbage_collections: u64,
     pub learnt_clauses: u64,
     pub learnt_units: u64,
@@ -63,7 +78,7 @@ impl fmt::Display for Stats {
         } else {
             100.0 * (1.0 - self.learnt_literals as f64 / self.learnt_literals_raw as f64)
         };
-        let rows: [(&str, String); 25] = [
+        let rows: [(&str, String); 38] = [
             ("solves", self.solves.to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
@@ -80,8 +95,21 @@ impl fmt::Display for Stats {
             ("walk_flips", self.walk_flips.to_string()),
             ("walk_ticks", self.walk_ticks.to_string()),
             ("walk_improvements", self.walk_improvements.to_string()),
+            ("vivify_rounds", self.vivify_rounds.to_string()),
+            ("vivify_candidates", self.vivify_candidates.to_string()),
+            ("vivify_shortened", self.vivify_shortened.to_string()),
+            ("vivify_literals_removed", self.vivify_literals_removed.to_string()),
+            ("vivify_units", self.vivify_units.to_string()),
+            ("vivify_ticks", self.vivify_ticks.to_string()),
             ("reductions", self.reductions.to_string()),
             ("simplifications", self.simplifications.to_string()),
+            ("subsume_rounds", self.subsume_rounds.to_string()),
+            ("subsume_skipped", self.subsume_skipped.to_string()),
+            ("subsumed", self.subsumed.to_string()),
+            ("strengthened", self.strengthened.to_string()),
+            ("subsume_units", self.subsume_units.to_string()),
+            ("subsume_ticks", self.subsume_ticks.to_string()),
+            ("subsume_seconds", format!("{:.6}", self.subsume_seconds)),
             ("garbage_collections", self.garbage_collections.to_string()),
             ("learnt_clauses", self.learnt_clauses.to_string()),
             ("learnt_units", self.learnt_units.to_string()),

@@ -91,6 +91,21 @@ struct Args {
     /// Local-search effort as permille of search ticks.
     #[arg(long, default_value_t = 50)]
     walk_effort_permille: u64,
+    /// Disable backward subsumption and strengthening.
+    #[arg(long)]
+    no_subsume: bool,
+    /// Conflict interval between inprocessing rounds (0 disables inprocessing).
+    #[arg(long, default_value_t = 10_000)]
+    inprocess_int: u64,
+    /// Minimum occurrence-list visits per subsumption round.
+    #[arg(long, default_value_t = 10_000)]
+    subsume_min_effort: u64,
+    /// Subsumption effort as permille of search ticks.
+    #[arg(long, default_value_t = 20)]
+    subsume_effort_permille: u64,
+    /// Disable learnt-clause vivification.
+    #[arg(long)]
+    no_vivify: bool,
     #[arg(long, default_value_t = 0.0)]
     random_freq: f64,
     #[arg(long, default_value_t = 0)]
@@ -142,6 +157,11 @@ fn config(args: &Args) -> Config {
         walk_enabled: !args.no_walk,
         walk_min_effort: args.walk_min_effort,
         walk_effort_permille: args.walk_effort_permille,
+        subsume: !args.no_subsume,
+        inprocess_int: args.inprocess_int,
+        subsume_min_effort: args.subsume_min_effort,
+        subsume_effort_permille: args.subsume_effort_permille,
+        vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         random_var_freq: args.random_freq,
         seed: args.seed,
         minimize: !args.no_minimize,

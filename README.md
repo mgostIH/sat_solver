@@ -24,7 +24,7 @@ tools/bin/drat-trim /tmp/php9.cnf /tmp/php9.drat                         # s VER
 | Path | Contents |
 |---|---|
 | `crates/sat-types` | Literals, CNF, DIMACS I/O, solver-output parser, independent model checker |
-| `crates/sat-cdcl` | CDCL solver library: 2WL with blocking literals, binary watches, 1UIP + recursive minimisation, VSIDS + phase saving, focused/stable mode switching, target/best phases, rephasing with a ProbSAT walk, Glucose/Luby/reluctant-doubling restarts, LBD-tiered reduction, DRAT, assumptions |
+| `crates/sat-cdcl` | CDCL solver library: 2WL with blocking literals, binary watches, 1UIP + recursive minimisation, VSIDS + phase saving, focused/stable mode switching, target/best phases, rephasing with a ProbSAT walk, Glucose/Luby/reluctant-doubling restarts, learnt-clause vivification, LBD-tiered reduction, DRAT, assumptions |
 | `crates/sat-cli` | `sat-solver` binary |
 | `crates/sat-testkit` | `sat-gen` generators, brute-force oracle, naive DRUP checker, metamorphic transforms |
 | `crates/sat-bench` | `sat-bench` harness: supervised runs, model/proof verification, JSONL, PAR-2 summaries |
@@ -40,4 +40,5 @@ tools/bin/drat-trim /tmp/php9.cnf /tmp/php9.drat                         # s VER
 - Input is DIMACS CNF, in strict mode by default. `--relaxed` accepts common deviations such as a header mismatch or the SATLIB `%` marker.
 - Output follows the SAT Competition format: `s SATISFIABLE` / `s UNSATISFIABLE` / `s UNKNOWN`, `v` lines, and `c` comments. Exit codes are 10 for SAT, 20 for UNSAT, 0 for unknown and 1 for errors.
 - Proofs are DRAT in binary (default) or text form, checkable with `drat-trim`.
+- Learnt-clause vivification runs at scheduled restarts and can be disabled with `--no-vivify`; `--restart never` also disables scheduled inprocessing.
 - Library: `sat_cdcl::Solver` provides `add_clause`, `solve_with_assumptions`, `model`, `failed_assumptions`, plus limits and a terminate flag. These follow IPASIR semantics.

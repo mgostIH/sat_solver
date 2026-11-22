@@ -39,7 +39,8 @@ const LEARNT: u32 = 1 << 0;
 const DELETED: u32 = 1 << 1;
 const USED: u32 = 1 << 2;
 const LOCKED: u32 = 1 << 3;
-const LBD_SHIFT: u32 = 4;
+const VIVIFIED: u32 = 1 << 4;
+const LBD_SHIFT: u32 = 5;
 const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
 #[derive(Default)]
@@ -137,6 +138,16 @@ impl ClauseDb {
     }
 
     #[inline]
+    pub fn is_vivified(&self, cref: ClauseRef) -> bool {
+        self.meta(cref) & VIVIFIED != 0
+    }
+
+    #[inline]
+    pub fn set_vivified(&mut self, cref: ClauseRef) {
+        *self.meta_mut(cref) |= VIVIFIED;
+    }
+
+    #[inline]
     pub fn lbd(&self, cref: ClauseRef) -> u32 {
         self.meta(cref) >> LBD_SHIFT
     }
@@ -182,6 +193,11 @@ impl ClauseDb {
     /// Literals in live irredundant clauses.
     pub fn irredundant_literals(&self) -> usize {
         self.irredundant_lits
+    }
+
+    /// Arena words scanned by database maintenance, including deleted clauses.
+    pub fn arena_words(&self) -> usize {
+        self.words.len()
     }
 
     /// All clause references in arena order, including deleted ones.
