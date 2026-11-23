@@ -510,3 +510,26 @@ Candidate: main `ea9cbca` with `--congruence` against the same binary without it
 3. Proofs: `dev-race` in the original order with `--congruence`, 3 s limit, every UNSAT answer through `sat-bench run --proof-check` (canonical formula), 4 jobs.
 
 Promote if all hold: pooled solved count on each set not lower with the option; the difference has the same sign on both copies or is zero on one; no family loses more than one instance net over the two copies of a set; geometric-mean time on commonly solved instances at most 1.10 for SAT and UNSAT on `dev-race` (on `dev-confirm` PAR-2 per status not worse, as fewer than 50 are commonly solved); the two `off` arms differ in at most two statuses per copy, all within 2 s of the limit; no rejected proof. Anything else: not promoted, and the failing criterion is reported as it is.
+
+## 20:30 Kissat without warm-up and without local search, on renamed copies
+
+The 19:55 entry guessed that propagation-consistent saved phases, which kissat produces with its warm-up before local search, are what our probing defect was accidentally supplying. Measured on kissat before building anything (`runs/warmup-prize-2026-11-23-scr{1,2}.jsonl`, copies 1 and 2, 20 s):
+
+| kissat | Copy 1 | Copy 2 | Pooled of 584 | SAT / UNSAT | Only arm / only default |
+|---|---:|---:|---:|---|---:|
+| default | 264 | 266 | 530 | 258 / 272 | — |
+| `--warmup=false` | 266 | 268 | 534 | 258 / 276 | 15 / 11 |
+| `--walkeffort=0` | 256 | 257 | 513 | 240 / 273 | 14 / 31 |
+
+- **Warm-up has no measurable value** for kissat on this set. The guess is withdrawn; no warm-up will be built, and why our phase fix costs SAT instances is open again.
+- **Local search is worth 18 SAT instances of 298 to kissat**, with the same sign on both copies (random, battleship and others). We have a ProbSAT walk too; the same switch is being run on our solver. If it is worth much less to us than to kissat, the difference between the two walks is the next mechanism to compare on the SAT side.
+- Kissat's default arm repeats its earlier numbers on the same copies (264 and 266 now, 265 and 266 before; 3 and 2 status changes), so the session-to-session noise of this protocol is about one instance in a hundred.
+
+## 20:40 Packing per-variable data does not pay (`PropSpeed`, negative result)
+
+My side observation of the 20:00 entry was wrong. With the search kept identical (decisions, propagations, conflicts, restarts, ticks and proof bytes equal on eight instances at 20,000 conflicts), measured one process at a time under the lock, three repetitions (`2026-11-23-PropSpeed.md`):
+
+- level, reason and a trail position in one 12-byte record: cycles lower on 2 of 8 instances, geometric mean **+1.8%** (cryptography +8.1%, miter +3.3%). Adjacent stores on assignment are outweighed by the three times larger stride for the readers that only need the level.
+- reusing the blocker value across the replacement scan: 3 of 8, +0.02%.
+
+Both reverted; only the note is merged. A useful by-product: whole-process cycles per propagation at this conflict limit are close to kissat's on the same inputs (miter 261 against 286, cryptography 950 against 1,366, hamiltonian 786 against 860, random-csp 436 against 425, edge-matching 477 against 370, termination-analysis 406 against 341; not the same work, so orientation only). Raw propagation cost is not where the distance to kissat is.
