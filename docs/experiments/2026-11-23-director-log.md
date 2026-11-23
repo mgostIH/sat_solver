@@ -102,3 +102,35 @@ Search quality is at parity; the cost per conflict is not, and the mean is drive
 On `a50b6407` the two changes together take the new default from 4.9 s to 2.3 s with an identical search. A locked `dev-race` run of the three host commits follows the seed run.
 
 **Default flip (branch `host`, `f8f8d7d`).** `Config::default()` enables the seven promoted techniques; `Config::baseline()` is the old default and the tests build on it; the CLI has `--no-…` switches and `--baseline`. The new binary with `--baseline` and the old binary have identical conflicts/decisions/propagations on four instances, as do the new default and the old binary with the flags. Not merged until the seed run and a review are in.
+
+## 15:30 Seeds, reviews, integration
+
+**Two-seed run** (`runs/seeds-2026-11-23-dev-race-s{0,1}.jsonl`; the third seed was cut off by the job limit after the 30-minute lock wait). Old binary plus flags, `--seed 0` and `--seed 1`, 584 (instance, seed) blocks. Reviewers and one subagent were running up to about ten single processes during it, so the default arm lost 4 instances against the idle run; arms are paired within each chunk.
+
+| Arm | Solved /584 | SAT | UNSAT | vs default: only arm / only default | Time arm/default, SAT | UNSAT |
+|---|---:|---:|---:|---:|---:|---:|
+| default (old) | 434 | 231 | 203 | — | — | — |
+| lean = everything except sweeping | 473 | 231 | 242 | 64 / 25 | 1.16 | 0.89 |
+| all = lean + sweeping | 472 | 229 | 243 | 64 / 26 | 1.23 | 0.95 |
+| lean, initial phase `true` | 471 | 229 | 242 | — | — | — |
+| default, initial phase `true` | 415 | 216 | 199 | 13 / 32 | 0.93 | 1.03 |
+
+- **Lean beats all on time (0.91 SAT, 0.94 UNSAT) at the same solved count.** Sweeping stays opt-in.
+- **The whole gain is UNSAT (+39 of 584); SAT is unchanged in count and 16% slower** on commonly solved instances. That fails the 1.10 gate for the flag set alone, so the candidate for promotion is the integration branch, which also carries the two per-conflict fixes and the factoring work.
+- **Initial phase `true` is rejected.** It fixes the one subgraph-isomorphism instance and loses 19 others on the old default (brent-equations −8 over two seeds). Kissat's choice does not transfer; the flag `--initial-phase` stays for experiments.
+- Families with a net change of three or more blocks, lean against default: or_randxor +12, ordering-principle +7, register-allocation +6, multiplier-circuits +5, battleship +4, minimal-superpermutation +3, unlabelled −3.
+
+**Reviews.**
+
+| Branch | Reviewer verdict | Findings | Action |
+|---|---|---|---|
+| `factor3` `main..da446b3` | merge after fixes; no soundness failure in 246 fuzzed formulas (168 proofs, 54 with extension variables) | The 5 G-tick cap let a formula with nothing to factor spend 34 s in the pass | Idle allowance: 100 M ticks plus 10,000 per clause removed (`1820b61`) |
+| `factor3` `da446b3..1820b61` | merge after fixes; 1,440 runs agree with kissat, 812 proofs verified | Allowance only checked between candidates (one candidate spent 603 M ticks) | Allowance applied inside scans (`4b13c3d`); reproducer now stops at exactly 100 M |
+| `hardset` `main..4a5e533` | merge after fixes; set and tables reproduce byte for byte | SBVA wrapper could report a false UNSAT on DIMACS with several clauses per line; scratch leak on timeout; dejavu pin bypass | Fixed in `898c0b3`; reproducer checked; **merged to main** (`abc4b41`) |
+| `host` `main..87290f0` | pending | | |
+
+**Equivalence reasoning (branch `equiv`, `f073b4f`, not reviewed, not merged).** AND-gate congruence closure solves two of the three hardware-model-checking instances in under a second with verified proofs, and `d2b6ef06`. The third (`70da0b78`) needs interacting AND, XOR and ITE gates: switching off any one of the three in kissat makes kissat time out too. XOR/ITE congruence with proof chains is the open item; it is the most relevant missing technique for bit-blasted (concolic) formulas.
+
+**Integration.** Branch `next` (`8500c18`) = `host` + `factor3`. The non-inferiority gate is running: old default twice, flag flip, `host`, `next` on `dev-race` at 20 s, then old default twice and `next` on `dev-confirm` at 100 s.
+
+**New subagent.** `SpeedHunt` (branch `speed`, from `host`): profile a stratified sample against plain kissat, rank everything that is not propagation or analysis, fix the top items with identical trajectories where possible.

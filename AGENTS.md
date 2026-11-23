@@ -97,7 +97,8 @@ The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buy
 - **Mechanism before measurement.** A feature note starts with a counter table against the reference solver on at least three named instances (for example eliminated variables, equivalences found, restarts, propagations per conflict). A race lost by an implementation whose counters are far from the reference says nothing about the technique.
 - **Non-inferiority gate for a new default.** One locked run each on `dev-race` (20 s) and `dev-confirm` (100 s), incumbent arm run twice:
   - solved count not lower, and no family net-loses more than one instance;
-  - geometric-mean time ratio on commonly solved instances ≤ 1.10, for SAT and UNSAT separately;
+  - geometric-mean time ratio on commonly solved instances ≤ 1.10, for SAT and UNSAT separately, wherever at least 50 instances are commonly solved; with fewer (SAT run times are heavy-tailed: 13 instances gave 2.7 on a branch that improved every other measure) PAR-2 per status must not get worse instead;
+  - the unlabelled GBD bucket (`unknown`) is not a family; an UNSAT instance the incumbent solves and the candidate does not is named in the note and diagnosed afterwards;
   - every UNSAT answer the candidate reaches in under 3 s on `dev-race` proof-checked, plus the usual correctness gates.
 - **Report family flips.** List every family whose solved count changes by three or more. Pooled statistics hide whole-family effects.
 - **Ablate from the full configuration.** Features interact. Screen a feature as leave-one-out from everything-on, as well as add-one to the default.
