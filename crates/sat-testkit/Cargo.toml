@@ -12,3 +12,7 @@ sat-types.workspace = true
 [[bin]]
 name = "sat-gen"
 path = "src/bin/sat-gen.rs"
+
+[[bin]]
+name = "sat-scramble"
+path = "src/bin/sat-scramble.rs"
