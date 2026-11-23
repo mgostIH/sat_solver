@@ -79,6 +79,8 @@ pub struct Config {
     pub sweep_clauses: usize,
     /// Maximum conflicts per mini-solver query.
     pub sweep_query_conflicts: u64,
+    /// Draw new mini-solver decision phases before every sweeping query.
+    pub sweep_random_phases: bool,
     /// Enable bounded variable elimination.
     pub eliminate: bool,
     /// Initial conflict interval between elimination rounds; zero disables later rounds.
@@ -236,6 +238,7 @@ impl Config {
             sweep_vars: 256,
             sweep_clauses: 1024,
             sweep_query_conflicts: 1000,
+            sweep_random_phases: true,
             eliminate: false,
             eliminate_int: 10_000,
             eliminate_occ_limit: 2000,

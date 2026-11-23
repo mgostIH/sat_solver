@@ -179,8 +179,13 @@ impl Environment {
     fn query(&self, parent: &mut Solver, mini: &mut Kitten, assumptions: &[Lit], remaining: u64) -> Answer {
         let mut charged = mini.ticks;
         let before = mini.ticks;
+        if parent.config.sweep_random_phases {
+            mini.randomize_phases(parent.next_random());
+        }
+        // The redraw is charged to this query: it shortens the search allowance.
+        let allowance = remaining.saturating_sub(mini.ticks.saturating_sub(before));
         let conflict_limit = parent.config.sweep_query_conflicts;
-        let status = mini.solve(assumptions, remaining, conflict_limit, |ticks| {
+        let status = mini.solve(assumptions, allowance, conflict_limit, |ticks| {
             let work = ticks.saturating_sub(charged);
             charged = ticks;
             parent.stats.sweep_mini_ticks = parent.stats.sweep_mini_ticks.saturating_add(work);

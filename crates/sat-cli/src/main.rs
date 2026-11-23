@@ -214,6 +214,9 @@ struct Args {
     /// Conflict limit per sweeping query.
     #[arg(long, default_value_t = 1000)]
     sweep_query_conflicts: u64,
+    /// Keep the sweeping mini-solver's decision phases fixed instead of redrawing them per query.
+    #[arg(long)]
+    sweep_fixed_phases: bool,
     /// Enable bounded variable elimination (default).
     #[arg(long, conflicts_with = "no_eliminate")]
     eliminate: bool,
@@ -328,6 +331,7 @@ fn config(args: &Args) -> Config {
         sweep_vars: args.sweep_vars,
         sweep_clauses: args.sweep_clauses,
         sweep_query_conflicts: args.sweep_query_conflicts,
+        sweep_random_phases: !args.sweep_fixed_phases,
         eliminate: switch(args.eliminate, args.no_eliminate, defaults.eliminate),
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         watch_saved_position: args.watch_saved_position,
