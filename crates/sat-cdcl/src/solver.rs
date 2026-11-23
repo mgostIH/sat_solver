@@ -628,12 +628,6 @@ impl Solver {
         if self.work_limit_reached() {
             return Some(Status::Unknown);
         }
-        if self.config.factor && self.stats.factor_ticks == 0 {
-            self.factor();
-        }
-        if self.work_limit_reached() {
-            return Some(Status::Unknown);
-        }
         if self.config.probe && self.stats.probe_rounds == 0 {
             self.probe();
             if !self.ok {
@@ -657,6 +651,12 @@ impl Solver {
             if !self.ok {
                 return Some(Status::Unsat);
             }
+        }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
+        }
+        if self.config.factor && self.stats.factor_ticks == 0 {
+            self.factor();
         }
         if self.work_limit_reached() {
             return Some(Status::Unknown);
