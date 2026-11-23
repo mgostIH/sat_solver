@@ -441,3 +441,29 @@ Copy 2 (`seed=2`), same protocol, machine less busy (`runs/scr2-2026-11-23-dev-r
 - **The phase "fixes" are harmful, not neutral:** 3 gained, 20 lost, all SAT, on copy 2 (original order: 249 against 252). Probing that overwrites the saved phases was a defect by intent and a benefit in effect: after a probing round the saved phases are consistent with unit propagation, which is what kissat produces on purpose with its warm-up before local search `[INFERENCE: from what I know of kissat's warmup; its source was not read or compared today]`. So the fix is rejected, the oracle experiment's "0 conflicts with a perfect model" keeps its fix on its branch only, and the mechanism (propagation-consistent phases help SAT search) is a lead for the SAT gap.
 - **Irredundant vivification costs SAT instances on a renamed copy too** (7 gained, 19 lost, 16 of the losses SAT), as in the original order. It stays opt-in and unmerged; the open question is why shortening and deleting irredundant clauses hurts our SAT search when it helps kissat's.
 - **Distance to kissat on renamed copies:** 38 of 584 (6.5%), 22 SAT and 16 UNSAT, against 36 of 292 in the original order.
+
+## 20:25 Taking over chronological backtracking; factoring proofs read and given a checked lane
+
+The user asked which implementations I would rather go over myself, and then told me to do so. Two done so far.
+
+**Factoring's proof emission (on main, default on), read line by line** (`solver/factor.rs`). The scheme is the standard one for bounded variable addition and I found no defect: the grid is complete when it is committed (a row keeps exactly one clause per factor, rows that lack the new factor are dropped, the committed snapshot is a clone taken after that restriction), the definitions `(x ∨ f_i)` are logged first with the fresh variable first (RAT on a variable that occurs nowhere), then `(¬x ∨ R_j)` with `¬x` first (RAT: each resolvent with `(x ∨ f_i)` is the grid clause `f_i ∨ R_j`, still present), and the grid clauses are deleted only afterwards. What was missing is what the external review said: the in-tree checker skipped the whole proof once factoring had introduced a variable. Now (`edc153d`, reviewed): the naive checker has `check_drat`, which accepts a lemma that is RAT on its first literal; the differential tests use it instead of skipping; and a lane of 600 refutations through a factored grid asserts that RAT lemmas are actually needed (140 of them; the reviewer showed my first version of the lane was RUP-only throughout, so its count proved nothing).
+
+**Chronological backtracking (`chrono`, now edited by me).** State when I took it: three commits by the agent; with the option on and no chronological step taken, the search is identical to the classic engine (its last fix), but 6.6–22.8% more instructions. Read in full; no soundness defect found by reading. The watch invariant after an out-of-order assignment is restored by re-propagating every retained literal after a backtrack, not by moving the watch at assignment time as kissat does; I convinced myself of the argument for unit clauses (a literal propagated late sits in the frame in which it was propagated, and any backtrack that unassigns what it implied cuts that frame), and the debug build checks the result after every conflict-free propagation. My changes (`f580341`, merged with main as `e6240e5`, 178 tests):
+
+- shrinking started each level block at the end of the trail in chrono mode; with a trail position per variable it starts at the last marked literal;
+- backtracking scanned the cut part of the trail twice; one reverse pass now, which also keeps the classic unassignment order when nothing is retained;
+- the position store is compiled into the chrono variant of propagation only: stored unconditionally it cost up to 3% instructions with the option off, and a run-time test of the option inside the propagation loop up to 2.6%.
+
+Instructions at 5,000 conflicts, seed 13, relative to the same binary with the option off (identical decisions, propagations, conflicts, ticks in the "never triggers" column):
+
+| Input | Off vs main | On, never triggers (`--chrono-levels 4000000000`) | On, default threshold |
+|---|---:|---:|---:|
+| edge-matching `dd5a1f73` | 1.000 | 1.012 (was 1.066) | 0.993 |
+| hamiltonian `22df1827` | 1.003 | 1.047 (was 1.228) | 1.047 |
+| random-csp `d429ab8e` | 0.998 | 1.028 (was 1.142) | 1.028 |
+| cryptography `2dcc525c` | 1.000 | 1.016 | 0.962 |
+| miter `8fa68e4a` | 1.001 | 1.071 | 0.777 |
+
+A side observation for later: packing level, reason and trail position of a variable into one record, as kissat does, would make an assignment touch one cache line instead of three; propagation is our measured per-conflict gap to kissat.
+
+**Next run, fixed before it starts.** Question: is chronological backtracking, alone or with random sequences, non-inferior to the classic engine? Four arms from one binary (`chrono-e6240e5`): off, `--randec`, `--chrono`, `--chrono --randec`. Two new renamed copies of `dev-race` (`sat-scramble seed=3` and `seed=4`, generated after the code was committed), 20 s, 16 jobs under the lock. Reading: pooled solved count over both copies and gains/losses per copy. A difference of at least 6 pooled with the same sign on both copies is a result; a sign change between copies, or less than that, is "no measurable difference" and the option stays opt-in; a deficit on both copies is diagnosed on the lost instances. Time ratios on commonly solved instances are reported for SAT and UNSAT.
