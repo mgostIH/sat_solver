@@ -73,6 +73,12 @@ struct Args {
     /// 2026-11-22 is off unless its flag is given.
     #[arg(long)]
     baseline: bool,
+    /// Disable the bounded trivial-assignment pre-search.
+    #[arg(long)]
+    no_lucky: bool,
+    /// Enable Kissat-style focused random-decision sequences.
+    #[arg(long)]
+    randec: bool,
     /// Eagerly subsume recent learned clauses (default).
     #[arg(long, conflicts_with = "no_eager_subsume")]
     eager_subsume: bool,
@@ -258,6 +264,8 @@ fn config(args: &Args) -> Config {
     // An explicit focused restart policy would be ignored while Kissat restarts are on.
     let kissat_restarts_base = defaults.kissat_restarts && args.restart.is_none();
     Config {
+        lucky: defaults.lucky && !args.no_lucky,
+        randec: args.randec,
         restart: match args.restart.unwrap_or(Restart::Glucose) {
             Restart::Glucose => RestartPolicy::glucose(),
             Restart::Luby => RestartPolicy::Luby { unit: args.luby_unit },

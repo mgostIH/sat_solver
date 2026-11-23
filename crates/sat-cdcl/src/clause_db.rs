@@ -48,7 +48,7 @@ const LBD_SHIFT: u32 = 6;
 /// Stored LBDs saturate here; tier limits must stay below it (see `Config::validate`).
 pub(crate) const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ClauseDb {
     words: Vec<u32>,
     /// Whether eligible clauses have an extra cursor word after their literals.

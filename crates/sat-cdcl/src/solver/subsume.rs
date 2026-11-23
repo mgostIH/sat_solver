@@ -373,7 +373,7 @@ mod tests {
         use super::Solver;
         use sat_types::{Status, Var};
 
-        let mut solver = Solver::default();
+        let mut solver = Solver::new(crate::Config::baseline());
         let a = Var::from_index(0).lit(true);
         let b = Var::from_index(1).lit(true);
         let c = Var::from_index(2).lit(true);
