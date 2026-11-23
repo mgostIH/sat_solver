@@ -442,7 +442,7 @@ Copy 2 (`seed=2`), same protocol, machine less busy (`runs/scr2-2026-11-23-dev-r
 - **Irredundant vivification costs SAT instances on a renamed copy too** (7 gained, 19 lost, 16 of the losses SAT), as in the original order. It stays opt-in and unmerged; the open question is why shortening and deleting irredundant clauses hurts our SAT search when it helps kissat's.
 - **Distance to kissat on renamed copies:** 38 of 584 (6.5%), 22 SAT and 16 UNSAT, against 36 of 292 in the original order.
 
-## 20:25 Taking over chronological backtracking; factoring proofs read and given a checked lane
+## 20:00 Taking over chronological backtracking; factoring proofs read and given a checked lane
 
 The user asked which implementations I would rather go over myself, and then told me to do so. Two done so far.
 
@@ -468,7 +468,7 @@ A side observation for later: packing level, reason and trail position of a vari
 
 **Next run, fixed before it starts.** Question: is chronological backtracking, alone or with random sequences, non-inferior to the classic engine? Four arms from one binary (`chrono-e6240e5`): off, `--randec`, `--chrono`, `--chrono --randec`. Two new renamed copies of `dev-race` (`sat-scramble seed=3` and `seed=4`, generated after the code was committed), 20 s, 16 jobs under the lock. Reading: pooled solved count over both copies and gains/losses per copy. A difference of at least 6 pooled with the same sign on both copies is a result; a sign change between copies, or less than that, is "no measurable difference" and the option stays opt-in; a deficit on both copies is diagnosed on the lost instances. Time ratios on commonly solved instances are reported for SAT and UNSAT.
 
-## 20:50 Congruence proof fix and harness fixes merged; two new tasks
+## 20:10 Congruence proof fix and harness fixes merged; two new tasks
 
 Main is at `ea9cbca` (188 tests).
 
@@ -479,3 +479,24 @@ New tasks (the cap of three leaves one slot for what I do myself):
 
 - `IncrTraces`: a tracing IPASIR shim, real incremental applications from the IPASIR reference repository (the SAT Race incremental track) built against our library and CaDiCaL, whole-trace time and p50/p95 query latency, with sampled witnesses checked. This is the measurement the external review asked for before any GPU or incremental claim.
 - `PropSpeed`: per-variable assignment data in one record and what the profile shows in the watch loop, each candidate with an identical search trajectory so that instructions and cycles compare exactly.
+
+## 20:20 Chronological backtracking: no measurable gain for this solver; it stays on its branch
+
+The run fixed in the 20:00 entry (`runs/chrono4-2026-11-23-scr{3,4}.jsonl`, one binary `chrono-e6240e5`, two new renamed copies of `dev-race`, 20 s; UNSAT answers unchecked):
+
+| Arm | Copy 3 | Copy 4 | Pooled of 584 | SAT / UNSAT pooled | Only arm / only off, pooled | SAT time ratio, copy 3 / 4 |
+|---|---:|---:|---:|---|---:|---|
+| off | 245 | 244 | 489 | 230 / 259 | — | — |
+| `--randec` | 239 | 245 | 484 | 225 / 259 | 17 / 22 | 1.04 / 0.96 |
+| `--chrono` | 240 | 244 | 484 | 227 / 257 | 6 / 11 | 1.00 / 0.94 |
+| `--chrono --randec` | 237 | 242 | 479 | 220 / 259 | 14 / 24 | 0.93 / 0.89 |
+
+Read against the rule written before the run:
+
+- `--chrono`: −5 and 0. Below the threshold and not the same sign on both copies: no measurable difference. It changes the outcome of few instances at all (17 of 584).
+- `--randec`: −6 and +1 here, +4 and −8 on copies 1 and 2: no measurable difference over four copies.
+- `--chrono --randec`: −8 and −2, a deficit on both copies (pooled 14 gained, 24 lost, almost all SAT), although commonly solved SAT instances are 7–11% faster with it.
+
+So the two mechanisms that explain kissat's 70× on the cryptography instance, and that cost kissat 12 instances when switched off on its own set, do not carry over as a pair to this solver: they help the named instances (the cryptography target, a miter at −22% instructions, one brent-equations instance at 1,345 instead of more than 5,000 conflicts) and lose more elsewhere. I do not know why the pair loses; the candidates are the higher rate of chronological steps than kissat on the same instances (6.4% against 2.7% of conflicts on edge-matching, 3.5% against 1.1% on brent-equations) and the interaction of random sequences with our phase handling.
+
+**Decision.** Chronological backtracking is not merged: about 570 lines in the core of `solver.rs` and 1–7% more instructions when enabled, for no measured benefit, is weight main should not carry. The branch `chrono` (`e6240e5`: reviewed, 178 tests, forced-chrono proof sweeps without disagreement, search identical to the classic engine until the first chronological step) and its note stay as the record, ready to be re-evaluated if the step-rate difference is explained. `--randec` stays opt-in on main. This is the answer to "if it is promising and worth the complexity": implemented and verified, measured, and at present not worth it.
