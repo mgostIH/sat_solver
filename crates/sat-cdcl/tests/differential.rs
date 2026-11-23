@@ -682,6 +682,40 @@ fn factor_incremental_user_variables_and_assumptions() {
 }
 
 #[test]
+fn factor_after_substitution_deduplicates_incrementally() {
+    let mut cnf = Cnf::with_vars(6);
+    let x = Var::from_index(0);
+    let y = Var::from_index(1);
+    let z = Var::from_index(2);
+    cnf.add_clause(&[x.negative(), y.positive()]);
+    cnf.add_clause(&[x.positive(), y.negative()]);
+    for index in 3..6 {
+        let other = Var::from_index(index).positive();
+        for factor in [x, y, z] {
+            cnf.add_clause(&[factor.positive(), other]);
+        }
+    }
+    let mut solver =
+        Solver::new(Config { factor: true, probe: true, substitute: true, subsume: false, ..Config::default() });
+    solver.add_cnf(&cnf);
+    assert_eq!(solver.preprocess(), None);
+    assert_eq!(solver.stats().substituted_vars, 1);
+    assert!(solver.stats().factor_variables > 0);
+    assert!(solver.stats().factor_clauses_removed >= 4);
+    check_query(&mut solver, &cnf, &[], false, "substitute before factor");
+    let new = solver.new_var();
+    for clause in [[new.positive(), x.negative()], [new.negative(), z.negative()]] {
+        cnf.add_clause(&clause);
+        solver.add_clause(&clause);
+    }
+    for a in [x.positive(), x.negative()] {
+        for b in [new.positive(), new.negative()] {
+            check_query(&mut solver, &cnf, &[a, b], false, "substitute factor incremental");
+        }
+    }
+}
+
+#[test]
 fn factor_overlapping_matrices_incremental_sessions() {
     let mut cnf = Cnf::with_vars(9);
     for a in 0..3 {

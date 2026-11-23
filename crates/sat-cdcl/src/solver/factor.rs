@@ -101,6 +101,52 @@ impl Solver {
                 occurrences[lit.code()].push(cref);
             }
         }
+        // Substitution can turn different binary clauses into duplicates.
+        // Remove those before building matrices, just as dense-mode entry does.
+        if index_cost < budget.saturating_sub(ticks) {
+            ticks += index_cost;
+            let mut seen = vec![usize::MAX; initial_lits];
+            let mut duplicates = Vec::new();
+            for (first, refs) in occurrences.iter().enumerate() {
+                for &cref in refs {
+                    ticks = ticks.saturating_add(1).min(budget);
+                    if limit.interrupted(ticks, false) {
+                        self.stats.factor_ticks = self.stats.factor_ticks.saturating_add(ticks);
+                        return;
+                    }
+                    if self.db.len(cref) != 2 {
+                        continue;
+                    }
+                    let a = self.db.lit(cref, 0).code();
+                    let b = self.db.lit(cref, 1).code();
+                    if first != a.min(b) {
+                        continue;
+                    }
+                    let other = a.max(b);
+                    if seen[other] == first {
+                        duplicates.push(cref);
+                    } else {
+                        seen[other] = first;
+                    }
+                }
+            }
+            if !duplicates.is_empty() {
+                let cleanup = occurrences.iter().fold(0u64, |sum, refs| sum.saturating_add(refs.len() as u64));
+                let cost = cleanup.saturating_add((duplicates.len() as u64).saturating_mul(3));
+                if cost < budget.saturating_sub(ticks) && limit.allow_commit(ticks, user_budget) {
+                    ticks += cost;
+                    self.stats.factor_clauses_removed += duplicates.len() as u64;
+                    self.stats.factor_literals_removed += 2 * duplicates.len() as u64;
+                    for cref in duplicates {
+                        self.delete_clause(cref);
+                    }
+                    for refs in &mut occurrences {
+                        refs.retain(|&cref| !self.db.is_deleted(cref));
+                    }
+                    self.subsume_dirty = true;
+                }
+            }
+        }
         // Keep live occurrence counts separate from the lazy occurrence lists.
         // Reinsert changed literals, including previously processed candidates.
         let mut counts: Vec<_> = occurrences.iter().map(Vec::len).collect();
@@ -403,8 +449,9 @@ mod tests {
     fn scan_cap_commits_best_but_external_interrupt_does_not() {
         let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
         clique(&mut solver, 30);
-        solver.factor_with_budget(5_000);
-        assert_eq!(solver.stats.factor_ticks, 5_000);
+        // Include the charged duplicate-index scan before matrix growth.
+        solver.factor_with_budget(6_000);
+        assert_eq!(solver.stats.factor_ticks, 6_000);
         assert!(solver.stats.factor_variables > 0);
         assert!(solver.stats.factor_clauses_removed > 0);
 
