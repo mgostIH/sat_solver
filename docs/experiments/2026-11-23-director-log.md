@@ -153,3 +153,44 @@ Both are lost to move-to-front branching in focused mode, and kissat's own focus
 **Congruence (`equiv`).** AND, XOR and ITE gates with proof chains are implemented and correct on 1,300 generated miters. On the target instance we find 11272/3816/8844 of kissat's 11309/3858/8850 merges, but in 33 s instead of 0.15 s: 211 full rescans of the formula. A fresh subagent (`Closure`) is replacing the rescan loop with kissat's occurrence-driven closure and a single deferred rewrite.
 
 **Lock, again.** `flock` does not queue fairly: a run of mine waited through two of another agent's chunks. Keep chunks short.
+
+## 16:45 `speed` merged; the SAT gap is systematic; hard-frontier screen 2
+
+**`speed` is on main (`293fb30`).** Rerun of the gate with 0 flips between the incumbent copies: 252 → 252 solved, time ratio 0.97 SAT and 0.98 UNSAT, one edge-matching SAT instance swapped each way (`runs/gate-2026-11-23-speed-dev-race-rerun.jsonl`). Not run on `dev-confirm`: three of the four changes keep every counter identical. 132 tests pass on main. Merged worktrees `host`, `next`, `speed` removed.
+
+**Are the SAT losses luck?** No. The 31 SAT instances kissat solved and we did not, five seeds each, 20 s, all three solvers in one invocation (`runs/satloss-seeds-2026-11-23.jsonl`):
+
+| Solver | Runs solved /155 |
+|---|---:|
+| kissat | 109 |
+| CaDiCaL | 93 |
+| ours (main before `speed`) | 20 |
+
+On 13 instances kissat succeeds on at least 4 of 5 seeds and we on at most 1; only 2 of the 31 look like draws. Single-instance probes (kissat ablations against our variants, 20 s) already separate several causes:
+
+| Instance | Kissat | Ours | Reading |
+|---|---|---|---|
+| edge-matching `edfce5a5` | 0.0 s, 0 conflicts with `lucky` on, in every other configuration; timeout with `--lucky=false` | timeout in 11 configurations | Kissat's pre-search "lucky" assignments. We have nothing like it |
+| cryptography `2dcc525c` (134,781 variables) | 0.7 s and 666 conflicts with inprocessing and lucky off; focused-only 1,816 conflicts; stable-only timeout | timeout; 9k–64k conflicts in 20 s in every configuration | A core search difference of 70× in conflicts, cause unknown; our conflicts are also slow here (2k/s) |
+| random-circuits `adf6dacd` (5 such instances) | needs simplification and focused mode (either off: timeout); 8–13 s otherwise | timeout everywhere | Not one feature; open |
+| subsumptiontest `0c9da400` (568 variables, 553k clauses) | 9–16 s, 115k–215k conflicts | timeout at 104k–168k conflicts | Same search, about 1.8× slower per conflict on very dense watch lists |
+| subgraph-isomorphism `34edff0f` | 0.0 s | timeout | Initial phase `true` (solves it; rejected as a default because it loses 19 blocks elsewhere) |
+| unlabelled `d4e5e0a5`, multiplier `157c7496` | 1–19 s depending on option | solved in some variants (no elimination: 4–6 s) | Draws |
+
+Subagent `SatGap` (branch `satgap`): implement the lucky step, then find the cause on the cryptography instance by comparing the first few hundred conflicts of both solvers.
+
+**Hard-frontier screen 2** ([note on branch `hardset`](2026-11-23-hard-structure.md), in review). Nine families, five instances each, 120 s, every UNSAT unchecked:
+
+| Reasoning (tool) | Families with a solve kissat lacks |
+|---|---|
+| Cutting planes on recovered at-most-one constraints (RoundingSat, OPB) | perfect-matching 2/5, each in 0.03–0.04 s; circuit-multiplier 1/5 (SAT, verified) |
+| PR clauses (PReLearn) in front of kissat | perfect-matching 3/5 in 7–22 s |
+| Gauss–Jordan (CryptoMiniSat) | none on the two XOR-rich multiplier families |
+| CaDiCaL with factoring | none |
+| any of the above | rooks, interval-matching, tournament, sgen, cellular-automata, rubikcube, multiplier-equivalence-checking: 0 |
+
+With screen 1 (symmetry: coloring-clique 5/5), two of eleven hard families respond to an existing stronger-reasoning tool at this budget, each to a different one. No single engine stands out as the thing to build; perfect-matching is the one family where two different proof systems both work, and the 0.03 s cutting-planes solves are the largest effect seen on `dev-hard`. Decision: no native engine yet. The SAT gap above is the larger and better-understood lever for now; the frontier work continues as analysis (check the PR and PB refutations with dpr-trim and VeriPB, find the size at which kissat starts to fail on perfect-matching).
+
+**Incremental track started.** Subagent `Ipasir` (branch `ipasir`): IPASIR C ABI, terminate and learnt-clause hooks, an `.icnf` replay tool and a first synthetic path-condition query stream against CaDiCaL.
+
+**Congruence closure works.** `Closure` replaced the rescan loop: the target instance now takes 1.18 s (closure 0.23 s) with a forward-verified proof and 11295/3858/8842 of kissat's 11309/3858/8850 merges; 1,232 generated miters verified. In adversarial review before any merge.
