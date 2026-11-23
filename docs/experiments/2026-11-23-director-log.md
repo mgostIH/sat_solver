@@ -241,3 +241,29 @@ Lucky passes and will be merged after its review. Random sequences reshuffle SAT
 The last row beats the baseline on both but leaves all four congruence showcase instances unsolved in 30 s, because elimination destroys the gates first. Kissat with congruence is faster on `bd4d39` on three seeds, so the cost is ours, and queue position explains most but not all of it. On a third instance (parity-games `9962b2bc`, SAT) a build that derives and logs the 147 merges without applying them reproduces the no-congruence search exactly (22,564 conflicts; 78,596–259,861 with the rewrite), so the cost comes from the rewrite and not from the derivation. Study continues.
 
 **A measurement flaw found on the way:** on these instances our `--seed` gives the same conflict count for all five seeds; it only matters once a randomised component (walk, random sequences) runs. Seed repetitions therefore under-sample our solver's variation, and the "20 of 155" figure of the 16:45 entry contains fewer independent runs than it appears to. Perturb by scrambling the formula in the next study.
+
+## 18:45 What chronological backtracking is worth, measured on the reference solvers
+
+Question from the user: build it if it is promising and worth the complexity. Measured before building, on `dev-race` at 20 s with 16 jobs under the machine lock while two agents ran up to four solver processes each (so not idle; kissat's two identical arms differ by 2 instances). Raw: `runs/chrono-prize-2026-11-23-dev-race.jsonl`.
+
+```sh
+sat-bench run --solver 'kissat=tools/bin/kissat -q {input}' --solver 'kissat-dup=…same…' \
+  --solver 'kissat-nochrono=tools/bin/kissat -q --chrono=false {input}' \
+  --solver 'cadical=tools/bin/cadical -q --modelalllits=true {input}' \
+  --solver 'cadical-nochrono=tools/bin/cadical -q --modelalllits=true --chrono=0 {input}' \
+  --instances $(cat /tmp/dev-race-list.txt) --timeout 20 --jobs 16 --out runs/chrono-prize-2026-11-23-dev-race.jsonl
+```
+
+| Solver | Solved | SAT | UNSAT | PAR-2 SAT | PAR-2 UNSAT |
+|---|---:|---:|---:|---:|---:|
+| kissat | 289 | 147 | 142 | 4.3 | 2.6 |
+| kissat, second copy | 287 | 146 | 141 | 4.4 | 2.8 |
+| kissat `--chrono=false` | 277 | 137 | 140 | 6.4 | 3.0 |
+| CaDiCaL | 242 | 130 | 112 | 7.1 | 10.2 |
+| CaDiCaL `--chrono=0` | 239 | 128 | 111 | 8.0 | 10.4 |
+
+- Kissat without it loses 12 instances and gains none, 10 of them SAT. This overstates the effect: the set was selected as "kissat with chronological backtracking solves it in 20 s", so losses are the only possible direction.
+- CaDiCaL is not subject to that selection: 7 lost, 4 gained, and on the 116 instances both arms solve with at least 0.5 s in one of them the geometric mean time is 1.25× higher without it (SAT 1.15×, UNSAT 1.04× by the gate's ratio). The spread is wide: 20 instances more than 2× slower, 10 more than 2× faster, extremes of 377× and 53× on edge-matching and 33× on hamiltonian.
+- On commonly solved instances kissat's mean time is unchanged (0.998), with 8 instances more than 2× slower and 10 more than 2× faster.
+
+Reading: the effect is on SAT instances, worth roughly 3 (CaDiCaL, unbiased) to 10 (kissat, biased upward) of 292 instances and up to 1.15× in SAT time. Our distance to kissat is 36 instances, 28 of them SAT. That makes it the largest identified mechanism left after vivification, and the earlier 25-instance sample was simply too small to see it. **Decision: build it**, on its own branch from the design brief in `2026-11-23-satgap.md`, with a review of the trail invariants before merge, when a subagent slot is free.
