@@ -54,7 +54,7 @@ else
   done
 fi
 
-if ((${JOBS:-16} > 4 || refs)); then
+if ((${JOBS:-16} > 1 || refs)); then
   exec 9>/tmp/sat-machine.lock
   /usr/bin/flock 9
 fi
@@ -69,7 +69,7 @@ if ((refs)); then
   mv -f "$RUN_OUT" "$REFERENCE"
   trap - EXIT
 fi
-if ((${JOBS:-16} > 4 || refs)); then
+if ((${JOBS:-16} > 1 || refs)); then
   exec 9>&-
 fi
 inputs=("$OUT")

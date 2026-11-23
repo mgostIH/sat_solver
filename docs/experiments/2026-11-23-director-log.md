@@ -533,3 +533,33 @@ My side observation of the 20:00 entry was wrong. With the search kept identical
 - reusing the blocker value across the replacement scan: 3 of 8, +0.02%.
 
 Both reverted; only the note is merged. A useful by-product: whole-process cycles per propagation at this conflict limit are close to kissat's on the same inputs (miter 261 against 286, cryptography 950 against 1,366, hamiltonian 786 against 860, random-csp 436 against 425, edge-matching 477 against 370, termination-analysis 406 against 341; not the same work, so orientation only). Raw propagation cost is not where the distance to kissat is.
+
+## 20:45 What the distance to kissat consists of, on renamed copies
+
+Over five runs of main (original order and four renamed copies) and four kissat runs, only **13 of 292 instances** are solved by kissat at least three times in four and by us never. Correction, 20:50: the four kissat runs are two copies (1 and 2) measured in two sessions, so "robust for kissat" rests on two orders only. `RobustGap` found at once that kissat solves `0bc5a5c4` on copies 1 and 2 and on none of three further copies. The list is therefore an upper bound; each entry is being rechecked on seven copies before any mechanism work.
+
+| Instances | Status | What is known |
+|---|---|---|
+| hardware-model-checking ×3, `d2b6ef06` | UNSAT | solved with `--congruence` on both copies tested |
+| random-circuits ×4 | SAT | need vivification of irredundant clauses (branch `satgap`), which costs elsewhere |
+| subsumptiontest ×2 | SAT | kissat needs about 19 of the 20 s itself |
+| multiplier-circuits `157c7496` | SAT | kissat about 1 s; not diagnosed |
+| `0bc5a5c4` (family unlabelled) | SAT | kissat about 3.5 s; not diagnosed |
+| xor-chain `37382b66` | UNSAT | kissat about 5 s; not solved with `--congruence`; not diagnosed |
+
+The rest of the 38-of-584 distance is instability: 38 instances (31 SAT) change status between orders for us, 13 for kissat. So there are two different problems: a short list of robust losses, each with a mechanism to find, and a search that depends more on the variable order than kissat's does on satisfiable instances. Two diagnosis tasks started on the first: `RobustGap` (the three undiagnosed instances) and `VivHarm` (why irredundant vivification costs our SAT search when kissat runs it by default).
+
+## 20:50 Our local search is worth about half of kissat's, and less reliably (clock time; the headings from "20:25" on ran about 20 minutes ahead)
+
+Main (`ea9cbca`) against the same with `--no-walk`, renamed copies 1 and 2, 20 s, 16 jobs under the lock (`runs/walk-prize-ours-2026-11-23-scr{1,2}.jsonl`):
+
+| Copy | default | `--no-walk` | gained / lost by switching the walk off | family net beyond ±1 (walk off) |
+|---|---:|---:|---|---|
+| 1 | 233 (SAT 107) | 236 (SAT 109) | 15 / 12 | random −4, brent-equations +3 |
+| 2 | 242 (SAT 115) | 230 (SAT 104) | 7 / 19 | random −3, random-modularity −3, battleship −3, hamiltonian −2, multiplier-circuits +2 |
+| pooled | 475 | 466 | | |
+
+- The sign differs between the copies, so by the rule this is not an established gain: +9 pooled for the walk, against +17 for kissat's walk with the same sign on both copies. Uniform random instances benefit on both copies, as in kissat.
+- Follow-up when an agent slot is free: compare the two walks on the instances kissat's walk decides (start assignment, when the result is imported into the saved phases, effort, restart of the walk), by counters.
+
+**Load during these runs.** The default arm here is 9 instances lower on each copy than the same binary family in the afternoon session (242 and 251), and commonly solved instances took 1.25 to 1.29 times as long. The cause is my own rule: three agents each used their allowance of four unlocked processes while the locked runs used 16 jobs (load average 22 on 16 cores). Within a run the paired arms are affected alike (the duplicate arm of the congruence gate, running in the same period, differs from its twin in one status per copy and by 0.3% and 3% in time), so paired conclusions stand; absolute counts from this period are not comparable with other sessions. The allowance is changed below.

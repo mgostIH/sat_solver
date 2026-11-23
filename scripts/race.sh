@@ -21,7 +21,7 @@ for ((i=0; i<${#args[@]}; i++)); do
     --replay|--replay=*) replay=1 ;;
   esac
 done
-if ((jobs > 4 && !replay)); then
+if ((jobs > 1 && !replay)); then
   exec 9>/tmp/sat-machine.lock
   /usr/bin/flock 9
 fi
