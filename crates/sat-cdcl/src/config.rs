@@ -23,6 +23,14 @@ pub struct Config {
     pub stable_restart_unit: u64,
     /// Rephase interval in conflicts; zero disables rephasing.
     pub rephase_int: u64,
+    /// Rephase, and record best phases, in stable mode only (Kissat's behaviour).
+    pub rephase_stable_only: bool,
+    /// In the second and fourth of every eight focused intervals decide with the initial
+    /// phase and its inverse instead of saved phases (Kissat's behaviour).
+    pub focused_phase_cycle: bool,
+    /// Start the walk from the decision phases (target, then saved) and import its result
+    /// only when it improved on that start (Kissat's behaviour).
+    pub walk_from_decision_phases: bool,
     /// Enable local search during rephasing.
     pub walk_enabled: bool,
     /// Minimum local-search effort.
@@ -199,6 +207,9 @@ impl Config {
             target_phases: TargetPhases::Stable,
             stable_restart_unit: 1024,
             rephase_int: 1000,
+            rephase_stable_only: false,
+            focused_phase_cycle: false,
+            walk_from_decision_phases: false,
             walk_enabled: true,
             walk_min_effort: 1000,
             walk_effort_permille: 50,

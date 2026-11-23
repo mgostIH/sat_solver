@@ -196,6 +196,15 @@ fn configs() -> Vec<(&'static str, Config)> {
             },
         ),
         ("switch-walk", switch_walk()),
+        (
+            "switch-walk-kissat-phases",
+            Config {
+                rephase_stable_only: true,
+                focused_phase_cycle: true,
+                walk_from_decision_phases: true,
+                ..switch_walk()
+            },
+        ),
         ("vivify", vivify_stress()),
         ("stress", stress.clone()),
         ("shrink-stress", Config { shrink: true, ..stress.clone() }),

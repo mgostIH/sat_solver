@@ -206,6 +206,8 @@ pub struct Solver {
 
     // Search modes (stable/focused) and rephasing.
     stable: bool,
+    /// Constant decision phase of the current focused interval (`Config::focused_phase_cycle`).
+    forced_phase: Option<bool>,
     stable_luby_index: u32,
     /// Ticks at the start of the current mode phase.
     mode_start_ticks: u64,
@@ -354,6 +356,7 @@ impl Solver {
             kissat_next_restart: 1,
             kissat_learned_glue: 0,
             stable,
+            forced_phase: None,
             stable_luby_index: 0,
             mode_start_ticks: 0,
             mode_budget: 0,
@@ -1861,7 +1864,8 @@ impl Solver {
             }
             self.target_assigned = len;
         }
-        if self.config.rephase_int > 0 && len > self.best_assigned {
+        let best_tracked = self.stable || !self.config.rephase_stable_only;
+        if self.config.rephase_int > 0 && best_tracked && len > self.best_assigned {
             for &lit in &self.trail[..len] {
                 self.best[lit.var().index()] = Some(lit.is_positive());
             }
@@ -1879,6 +1883,9 @@ impl Solver {
     }
 
     fn branch_phase(&self, v: usize) -> bool {
+        if let Some(forced) = self.forced_phase {
+            return forced;
+        }
         match self.target[v] {
             Some(target) if self.uses_target_phases() => target,
             _ => self.phase[v],
@@ -1967,7 +1974,8 @@ impl Solver {
     }
 
     fn rephase_due(&self) -> bool {
-        self.config.rephase_int > 0 && self.stats.conflicts >= self.next_rephase
+        let mode_allows = self.stable || !self.config.rephase_stable_only;
+        self.config.rephase_int > 0 && mode_allows && self.stats.conflicts >= self.next_rephase
     }
 
     /// Propagation and watch-scan ticks attributable to search, excluding inprocessing.
@@ -2011,6 +2019,13 @@ impl Solver {
             self.vmtf.reset_cursor();
         }
         self.stats.mode_switches += 1;
+        // Kissat (`decide.c`): the second and fourth of every eight focused intervals
+        // decide with the initial phase and its inverse instead of saved phases.
+        self.forced_phase = match (self.stats.mode_switches >> 1) & 7 {
+            1 if self.config.focused_phase_cycle && !self.stable => Some(self.config.initial_phase),
+            3 if self.config.focused_phase_cycle && !self.stable => Some(!self.config.initial_phase),
+            _ => None,
+        };
     }
 
     /// Resets saved phases to escape a persistent assignment (Biere & Fleury 2020).
@@ -2105,7 +2120,18 @@ impl Solver {
                 || terminate_callback.as_ref().is_some_and(|callback| callback())
                 || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
         };
-        let outcome = walker.run(&mut self.phase, seed, budget, &mut stop);
+        let outcome = if self.config.walk_from_decision_phases {
+            // Kissat (`walk.c`): start from the phases the next decisions would use and
+            // keep the saved phases unless the walk improved on that start.
+            let mut start: Vec<bool> = (0..self.phase.len()).map(|v| self.branch_phase(v)).collect();
+            let outcome = walker.run(&mut start, seed, budget, &mut stop);
+            if outcome.best_unsat < outcome.initial_unsat {
+                self.phase.copy_from_slice(&start);
+            }
+            outcome
+        } else {
+            walker.run(&mut self.phase, seed, budget, &mut stop)
+        };
         self.last_walk_ticks = self.search_ticks();
         self.stats.walk_flips += outcome.flips;
         self.stats.walk_ticks += outcome.ticks;

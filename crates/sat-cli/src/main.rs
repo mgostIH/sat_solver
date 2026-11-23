@@ -124,6 +124,15 @@ struct Args {
     /// Rephase interval in conflicts; 0 disables rephasing.
     #[arg(long, default_value_t = 1000)]
     rephase_int: u64,
+    /// Experimental: rephase and record best phases in stable mode only.
+    #[arg(long)]
+    rephase_stable_only: bool,
+    /// Experimental: constant decision phases in two of every eight focused intervals.
+    #[arg(long)]
+    focused_phase_cycle: bool,
+    /// Experimental: start the walk from decision phases and import only improvements.
+    #[arg(long)]
+    walk_from_decision_phases: bool,
     /// Disable local search during rephasing.
     #[arg(long)]
     no_walk: bool,
@@ -289,6 +298,9 @@ fn config(args: &Args) -> Config {
         },
         stable_restart_unit: args.stable_restart_unit,
         rephase_int: args.rephase_int,
+        rephase_stable_only: args.rephase_stable_only,
+        focused_phase_cycle: args.focused_phase_cycle,
+        walk_from_decision_phases: args.walk_from_decision_phases,
         walk_enabled: !args.no_walk,
         walk_min_effort: args.walk_min_effort,
         walk_effort_permille: args.walk_effort_permille,
