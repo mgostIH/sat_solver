@@ -87,6 +87,24 @@ Keep bulk writes off the SSD:
   - the path to the raw JSONL. Raw runs live in `runs/` (gitignored); copy small JSONL files you cite next to the note.
 - GPU numbers report cold end-to-end time separately from warm and kernel-only times. They include transfers and validation, give peak VRAM in bytes, and use at most 8 GB of VRAM (the 16 GB cards are not a licence to exceed it).
 
+## Promoting defaults (since the 2026-11-23 review)
+
+The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buys understanding first; a benchmark number is a by-product.
+
+- **Two evidence classes.**
+  - *Parity*: a technique that kissat or CaDiCaL already ships. Promote on mechanism parity, verified proofs and the non-inferiority gate below. No superiority test and no held-out data.
+  - *Novel*: a claim about something the references lack. Compare against kissat and CaDiCaL on instances they do not solve, with the full protocol in `benchmarks/README.md`. Held-out sets are opened only for these and for milestones.
+- **Mechanism before measurement.** A feature note starts with a counter table against the reference solver on at least three named instances (for example eliminated variables, equivalences found, restarts, propagations per conflict). A race lost by an implementation whose counters are far from the reference says nothing about the technique.
+- **Non-inferiority gate for a new default.** One locked run each on `dev-race` (20 s) and `dev-confirm` (100 s), incumbent arm run twice:
+  - solved count not lower, and no family net-loses more than one instance;
+  - geometric-mean time ratio on commonly solved instances ≤ 1.10, for SAT and UNSAT separately;
+  - every UNSAT answer the candidate reaches in under 3 s on `dev-race` proof-checked, plus the usual correctness gates.
+- **Report family flips.** List every family whose solved count changes by three or more. Pooled statistics hide whole-family effects.
+- **Ablate from the full configuration.** Features interact. Screen a feature as leave-one-out from everything-on, as well as add-one to the default.
+- **Wall-clock runs take the machine lock:** `flock /tmp/sat-machine.lock <command>` around every multi-job solver run, in chunks of at most about 20 minutes. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
+- **Do not review what is cheaper to run.** An experiment on dev data under one machine-hour needs a hypothesis and a stop criterion, not a design review.
+- **Prototype novel techniques on a strong host first** when that is cheaper: a CNF preprocessor in front of kissat, CaDiCaL's IPASIR-UP, or a patch to `tools/src/kissat`. Port what works.
+
 ## Code conventions
 
 - Keep the hot path (propagation, analysis) concrete and allocation-free. Put abstractions at policy boundaries: branching, restarts, inprocessing passes, GPU jobs.
@@ -98,7 +116,9 @@ Keep bulk writes off the SSD:
 ## Working alongside other agents
 
 - Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`, then `scripts/setup-worktree.sh ../sat_solver-<feature>`) so concurrent agents do not edit the same checkout. Remove the worktree once it is merged. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
-- Major features and any change to proof logging, clause deletion or incrementality get an adversarial review (a reviewer agent) before merge. Give the reviewer the invariants to attack.
+- One directing agent owns the plan and the merges to main. It runs at most two task subagents at a time.
+- Every code change gets a reviewer agent before it is committed to main, and so does any complex approach before it is built. For changes to proof logging, clause deletion, inprocessing or incrementality the review is adversarial: give the reviewer the invariants to attack.
+- The director appends what it did, and why, to a dated progress log in `docs/experiments/`.
 - Research branches start with a short plan in `docs/experiments/`: hypothesis, baseline, budget, correctness argument, stop criterion.
 
 ## Papers
