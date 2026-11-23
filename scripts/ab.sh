@@ -40,9 +40,10 @@ REFERENCE="$ROOT/docs/experiments/reference-$SET.jsonl"
 [[ -d "$INSTANCES" ]] || "$ROOT/scripts/fetch-gbd.sh" "$ROOT/benchmarks/sets/$SET.tsv" "$INSTANCES"
 
 solvers=()
+refs=0
 if [[ "$1" == --refs ]]; then
   OUT="$REFERENCE"
-  rm -f "$OUT"
+  refs=1
   # cadical 3.x omits literals from its printed model unless asked to print them all.
   solvers=(--solver "kissat=$ROOT/tools/bin/kissat -q {input}"
     --solver "cadical=$ROOT/tools/bin/cadical -q --modelalllits=true {input}")
@@ -53,13 +54,22 @@ else
   done
 fi
 
-if ((${JOBS:-16} > 4)); then
+if ((${JOBS:-16} > 4 || refs)); then
   exec 9>/tmp/sat-machine.lock
   /usr/bin/flock 9
 fi
+RUN_OUT="$OUT"
+if ((refs)); then
+  RUN_OUT="$(mktemp "${REFERENCE}.tmp.XXXXXX")"
+  trap 'rm -f "$RUN_OUT"' EXIT
+fi
 "$BENCH" run "${solvers[@]}" --instances "$INSTANCES" --timeout "$TIMEOUT" --jobs "${JOBS:-16}" \
-  --repeat "${REPEAT:-1}" --out "$OUT" --tag "ab-$SET" >&2
-if ((${JOBS:-16} > 4)); then
+  --repeat "${REPEAT:-1}" --out "$RUN_OUT" --tag "ab-$SET" >&2
+if ((refs)); then
+  mv -f "$RUN_OUT" "$REFERENCE"
+  trap - EXIT
+fi
+if ((${JOBS:-16} > 4 || refs)); then
   exec 9>&-
 fi
 inputs=("$OUT")

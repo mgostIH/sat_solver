@@ -78,12 +78,20 @@ impl Summary {
         let cohort_key = if let Some(manifest) = &self.manifest {
             let stem =
                 Path::new(&path).file_name().and_then(|s| s.to_str()).and_then(|s| s.split('.').next()).unwrap_or("");
-            let key = if manifest.contains_key(&hash) {
-                Some(hash.clone())
-            } else if let Some(key) = self.manifest_ids.get(stem) {
-                Some(key.clone())
-            } else {
-                super::sha_file(Path::new(&path)).ok().filter(|sha| manifest.contains_key(sha))
+            let expected = if manifest.contains_key(&hash) { Some(&hash) } else { self.manifest_ids.get(stem) };
+            let key = match super::sha_file(Path::new(&path)) {
+                Ok(actual) => {
+                    if expected.is_some_and(|key| *key != actual) {
+                        return Err(format!("instance {path}: source digest differs from manifest").into());
+                    }
+                    manifest.contains_key(&actual).then_some(actual)
+                }
+                Err(_) => {
+                    if expected.is_some() {
+                        eprintln!("warning: {path}: source unreadable; matching archived record by identifier");
+                    }
+                    expected.cloned()
+                }
             };
             Some(key.ok_or_else(|| format!("instance {path} ({hash}) not found in manifest"))?)
         } else {
@@ -295,6 +303,11 @@ mod tests {
         assert_eq!(summary.par2(&summary.groups[&("a".into(), "test".into())], Some(Status::Sat), None), Some(20.0));
         row["instance"]["path"] = json!("/old/checkout/unknown.cnf.xz");
         assert!(summary.add(&row).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let changed = dir.path().join("gbd.cnf.xz");
+        std::fs::write(&changed, "different bytes").unwrap();
+        row["instance"]["path"] = json!(changed);
+        assert!(summary.add(&row).unwrap_err().to_string().contains("source digest differs"));
         assert_eq!(verdict(&json!({"verdict":"unsat_proof_missing"})).unwrap(), Verdict::Wrong);
     }
 

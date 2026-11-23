@@ -1,9 +1,25 @@
 use std::io::Write;
 use std::process::Command;
 
+fn plan(set: &std::path::Path, control: &std::path::Path) -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    write!(
+        file,
+        "{}",
+        serde_json::json!({
+            "set":set, "control":control, "timeout":100, "jobs":1, "seeds":[0],
+            "incumbent":{"name":"base","command":"base","sha256":"base"},
+            "candidate":{"name":"candidate","command":"candidate","sha256":"candidate"}
+        })
+    )
+    .unwrap();
+    file
+}
+
 #[test]
 fn controls_cannot_promote_and_unequal_budgets_fail() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/review");
+    let plan = plan(&root.join("primary.tsv"), &root.join("control.tsv"));
     for (name, valid) in [("only-controls-win.jsonl", true), ("unequal-budgets.jsonl", false)] {
         let mut input = tempfile::NamedTempFile::new().unwrap();
         let data = std::fs::read_to_string(root.join(name)).unwrap();
@@ -17,6 +33,8 @@ fn controls_cannot_promote_and_unequal_budgets_fail() {
         let output = Command::new(env!("CARGO_BIN_EXE_sat-bench"))
             .args(["confirm", "--incumbent", "base", "--candidate", "candidate", "--set"])
             .arg(root.join("primary.tsv"))
+            .arg("--plan")
+            .arg(plan.path())
             .arg("--control")
             .arg(root.join("control.tsv"))
             .args(["--draws", "999", "--jobs", "1"])
@@ -38,6 +56,7 @@ fn control_flips_do_not_enter_primary_family_counters() {
     let input = dir.path().join("records");
     std::fs::write(&set, "hash\tfamily\tresult\na\tfamily-one\tsat\nb\tfamily-two\tsat\n").unwrap();
     std::fs::write(&control, "hash\tfamily\tresult\nc\tfamily-one\tsat\n").unwrap();
+    let plan = plan(&set, &control);
     let mut file = std::fs::File::create(&input).unwrap();
     for hash in ["a", "b", "c"] {
         for arm in ["base", "candidate"] {
@@ -53,6 +72,8 @@ fn control_flips_do_not_enter_primary_family_counters() {
     let output = Command::new(env!("CARGO_BIN_EXE_sat-bench"))
         .args(["confirm", "--incumbent", "base", "--candidate", "candidate", "--set"])
         .arg(set)
+        .arg("--plan")
+        .arg(plan.path())
         .arg("--control")
         .arg(control)
         .args(["--draws", "9"])

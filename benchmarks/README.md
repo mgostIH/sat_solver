@@ -96,6 +96,12 @@ tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn 
   parity gate. It requires complete primary and control cohorts, fixed seeds
   (`--repeat`) and worker count (`--jobs`), and matching uncapped budgets.
   Controls can veto promotion but cannot provide primary evidence.
+  Supply `--plan plan.json`, prepared before reading results. The JSON has
+  `set` and `control` file paths, `timeout` (seconds), `jobs`, `seeds` (the
+  consecutive repeat indices starting at zero), and `incumbent` and `candidate`
+  objects, each with `name`, exact `command`, and executable `sha256`. The
+  corresponding command-line arguments must match the plan; its SHA-256 is
+  printed with the decision.
 - Use `sat-bench summarize --manifest benchmarks/sets/dev-race.tsv FILE.jsonl`
   for status-specific PAR-2. Without a manifest those columns are unavailable.
   The recorded `max_rss_kb_including_pre_exec_harness` includes the forked

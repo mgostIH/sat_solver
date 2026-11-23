@@ -37,7 +37,12 @@ int ipasir_solve(void *p) { (void)p; return positive && negative ? 20 : 10; }
         assert!(output.status.success());
         assert_eq!(String::from_utf8(output.stdout).unwrap().split_whitespace().nth(1), Some("20"));
     }
-    for trace in ["p inccnf\n1 0\0 -1 0\na 0\n", "p inccnf\n1\u{a0}0 -1 0\na 0\n"] {
+    for trace in [
+        "p inccnf\n1 0\0 -1 0\na 0\n",
+        "p inccnf\n1\u{a0}0 -1 0\na 0\n",
+        "p inccnf\n1\u{b}0 -1 0 a 0\n",
+        "p inccnf\n1\u{c}0 -1 0 a 0\n",
+    ] {
         let input = dir.join("invalid.icnf");
         std::fs::write(&input, trace).unwrap();
         for driver in [executable.as_path(), std::path::Path::new(env!("CARGO_BIN_EXE_ipasir-replay"))] {

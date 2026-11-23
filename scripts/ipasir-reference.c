@@ -20,19 +20,23 @@ int main(int argc, char **argv) {
     ssize_t length;
     while ((length = getline(&line, &cap, input)) >= 0) {
         if (memchr(line, '\0', (size_t)length)) return 1;
+        for (ssize_t i = 0; i < length; i++) {
+            unsigned char ch = (unsigned char)line[i];
+            if (ch < 32 && ch != '\t' && ch != '\r' && ch != '\n') return 1;
+        }
         char *p = line;
-        while (isspace((unsigned char)*p)) p++;
+        while (*p && strchr(" \t\r\n", *p)) p++;
         if (!*p || *p == 'c') continue;
         if (!header) {
             char *end = p + strlen(p);
-            while (end > p && isspace((unsigned char)end[-1])) *--end = '\0';
+            while (end > p && strchr(" \t\r\n", end[-1])) *--end = '\0';
             if (strcmp(p, "p inccnf")) return 1;
             header = 1;
             continue;
         }
         char *save = NULL;
-        for (char *token = strtok_r(p, " \t\r\n\v\f", &save); token;
-             token = strtok_r(NULL, " \t\r\n\v\f", &save)) {
+        for (char *token = strtok_r(p, " \t\r\n", &save); token;
+             token = strtok_r(NULL, " \t\r\n", &save)) {
             if (!strcmp(token, "a")) {
                 if (assume || clause_pending) return 1;
                 assume = 1;

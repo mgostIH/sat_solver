@@ -696,8 +696,11 @@ fn main() {
             let result = (|| -> Result<ProofCheck> {
                 let temp = tempfile::tempdir()?;
                 let instance = load_instance(&input, temp.path())?;
+                let mut proof_copy = tempfile::NamedTempFile::new_in(temp.path())?;
+                std::io::copy(&mut File::open(&proof)?, &mut proof_copy)?;
+                proof_copy.flush()?;
                 println!("input: {} sha256={}", input.display(), sha_file(&input)?);
-                println!("proof: {} sha256={}", proof.display(), sha_file(&proof)?);
+                println!("proof: {} sha256={}", proof.display(), sha_file(proof_copy.path())?);
                 println!(
                     "relaxed parsing: {}",
                     instance.warnings.iter().any(|w| w.starts_with("strict DIMACS parsing failed:"))
@@ -707,7 +710,8 @@ fn main() {
                 );
                 let canonical = canonical_cnf(&instance, temp.path())?;
                 println!("canonical formula sha256={}", sha_file(canonical.path())?);
-                let (check, info) = check_proof(&drat_trim, timeout, forward, &instance, &proof, temp.path());
+                let (check, info) =
+                    check_proof(&drat_trim, timeout, forward, &instance, proof_copy.path(), temp.path());
                 if check == ProofCheck::Missing {
                     return Err("proof file missing".into());
                 }

@@ -6,6 +6,9 @@ use std::io::{BufRead, BufReader};
 pub struct ConfirmArgs {
     #[arg(required = true)]
     files: Vec<PathBuf>,
+    /// JSON preregistration containing incumbent/candidate identities, set, control, seeds, timeout and jobs.
+    #[arg(long)]
+    plan: PathBuf,
     #[arg(long)]
     incumbent: String,
     #[arg(long)]
@@ -188,12 +191,33 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
     {
         return Err("invalid arms, timeout, alpha, or draws".into());
     }
+    let plan_bytes = fs::read(&args.plan)?;
+    let plan: Value = serde_json::from_slice(&plan_bytes)?;
+    let plan_digest = format!("{:x}", Sha256::digest(&plan_bytes));
+    let plan_path = |key: &str| -> Result<PathBuf> {
+        Ok(fs::canonicalize(plan[key].as_str().ok_or_else(|| format!("plan missing {key}"))?)?)
+    };
+    if plan_path("set")? != fs::canonicalize(&args.set)?
+        || plan_path("control")? != fs::canonicalize(&args.control)?
+        || plan["timeout"].as_f64() != Some(args.timeout)
+        || plan["jobs"].as_u64() != Some(args.jobs)
+        || plan["seeds"] != json!((0..args.repeat).collect::<Vec<_>>())
+        || plan["incumbent"]["name"].as_str() != Some(args.incumbent.as_str())
+        || plan["candidate"]["name"].as_str() != Some(args.candidate.as_str())
+    {
+        return Err("confirmation arguments do not match plan".into());
+    }
+    let identity = |arm: &str| -> Result<(&str, &str)> {
+        let command = plan[arm]["command"].as_str().filter(|s| !s.is_empty()).ok_or("missing planned command")?;
+        let digest = plan[arm]["sha256"].as_str().filter(|s| !s.is_empty()).ok_or("missing planned digest")?;
+        Ok((command, digest))
+    };
+    let identities = [identity("incumbent")?, identity("candidate")?];
     let mut instances = BTreeMap::new();
     manifest(&args.set, 0, &mut instances)?;
     manifest(&args.control, 1, &mut instances)?;
     let mut issues = Vec::new();
     let mut records: BTreeMap<(String, u64, usize), Value> = BTreeMap::new();
-    let mut arm_identity: [Option<(String, String)>; 2] = [None, None];
     let repeats: BTreeSet<u64> = (0..args.repeat).collect();
     for path in &args.files {
         for (line_no, line) in BufReader::new(fs::File::open(path)?).lines().enumerate() {
@@ -214,22 +238,13 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
                 issues.push(format!("unexpected arm {name}"));
                 continue;
             };
-            match (v["solver"]["command"].as_str(), v["solver"]["sha256"].as_str()) {
-                (Some(command), Some(digest)) if !command.is_empty() && !digest.is_empty() => {
-                    let identity = (command.to_owned(), digest.to_owned());
-                    match &arm_identity[arm] {
-                        None => arm_identity[arm] = Some(identity),
-                        Some(expected) if *expected != identity => issues.push(format!(
-                            "{}:{}: {name}: solver command or digest differs from arm identity",
-                            path.display(),
-                            line_no + 1
-                        )),
-                        _ => {}
-                    }
-                }
-                _ => {
-                    issues.push(format!("{}:{}: {name}: missing solver command or digest", path.display(), line_no + 1))
-                }
+            let (command, digest) = identities[arm];
+            if v["solver"]["command"].as_str() != Some(command) || v["solver"]["sha256"].as_str() != Some(digest) {
+                issues.push(format!(
+                    "{}:{}: {name}: solver command or digest differs from plan",
+                    path.display(),
+                    line_no + 1
+                ));
             }
             let path_str = v["instance"]["path"].as_str().unwrap_or("");
             let input_sha = v["instance"]["sha256"].as_str().unwrap_or("");
@@ -338,6 +353,7 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
     let mut state = args.rng_seed;
     let mut ps = [1.0; 2];
     println!("# Confirmation: {} vs {}\n", args.candidate, args.incumbent);
+    println!("Plan SHA-256: {plan_digest}.\n");
     println!("Timeout {} s; alpha {}; draws {}; RNG seed {}.\n", args.timeout, args.alpha, args.draws, args.rng_seed);
     println!("| Endpoint | W/L/T | Mean | CR1 SE | t | p |\n|---|---:|---:|---:|---:|---:|");
     for i in 0..2 {
@@ -409,6 +425,18 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn write_plan(path: &Path, set: &Path, control: &Path) {
+        fs::write(
+            path,
+            json!({
+                "set":set, "control":control, "timeout":100, "jobs":1, "seeds":[0],
+                "incumbent":{"name":"base","command":"base","sha256":"base"},
+                "candidate":{"name":"candidate","command":"candidate","sha256":"candidate"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
     #[test]
     fn randomization_and_cr1() {
         let positive = vec![(1, 1.0); 8];
@@ -440,6 +468,8 @@ mod tests {
         let file = dir.path().join("records.jsonl");
         fs::write(&set, "hash\tfamily\tresult\na\tone\tsat\nc\tthree\tsat\n").unwrap();
         fs::write(&control, "hash\tfamily\tresult\nb\ttwo\tsat\n").unwrap();
+        let plan = dir.path().join("plan.json");
+        write_plan(&plan, &set, &control);
         let record = |hash: &str, arm: &str| {
             json!({
                 "instance": {"path": format!("{hash}.cnf.xz"), "sha256": hash}, "solver": {"name": arm, "command": arm, "sha256": arm},
@@ -449,6 +479,7 @@ mod tests {
         };
         let args = || ConfirmArgs {
             files: vec![file.clone()],
+            plan: plan.clone(),
             incumbent: "base".into(),
             candidate: "candidate".into(),
             set: set.clone(),
@@ -474,6 +505,16 @@ mod tests {
             fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n{c}\n{changed}\n")).unwrap();
             assert!(confirm(args()).unwrap());
         }
+        for field in ["command", "sha256"] {
+            let mut ac_changed = ac.clone();
+            let mut bc_changed = bc.clone();
+            let mut cc_changed = cc.clone();
+            for record in [&mut ac_changed, &mut bc_changed, &mut cc_changed] {
+                record["solver"][field] = json!("different");
+            }
+            fs::write(&file, format!("{a}\n{ac_changed}\n{b}\n{bc_changed}\n{c}\n{cc_changed}\n")).unwrap();
+            assert!(confirm(args()).unwrap());
+        }
         fs::write(&file, format!("{a}\n{ac}\n{b}\n{c}\n{cc}\n")).unwrap();
         assert!(confirm(args()).unwrap());
         fs::write(&file, format!("{a}\n{a}\n{ac}\n{b}\n{bc}\n{c}\n{cc}\n")).unwrap();
@@ -482,9 +523,13 @@ mod tests {
     #[test]
     fn review_fixtures_fail_integrity() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/review");
+        let temp = tempfile::tempdir().unwrap();
+        let plan = temp.path().join("plan.json");
+        write_plan(&plan, &root.join("primary.tsv"), &root.join("control.tsv"));
         for file in ["only-controls-win.jsonl", "unequal-budgets.jsonl"] {
             let args = ConfirmArgs {
                 files: vec![root.join(file)],
+                plan: plan.clone(),
                 incumbent: "base".into(),
                 candidate: "candidate".into(),
                 set: root.join("primary.tsv"),
