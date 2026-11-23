@@ -772,6 +772,24 @@ mod tests {
         assert_eq!(truncate_ticks(&record, 1.0).unwrap().0["verdict"], "unknown");
     }
     #[test]
+    fn replay_rejects_missing_pairs() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (instance, name) in [("x", "base"), ("x", "new"), ("y", "base")] {
+            writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":instance},"repeat":0,"verdict":"sat_verified","wall_seconds":1,"timeout_seconds":20})).unwrap();
+        }
+        let args = RaceArgs::try_parse_from([
+            "race",
+            "--incumbent",
+            "base",
+            "--replay",
+            file.path().to_str().unwrap(),
+            "--timeout",
+            "20",
+        ])
+        .unwrap();
+        assert!(simulate_replay(&args, &HashMap::new()).is_err());
+    }
+    #[test]
     fn family_set_matches_compressed_instance_name() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         writeln!(file, "hash\tsha256\tfamily\nabc\tcompressed-sha\tfamily-one").unwrap();
