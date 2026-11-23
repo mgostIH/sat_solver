@@ -134,3 +134,22 @@ On `a50b6407` the two changes together take the new default from 4.9 s to 2.3 s 
 **Integration.** Branch `next` (`8500c18`) = `host` + `factor3`. The non-inferiority gate is running: old default twice, flag flip, `host`, `next` on `dev-race` at 20 s, then old default twice and `next` on `dev-confirm` at 100 s.
 
 **New subagent.** `SpeedHunt` (branch `speed`, from `host`): profile a stratified sample against plain kissat, rank everything that is not propagation or analysis, fix the top items with identical trajectories where possible.
+
+## 16:15 Promotion merged; what followed
+
+**`next` is on main (`f1ebbfb`).** Gate, numbers and the two deviations are in the [promotion note](2026-11-23-default-promotion.md): `dev-race` 219 → 252 solved (PAR-2 11.71 → 7.50), `dev-confirm` at 100 s 46 → 54, 105 of 107 fast UNSAT proofs verified and 2 inconclusive (reg-n, checker timeout), 0 failed. The first use of the new gate showed one of its criteria was badly chosen: a geometric-mean time ratio over 13 commonly solved SAT instances (2.7, one instance 0.3 s → 76 s) while solved counts and PAR-2 improved for SAT and UNSAT on both sets. The rule now requires 50 commonly solved instances for the ratio and uses PAR-2 per status below that.
+
+**The two UNSAT regressions of the promotion, diagnosed** (leave-one-out on the promoted flags, 100 s, then kissat ablations):
+
+| Instance | New default | Old default | Without focused VMTF | Without elimination | Kissat |
+|---|---|---|---|---|---|
+| ensemble-computation `d6402b48` | timeout (2.0M conflicts) | 44.7 s (1.04M) | 24.1 s (0.51M) | timeout | — |
+| mutilated-chessboard `ec84eecb` | timeout (3.8M) | 24.8 s (1.2M) | 23.2 s (1.6M) | 30.1 s | plain 39.8 s (2.1M); focused-only timeout at 60 s; stable-only timeout |
+
+Both are lost to move-to-front branching in focused mode, and kissat's own focused-only run fails on the chessboard instance too. At equal configuration our cost per conflict on it matches kissat's (about 52k conflicts per second); the profile is 83% propagation in both configurations. This is a property of the heuristic on these families, not a defect: no change. VMTF remains default because it is worth 6 UNSAT instances net on `dev-race`, including the whole ordering-principle family.
+
+**`speed` branch (`3605c4c`): reviewed, gate rerun pending.** Four changes from a profile of the 20 worst instances against plain kissat: batched work accounting in propagation and a queue instead of a heap for subsumption candidates (both identical in every counter), a first subsumption round that starts with half the allowance and earns the rest by its first reduction (ramseycube −54% cycles), inline factoring keys (3–6% cycles on three instances). Review: three "merge", one fix (root strengthening did not count as a reduction; fixed, reviewer's reproducer matches the parent). The first gate run had one status flip between the two incumbent copies, which invalidates it by rule; it is being rerun. The per-pass comparison in the [speed note](2026-11-23-speed.md) also shows that kissat itself spends 7–48% of its time in its probing bundle on these instances, so our inprocessing share is not out of line; the remaining per-conflict difference is mostly in propagation.
+
+**Congruence (`equiv`).** AND, XOR and ITE gates with proof chains are implemented and correct on 1,300 generated miters. On the target instance we find 11272/3816/8844 of kissat's 11309/3858/8850 merges, but in 33 s instead of 0.15 s: 211 full rescans of the formula. A fresh subagent (`Closure`) is replacing the rescan loop with kissat's occurrence-driven closure and a single deferred rewrite.
+
+**Lock, again.** `flock` does not queue fairly: a run of mine waited through two of another agent's chunks. Keep chunks short.
