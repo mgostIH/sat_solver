@@ -35,7 +35,7 @@ fn verdict(record: &Value) -> Result<Verdict, Box<dyn Error>> {
         Some("sat_verified" | "unsat_proof_verified") => Ok(Verdict::Verified),
         Some("unsat_unchecked" | "unsat_proof_inconclusive") => Ok(Verdict::Unchecked),
         Some("timeout" | "unknown") => Ok(Verdict::TimeoutUnknown),
-        Some("crash") => Ok(Verdict::Crash),
+        Some("crash" | "unsat_proof_missing") => Ok(Verdict::Crash),
         Some("sat_invalid_model" | "unsat_proof_failed" | "inconsistent") => Ok(Verdict::Wrong),
         other => Err(format!("unrecognized verdict: {other:?}").into()),
     }

@@ -35,12 +35,15 @@ scripts/gen-dev-suite.sh                  # regenerate benchmarks/generated/dev
 scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev   # competition sets, see benchmarks/README.md
 scripts/setup-worktree.sh [DIR]           # once per checkout/worktree: target/ on tmpfs, no sccache, shared .cache
 target/release/sat-gen php holes=9 > /tmp/x.cnf
-target/release/sat-solver /tmp/x.cnf /tmp/x.drat && tools/bin/drat-trim /tmp/x.cnf /tmp/x.drat
+target/release/sat-solver /tmp/x.cnf /tmp/x.drat; echo "exit $?"  # require UNSAT, exit 20
+target/release/sat-bench check-proof /tmp/x.cnf /tmp/x.drat
 target/release/sat-bench run --solver 'ours=target/release/sat-solver {input} {proof}' \
   --solver 'kissat=tools/bin/kissat -q {input} {proof}' --instances DIR --timeout 60 \
   --proof-check --out runs/NAME.jsonl --tag NAME
 target/release/sat-bench summarize runs/NAME.jsonl
 ```
+
+Raw drat-trim on the original input is not accepted as evidence: it can parse a different formula than the project parser.
 
 Python is allowed only where it is clearly the better tool, for example plotting or reproducing a paper's reference code. Always run it via `uv` (`uv run`, `uv add`), never a global pip.
 

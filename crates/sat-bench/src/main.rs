@@ -48,6 +48,17 @@ enum Action {
     /// Verdicts distinguish verified SAT/proofs, unchecked UNSAT, invalid
     /// models/proofs, inconsistent answers, timeouts, crashes, and unknowns.
     Run(RunArgs),
+    /// Check a proof against the independently parsed and canonicalized input.
+    CheckProof {
+        input: PathBuf,
+        proof: PathBuf,
+        #[arg(long, default_value = "tools/bin/drat-trim")]
+        drat_trim: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        #[arg(long)]
+        forward: bool,
+    },
     /// Run a paired sequential race, or replay recorded runs.
     Race(race::RaceArgs),
     /// Analyze a complete paired confirmation against its cohort manifests.
@@ -319,9 +330,11 @@ fn process(cmd: &mut Command, timeout: f64) -> Result<Process> {
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum ProofCheck {
     Verified,
-    /// The checker positively rejected the proof (or the solver wrote none).
+    /// The checker positively rejected the proof.
     Rejected,
-    /// The checker could not decide: it timed out or could not be run. Not evidence of a wrong answer.
+    /// The requested solver artifact was not produced.
+    Missing,
+    /// The checker could not decide. Not evidence of a wrong answer.
     Inconclusive,
 }
 
@@ -352,6 +365,7 @@ fn classify(
         Status::Unsat => match proof {
             Some(ProofCheck::Verified) => "unsat_proof_verified",
             Some(ProofCheck::Rejected) => "unsat_proof_failed",
+            Some(ProofCheck::Missing) => "unsat_proof_missing",
             Some(ProofCheck::Inconclusive) => "unsat_proof_inconclusive",
             None => "unsat_unchecked",
         },
@@ -422,30 +436,32 @@ fn canonical_cnf(instance: &Instance, temp: &Path) -> Result<tempfile::NamedTemp
     Ok(file)
 }
 
-fn check_proof(args: &RunArgs, instance: &Instance, proof: &Path, temp: &Path) -> (ProofCheck, Value) {
-    if instance.cnf.clauses().any(|clause| clause.is_empty()) {
-        return (ProofCheck::Verified, json!({"verified": true, "trivial": "input contains the empty clause"}));
-    }
+fn check_proof(checker: &Path, timeout: u64, forward: bool, instance: &Instance, proof: &Path, temp: &Path) -> (ProofCheck, Value) {
     if !proof.is_file() {
-        return (ProofCheck::Rejected, json!({"verified": false, "error": "proof file missing"}));
+        return (ProofCheck::Missing, json!({"verified": false, "error": "proof file missing"}));
     }
     let result = (|| -> Result<Process> {
         let input = canonical_cnf(instance, temp)?;
-        let mut command = Command::new(&args.drat_trim);
-        command.arg(input.path()).arg(proof).arg("-t").arg(args.proof_timeout.to_string());
-        process(&mut command, args.proof_timeout as f64 + 1.0)
+        let mut command = Command::new(checker);
+        command.arg(input.path()).arg(proof).arg("-t").arg(timeout.to_string());
+        if forward {
+            command.arg("-f");
+        }
+        process(&mut command, timeout as f64 + 1.0)
     })();
     match result {
         Ok(process) => {
             let output = String::from_utf8_lossy(&process.stdout);
             let says = |verdict: &str| output.lines().any(|line| line.trim() == verdict);
             // drat-trim reports its own time limit as `s TIMEOUT` with exit code 0.
-            let check = if process.timeout || says("s TIMEOUT") {
+            let check = if process.timeout || process.signal.is_some() || process.truncated || says("s TIMEOUT") {
                 ProofCheck::Inconclusive
+            } else if says("s NOT VERIFIED") {
+                ProofCheck::Rejected
             } else if process.exit == Some(0) && says("s VERIFIED") {
                 ProofCheck::Verified
             } else {
-                ProofCheck::Rejected
+                ProofCheck::Inconclusive
             };
             let info = json!({
                 "verified": check == ProofCheck::Verified,
@@ -541,7 +557,11 @@ fn run_one(args: &RunArgs, solver: &Solver, instance: &Instance, index: usize, t
                 && args.proof_check
                 && (solver.template.contains("{proof}") || instance.cnf.clauses().any(|clause| clause.is_empty()))
             {
-                let (check, info) = check_proof(args, instance, &proof, temp);
+                let (check, info) = if !solver.template.contains("{proof}") {
+                    (ProofCheck::Verified, json!({"verified": true, "trivial": "input contains the empty clause"}))
+                } else {
+                    check_proof(&args.drat_trim, args.proof_timeout, false, instance, &proof, temp)
+                };
                 proof_check = Some(check);
                 proof_info = info;
             }
@@ -656,6 +676,25 @@ fn run(args: RunArgs) -> Result<()> {
 fn main() {
     let result: Result<bool> = match Cli::parse().action {
         Action::Run(args) => run(args).map(|()| false),
+        Action::CheckProof { input, proof, drat_trim, timeout, forward } => {
+            let result = (|| -> Result<ProofCheck> {
+                let temp = tempfile::tempdir()?;
+                let instance = load_instance(&input, temp.path())?;
+                let (check, info) = check_proof(&drat_trim, timeout, forward, &instance, &proof, temp.path());
+                if check == ProofCheck::Missing {
+                    return Err("proof file missing".into());
+                }
+                eprintln!("{info}");
+                Ok(check)
+            })();
+            match result {
+                Ok(ProofCheck::Verified) => { println!("verified"); Ok(false) }
+                Ok(ProofCheck::Rejected) => { println!("rejected"); Ok(true) }
+                Ok(ProofCheck::Inconclusive) => { println!("inconclusive"); std::process::exit(3) }
+                Ok(ProofCheck::Missing) => unreachable!(),
+                Err(e) => Err(e),
+            }
+        }
         Action::Race(args) => race::race(args).map(|()| false),
         Action::Confirm(args) => confirm::confirm(args),
         Action::Summarize { files, timeout } => summary::summarize(&files, timeout).map_err(|e| e.to_string().into()),
@@ -673,6 +712,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checker_requires_explicit_verdict_and_canonical_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.cnf");
+        let proof = temp.path().join("proof");
+        let checker = temp.path().join("checker");
+        fs::write(&input, "p cnf 2 2\n1\nc comment\n2 0\n-1 0\n").unwrap();
+        fs::write(&proof, "").unwrap();
+        let instance = load_instance(&input, temp.path()).unwrap();
+        let run = |script: &str| {
+            fs::write(&checker, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+            check_proof(&checker, 5, false, &instance, &proof, temp.path()).0
+        };
+        assert_eq!(run("grep -q '^1 2 0$' \"$1\" && echo 's VERIFIED'"), ProofCheck::Verified);
+        assert_eq!(run("echo 's NOT VERIFIED'; exit 1"), ProofCheck::Rejected);
+        assert_eq!(run("echo 'out of memory' >&2; exit 1"), ProofCheck::Inconclusive);
+        assert_eq!(run("kill -9 $$"), ProofCheck::Inconclusive);
+        fs::remove_file(&proof).unwrap();
+        assert_eq!(check_proof(&checker, 5, false, &instance, &proof, temp.path()).0, ProofCheck::Missing);
+    }
     #[test]
     fn verdicts_reject_bad_claims() {
         let mut p = Process { exit: Some(10), ..Process::default() };
