@@ -217,7 +217,7 @@ Raw evidence next to this note: `2026-11-23-hard-structure-runs.jsonl`,
 After merging main, the wrapper was changed to reject malformed PR clauses and
 discard empty PR output clauses, explicitly label all UNSAT as unchecked, and
 independently validate every SAT witness against canonical original input.
-The scanner now stops at `%`, accepts tab-separated headers, rejects an
+The scanner now stops at `%`, accepts tab-separated headers and an
 unterminated final clause, and emits accurate OPB counts. Optional tool builds
 now use temporary build directories and atomic binary publication; failure
 does not replace an existing binary or prevent the other optional builds.
@@ -260,3 +260,12 @@ All five again returned `unsat_unchecked`: PR `b5c3e33e` 8.32 s,
 `9a296539` 23.59 s, `116bae11` 27.51 s; PB `116bae11` 0.045 s and
 `50d081a4` 0.045 s. These replays confirm the reported outcomes, not their
 proofs; no DPR, DRAT or VeriPB proof was checked.
+
+Follow-up edge-case fixes: canonicalization accepts an unterminated final
+clause as the harness's relaxed parser does; a zero-variable CaDiCaL SAT
+answer without a model line is emitted with `v 0`; OPB retains the declared
+CNF variable bound, and encodes an empty clause as `>= 1 ;` without a new
+variable. `uv run scripts/test_hard_common.py` passed all six regression
+tests. A separate zero-variable empty-clause replay,
+`uv run scripts/hard-reason.py pb-opb /tmp/hard-zero-contradiction.cnf`
+with input `p cnf 0 1\n0\n`, returned `unsat_unchecked` (exit 20).

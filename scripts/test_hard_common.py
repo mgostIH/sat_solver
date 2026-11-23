@@ -36,8 +36,34 @@ class HardCommonTests(unittest.TestCase):
             module.opb(canonical, output, module.scan(canonical))
             self.assertEqual(output.read_text().splitlines()[0], '* #variable= 3 #constraint= 2')
             source.write_text('p cnf 1 1\n1\n')
-            with self.assertRaises(ValueError):
-                list(module.clauses(source))
+            self.assertEqual(list(module.clauses(source)), [[1]])
+            self.assertEqual(canonicalize(source, canonical), [1, 1])
+            self.assertEqual(canonical.read_text().splitlines()[1:], ['1 0'])
+
+    def test_opb_preserves_declared_domain_and_constant_conflict(self):
+        spec = importlib.util.spec_from_file_location('hard_structure', Path(__file__).with_name('hard-structure.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as d:
+            source, output = Path(d) / 'input.cnf', Path(d) / 'output.opb'
+            source.write_text('p cnf 4 1\n1 0\n')
+            module.opb(source, output, module.scan(source))
+            self.assertEqual(output.read_text().splitlines()[0], '* #variable= 4 #constraint= 1')
+            source.write_text('p cnf 0 1\n0\n')
+            module.opb(source, output, module.scan(source))
+            self.assertEqual(output.read_text().splitlines(), ['* #variable= 0 #constraint= 1', '>= 1 ;'])
+
+    def test_cadical_empty_formula_witness(self):
+        root = Path(__file__).resolve().parent.parent
+        if not (root / 'tools/bin/cadical').exists():
+            self.skipTest('CaDiCaL not installed')
+        with tempfile.TemporaryDirectory() as d:
+            cnf = Path(d) / 'empty.cnf'
+            cnf.write_text('p cnf 0 0\n')
+            proc = subprocess.run(['uv', 'run', str(root / 'scripts/hard-reason.py'),
+                                   'cadical-factor', str(cnf)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 10, proc.stderr)
+            self.assertIn('v 0', proc.stdout)
 
     def test_empty_and_invalid_witnesses(self):
         with tempfile.TemporaryDirectory() as d:

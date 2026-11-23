@@ -20,6 +20,8 @@ def report(proc, cnf, text=None, code=None):
     text = proc.stdout.decode(errors='replace') if text is None else text
     code = proc.returncode if code is None else code
     if code == 10:
+        if original_vars == 0 and not any(line.split()[:1] == ['v'] for line in text.splitlines()):
+            text = text.rstrip('\n') + '\nv 0\n'
         try:
             validate_sat(cnf, text)
         except ValueError as error:

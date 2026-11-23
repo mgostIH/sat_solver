@@ -32,7 +32,7 @@ def clauses(path):
                     yield pending
                     pending = []
     if pending:
-        raise ValueError('unterminated clause')
+        yield pending
 
 
 def scan(path):
@@ -108,14 +108,14 @@ def opb(path, output, data):
             if len(c) == 2 and c[0] < 0 and c[1] < 0 and tuple(sorted((-c[0], -c[1]))) in removed:
                 continue
             if not c:
-                yield [1], '0 x1 >= 1 ;\n'
+                yield [], '>= 1 ;\n'
             else:
                 yield c, (' '.join(f'{"+1" if x > 0 else "-1"} x{abs(x)}' for x in c)
                           + f' >= {1 - sum(x < 0 for x in c)} ;\n')
-    variables = count = 0
-    for c, _ in constraints():
-        variables = max(variables, max(map(abs, c), default=0))
-        count += 1
+    with open(path) as f:
+        header = next(line.split() for line in f if line.split()[:2] == ['p', 'cnf'])
+    variables = int(header[2])
+    count = sum(1 for _ in constraints())
     with open(output, 'w') as out:
         out.write(f'* #variable= {variables} #constraint= {count}\n')
         for _, text in constraints():

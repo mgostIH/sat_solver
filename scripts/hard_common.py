@@ -46,7 +46,8 @@ def canonicalize(source, target):
                     pending.clear()
                     count += 1
         if pending:
-            raise ValueError('unterminated clause')
+            out.write(' '.join(pending) + ' 0\n')
+            count += 1
         if declared is None:
             raise ValueError('CNF header missing')
         variables = max(variables, declared)
