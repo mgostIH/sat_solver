@@ -53,12 +53,23 @@ fn commit_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) ->
     })
 }
 
+/// Hard cap on one pass.
+const PASS_TICKS: u64 = 5_000_000_000;
+/// Work a pass may spend before its first profitable replacement. Reaching kissat's
+/// reduction on reg-n takes 0.8 G ticks; a formula with nothing to factor (5.2M binary
+/// clauses of an affine plane) would otherwise burn the whole pass cap, 34 s.
+const IDLE_TICKS: u64 = 100_000_000;
+/// Further work earned by each clause a replacement removes (reg-n needs about 1,750).
+const TICKS_PER_REMOVED_CLAUSE: u64 = 10_000;
+
 impl Solver {
     pub(super) fn factor(&mut self) {
-        self.factor_with_budget(5_000_000_000);
+        self.factor_with_budget(PASS_TICKS, IDLE_TICKS);
     }
 
-    fn factor_with_budget(&mut self, pass_budget: u64) {
+    fn factor_with_budget(&mut self, pass_budget: u64, idle_budget: u64) {
+        // Candidate selection stops once the work exceeds what progress has earned.
+        let mut allowance = idle_budget;
         // The setup and all candidate scans count towards the global work limit.
         let mut ticks = 1u64;
         let user_budget = self.work_limit.map(|n| n.saturating_sub(self.stats.work_ticks()));
@@ -171,7 +182,7 @@ impl Solver {
             if versions[first] != version {
                 continue;
             }
-            if limit.interrupted(ticks, false) {
+            if limit.interrupted(ticks, false) || ticks >= allowance {
                 break;
             }
             let first_lit = Lit::from_code(first as u32);
@@ -242,6 +253,8 @@ impl Solver {
                     .copied()
                     .filter(|&lit| match_counts[lit] >= 2)
                     .max_by_key(|&lit| (match_counts[lit], occurrences[lit].len(), std::cmp::Reverse(lit)));
+                // Every counted row is one clause to recover below; the scan can stop there.
+                let wanted = next.map_or(0, |lit| match_counts[lit]);
                 for lit in matched_lits.drain(..) {
                     match_counts[lit] = 0;
                 }
@@ -271,6 +284,9 @@ impl Solver {
                     if let Some((remainder, mut row)) = quotient.remove_entry(&remainder[..size]) {
                         row.push(cref);
                         next_quotient.insert(remainder, row);
+                        if next_quotient.len() == wanted {
+                            break;
+                        }
                     }
                 }
                 if limit.interrupted(ticks, false) {
@@ -389,7 +405,9 @@ impl Solver {
                 }
             }
             self.stats.factor_variables += 1;
-            self.stats.factor_clauses_removed += removed_count - factors.len() as u64 - quotient_count;
+            let net_removed = removed_count - factors.len() as u64 - quotient_count;
+            self.stats.factor_clauses_removed += net_removed;
+            allowance = allowance.saturating_add(net_removed.saturating_mul(TICKS_PER_REMOVED_CLAUSE));
             self.stats.factor_literals_removed += removed_literals.saturating_sub(added_literals);
             self.subsume_dirty = true;
         }
@@ -450,7 +468,7 @@ mod tests {
         let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
         clique(&mut solver, 30);
         // Include the charged duplicate-index scan before matrix growth.
-        solver.factor_with_budget(6_000);
+        solver.factor_with_budget(6_000, u64::MAX);
         assert_eq!(solver.stats.factor_ticks, 6_000);
         assert!(solver.stats.factor_variables > 0);
         assert!(solver.stats.factor_clauses_removed > 0);
@@ -461,6 +479,26 @@ mod tests {
         assert!(!limit.allow_commit(10, Some(10)));
         limit.deadline = Some(Instant::now());
         assert!(!limit.allow_commit(10, None));
+    }
+
+    #[test]
+    fn pass_without_progress_stops_at_the_idle_allowance() {
+        // A long cycle of binary clauses: every literal is a candidate, no matrix exists.
+        let run = |idle_budget: u64| {
+            let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
+            let n = 20_000;
+            for a in 0..n {
+                solver.add_clause(&[Var::from_index(a).negative(), Var::from_index((a + 1) % n).negative()]);
+            }
+            solver.factor_with_budget(u64::MAX, idle_budget);
+            assert_eq!(solver.stats.factor_variables, 0);
+            solver.stats.factor_ticks
+        };
+        let unbounded = run(u64::MAX);
+        let idle_budget = unbounded / 2;
+        let bounded = run(idle_budget);
+        assert!(bounded >= idle_budget);
+        assert!(bounded < idle_budget + 1_000);
     }
 
     #[test]
