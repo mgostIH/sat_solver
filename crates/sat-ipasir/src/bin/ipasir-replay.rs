@@ -1,7 +1,8 @@
 //! ICNF stream grammar shared with scripts/ipasir-reference.c: after a `p inccnf`
-//! header, whitespace separates signed i32 literals, `0` ends a permanent clause,
-//! and `a` starts an assumption query ended by `0`. Records can cross lines or
-//! share a line. Blank lines and lines beginning with `c` after trimming are ignored.
+//! header, ASCII whitespace separates signed i32 literals, `0` ends a permanent
+//! clause, and `a` starts an assumption query ended by `0`. Records can cross
+//! lines or share a line. NUL bytes are invalid. Blank lines and lines beginning
+//! with `c` after trimming ASCII whitespace are ignored.
 
 use sat_ipasir::{ipasir_add, ipasir_assume, ipasir_init, ipasir_release, ipasir_solve};
 use std::io::{self, BufRead};
@@ -18,7 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut header = false;
         for line in input.lines() {
             let line = line?;
-            let line = line.trim();
+            if line.contains('\0') {
+                return Err("NUL byte in ICNF input".into());
+            }
+            let line = line.trim_ascii();
             if line.is_empty() || line.starts_with('c') {
                 continue;
             }
@@ -29,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 header = true;
                 continue;
             }
-            for token in line.split_whitespace() {
+            for token in line.split_ascii_whitespace() {
                 if token == "a" {
                     if assumption || clause_pending {
                         return Err("assumption query inside an unfinished clause".into());

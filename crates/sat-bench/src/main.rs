@@ -49,6 +49,8 @@ enum Action {
     /// models/proofs, inconsistent answers, timeouts, crashes, and unknowns.
     Run(RunArgs),
     /// Check a proof against the independently parsed and canonicalized input.
+    ///
+    /// Exit codes: 0 verified, 1 rejected, 2 error, 3 inconclusive.
     CheckProof {
         input: PathBuf,
         proof: PathBuf,
@@ -694,6 +696,17 @@ fn main() {
             let result = (|| -> Result<ProofCheck> {
                 let temp = tempfile::tempdir()?;
                 let instance = load_instance(&input, temp.path())?;
+                println!("input: {} sha256={}", input.display(), sha_file(&input)?);
+                println!("proof: {} sha256={}", proof.display(), sha_file(&proof)?);
+                println!(
+                    "relaxed parsing: {}",
+                    instance.warnings.iter().any(|w| w.starts_with("strict DIMACS parsing failed:"))
+                );
+                println!(
+                    "This verifies a proof stream against a formula; it does not establish whether the solver answered UNSAT."
+                );
+                let canonical = canonical_cnf(&instance, temp.path())?;
+                println!("canonical formula sha256={}", sha_file(canonical.path())?);
                 let (check, info) = check_proof(&drat_trim, timeout, forward, &instance, &proof, temp.path());
                 if check == ProofCheck::Missing {
                     return Err("proof file missing".into());

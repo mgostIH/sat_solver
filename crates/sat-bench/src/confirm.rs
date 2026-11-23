@@ -193,6 +193,7 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
     manifest(&args.control, 1, &mut instances)?;
     let mut issues = Vec::new();
     let mut records: BTreeMap<(String, u64, usize), Value> = BTreeMap::new();
+    let mut arm_identity: [Option<(String, String)>; 2] = [None, None];
     let repeats: BTreeSet<u64> = (0..args.repeat).collect();
     for path in &args.files {
         for (line_no, line) in BufReader::new(fs::File::open(path)?).lines().enumerate() {
@@ -213,6 +214,23 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
                 issues.push(format!("unexpected arm {name}"));
                 continue;
             };
+            match (v["solver"]["command"].as_str(), v["solver"]["sha256"].as_str()) {
+                (Some(command), Some(digest)) if !command.is_empty() && !digest.is_empty() => {
+                    let identity = (command.to_owned(), digest.to_owned());
+                    match &arm_identity[arm] {
+                        None => arm_identity[arm] = Some(identity),
+                        Some(expected) if *expected != identity => issues.push(format!(
+                            "{}:{}: {name}: solver command or digest differs from arm identity",
+                            path.display(),
+                            line_no + 1
+                        )),
+                        _ => {}
+                    }
+                }
+                _ => {
+                    issues.push(format!("{}:{}: {name}: missing solver command or digest", path.display(), line_no + 1))
+                }
+            }
             let path_str = v["instance"]["path"].as_str().unwrap_or("");
             let input_sha = v["instance"]["sha256"].as_str().unwrap_or("");
             let source_sha = sha_file(Path::new(path_str)).ok();
@@ -297,13 +315,13 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
             let sign =
                 race::block_sign(sa, sb, a["wall_seconds"].as_f64().unwrap(), b["wall_seconds"].as_f64().unwrap(), 1.0);
             let coverage = i8::from(sb) - i8::from(sa);
-            let family_flips = flips.entry(info.family.clone()).or_default();
-            if coverage > 0 {
-                family_flips[0] += 1;
-            } else if coverage < 0 {
-                family_flips[1] += 1;
-            }
             if info.cohort == 0 {
+                let family_flips = flips.entry(info.family.clone()).or_default();
+                if coverage > 0 {
+                    family_flips[0] += 1;
+                } else if coverage < 0 {
+                    family_flips[1] += 1;
+                }
                 let group = groups.entry(info.family.clone()).or_default();
                 group.0 += 1;
                 for (i, score) in [sign, coverage].into_iter().enumerate() {
@@ -424,7 +442,7 @@ mod tests {
         fs::write(&control, "hash\tfamily\tresult\nb\ttwo\tsat\n").unwrap();
         let record = |hash: &str, arm: &str| {
             json!({
-                "instance": {"path": format!("{hash}.cnf.xz"), "sha256": hash}, "solver": {"name": arm},
+                "instance": {"path": format!("{hash}.cnf.xz"), "sha256": hash}, "solver": {"name": arm, "command": arm, "sha256": arm},
                 "repeat": 0, "verdict": "sat_verified", "claimed_status": "SAT",
                 "wall_seconds": 1.0, "timeout_seconds":100, "jobs":1, "error": null
             })
@@ -450,6 +468,12 @@ mod tests {
         let cc = record("c", "candidate");
         fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n{c}\n{cc}\n")).unwrap();
         assert!(!confirm(args()).unwrap());
+        for field in ["command", "sha256"] {
+            let mut changed = cc.clone();
+            changed["solver"][field] = json!("different");
+            fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n{c}\n{changed}\n")).unwrap();
+            assert!(confirm(args()).unwrap());
+        }
         fs::write(&file, format!("{a}\n{ac}\n{b}\n{c}\n{cc}\n")).unwrap();
         assert!(confirm(args()).unwrap());
         fs::write(&file, format!("{a}\n{a}\n{ac}\n{b}\n{bc}\n{c}\n{cc}\n")).unwrap();

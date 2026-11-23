@@ -12,14 +12,16 @@ mkdir -p "$ROOT/runs"
 OUT="$ROOT/runs/race-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 jobs="${JOBS:-16}"
 [[ "${BUDGET:-time}" == ticks ]] && jobs="${JOBS:-32}"
+replay=0
 args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
   case "${args[i]}" in
     --jobs) ((i+=1)); jobs="${args[i]}" ;;
     --jobs=*) jobs="${args[i]#--jobs=}" ;;
+    --replay|--replay=*) replay=1 ;;
   esac
 done
-if ((jobs > 4)); then
+if ((jobs > 4 && !replay)); then
   exec 9>/tmp/sat-machine.lock
   /usr/bin/flock 9
 fi

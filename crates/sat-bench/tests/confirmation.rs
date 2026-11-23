@@ -10,6 +10,8 @@ fn controls_cannot_promote_and_unequal_budgets_fail() {
         for line in data.lines() {
             let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
             record["jobs"] = 1.into();
+            record["solver"]["command"] = record["solver"]["name"].clone();
+            record["solver"]["sha256"] = record["solver"]["name"].clone();
             writeln!(input, "{record}").unwrap();
         }
         let output = Command::new(env!("CARGO_BIN_EXE_sat-bench"))
@@ -26,4 +28,37 @@ fn controls_cannot_promote_and_unequal_budgets_fail() {
         assert!(stdout.contains("DO NOT PROMOTE"), "{stdout}");
         assert!(stdout.contains(if valid { "integrity: true" } else { "integrity: false" }), "{stdout}");
     }
+}
+
+#[test]
+fn control_flips_do_not_enter_primary_family_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let set = dir.path().join("set");
+    let control = dir.path().join("control");
+    let input = dir.path().join("records");
+    std::fs::write(&set, "hash\tfamily\tresult\na\tfamily-one\tsat\nb\tfamily-two\tsat\n").unwrap();
+    std::fs::write(&control, "hash\tfamily\tresult\nc\tfamily-one\tsat\n").unwrap();
+    let mut file = std::fs::File::create(&input).unwrap();
+    for hash in ["a", "b", "c"] {
+        for arm in ["base", "candidate"] {
+            let lost = hash == "c" && arm == "candidate";
+            let record = serde_json::json!({"instance":{"path":hash,"sha256":hash},
+                "solver":{"name":arm,"command":arm,"sha256":arm},"repeat":0,"jobs":1,
+                "timeout_seconds":100,"wall_seconds":1,"error":null,
+                "claimed_status": if lost { None } else { Some("SAT") },
+                "verdict": if lost { "timeout" } else { "sat_verified" }});
+            writeln!(file, "{record}").unwrap();
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_sat-bench"))
+        .args(["confirm", "--incumbent", "base", "--candidate", "candidate", "--set"])
+        .arg(set)
+        .arg("--control")
+        .arg(control)
+        .args(["--draws", "9"])
+        .arg(input)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("| family-one | 1 | 0 | 0/0 |"), "{text}");
 }

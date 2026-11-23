@@ -35,8 +35,8 @@ fn verdict(record: &Value) -> Result<Verdict, Box<dyn Error>> {
         Some("sat_verified" | "unsat_proof_verified") => Ok(Verdict::Verified),
         Some("unsat_unchecked" | "unsat_proof_inconclusive") => Ok(Verdict::Unchecked),
         Some("timeout" | "unknown") => Ok(Verdict::TimeoutUnknown),
-        Some("crash" | "unsat_proof_missing") => Ok(Verdict::Crash),
-        Some("sat_invalid_model" | "unsat_proof_failed" | "inconsistent") => Ok(Verdict::Wrong),
+        Some("crash") => Ok(Verdict::Crash),
+        Some("sat_invalid_model" | "unsat_proof_failed" | "unsat_proof_missing" | "inconsistent") => Ok(Verdict::Wrong),
         other => Err(format!("unrecognized verdict: {other:?}").into()),
     }
 }
@@ -62,6 +62,7 @@ struct Summary {
     groups: BTreeMap<(String, String), Vec<Run>>,
     instances: BTreeMap<String, Instance>,
     manifest: Option<BTreeMap<String, Status>>,
+    manifest_ids: BTreeMap<String, String>,
 }
 
 fn required_str<'a>(record: &'a Value, pointer: &str) -> Result<&'a str, Box<dyn Error>> {
@@ -74,15 +75,30 @@ impl Summary {
         let path = required_str(record, "/instance/path")?.to_owned();
         let solver = required_str(record, "/solver/name")?.to_owned();
         let tag = record.get("tag").and_then(Value::as_str).unwrap_or("").to_owned();
-        let cohort_key = self.manifest.as_ref().and_then(|manifest| {
-            if manifest.contains_key(&hash) {
+        let cohort_key = if let Some(manifest) = &self.manifest {
+            let stem =
+                Path::new(&path).file_name().and_then(|s| s.to_str()).and_then(|s| s.split('.').next()).unwrap_or("");
+            let key = if manifest.contains_key(&hash) {
                 Some(hash.clone())
+            } else if let Some(key) = self.manifest_ids.get(stem) {
+                Some(key.clone())
             } else {
                 super::sha_file(Path::new(&path)).ok().filter(|sha| manifest.contains_key(sha))
-            }
-        });
+            };
+            Some(key.ok_or_else(|| format!("instance {path} ({hash}) not found in manifest"))?)
+        } else {
+            None
+        };
         let status = Status::from_record(record);
-        let verdict = verdict(record)?;
+        let mut verdict = verdict(record)?;
+        if matches!(verdict, Verdict::Verified | Verdict::Unchecked)
+            && cohort_key
+                .as_ref()
+                .and_then(|key| self.manifest.as_ref()?.get(key))
+                .is_some_and(|expected| Some(*expected) != status)
+        {
+            verdict = Verdict::Wrong;
+        }
         let instance = self.instances.entry(hash.clone()).or_default();
         instance.paths.insert(path);
         if let Some(status) = status {
@@ -217,11 +233,15 @@ pub fn summarize(files: &[PathBuf], timeout: Option<f64>, manifest: Option<&Path
         let mut lines = text.lines();
         let header: Vec<_> = lines.next().ok_or("empty manifest")?.split('\t').collect();
         let column = |name| header.iter().position(|x| *x == name).ok_or_else(|| format!("missing {name} column"));
-        let (sha, result) = (column("sha256")?, column("result")?);
+        let (id, sha, result) = (column("hash")?, column("sha256")?, column("result")?);
         let mut entries = BTreeMap::new();
         for line in lines {
             let fields: Vec<_> = line.split('\t').collect();
             let key = fields.get(sha).ok_or("missing sha256")?.to_string();
+            let identifier = fields.get(id).ok_or("missing hash")?.to_string();
+            if identifier.is_empty() || summary.manifest_ids.insert(identifier, key.clone()).is_some() {
+                return Err("empty or duplicate manifest hash".into());
+            }
             let status = match fields.get(result).map(|s| s.to_ascii_uppercase()).as_deref() {
                 Some("SAT") => Status::Sat,
                 Some("UNSAT") => Status::Unsat,
@@ -260,6 +280,22 @@ mod tests {
         json!({"instance": {"sha256": hash, "path": hash}, "solver": {"name": solver},
             "tag": "test", "claimed_status": status, "verdict": verdict,
             "wall_seconds": wall, "timeout_seconds": timeout})
+    }
+    #[test]
+    fn manifest_conflict_and_archived_paths_fail_closed() {
+        let mut summary = Summary {
+            manifest: Some([("source-sha".into(), Status::Sat)].into()),
+            manifest_ids: [("gbd".into(), "source-sha".into())].into(),
+            ..Summary::default()
+        };
+        let mut row = record("plain-sha", "a", Some("UNSAT"), "unsat_unchecked", 1.0, 10.0);
+        row["instance"]["path"] = json!("/old/checkout/gbd.cnf.xz");
+        summary.add(&row).unwrap();
+        assert!(summary.has_issues());
+        assert_eq!(summary.par2(&summary.groups[&("a".into(), "test".into())], Some(Status::Sat), None), Some(20.0));
+        row["instance"]["path"] = json!("/old/checkout/unknown.cnf.xz");
+        assert!(summary.add(&row).is_err());
+        assert_eq!(verdict(&json!({"verdict":"unsat_proof_missing"})).unwrap(), Verdict::Wrong);
     }
 
     #[test]

@@ -456,11 +456,6 @@ fn report(stats: &BTreeMap<String, Stats>) {
 
 fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<BTreeMap<String, Stats>> {
     let (blocks, names) = replay_blocks(args, family_map)?;
-    for block in &blocks {
-        if !block.records.contains_key(&args.incumbent) || names.iter().any(|name| !block.records.contains_key(name)) {
-            return Err("replay block missing paired record".into());
-        }
-    }
     let mut stats: BTreeMap<String, Stats> = names.into_iter().map(|n| (n, Stats::default())).collect();
     let mut out = args.out.as_ref().map(|p| OpenOptions::new().create(true).append(true).open(p)).transpose()?;
     let mut observed = 0;
@@ -475,6 +470,9 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
         } else {
             truncate(original_inc, full_limit)?
         };
+        if args.tick_limit.is_some() && original_inc["tick_limit"].as_u64().is_some_and(|n| n as f64 != full_limit) {
+            inc["race_extrapolated"] = json!(true);
+        }
         inc["race"] = json!({"block":index,"capped":false,"role":"incumbent","cached":false});
         let limit = capped_limit(args, &inc)?;
         let mut wrote_inc = false;
@@ -858,6 +856,64 @@ mod tests {
         .unwrap();
         let stats = simulate_replay(&args, &HashMap::new()).unwrap();
         assert_eq!(stats["fast"].decision, Some("better"));
+    }
+    #[test]
+    fn tick_extrapolation_marks_both_roles() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let output = tempfile::NamedTempFile::new().unwrap();
+        for name in ["base", "other"] {
+            writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":"x"},"repeat":0,"verdict":"sat_verified","wall_seconds":1.0,"work_ticks":5,"tick_limit":1000,"timeout_seconds":20.0})).unwrap();
+        }
+        let args = RaceArgs::try_parse_from([
+            "race",
+            "--incumbent",
+            "base",
+            "--replay",
+            file.path().to_str().unwrap(),
+            "--tick-limit",
+            "100",
+            "--out",
+            output.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        simulate_replay(&args, &HashMap::new()).unwrap();
+        let text = fs::read_to_string(output.path()).unwrap();
+        let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record["race_extrapolated"] == true));
+    }
+    #[test]
+    fn replay_accepts_records_after_one_arm_stops() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let output = tempfile::NamedTempFile::new().unwrap();
+        for i in 0..10 {
+            for (name, time) in [("base", 10.0), ("fast", 2.0), ("same", 10.0)] {
+                writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":format!("{i:064x}")},"repeat":0,"verdict":"sat_verified","wall_seconds":time,"timeout_seconds":20.0})).unwrap();
+            }
+        }
+        let make_args = |input: &Path, out: Option<&Path>| {
+            let mut args = vec![
+                "race",
+                "--incumbent",
+                "base",
+                "--replay",
+                input.to_str().unwrap(),
+                "--min-families",
+                "3",
+                "--min-nonties",
+                "3",
+                "--wave",
+                "1",
+            ];
+            if let Some(out) = out {
+                args.extend(["--out", out.to_str().unwrap()]);
+            }
+            RaceArgs::try_parse_from(args).unwrap()
+        };
+        simulate_replay(&make_args(file.path(), Some(output.path())), &HashMap::new()).unwrap();
+        let replay = simulate_replay(&make_args(output.path(), None), &HashMap::new()).unwrap();
+        assert_eq!(replay["fast"].decision, Some("better"));
+        assert_eq!(replay["same"].blocks, 10);
     }
     #[test]
     fn synthetic_replay_stops_on_clear_winner() {

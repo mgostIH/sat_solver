@@ -17,7 +17,9 @@ int main(int argc, char **argv) {
     char *line = NULL;
     size_t cap = 0;
     int query = 0, header = 0, assume = 0, clause_pending = 0;
-    while (getline(&line, &cap, input) >= 0) {
+    ssize_t length;
+    while ((length = getline(&line, &cap, input)) >= 0) {
+        if (memchr(line, '\0', (size_t)length)) return 1;
         char *p = line;
         while (isspace((unsigned char)*p)) p++;
         if (!*p || *p == 'c') continue;
