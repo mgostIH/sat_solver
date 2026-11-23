@@ -19,6 +19,7 @@ Research SAT solver in Rust. We explore CPU CDCL techniques, GPU-assisted compon
 | `sat-cli` | `sat-solver` binary (competition I/O, exit codes 10/20/0, error 1) | Checks every model before printing it. |
 | `sat-testkit` | Frozen RNG, generators, `sat-gen` binary, brute-force oracle, naive DRUP checker, metamorphic transforms | Must not depend on solver internals. |
 | `sat-bench` | `run` / `race` / `summarize`: supervised runs, paired sequential races, verdicts, JSONL, PAR-2 | |
+| `sat-ipasir` | IPASIR v1 C ABI over `sat-cdcl`; `ipasir-replay` binary for `.icnf` query streams | Maps the user's variable numbers to dense internal ones; exported learnt clauses never contain internal extension variables. |
 
 Add a crate when a real ownership or dependency boundary appears. A planned GPU crate (`sat-gpu`) must sit behind a cargo feature, so the default build needs no ROCm.
 
@@ -97,11 +98,12 @@ The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buy
 - **Mechanism before measurement.** A feature note starts with a counter table against the reference solver on at least three named instances (for example eliminated variables, equivalences found, restarts, propagations per conflict). A race lost by an implementation whose counters are far from the reference says nothing about the technique.
 - **Non-inferiority gate for a new default.** One locked run each on `dev-race` (20 s) and `dev-confirm` (100 s), incumbent arm run twice:
   - solved count not lower, and no family net-loses more than one instance;
-  - geometric-mean time ratio on commonly solved instances ≤ 1.10, for SAT and UNSAT separately;
+  - geometric-mean time ratio on commonly solved instances ≤ 1.10, for SAT and UNSAT separately, wherever at least 50 instances are commonly solved; with fewer (SAT run times are heavy-tailed: 13 instances gave 2.7 on a branch that improved every other measure) PAR-2 per status must not get worse instead;
+  - the unlabelled GBD bucket (`unknown`) is not a family; an UNSAT instance the incumbent solves and the candidate does not is named in the note and diagnosed afterwards;
   - every UNSAT answer the candidate reaches in under 3 s on `dev-race` proof-checked, plus the usual correctness gates.
 - **Report family flips.** List every family whose solved count changes by three or more. Pooled statistics hide whole-family effects.
 - **Ablate from the full configuration.** Features interact. Screen a feature as leave-one-out from everything-on, as well as add-one to the default.
-- **Wall-clock runs take the machine lock:** `flock /tmp/sat-machine.lock <command>` around every multi-job solver run, in chunks of at most about 20 minutes. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
+- **Wall-clock runs take the machine lock:** `/usr/bin/flock /tmp/sat-machine.lock <command>` around every multi-job solver run, in chunks of at most about 20 minutes. Use the binary by its full path: the omp harness's built-in `flock` keeps the lock until the whole shell job ends, which starved a waiting run for 30 minutes on 2026-11-23. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
 - **Do not review what is cheaper to run.** An experiment on dev data under one machine-hour needs a hypothesis and a stop criterion, not a design review.
 - **Prototype novel techniques on a strong host first** when that is cheaper: a CNF preprocessor in front of kissat, CaDiCaL's IPASIR-UP, or a patch to `tools/src/kissat`. Port what works.
 
@@ -116,7 +118,7 @@ The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buy
 ## Working alongside other agents
 
 - Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`, then `scripts/setup-worktree.sh ../sat_solver-<feature>`) so concurrent agents do not edit the same checkout. Remove the worktree once it is merged. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
-- One directing agent owns the plan and the merges to main. It runs at most two task subagents at a time.
+- One directing agent owns the plan and the merges to main. It runs at most three task subagents at a time (raised from two by the user on 2026-11-23; reviewers do not count).
 - Every code change gets a reviewer agent before it is committed to main, and so does any complex approach before it is built. For changes to proof logging, clause deletion, inprocessing or incrementality the review is adversarial: give the reviewer the invariants to attack.
 - The director appends what it did, and why, to a dated progress log in `docs/experiments/`.
 - Research branches start with a short plan in `docs/experiments/`: hypothesis, baseline, budget, correctness argument, stop criterion.

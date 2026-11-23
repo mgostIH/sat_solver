@@ -59,6 +59,7 @@ impl Solver {
                 || !self.ok
                 || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
                 || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || self.callback_terminated()
                 || self.work_limit_reached()
             {
                 break;
@@ -169,7 +170,7 @@ mod tests {
 
     #[test]
     fn skips_setup_when_budget_is_insufficient() {
-        let config = Config { probe: true, probe_min_effort: 1, probe_effort_permille: 0, ..Config::default() };
+        let config = Config { probe: true, probe_min_effort: 1, probe_effort_permille: 0, ..Config::baseline() };
         let mut solver = Solver::new(config);
         solver.ensure_vars(100);
         solver.stats.probe_rounds = 1;

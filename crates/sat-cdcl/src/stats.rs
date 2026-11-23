@@ -30,8 +30,13 @@ pub struct SweepRound {
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub solves: u64,
+    /// Successful lucky strategies: pure true, pure false, forward false,
+    /// forward true, backward false, backward true.
+    pub lucky_success: [u64; 6],
     pub decisions: u64,
     pub random_decisions: u64,
+    /// Focused random-decision sequences started.
+    pub random_sequences: u64,
     /// Literals dequeued by unit propagation.
     pub propagations: u64,
     /// Candidate literals inspected while searching for replacement watches.
@@ -189,8 +194,15 @@ impl fmt::Display for Stats {
         };
         let rows = [
             ("solves", self.solves.to_string()),
+            ("lucky_pure_true", self.lucky_success[0].to_string()),
+            ("lucky_pure_false", self.lucky_success[1].to_string()),
+            ("lucky_forward_false", self.lucky_success[2].to_string()),
+            ("lucky_forward_true", self.lucky_success[3].to_string()),
+            ("lucky_backward_false", self.lucky_success[4].to_string()),
+            ("lucky_backward_true", self.lucky_success[5].to_string()),
             ("decisions", self.decisions.to_string()),
             ("random_decisions", self.random_decisions.to_string()),
+            ("random_sequences", self.random_sequences.to_string()),
             ("propagations", self.propagations.to_string()),
             ("watch_replacement_probes", self.watch_replacement_probes.to_string()),
             ("conflicts", self.conflicts.to_string()),

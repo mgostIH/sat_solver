@@ -1,0 +1,16 @@
+[package]
+name = "sat-ipasir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sat-cdcl.workspace = true
+sat-types.workspace = true
+
+[dev-dependencies]
+sat-testkit.workspace = true

@@ -2,6 +2,10 @@
 /// a starting point for experiments, not tuned values.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Try bounded, reversible trivial assignments before preprocessing.
+    pub lucky: bool,
+    /// Use Kissat's focused random-decision sequences.
+    pub randec: bool,
     /// VSIDS decay factor applied after every conflict.
     pub var_decay: f64,
     /// Use a move-to-front variable queue in focused mode.
@@ -159,8 +163,31 @@ impl RestartPolicy {
 }
 
 impl Default for Config {
+    /// The recommended configuration: [`Config::baseline`] plus the techniques that passed
+    /// the non-inferiority gate (`docs/experiments/2026-11-23-default-promotion.md`).
     fn default() -> Config {
         Config {
+            lucky: true,
+            focused_vmtf: true,
+            kissat_restarts: true,
+            eager_subsume: true,
+            factor: true,
+            probe: true,
+            substitute: true,
+            eliminate: true,
+            ..Config::baseline()
+        }
+    }
+}
+
+impl Config {
+    /// The plain engine: mode switching, target phases, rephasing, subsumption, vivification,
+    /// shrinking and reason bumping, with every later technique off. Tests build on this so
+    /// each one exercises a known set of passes.
+    pub fn baseline() -> Config {
+        Config {
+            lucky: false,
+            randec: false,
             var_decay: 0.95,
             focused_vmtf: false,
             bump_reasons: true,

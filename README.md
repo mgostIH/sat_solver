@@ -2,7 +2,7 @@
 
 An exploratory research SAT solver in Rust. It combines a conventional CDCL core with experiments in stronger reasoning, data layout and GPU assistance. Over time it is meant to serve as the incremental back end of concolic execution.
 
-Status, 2026-11-22: a baseline CDCL solver (MiniSat/Glucose class) exists. Its output conventions are competition-compatible, it writes DRAT proofs, and it supports IPASIR-style assumptions. Supporting pieces are in place: a verification-first benchmark harness, pinned reference solvers, and a paper archive. GPU work hasn't started.
+Status, 2026-11-23: a CDCL solver with Kissat-style search and inprocessing. On the kissat-selected `dev-race` set at 20 s it solves about as many instances as CaDiCaL 3.1.0 and fewer than Kissat 4.0.4 (numbers and caveats in `docs/experiments/2026-11-23-project-review.md`). Its output conventions are competition-compatible, it writes DRAT proofs, and it supports IPASIR-style assumptions. Supporting pieces are in place: a verification-first benchmark harness, pinned reference solvers, and a paper archive. Work on techniques the reference solvers lack has just started; GPU work hasn't.
 
 ## Quick start
 
@@ -24,11 +24,12 @@ tools/bin/drat-trim /tmp/php9.cnf /tmp/php9.drat                         # s VER
 | Path | Contents |
 |---|---|
 | `crates/sat-types` | Literals, CNF, DIMACS I/O, solver-output parser, independent model checker |
-| `crates/sat-cdcl` | CDCL solver library: 2WL with blocking literals, binary watches, 1UIP + block-UIP shrinking + recursive minimisation, VSIDS + phase saving, focused/stable mode switching, target/best phases, rephasing with a ProbSAT walk, Glucose/Luby/reluctant-doubling restarts, root subsumption/strengthening, learnt-clause vivification, three-tier LBD reduction, DRAT, assumptions; opt-in: failed-literal probing, equivalent-literal substitution, saved-position watch scans |
+| `crates/sat-cdcl` | CDCL solver library. Search: 2WL with blocking literals, binary watches, 1UIP + block-UIP shrinking + recursive minimisation, VMTF in focused mode and VSIDS in stable mode, reason-side bumping, mode switching, target/best phases, rephasing with a ProbSAT walk, Kissat-style focused restarts with trail reuse and reluctant doubling in stable mode, three-tier LBD reduction, lucky phases before search. Inprocessing: subsumption/strengthening, eager subsumption of recent learnt clauses, learnt-clause vivification, failed-literal probing, equivalent-literal substitution, bounded variable elimination, structured bounded variable addition (factoring). DRAT, assumptions, terminate and learnt-clause callbacks. Opt-in: SAT sweeping, saved-position watch scans, random decision sequences (`--randec`) |
 | `crates/sat-cli` | `sat-solver` binary |
+| `crates/sat-ipasir` | IPASIR v1 C ABI (`ipasir.h`, static/dynamic library) over `sat-cdcl`, and `ipasir-replay` for incremental `.icnf` query streams |
 | `crates/sat-testkit` | `sat-gen` generators, brute-force oracle, naive DRUP checker, metamorphic transforms |
-| `crates/sat-bench` | `sat-bench` harness: supervised runs, model/proof verification, JSONL, PAR-2 summaries |
-| `scripts/` | Tool fetching (pinned), dev-suite generation |
+| `crates/sat-bench` | `sat-bench` harness: supervised runs, paired races, model/proof verification, JSONL, PAR-2 summaries |
+| `scripts/` | Tool fetching (pinned), benchmark-set selection, race and A/B wrappers |
 | `papers/` | PDFs, per-paper notes, BibTeX |
 | `docs/literature/` | Literature overviews (start with `README.md`) |
 | `docs/research-directions.md` | What we think is worth exploring, and how to evaluate it |
@@ -40,6 +41,6 @@ tools/bin/drat-trim /tmp/php9.cnf /tmp/php9.drat                         # s VER
 - Input is DIMACS CNF, in strict mode by default. `--relaxed` accepts common deviations such as a header mismatch or the SATLIB `%` marker.
 - Output follows the SAT Competition format: `s SATISFIABLE` / `s UNSATISFIABLE` / `s UNKNOWN`, `v` lines, and `c` comments. Exit codes are 10 for SAT, 20 for UNSAT, 0 for unknown and 1 for errors.
 - Proofs are DRAT in binary (default) or text form, checkable with `drat-trim`.
-- Learnt-clause vivification runs at scheduled restarts and can be disabled with `--no-vivify`; `--restart never` also disables scheduled inprocessing.
-- `--watch-saved-position` enables experimental circular replacement scans for long clauses; it is off by default and changes the search trajectory.
+- Every technique in the default configuration has a `--no-…` switch (`--no-lucky`, `--no-factor`, `--no-eliminate`, `--no-probe`, `--no-substitute`, `--no-eager-subsume`, `--no-focused-vmtf`, `--no-kissat-restarts`, `--no-vivify`, `--no-subsume`, `--no-shrink`, `--no-bump-reasons`). `--baseline` starts from the plain engine without lucky and the seven promoted techniques. `--restart never` also disables scheduled inprocessing.
+- `--randec` (focused random-decision sequences), `--sweep` (SAT sweeping) and `--watch-saved-position` are experimental and off by default. Lucky attempts are bounded, and skipped for assumptions, deterministic tick limits, pending root propagation and active elimination records.
 - Library: `sat_cdcl::Solver` provides `add_clause`, `solve_with_assumptions`, `model`, `failed_assumptions`, plus limits and a terminate flag. These follow IPASIR semantics.

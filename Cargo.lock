@@ -369,6 +369,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sat-ipasir"
+version = "0.1.0"
+dependencies = [
+ "sat-cdcl",
+ "sat-testkit",
+ "sat-types",
+]
+
+[[package]]
 name = "sat-testkit"
 version = "0.1.0"
 dependencies = [

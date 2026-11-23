@@ -3,8 +3,6 @@
 //! deleted entries are skipped and rebuilt next round.
 
 use super::{ClauseRef, Lit, Solver};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -17,7 +15,7 @@ struct Occurrences {
     crefs: Vec<ClauseRef>,
     signatures: Vec<u64>,
     sizes: Vec<u32>,
-    queue: BinaryHeap<Reverse<(usize, u32)>>,
+    queue: Vec<u32>,
 }
 
 impl Occurrences {
@@ -27,20 +25,20 @@ impl Occurrences {
             crefs: Vec::new(),
             signatures: Vec::new(),
             sizes: Vec::new(),
-            queue: BinaryHeap::new(),
+            queue: Vec::new(),
         }
     }
 
-    fn insert(&mut self, cref: ClauseRef, lits: &[Lit]) {
+    fn insert(&mut self, cref: ClauseRef, lits: &[Lit]) -> u32 {
         let id = self.crefs.len() as u32;
         let size = lits.len() as u32;
         self.crefs.push(cref);
         self.signatures.push(signature(lits));
         self.sizes.push(size);
-        self.queue.push(Reverse((id as usize, id)));
         for &lit in lits {
             self.lists[lit.code()].push(id);
         }
+        id
     }
 
     /// Rotate the size-ordered initial candidates so repeated capped rounds
@@ -54,8 +52,10 @@ impl Occurrences {
         order.sort_unstable_by_key(|&id| (self.sizes[id as usize], id));
         let start = cursor % count;
         order.rotate_left(start);
-        self.queue.clear();
-        self.queue.extend(order.into_iter().enumerate().map(|(rank, id)| Reverse((rank, id))));
+        // Initial ranks are 0..count; replacement IDs are appended in
+        // increasing order starting at count, so a FIFO has the same order
+        // as the former rank-ordered heap.
+        self.queue = order;
         start
     }
 }
@@ -94,14 +94,15 @@ impl Solver {
     ///
     /// Setup includes root shortening, arena scans, occurrence construction and
     /// watch cleanup. Reserve at least half the budget for candidate visits.
-    /// The first attempt (preprocessing, before any search effort exists) gets a
-    /// budget of four times its setup cost, i.e. it is linear in the formula size.
-    /// Later rounds are paid from search ticks; skipped attempts retain that effort.
+    /// The first attempt reserves one setup cost for candidate visits. Finding
+    /// a reduction earns the former four-setup startup allowance; later rounds
+    /// are paid from search ticks and skipped attempts retain that effort.
     pub(super) fn try_simplify_round(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         debug_assert_eq!(self.qhead, self.trail.len());
         let start = Instant::now();
         let terminate = self.terminate.clone();
+        let terminate_callback = self.terminate_callback.clone();
         let deadline = self.deadline;
         let remaining_work = self.work_limit.map(|limit| limit.saturating_sub(self.stats.work_ticks()));
         let mut next_poll = 0u64;
@@ -111,6 +112,7 @@ impl Solver {
             }
             next_poll = ticks.saturating_add(4096);
             terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || terminate_callback.as_ref().is_some_and(|callback| callback())
                 || deadline.is_some_and(|limit| Instant::now() >= limit)
                 || remaining_work.is_some_and(|remaining| ticks >= remaining)
         };
@@ -124,8 +126,10 @@ impl Solver {
         let search_ticks = self.stats.ticks.saturating_sub(self.last_subsume_ticks);
         let mut budget =
             self.config.subsume_min_effort.max(search_ticks.saturating_mul(self.config.subsume_effort_permille) / 1000);
-        if self.stats.subsume_rounds == 0 && self.stats.subsume_skipped == 0 {
-            budget = budget.max(setup.saturating_mul(4));
+        let startup = self.stats.subsume_rounds == 0 && self.stats.subsume_skipped == 0;
+        let productive_budget = if startup { budget.max(setup.saturating_mul(4)) } else { budget };
+        if startup {
+            budget = budget.max(setup.saturating_mul(2));
         }
         if budget < setup.saturating_mul(2) {
             self.stats.subsume_skipped += 1;
@@ -149,6 +153,8 @@ impl Solver {
             scratch.extend(self.db.lits(cref).iter().copied().filter(|l| self.vals[l.code()] >= 0));
             if scratch.len() != self.db.len(cref) {
                 self.subsume_replace(cref, &scratch);
+                // Shortening by root units is a reduction too: it earns the full allowance.
+                budget = productive_budget;
                 if !self.ok {
                     break;
                 }
@@ -165,11 +171,13 @@ impl Solver {
         let initial_count = occurs.crefs.len();
         let start_cursor = occurs.start_sweep(self.subsume_cursor);
         let mut initial_popped = 0usize;
+        let mut next_candidate = 0;
         let mut replacement_literals = 0usize;
         let mut marks = vec![0u32; self.vals.len()];
         let mut source = Vec::new();
         'candidates: while self.ok && ticks < budget && !interrupted(ticks) {
-            let Some(Reverse((_, id))) = occurs.queue.pop() else { break };
+            let Some(&id) = occurs.queue.get(next_candidate) else { break };
+            next_candidate += 1;
             ticks = ticks.saturating_add(1);
             if (id as usize) < initial_count {
                 initial_popped += 1;
@@ -191,16 +199,18 @@ impl Solver {
             let mut index = 0;
             while index < occurs.lists[least.code()].len() && ticks < budget {
                 let target_id = occurs.lists[least.code()][index] as usize;
-                let target = occurs.crefs[target_id];
                 index += 1;
                 ticks += 1;
                 if interrupted(ticks) {
                     break 'candidates;
                 }
-                if target == cref || self.db.is_deleted(target) || occurs.sizes[target_id] < source.len() as u32 {
+                // Most candidates fail the cached signature. Check it before
+                // touching their clause headers or the rest of their metadata.
+                if sig & !occurs.signatures[target_id] != 0 {
                     continue;
                 }
-                if sig & !occurs.signatures[target_id] != 0 {
+                let target = occurs.crefs[target_id];
+                if target == cref || occurs.sizes[target_id] < source.len() as u32 || self.db.is_deleted(target) {
                     continue;
                 }
                 let target_lits = self.db.lits(target);
@@ -209,6 +219,7 @@ impl Solver {
                 if matched == source.len() {
                     self.delete_clause(target);
                     self.stats.subsumed += 1;
+                    budget = productive_budget;
                 }
             }
             // Resolve each pivot against targets containing its complement.
@@ -218,16 +229,16 @@ impl Solver {
                 let mut index = 0;
                 while index < occurs.lists[(!pivot).code()].len() && ticks < budget && self.ok {
                     let target_id = occurs.lists[(!pivot).code()][index] as usize;
-                    let target = occurs.crefs[target_id];
                     index += 1;
                     ticks += 1;
                     if interrupted(ticks) {
                         break 'candidates;
                     }
-                    if target == cref || self.db.is_deleted(target) || occurs.sizes[target_id] < source.len() as u32 {
+                    if required_sig & !occurs.signatures[target_id] != 0 {
                         continue;
                     }
-                    if required_sig & !occurs.signatures[target_id] != 0 {
+                    let target = occurs.crefs[target_id];
+                    if target == cref || occurs.sizes[target_id] < source.len() as u32 || self.db.is_deleted(target) {
                         continue;
                     }
                     let target_lits = self.db.lits(target);
@@ -237,8 +248,10 @@ impl Solver {
                         scratch.clear();
                         scratch.extend(target_lits.iter().copied().filter(|&l| l != !pivot));
                         ticks = ticks.saturating_add(4 * target_lits.len() as u64);
+                        budget = productive_budget;
                         if let Some(new) = self.subsume_replace(target, &scratch) {
-                            occurs.insert(new, self.db.lits(new));
+                            let id = occurs.insert(new, self.db.lits(new));
+                            occurs.queue.push(id);
                             replacement_literals = replacement_literals.saturating_add(scratch.len());
                             // Old occurrence entries persist until this round ends;
                             // cap replacement storage at one initial database's literals.
@@ -272,6 +285,50 @@ mod tests {
     use super::signature;
 
     #[test]
+    fn sweep_orders_replacements_after_rotated_initial_candidates() {
+        use super::{ClauseRef, Occurrences};
+
+        let mut occurrences = Occurrences::new(6);
+        let a = Lit::from_code(0);
+        let b = Lit::from_code(2);
+        let c = Lit::from_code(4);
+        occurrences.insert(ClauseRef::NONE, &[a, b, c]);
+        occurrences.insert(ClauseRef::NONE, &[a, b]);
+        occurrences.insert(ClauseRef::NONE, &[b, c]);
+        assert_eq!(occurrences.start_sweep(1), 1);
+        let first = occurrences.insert(ClauseRef::NONE, &[a, c]);
+        occurrences.queue.push(first);
+        let second = occurrences.insert(ClauseRef::NONE, &[a, b]);
+        occurrences.queue.push(second);
+        assert_eq!(occurrences.queue, [2, 0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn unproductive_first_round_stops_at_two_setup_costs() {
+        use super::Solver;
+        use crate::Config;
+        use sat_types::Var;
+
+        let mut solver = Solver::new(Config::baseline());
+        for a in 0..12 {
+            for b in a + 1..12 {
+                for c in b + 1..12 {
+                    for d in c + 1..12 {
+                        solver.add_clause(&[a, b, c, d].map(|v| Var::from_index(v).positive()));
+                    }
+                }
+            }
+        }
+        let setup = (solver.db.arena_words() as u64) * 4
+            + (solver.db.irredundant_literals() as u64) * 4
+            + (solver.vals.len() as u64) * 2;
+        solver.try_simplify_round();
+        assert_eq!(solver.stats.subsumed + solver.stats.strengthened, 0);
+        assert!(solver.stats.subsume_ticks >= 2 * setup);
+        assert!(solver.stats.subsume_ticks <= 2 * setup + 16);
+    }
+
+    #[test]
     fn interrupted_round_stops_before_candidate_work() {
         use super::Solver;
         use std::sync::Arc;
@@ -290,7 +347,7 @@ mod tests {
         use crate::Config;
         use sat_types::Var;
 
-        let config = Config { subsume_min_effort: 100_000, subsume_effort_permille: 0, ..Config::default() };
+        let config = Config { subsume_min_effort: 100_000, subsume_effort_permille: 0, ..Config::baseline() };
         let mut solver = Solver::new(config);
         let a = Var::from_index(0).lit(true);
         for i in 1..=1000 {
@@ -318,7 +375,7 @@ mod tests {
         use super::Solver;
         use sat_types::{Status, Var};
 
-        let mut solver = Solver::default();
+        let mut solver = Solver::new(crate::Config::baseline());
         let a = Var::from_index(0).lit(true);
         let b = Var::from_index(1).lit(true);
         let c = Var::from_index(2).lit(true);

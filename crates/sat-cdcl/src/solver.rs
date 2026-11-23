@@ -31,6 +31,7 @@ use std::time::Instant;
 mod eliminate;
 mod factor;
 mod kitten;
+mod lucky;
 mod probe;
 mod substitute;
 mod subsume;
@@ -126,6 +127,9 @@ impl RestartAverage {
         }
     }
 }
+
+type LearnFn = dyn Fn(&[Lit]) + Send + Sync;
+type LearnCallback = (usize, Arc<LearnFn>);
 
 pub struct Solver {
     config: Config,
@@ -224,6 +228,8 @@ pub struct Solver {
     vivify_clause: Vec<Lit>,
     reduce_interval: u64,
     simplified_trail_len: usize,
+    /// Search ticks before the search loop may scan the arena for root-satisfied clauses again.
+    next_simplify_ticks: u64,
     subsume_dirty: bool,
     subsume_trail_len: usize,
     last_subsume_ticks: u64,
@@ -255,7 +261,14 @@ pub struct Solver {
     work_limit: Option<u64>,
     /// Decision points visited in the current `solve` call; the clock is read every 64th.
     limit_polls: u64,
+    /// State of Kissat-style random decision sequences.
+    randec_rng: u64,
+    randec_remaining: u64,
+    randec_next: u64,
     rng: u64,
+    terminate_callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    callback_latch: Option<Arc<AtomicBool>>,
+    learn_callback: Option<LearnCallback>,
 }
 
 impl Default for Solver {
@@ -272,6 +285,7 @@ impl Solver {
             panic!("invalid solver configuration: {problem}");
         }
         let next_reduce = config.reduce_first;
+        let randec_rng = config.seed;
         let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
         let next_vivify = config.vivify_int;
         let next_probe = config.probe_int;
@@ -357,6 +371,7 @@ impl Solver {
             next_reduce,
             reduce_interval: next_reduce,
             simplified_trail_len: 0,
+            next_simplify_ticks: 0,
             subsume_dirty: false,
             subsume_trail_len: 0,
             last_subsume_ticks: 0,
@@ -381,8 +396,14 @@ impl Solver {
             deadline: None,
             conflict_limit: None,
             work_limit: None,
+            randec_rng,
+            randec_remaining: 0,
+            randec_next: 500,
             limit_polls: 0,
             rng,
+            terminate_callback: None,
+            callback_latch: None,
+            learn_callback: None,
         }
     }
 
@@ -418,6 +439,33 @@ impl Solver {
         self.terminate = Some(flag);
     }
 
+    /// Sets a cooperative interruption callback, polled alongside the termination flag.
+    pub fn set_terminate_callback(&mut self, callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+        self.callback_latch = callback.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+        self.terminate_callback = callback.map(|callback| {
+            let latch = self.callback_latch.as_ref().unwrap().clone();
+            Arc::new(move || {
+                if latch.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if callback() {
+                    latch.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }) as Arc<dyn Fn() -> bool + Send + Sync>
+        });
+    }
+
+    /// Exports learned clauses over external variables, omitting internal extensions.
+    pub fn set_learn_callback(&mut self, callback: Option<LearnCallback>) {
+        self.learn_callback = callback;
+    }
+
+    fn callback_terminated(&self) -> bool {
+        self.terminate_callback.as_ref().is_some_and(|callback| callback())
+    }
+
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
     }
@@ -434,6 +482,7 @@ impl Solver {
 
     pub(crate) fn work_limit_reached(&self) -> bool {
         self.work_limit.is_some_and(|limit| self.stats.work_ticks() >= limit)
+            || self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed))
     }
 
     pub fn stats(&self) -> &Stats {
@@ -598,6 +647,9 @@ impl Solver {
     /// Returns a definite UNSAT or an interruption; `None` means preprocessing
     /// completed without deciding satisfiability.
     pub fn preprocess(&mut self) -> Option<Status> {
+        if let Some(latch) = &self.callback_latch {
+            latch.store(false, Ordering::Relaxed);
+        }
         self.preprocess_with_assumptions(&[])
     }
 
@@ -621,12 +673,6 @@ impl Solver {
             if !self.ok {
                 return Some(Status::Unsat);
             }
-        }
-        if self.work_limit_reached() {
-            return Some(Status::Unknown);
-        }
-        if self.config.factor && self.stats.factor_ticks == 0 {
-            self.factor();
         }
         if self.work_limit_reached() {
             return Some(Status::Unknown);
@@ -658,6 +704,12 @@ impl Solver {
         if self.work_limit_reached() {
             return Some(Status::Unknown);
         }
+        if self.config.factor && self.stats.factor_ticks == 0 {
+            self.factor();
+        }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
+        }
         self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
         if self.config.eliminate && self.stats.eliminate_rounds == 0 {
             self.eliminate();
@@ -669,6 +721,7 @@ impl Solver {
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || self.work_limit_reached()
+            || self.callback_terminated()
         {
             return Some(Status::Unknown);
         }
@@ -735,6 +788,9 @@ impl Solver {
 
     /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
     pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
+        if let Some(latch) = &self.callback_latch {
+            latch.store(false, Ordering::Relaxed);
+        }
         debug_assert_eq!(self.decision_level(), 0);
         self.stats.solves += 1;
         self.model = None;
@@ -748,6 +804,22 @@ impl Solver {
         let internal_assumptions: Vec<_> = assumptions.iter().map(|&lit| self.internal_lit(lit)).collect();
         // Eliminated variables in the assumptions come back before any search.
         self.restore_literals(&internal_assumptions);
+        if self.config.lucky
+            && assumptions.is_empty()
+            && self.work_limit.is_none()
+            && self.qhead == self.trail.len()
+            && self.stats.eliminated_vars == self.stats.eliminate_restored
+            && !self.limit_reached(self.stats.conflicts, true)
+            && self.try_lucky()
+        {
+            if let Some(p) = &mut self.proof {
+                p.flush();
+            }
+            return Status::Sat;
+        }
+        if self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed)) {
+            return Status::Unknown;
+        }
         if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
             self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
             self.assumptions.clear();
@@ -882,8 +954,17 @@ impl Solver {
     /// position is in `2..len`. Splitting off the first two leaves the scan
     /// positions within the remaining slice.
     fn propagate(&mut self) -> Option<ClauseRef> {
+        self.propagate_inner::<false>(&mut lucky::LuckyBudget::unlimited())
+    }
+
+    /// A limited invocation may leave temporary watches incomplete on budget
+    /// exhaustion. It is only used by lucky, which restores its snapshot.
+    fn propagate_inner<const LIMITED: bool>(&mut self, budget: &mut lucky::LuckyBudget) -> Option<ClauseRef> {
         let mut conflict = None;
         while self.qhead < self.trail.len() {
+            if LIMITED && !budget.spend(1) {
+                return Some(ClauseRef::NONE);
+            }
             let p = self.trail[self.qhead];
             self.qhead += 1;
             self.stats.propagations += 1;
@@ -893,9 +974,11 @@ impl Solver {
             let n = ws.len();
             let (mut i, mut j) = (0, 0);
             'next_watch: while i < n {
+                if LIMITED && !budget.spend(1) {
+                    return Some(ClauseRef::NONE);
+                }
                 let w = ws[i];
                 i += 1;
-                self.stats.work_extra = self.stats.work_extra.saturating_add(1);
                 let blocker_value = self.vals[w.blocker.code()];
                 if blocker_value > 0 {
                     ws[j] = w;
@@ -911,6 +994,9 @@ impl Solver {
                     }
                     self.assign(w.blocker, w.cref());
                     continue;
+                }
+                if LIMITED && !budget.spend(1) {
+                    return Some(ClauseRef::NONE);
                 }
                 let cref = w.cref();
                 self.stats.ticks += 1;
@@ -937,6 +1023,9 @@ impl Solver {
                 let (before, after) = rest.split_at_mut(start - 2);
                 let rest_len = before.len() + after.len();
                 for (offset, slot) in after.iter_mut().enumerate() {
+                    if LIMITED && !budget.spend(1) {
+                        return Some(ClauseRef::NONE);
+                    }
                     let candidate = *slot;
                     if self.vals[candidate.code()] >= 0 {
                         *second = candidate;
@@ -946,18 +1035,33 @@ impl Solver {
                             let next = if start + offset + 1 == rest_len + 2 { 2 } else { start + offset + 1 };
                             self.db.set_saved_position(cref, next);
                         }
+                        if LIMITED
+                            && self.watches[candidate.code()].len() == self.watches[candidate.code()].capacity()
+                            && !budget.spend(self.watches[candidate.code()].len() as u64)
+                        {
+                            return Some(ClauseRef::NONE);
+                        }
                         self.watches[candidate.code()].push(kept);
                         continue 'next_watch;
                     }
                 }
                 // Wrap only for saved-position scans. Each candidate is visited at most once.
                 for (offset, slot) in before.iter_mut().enumerate() {
+                    if LIMITED && !budget.spend(1) {
+                        return Some(ClauseRef::NONE);
+                    }
                     let candidate = *slot;
                     if self.vals[candidate.code()] >= 0 {
                         *second = candidate;
                         *slot = false_lit;
                         self.stats.watch_replacement_probes += (rest_len + offset + 3 - start) as u64;
                         self.db.set_saved_position(cref, offset + 3);
+                        if LIMITED
+                            && self.watches[candidate.code()].len() == self.watches[candidate.code()].capacity()
+                            && !budget.spend(self.watches[candidate.code()].len() as u64)
+                        {
+                            return Some(ClauseRef::NONE);
+                        }
                         self.watches[candidate.code()].push(kept);
                         continue 'next_watch;
                     }
@@ -971,7 +1075,13 @@ impl Solver {
                 }
                 self.assign(first, cref);
             }
+            // Each visited watch costs one unit, including the conflicting watch.
+            // No work-limit checks occur inside this loop.
+            self.stats.work_extra = self.stats.work_extra.saturating_add(i as u64);
             if conflict.is_some() {
+                if LIMITED && !budget.spend((n - i) as u64) {
+                    return Some(ClauseRef::NONE);
+                }
                 ws.copy_within(i..n, j);
                 j += n - i;
             }
@@ -1337,9 +1447,34 @@ impl Solver {
         learnt.truncate(out);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn export_learnt(&self, learnt: &[Lit], callback: &Arc<LearnFn>) {
+        let external: Option<Vec<_>> = learnt
+            .iter()
+            .map(|lit| {
+                let index = lit.var().index();
+                let external = match &self.external_to_internal {
+                    Some(map) => map.binary_search(&(index as u32)).ok()?,
+                    None => index,
+                };
+                (external < self.external_vars as usize)
+                    .then(|| Lit::from_code(2 * external as u32 + u32::from(lit.is_negative())))
+            })
+            .collect();
+        if let Some(external) = external {
+            callback(&external);
+        }
+    }
+
     /// Adds `self.learnt` (after backjumping) and assigns its asserting literal.
     fn learn(&mut self, lbd: u32) {
         let learnt = std::mem::take(&mut self.learnt);
+        if let Some((max_length, callback)) = &self.learn_callback
+            && learnt.len() <= *max_length
+        {
+            self.export_learnt(&learnt, callback);
+        }
         if let Some(p) = &mut self.proof {
             p.add(&learnt);
         }
@@ -1466,6 +1601,7 @@ impl Solver {
             if let Some(confl) = conflict {
                 self.stats.conflicts += 1;
                 self.stats.conflict_trail_literals += self.trail.len() as u64;
+                self.randec_remaining = self.randec_remaining.saturating_sub(1);
                 self.stats.mode_conflicts[mode] += 1;
                 self.conflicts_since_restart += 1;
                 if self.decision_level() == 0 {
@@ -1538,7 +1674,10 @@ impl Solver {
                 }
                 return Episode::Restart;
             }
-            if self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len {
+            // A scan costs the whole arena, so a formula that keeps learning units would pay
+            // it once per unit. Satisfied clauses only cost watch visits until the next scan.
+            let root_units_pending = self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len;
+            if root_units_pending && self.stats.ticks >= self.next_simplify_ticks {
                 self.simplify();
             }
             if self.stats.conflicts >= self.next_reduce {
@@ -1572,11 +1711,7 @@ impl Solver {
                 None => match self.pick_branch_lit() {
                     Some(lit) => lit,
                     None => {
-                        let mut model = self.extend_model();
-                        if let Some(map) = &self.external_to_internal {
-                            model = map.iter().map(|&v| model[v as usize]).collect();
-                        }
-                        self.model = Some(model);
+                        self.save_model();
                         return Episode::Done(Status::Sat);
                     }
                 },
@@ -1585,6 +1720,14 @@ impl Solver {
             self.new_decision_level();
             self.assign(next, ClauseRef::NONE);
         }
+    }
+
+    fn save_model(&mut self) {
+        let mut model = self.extend_model();
+        if let Some(map) = &self.external_to_internal {
+            model = map.iter().map(|&v| model[v as usize]).collect();
+        }
+        self.model = Some(model);
     }
 
     fn limit_reached(&self, start_conflicts: u64, check_clock: bool) -> bool {
@@ -1597,7 +1740,7 @@ impl Solver {
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return true;
         }
-        check_clock && self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        check_clock && (self.callback_terminated() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline))
     }
 
     fn next_random(&mut self) -> u64 {
@@ -1609,7 +1752,42 @@ impl Solver {
         z ^ (z >> 31)
     }
 
+    fn start_randec(&mut self) {
+        if !self.config.randec || self.stable || self.randec_remaining != 0 {
+            return;
+        }
+        self.stats.random_sequences += 1;
+        let scale = ((self.stats.random_sequences + 9) as f64).log10();
+        self.randec_remaining = (10.0 * scale) as u64;
+        self.randec_next = self.stats.conflicts.saturating_add((500.0 * scale) as u64);
+    }
+
     fn pick_branch_lit(&mut self) -> Option<Lit> {
+        if self.config.randec
+            && !self.stable
+            && (self.randec_remaining > 0 || (self.decision_level() == 0 && self.stats.conflicts >= self.randec_next))
+        {
+            let available = if self.config.focused_vmtf {
+                self.vmtf.pick(&self.vals, &self.eliminated, &self.representatives).is_some()
+            } else {
+                (0..self.level.len()).any(|v| {
+                    self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v
+                })
+            };
+            if !available {
+                return None;
+            }
+            self.start_randec();
+            loop {
+                self.randec_rng = self.randec_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = ((self.randec_rng >> 32) as usize) % self.level.len();
+                if self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v {
+                    self.stats.decisions += 1;
+                    self.stats.random_decisions += 1;
+                    return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
+                }
+            }
+        }
         if self.config.random_var_freq > 0.0 && self.heap.len() > 0 {
             let r = (self.next_random() >> 11) as f64 / (1u64 << 53) as f64;
             if r < self.config.random_var_freq {
@@ -1812,6 +1990,7 @@ impl Solver {
         self.mode_budget = if self.mode_budget == 0 { elapsed.max(1) } else { self.mode_budget.saturating_mul(2) };
         self.mode_start_ticks = self.search_ticks();
         self.stable = !self.stable;
+        self.start_randec();
         if self.config.bump_reasons {
             self.decision_rate_saved[usize::from(self.stable)] = self.stats.decisions;
         }
@@ -1909,9 +2088,12 @@ impl Solver {
         }
         let budget = self.work_limit.map_or(budget, |limit| budget.min(limit.saturating_sub(self.stats.work_ticks())));
         // Captures only the limit fields, so `self.phase` can be lent to the walker.
+        let terminate_callback = self.terminate_callback.clone();
         let mut stop = || {
             let terminated = self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
-            terminated || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            terminated
+                || terminate_callback.as_ref().is_some_and(|callback| callback())
+                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
         };
         let outcome = walker.run(&mut self.phase, seed, budget, &mut stop);
         self.last_walk_ticks = self.search_ticks();
@@ -2086,7 +2268,12 @@ impl Solver {
         }
         self.proof_units = self.trail.len();
         for i in 0..self.trail.len() {
-            self.reason[self.trail[i].var().index()] = ClauseRef::NONE;
+            let v = self.trail[i].var().index();
+            self.reason[v] = ClauseRef::NONE;
+            // Root assignments are permanent: the variable is never decided again.
+            if self.config.focused_vmtf {
+                self.vmtf.unlink(v);
+            }
         }
 
         let mut offset = 0;
@@ -2104,6 +2291,8 @@ impl Solver {
         self.remove_deleted_watches();
         self.maybe_collect_garbage();
         self.simplified_trail_len = self.trail.len();
+        // At most one scan per arena-size worth of propagation work.
+        self.next_simplify_ticks = self.stats.ticks.saturating_add(self.db.arena_words() as u64);
     }
 
     fn delete_clause(&mut self, cref: ClauseRef) {
@@ -2197,8 +2386,35 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_termination_in_subsumption_is_latched() {
+        use std::sync::atomic::AtomicUsize;
+        let mut solver = Solver::new(Config { subsume: true, lucky: false, ..Config::baseline() });
+        solver.add_clause(&lits(&[1, 2]));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        solver.set_terminate_callback(Some(Arc::new(move || counter.fetch_add(1, Ordering::Relaxed) == 1)));
+        assert_eq!(solver.solve(), Status::Unknown);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(solver.solve(), Status::Sat);
+    }
+
+    #[test]
+    fn learned_export_maps_external_variables_and_rejects_extensions() {
+        let mut solver = Solver::new(Config::baseline());
+        solver.ensure_vars(2);
+        solver.ensure_internal_vars(3);
+        solver.external_to_internal = Some(vec![0, 2]);
+        let output = Arc::new(std::sync::Mutex::new(Vec::<Vec<Lit>>::new()));
+        let captured = output.clone();
+        let callback: Arc<LearnFn> = Arc::new(move |clause| captured.lock().unwrap().push(clause.to_vec()));
+        solver.export_learnt(&lits(&[1, -3]), &callback);
+        solver.export_learnt(&lits(&[1, 2]), &callback);
+        assert_eq!(*output.lock().unwrap(), vec![lits(&[1, -2])]);
+    }
+
+    #[test]
     fn eager_subsumption_preserves_trail_reasons() {
-        let mut s = Solver::new(Config { eager_subsume: true, ..Config::default() });
+        let mut s = Solver::new(Config { eager_subsume: true, ..Config::baseline() });
         s.ensure_vars(4);
         let locked = s.db.alloc(&lits(&[1, 2, 3]), true, 3);
         let unlocked = s.db.alloc(&lits(&[1, 2, 4]), true, 3);
@@ -2223,7 +2439,7 @@ mod tests {
                 focused_vmtf,
                 mode: ModePolicy::Focused,
                 rephase_int: 0,
-                ..Config::default()
+                ..Config::baseline()
             });
             s.ensure_vars(1);
             s.new_decision_level();
@@ -2247,7 +2463,7 @@ mod tests {
                 subsume: false,
                 rephase_int: 0,
                 vivify_int: 0,
-                ..Config::default()
+                ..Config::baseline()
             });
             for clause in [[1, 2], [1, -2], [-1, 2]] {
                 s.add_clause(&lits(&clause));
@@ -2265,7 +2481,7 @@ mod tests {
 
     #[test]
     fn switching_modes_resets_decision_rate_baseline() {
-        let mut s = Solver::new(Config { bump_reasons: true, ..Config::default() });
+        let mut s = Solver::new(Config { bump_reasons: true, ..Config::baseline() });
         s.stats.decisions = 7;
         s.switch_mode();
         assert_eq!(s.decision_rate_saved[1], 7);
@@ -2281,7 +2497,7 @@ mod tests {
     #[test]
     fn shrinking_bumps_replacement_uip() {
         for (focused_vmtf, bump_reasons) in [(true, false), (false, true)] {
-            let mut s = Solver::new(Config { focused_vmtf, bump_reasons, ..Config::default() });
+            let mut s = Solver::new(Config { focused_vmtf, bump_reasons, ..Config::baseline() });
             s.ensure_vars(4);
             let [p, a, b, current] = [0, 1, 2, 3].map(|v| Var::from_index(v).positive());
             s.new_decision_level();
@@ -2314,7 +2530,7 @@ mod tests {
     #[test]
     fn restart_reuses_only_higher_priority_decisions() {
         for vmtf in [false, true] {
-            let mut s = Solver::new(Config { kissat_restarts: true, focused_vmtf: vmtf, ..Config::default() });
+            let mut s = Solver::new(Config { kissat_restarts: true, focused_vmtf: vmtf, ..Config::baseline() });
             s.ensure_vars(3);
             let decisions = if vmtf { [2, 1] } else { [0, 1] };
             if !vmtf {
@@ -2341,7 +2557,7 @@ mod tests {
     #[test]
     fn cached_model_is_fixed_before_user_variables_grow() {
         for factor in [false, true] {
-            let mut s = Solver::new(Config { factor, subsume: false, ..Config::default() });
+            let mut s = Solver::new(Config { factor, subsume: false, ..Config::baseline() });
             if factor {
                 for a in 0..3 {
                     for b in 3..6 {
@@ -2391,8 +2607,26 @@ mod tests {
     }
 
     #[test]
+    fn propagation_accounts_only_visited_watches_even_on_conflict() {
+        for initial in [0, u64::MAX - 1] {
+            let mut s = Solver::new(Config::baseline());
+            s.ensure_vars(4);
+            for clause in [&[1, 2][..], &[1, 3], &[1, 4]] {
+                let cref = s.db.alloc(&lits(clause), false, 0);
+                s.attach(cref);
+            }
+            s.assign(lits(&[-1])[0], ClauseRef::NONE);
+            s.assign(lits(&[2])[0], ClauseRef::NONE);
+            s.assign(lits(&[-3])[0], ClauseRef::NONE);
+            s.stats.work_extra = initial;
+            assert!(s.propagate().is_some());
+            assert_eq!(s.stats.work_extra, initial.saturating_add(2));
+        }
+    }
+
+    #[test]
     fn saved_watch_position_wraps_and_advances() {
-        let mut s = Solver::new(Config { watch_saved_position: true, ..Config::default() });
+        let mut s = Solver::new(Config { watch_saved_position: true, ..Config::baseline() });
         s.ensure_vars(SAVED_POSITION_MIN_LEN as u32);
         let clause = lits(&(1..=SAVED_POSITION_MIN_LEN as i32).collect::<Vec<_>>());
         let cref = s.db.alloc(&clause, false, 0);
@@ -2408,7 +2642,7 @@ mod tests {
 
     #[test]
     fn restart_stops_after_subsumption_conflict() {
-        let config = Config { inprocess_int: 1, vivify_int: 1, ..Config::default() };
+        let config = Config { inprocess_int: 1, vivify_int: 1, ..Config::baseline() };
         let mut solver = Solver::new(config);
         for clause in [&[1, 2][..], &[-1, 2], &[1, -2], &[-1, -2]] {
             solver.add_clause(&lits(clause));
@@ -2485,7 +2719,7 @@ mod tests {
 
     #[test]
     fn vivification_watch_scans_consume_budget_not_search_ticks() {
-        let config = Config { vivify_min_effort: 1, vivify_effort_permille: 0, ..Config::default() };
+        let config = Config { vivify_min_effort: 1, vivify_effort_permille: 0, ..Config::baseline() };
         let mut s = Solver::new(config);
         s.ensure_vars(6);
         for clause in [&[1, 2, 3][..], &[1, 2, 4], &[1, 2, 5], &[1, 2, 6]] {
