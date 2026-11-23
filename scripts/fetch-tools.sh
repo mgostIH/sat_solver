@@ -26,6 +26,8 @@ PRELEARN_REPO=https://github.com/jreeves3/PReLearn
 PRELEARN_REF=9b95dc85432f82141e22e7efb7f9e7b0d7436e64
 CRYPTOMINISAT_REPO=https://github.com/msoos/cryptominisat
 CRYPTOMINISAT_REF=857f5ea37e7b9a83557b2b2322d246669765baf5
+IPASIR_REPO=https://github.com/biotomas/ipasir
+IPASIR_REF=461a8f4611c41980037723d0e26856fb224ab188
 GMP_SHA256=a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898
 BOOST_SHA256=af57be25cb4c4f4b413ed692fe378affb4352ea50fbe294a11ef548f4d527d89
 EIGEN_SHA256=8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72
@@ -38,6 +40,8 @@ checkout() { # name repo ref
   git -C "$dir" fetch --quiet --tags origin || return 1
   git -C "$dir" -c advice.detachedHead=false checkout --quiet "$3" || return 1
 }
+
+checkout ipasir "$IPASIR_REPO" "$IPASIR_REF"
 
 checkout kissat "$KISSAT_REPO" "$KISSAT_REF"
 (cd "$TOOLS/src/kissat" && ./configure >/dev/null && make -j12 >/dev/null)
@@ -145,6 +149,7 @@ done
   echo "roundingsat pin:$ROUNDINGSAT_REF"
   echo "PReLearn pin:$PRELEARN_REF"
   echo "cryptominisat pin:$CRYPTOMINISAT_REF"
+  echo "ipasir pin:$IPASIR_REF"
   echo "eigen 3.4.0 sha256:$EIGEN_SHA256"
   echo "boost 1.87.0 sha256:$BOOST_SHA256"
   echo "gmp 6.3.0 sha256:$GMP_SHA256"

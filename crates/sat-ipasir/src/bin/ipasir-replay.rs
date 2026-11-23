@@ -14,6 +14,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let solver = ipasir_init();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut query = 0;
+        let mut clauses = 0usize;
+        let mut assumptions = 0usize;
+        let mut add_time = std::time::Duration::ZERO;
+        let mut solve_time = std::time::Duration::ZERO;
         let mut assumption = false;
         let mut clause_pending = false;
         let mut header = false;
@@ -52,13 +56,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             query += 1;
                             let start = Instant::now();
                             let status = ipasir_solve(solver);
-                            println!("{query} {status} {:.9}", start.elapsed().as_secs_f64());
+                            let elapsed = start.elapsed();
+                            solve_time += elapsed;
+                            println!("{query} {status} {:.9}", elapsed.as_secs_f64());
                             assumption = false;
                         } else {
+                            assumptions += 1;
                             ipasir_assume(solver, lit);
                         }
                     } else {
+                        let start = Instant::now();
                         ipasir_add(solver, lit);
+                        add_time += start.elapsed();
+                        clauses += usize::from(lit == 0);
                         clause_pending = lit != 0;
                     }
                 }
@@ -67,6 +77,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !header || clause_pending || assumption {
             return Err("unterminated ICNF input".into());
         }
+        eprintln!(
+            "clauses={clauses} assumptions={assumptions} add_seconds={:.9} solve_seconds={:.9}",
+            add_time.as_secs_f64(),
+            solve_time.as_secs_f64()
+        );
         Ok(())
     })();
     // SAFETY: this is the unique, live handle returned by `ipasir_init`.

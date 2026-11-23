@@ -65,6 +65,7 @@ fn configs() -> Vec<(&'static str, Config)> {
     };
     vec![
         ("default", Config::default()),
+        ("default-without-congruence", Config { congruence: false, ..Config::default() }),
         ("baseline", Config::baseline()),
         ("lucky", Config { lucky: true, ..Config::baseline() }),
         ("randec", Config { randec: true, ..Config::baseline() }),
