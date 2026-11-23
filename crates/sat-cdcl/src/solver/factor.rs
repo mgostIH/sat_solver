@@ -185,6 +185,9 @@ impl Solver {
             if limit.interrupted(ticks, false) || ticks >= allowance {
                 break;
             }
+            // Scans inside one candidate stop at the allowance too; a matrix saved before
+            // that point can still be committed.
+            limit.budget = budget.min(allowance);
             let first_lit = Lit::from_code(first as u32);
             let mut quotient = BTreeMap::<Vec<Lit>, Vec<ClauseRef>>::new();
             for &cref in &occurrences[first] {
@@ -306,7 +309,7 @@ impl Solver {
                     }
                     ticks += cost;
                     reserved = new_reserve;
-                    limit.budget = budget - reserved;
+                    limit.budget = (budget - reserved).min(allowance);
                     best = Some((saving, factors.clone(), quotient.clone()));
                 }
             }
