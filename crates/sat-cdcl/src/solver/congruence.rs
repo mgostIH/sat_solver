@@ -1,7 +1,7 @@
-//! Root-level congruence of irredundant AND gates.
+//! Root-level congruence of irredundant AND, XOR, and ITE gates.
 //!
-//! A gate `y = and(x...)` consists of `(!y | x)` for every input and
-//! `(y | !x...)`. Congruent outputs imply each other by unit propagation.
+//! Output equivalences are justified by gate clauses; XOR and ITE matches
+//! emit explicit RUP case-split lemmas before the binary implications.
 
 use super::{Lit, Solver};
 use std::collections::{BTreeMap, HashSet};
@@ -10,6 +10,12 @@ use std::time::Instant;
 
 fn pair(a: Lit, b: Lit) -> (Lit, Lit) {
     if a < b { (a, b) } else { (b, a) }
+}
+
+fn triple(a: Lit, b: Lit, c: Lit) -> [Lit; 3] {
+    let mut result = [a, b, c];
+    result.sort_unstable();
+    result
 }
 
 struct CongruenceBudget {
@@ -54,6 +60,8 @@ impl Solver {
             let mut binaries = HashSet::new();
             // Each mask denotes the literal signs in one full-width XOR clause.
             let mut xor_clauses = BTreeMap::<Vec<usize>, u32>::new();
+            let mut ternaries = HashSet::<[Lit; 3]>::new();
+            let mut ternary_occurrences = vec![Vec::<[Lit; 3]>::new(); self.vals.len()];
             for cref in self.db.refs() {
                 if !budget.charge(1) {
                     self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
@@ -73,6 +81,14 @@ impl Solver {
                     if !budget.charge(clause.len() as u64) {
                         self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
                         return;
+                    }
+                    if clause.len() == 3 {
+                        let key = triple(clause[0], clause[1], clause[2]);
+                        if ternaries.insert(key) {
+                            for &lit in &key {
+                                ternary_occurrences[lit.code()].push(key);
+                            }
+                        }
                     }
                     let mut lits = clause.to_vec();
                     lits.sort_unstable_by_key(|lit| lit.var().index());
@@ -161,6 +177,70 @@ impl Solver {
                     }
                 }
             }
+            let mut ite_gates = BTreeMap::<[Lit; 3], Lit>::new();
+            let mut ite_seen = HashSet::<([Lit; 3], Lit)>::new();
+            let mut ite_merges = Vec::<(Lit, Lit, Lit)>::new();
+            let mut ternary_order: Vec<_> = ternaries.iter().copied().collect();
+            ternary_order.sort_unstable();
+            'ite: for first in &ternary_order {
+                for output_index in 0..3 {
+                    let output = first[output_index];
+                    for condition_index in 0..3 {
+                        if condition_index == output_index {
+                            continue;
+                        }
+                        let not_condition = first[condition_index];
+                        let not_then = first[3 - output_index - condition_index];
+                        if !budget.charge(1) {
+                            break 'ite;
+                        }
+                        if !ternaries.contains(&triple(!output, not_condition, !not_then)) {
+                            continue;
+                        }
+                        for second in &ternary_occurrences[output.code()] {
+                            if !budget.charge(1) {
+                                break 'ite;
+                            }
+                            let condition = !not_condition;
+                            if !second.contains(&condition) {
+                                continue;
+                            }
+                            let Some(&not_else) = second.iter().find(|&&lit| lit != output && lit != condition) else {
+                                continue;
+                            };
+                            let vars = [output.var(), condition.var(), not_then.var(), not_else.var()];
+                            if vars.iter().enumerate().any(|(i, var)| vars[..i].contains(var)) {
+                                continue;
+                            }
+                            if !ternaries.contains(&triple(!output, condition, !not_else)) {
+                                continue;
+                            }
+                            let mut rhs = [condition, !not_then, !not_else];
+                            if rhs[0].is_negative() {
+                                rhs[0] = !rhs[0];
+                                rhs.swap(1, 2);
+                            }
+                            let mut lhs = output;
+                            if rhs[1].is_negative() {
+                                rhs[1] = !rhs[1];
+                                rhs[2] = !rhs[2];
+                                lhs = !lhs;
+                            }
+                            if !ite_seen.insert((rhs, lhs)) {
+                                continue;
+                            }
+                            self.stats.congruence_ite_gates += 1;
+                            if let Some(&other) = ite_gates.get(&rhs) {
+                                if other != lhs {
+                                    ite_merges.push((other, lhs, rhs[0]));
+                                }
+                            } else {
+                                ite_gates.insert(rhs, lhs);
+                            }
+                        }
+                    }
+                }
+            }
             self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
             if self.work_limit_reached()
                 || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -223,6 +303,33 @@ impl Solver {
                     }
                 }
                 self.stats.congruence_xor_merges += 1;
+            }
+            for (a, b, condition) in ite_merges {
+                if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.work_limit_reached()
+                {
+                    return;
+                }
+                self.stats.work_extra = self.stats.work_extra.saturating_add(4);
+                for binary in [[!a, b], [a, !b]] {
+                    let left = [binary[0], binary[1], condition];
+                    let right = [binary[0], binary[1], !condition];
+                    if let Some(proof) = &mut self.proof {
+                        proof.add(&left);
+                        proof.add(&right);
+                        proof.add(&binary);
+                    }
+                    self.add_internal_clause(&binary);
+                    if let Some(proof) = &mut self.proof {
+                        proof.delete(&left);
+                        proof.delete(&right);
+                    }
+                    if !self.ok {
+                        return;
+                    }
+                }
+                self.stats.congruence_ite_merges += 1;
             }
             let previous = self.stats.substituted_vars;
             self.substitute();

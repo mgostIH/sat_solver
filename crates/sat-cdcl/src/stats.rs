@@ -92,6 +92,8 @@ pub struct Stats {
     pub congruence_and_gates: u64,
     pub congruence_xor_gates: u64,
     pub congruence_xor_merges: u64,
+    pub congruence_ite_gates: u64,
+    pub congruence_ite_merges: u64,
     pub congruence_merges: u64,
     pub sweep_rounds: u64,
     /// Conflict count when the first sweep started.
@@ -231,6 +233,8 @@ impl fmt::Display for Stats {
             ("congruence_and_gates", self.congruence_and_gates.to_string()),
             ("congruence_xor_gates", self.congruence_xor_gates.to_string()),
             ("congruence_xor_merges", self.congruence_xor_merges.to_string()),
+            ("congruence_ite_gates", self.congruence_ite_gates.to_string()),
+            ("congruence_ite_merges", self.congruence_ite_merges.to_string()),
             ("congruence_merges", self.congruence_merges.to_string()),
             ("sweep_rounds", self.sweep_rounds.to_string()),
             ("sweep_first_conflict", self.sweep_first_conflict.to_string()),

@@ -493,6 +493,55 @@ fn xor_congruence_supports_incremental_assumptions() {
 }
 
 #[test]
+fn ite_equal_branches_reduce_to_buffer() {
+    let mut cnf = Cnf::with_vars(4);
+    let c = Var::from_index(0).positive();
+    let t = Var::from_index(1).positive();
+    let e = Var::from_index(2).positive();
+    let y = Var::from_index(3).positive();
+    for clause in [[!c, !t, y], [!c, t, !y], [c, !e, y], [c, e, !y]] {
+        cnf.add_clause(&clause);
+    }
+    cnf.add_clause(&[!t, e]);
+    cnf.add_clause(&[t, !e]);
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "ite equal branches");
+    check_query(&mut solver, &cnf, &[y, !t], false, "ite buffer");
+    check_query(&mut solver, &cnf, &[!y, t], false, "ite inverse buffer");
+}
+
+#[test]
+fn ite_congruence_supports_incremental_queries() {
+    let mut cnf = Cnf::with_vars(5);
+    let condition = Var::from_index(0).positive();
+    let then_lit = Var::from_index(1).positive();
+    let else_lit = Var::from_index(2).positive();
+    let x = Var::from_index(3).positive();
+    let y = Var::from_index(4).positive();
+    for (output, cond, then_lit, else_lit) in
+        [(x, condition, then_lit, else_lit), (!y, !condition, !else_lit, !then_lit)]
+    {
+        for clause in [
+            [!cond, !then_lit, output],
+            [!cond, then_lit, !output],
+            [cond, !else_lit, output],
+            [cond, else_lit, !output],
+        ] {
+            cnf.add_clause(&clause);
+        }
+    }
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "ite initial");
+    assert!(solver.stats().congruence_ite_merges > 0);
+    check_query(&mut solver, &cnf, &[x, !y], false, "ite opposing assumptions");
+    cnf.add_clause(&[condition]);
+    solver.add_clause(&[condition]);
+    check_query(&mut solver, &cnf, &[!x, then_lit], false, "ite incremental");
+}
+
+#[test]
 fn substitution_preserves_incremental_assumptions_and_models() {
     let mut solver = Solver::new(Config { substitute: true, subsume: false, ..Config::default() });
     let x = Var::from_index(0).positive();
