@@ -500,3 +500,13 @@ Read against the rule written before the run:
 So the two mechanisms that explain kissat's 70× on the cryptography instance, and that cost kissat 12 instances when switched off on its own set, do not carry over as a pair to this solver: they help the named instances (the cryptography target, a miter at −22% instructions, one brent-equations instance at 1,345 instead of more than 5,000 conflicts) and lose more elsewhere. I do not know why the pair loses; the candidates are the higher rate of chronological steps than kissat on the same instances (6.4% against 2.7% of conflicts on edge-matching, 3.5% against 1.1% on brent-equations) and the interaction of random sequences with our phase handling.
 
 **Decision.** Chronological backtracking is not merged: about 570 lines in the core of `solver.rs` and 1–7% more instructions when enabled, for no measured benefit, is weight main should not carry. The branch `chrono` (`e6240e5`: reviewed, 178 tests, forced-chrono proof sweeps without disagreement, search identical to the classic engine until the first chronological step) and its note stay as the record, ready to be re-evaluated if the step-rate difference is explained. `--randec` stays opt-in on main. This is the answer to "if it is promising and worth the complexity": implemented and verified, measured, and at present not worth it.
+
+## 20:25 Gate for congruence as a default, fixed before it starts
+
+Candidate: main `ea9cbca` with `--congruence` against the same binary without it. The option was never tuned on renamed copies; copies 3 and 4 were generated before its proof fix was written and have not been run with it.
+
+1. `dev-race`, renamed copies 3 and 4, 20 s, 16 jobs under the lock, arms `off`, `off` again, `on`.
+2. `dev-confirm` (72 instances at kissat's 20–60 s), two renamed copies (`seed=3`, `seed=4`, generated now), 100 s, 16 jobs, arms `off` and `on`.
+3. Proofs: `dev-race` in the original order with `--congruence`, 3 s limit, every UNSAT answer through `sat-bench run --proof-check` (canonical formula), 4 jobs.
+
+Promote if all hold: pooled solved count on each set not lower with the option; the difference has the same sign on both copies or is zero on one; no family loses more than one instance net over the two copies of a set; geometric-mean time on commonly solved instances at most 1.10 for SAT and UNSAT on `dev-race` (on `dev-confirm` PAR-2 per status not worse, as fewer than 50 are commonly solved); the two `off` arms differ in at most two statuses per copy, all within 2 s of the limit; no rejected proof. Anything else: not promoted, and the failing criterion is reported as it is.
