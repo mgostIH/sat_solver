@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn skips_setup_when_budget_is_insufficient() {
-        let config = Config { probe: true, probe_min_effort: 1, probe_effort_permille: 0, ..Config::default() };
+        let config = Config { probe: true, probe_min_effort: 1, probe_effort_permille: 0, ..Config::baseline() };
         let mut solver = Solver::new(config);
         solver.ensure_vars(100);
         solver.stats.probe_rounds = 1;

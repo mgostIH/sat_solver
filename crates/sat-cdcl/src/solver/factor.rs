@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn factor_setup_obeys_remaining_work() {
-        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
+        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::baseline() });
         clique(&mut solver, 30);
         let before = solver.stats.work_ticks();
         solver.set_tick_limit(Some(before + 80));
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn scan_cap_commits_best_but_external_interrupt_does_not() {
-        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
+        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::baseline() });
         clique(&mut solver, 30);
         solver.factor_with_budget(5_000);
         assert_eq!(solver.stats.factor_ticks, 5_000);
@@ -330,7 +330,7 @@ mod tests {
         quotient.insert(vec![Var::from_index(0).positive()], vec![ClauseRef::NONE; 3]);
         quotient.insert(vec![Var::from_index(1).positive(), Var::from_index(2).positive()], vec![ClauseRef::NONE; 3]);
         assert_eq!(snapshot_cost(3, &quotient), 14);
-        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::default() });
+        let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::baseline() });
         clique(&mut solver, 30);
         solver.factor();
         assert!(solver.stats.factor_variables > 0);

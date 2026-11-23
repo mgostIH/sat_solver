@@ -2198,7 +2198,7 @@ mod tests {
 
     #[test]
     fn eager_subsumption_preserves_trail_reasons() {
-        let mut s = Solver::new(Config { eager_subsume: true, ..Config::default() });
+        let mut s = Solver::new(Config { eager_subsume: true, ..Config::baseline() });
         s.ensure_vars(4);
         let locked = s.db.alloc(&lits(&[1, 2, 3]), true, 3);
         let unlocked = s.db.alloc(&lits(&[1, 2, 4]), true, 3);
@@ -2223,7 +2223,7 @@ mod tests {
                 focused_vmtf,
                 mode: ModePolicy::Focused,
                 rephase_int: 0,
-                ..Config::default()
+                ..Config::baseline()
             });
             s.ensure_vars(1);
             s.new_decision_level();
@@ -2247,7 +2247,7 @@ mod tests {
                 subsume: false,
                 rephase_int: 0,
                 vivify_int: 0,
-                ..Config::default()
+                ..Config::baseline()
             });
             for clause in [[1, 2], [1, -2], [-1, 2]] {
                 s.add_clause(&lits(&clause));
@@ -2265,7 +2265,7 @@ mod tests {
 
     #[test]
     fn switching_modes_resets_decision_rate_baseline() {
-        let mut s = Solver::new(Config { bump_reasons: true, ..Config::default() });
+        let mut s = Solver::new(Config { bump_reasons: true, ..Config::baseline() });
         s.stats.decisions = 7;
         s.switch_mode();
         assert_eq!(s.decision_rate_saved[1], 7);
@@ -2281,7 +2281,7 @@ mod tests {
     #[test]
     fn shrinking_bumps_replacement_uip() {
         for (focused_vmtf, bump_reasons) in [(true, false), (false, true)] {
-            let mut s = Solver::new(Config { focused_vmtf, bump_reasons, ..Config::default() });
+            let mut s = Solver::new(Config { focused_vmtf, bump_reasons, ..Config::baseline() });
             s.ensure_vars(4);
             let [p, a, b, current] = [0, 1, 2, 3].map(|v| Var::from_index(v).positive());
             s.new_decision_level();
@@ -2314,7 +2314,7 @@ mod tests {
     #[test]
     fn restart_reuses_only_higher_priority_decisions() {
         for vmtf in [false, true] {
-            let mut s = Solver::new(Config { kissat_restarts: true, focused_vmtf: vmtf, ..Config::default() });
+            let mut s = Solver::new(Config { kissat_restarts: true, focused_vmtf: vmtf, ..Config::baseline() });
             s.ensure_vars(3);
             let decisions = if vmtf { [2, 1] } else { [0, 1] };
             if !vmtf {
@@ -2341,7 +2341,7 @@ mod tests {
     #[test]
     fn cached_model_is_fixed_before_user_variables_grow() {
         for factor in [false, true] {
-            let mut s = Solver::new(Config { factor, subsume: false, ..Config::default() });
+            let mut s = Solver::new(Config { factor, subsume: false, ..Config::baseline() });
             if factor {
                 for a in 0..3 {
                     for b in 3..6 {
@@ -2392,7 +2392,7 @@ mod tests {
 
     #[test]
     fn saved_watch_position_wraps_and_advances() {
-        let mut s = Solver::new(Config { watch_saved_position: true, ..Config::default() });
+        let mut s = Solver::new(Config { watch_saved_position: true, ..Config::baseline() });
         s.ensure_vars(SAVED_POSITION_MIN_LEN as u32);
         let clause = lits(&(1..=SAVED_POSITION_MIN_LEN as i32).collect::<Vec<_>>());
         let cref = s.db.alloc(&clause, false, 0);
@@ -2408,7 +2408,7 @@ mod tests {
 
     #[test]
     fn restart_stops_after_subsumption_conflict() {
-        let config = Config { inprocess_int: 1, vivify_int: 1, ..Config::default() };
+        let config = Config { inprocess_int: 1, vivify_int: 1, ..Config::baseline() };
         let mut solver = Solver::new(config);
         for clause in [&[1, 2][..], &[-1, 2], &[1, -2], &[-1, -2]] {
             solver.add_clause(&lits(clause));
@@ -2485,7 +2485,7 @@ mod tests {
 
     #[test]
     fn vivification_watch_scans_consume_budget_not_search_ticks() {
-        let config = Config { vivify_min_effort: 1, vivify_effort_permille: 0, ..Config::default() };
+        let config = Config { vivify_min_effort: 1, vivify_effort_permille: 0, ..Config::baseline() };
         let mut s = Solver::new(config);
         s.ensure_vars(6);
         for clause in [&[1, 2, 3][..], &[1, 2, 4], &[1, 2, 5], &[1, 2, 6]] {
