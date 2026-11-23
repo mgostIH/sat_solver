@@ -2092,7 +2092,12 @@ impl Solver {
         }
         self.proof_units = self.trail.len();
         for i in 0..self.trail.len() {
-            self.reason[self.trail[i].var().index()] = ClauseRef::NONE;
+            let v = self.trail[i].var().index();
+            self.reason[v] = ClauseRef::NONE;
+            // Root assignments are permanent: the variable is never decided again.
+            if self.config.focused_vmtf {
+                self.vmtf.unlink(v);
+            }
         }
 
         let mut offset = 0;

@@ -359,9 +359,9 @@ impl Solver {
             let record = self.extension[self.elimination_index[v]].take().expect("elimination record");
             self.elimination_index[v] = usize::MAX;
             self.stats.eliminate_restored += 1;
-            // Restored variables may be newer than the focused queue cursor.
-            if self.config.focused_vmtf && self.vals[2 * v] == 0 {
-                self.vmtf.unassign(v);
+            // The focused queue drops eliminated variables when it meets them.
+            if self.config.focused_vmtf {
+                self.vmtf.relink(v, self.vals[2 * v] == 0);
             }
             if !self.heap.contains(v as u32) {
                 self.heap.insert(v as u32, &self.activity);
