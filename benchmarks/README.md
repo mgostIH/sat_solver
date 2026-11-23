@@ -51,7 +51,7 @@ was `timeout`, not all missing or unknown results. Reproduce the manifest and
 link its already-fetched pool files with:
 
 ```sh
-uv run scripts/select-gbd.py hard --candidates benchmarks/sets/candidates-v2.tsv --calibration runs/gbd-calibration-v2.jsonl --instances benchmarks/gbd/pool-v2/dev --out benchmarks/sets/dev-hard.tsv
+uv run scripts/select-gbd.py hard --candidates benchmarks/sets/candidates-v2.tsv --calibration docs/experiments/2026-11-22-gbd-calibration-v2.jsonl --instances benchmarks/gbd/pool-v2/dev --out benchmarks/sets/dev-hard.tsv
 mkdir -p benchmarks/gbd/dev-hard
 tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn "../pool-v2/dev/$h.cnf.xz" "benchmarks/gbd/dev-hard/$h.cnf.xz"; done
 ```

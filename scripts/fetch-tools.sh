@@ -62,7 +62,15 @@ cp "$TOOLS/src/SBVA/sbva" "$TOOLS/bin/sbva"
 checkout satsuma "$SATSUMA_REPO" "$SATSUMA_REF"
 checkout dejavu "$DEJAVU_REPO" "$DEJAVU_REF"
 # Satsuma includes headers as "dejavu/...", so its source tree needs this link.
+if [[ -e "$TOOLS/src/satsuma/src/dejavu" && ! -L "$TOOLS/src/satsuma/src/dejavu" ]]; then
+  echo "refusing unpinned Satsuma dejavu directory: $TOOLS/src/satsuma/src/dejavu" >&2
+  exit 1
+fi
 ln -sfn "$TOOLS/src/dejavu" "$TOOLS/src/satsuma/src/dejavu"
+[[ "$(readlink -f "$TOOLS/src/satsuma/src/dejavu")" == "$(readlink -f "$TOOLS/src/dejavu")" ]] || {
+  echo "Satsuma dejavu include does not resolve to pinned checkout" >&2
+  exit 1
+}
 cmake -S "$TOOLS/src/satsuma" -B "$TOOLS/src/satsuma/build" \
   -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_DEJAVU="$TOOLS/src/dejavu"
 cmake --build "$TOOLS/src/satsuma/build" --target satsuma -j4

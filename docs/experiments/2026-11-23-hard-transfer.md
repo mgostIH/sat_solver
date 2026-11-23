@@ -57,6 +57,15 @@ DRAT-derivable. Unchecked UNSAT is not proof-verified evidence. An invalid SAT
 model is a wrong answer and is never counted as solved. One default seed, no
 PB arm, and parallel wall timings are exploratory only. Preprocessing records
 are in `/tmp/hard-transfer/*.json`; formulas and scratch are in `/tmp`.
+The original SBVA wrapper passed the input through without canonicalizing
+line breaks; SBVA ignores tokens following the first terminating zero on a
+physical line. Review found this could produce false UNSAT on other DIMACS
+inputs. A subsequent explicit scan of all six SBVA `unsat_unchecked` inputs
+found every clause terminated once per physical line, so this framing bug did
+not affect those six claims. The wrapper now canonicalizes CNF before either
+preprocessor, and timeout-safe scratch cleanup was added. Reproducing with the
+fixed wrapper includes that canonicalization overhead, unlike the measured run.
+
 
 Commands, from the worktree root:
 
@@ -65,8 +74,8 @@ cargo build --release -p sat-bench
 mkdir -p /tmp/hard-screen/chunk{0,1,2,3}
 awk -F'\t' 'BEGIN{split("rooks sgen interval-matching perfect-matching independent-set tournament coloring-clique tree-decomposition scheduling station-repacking cellular-automata rubikcube circuit-multiplier multiplier-equivalence-checking cryptography-ascon cardinality-constraints",a," "); for(i in a) wanted[a[i]]=1} NR>1 && wanted[$3] && n[$3]++<5 {print $3 " " $1}' benchmarks/sets/dev-hard.tsv > /tmp/hard-screen/cohort.txt
 n=0; while read -r family hash; do chunk=$((n/25)); ln -s "$PWD/benchmarks/gbd/dev-hard/$hash.cnf.xz" "/tmp/hard-screen/chunk$chunk/$hash.cnf.xz"; n=$((n+1)); done < /tmp/hard-screen/cohort.txt
-for chunk in 0 1 2 3; do
-  flock /tmp/sat-machine.lock target/release/sat-bench run \
+for chunk in 0 1 2; do
+  /usr/bin/flock /tmp/sat-machine.lock target/release/sat-bench run \
     --solver 'kissat=tools/bin/kissat -q {input}' \
     --solver 'cadical=tools/bin/cadical -q --modelalllits=true {input}' \
     --solver 'satsuma=uv run scripts/hard-transfer.py satsuma {input}' \
@@ -77,10 +86,10 @@ for chunk in 0 1 2 3; do
 done
 ```
 
-For machine sharing, after chunk 2 started the fourth input directory was
-renamed out of the loop; the loop's attempted fourth invocation therefore
-has no input and is not used. The final four instances were run separately,
-at four jobs, without a lock as permitted for up to four processes:
+For machine sharing, the final four instances were run separately, at four
+jobs, without a lock as permitted for up to four processes. The original
+loop attempted chunk 3 after its directory was renamed and exited without
+running it; the reproduction above omits that unsuccessful invocation.
 
 ```sh
 mv /tmp/hard-screen/chunk3 /tmp/hard-screen/chunk3-held

@@ -6,14 +6,13 @@
 
 Usage: uv run scripts/hard-transfer.py {satsuma,sbva} INPUT
 The outer sat-bench timeout covers the entire pipeline. Telemetry is saved under
-/tmp/hard-transfer, keyed by the input's basename and arm.
+/tmp/hard-transfer, keyed by a hash of the input path and arm.
 """
 import json
-import os
+from hard_common import canonicalize, input_key, scratch
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,14 +32,15 @@ def header(path):
     raise ValueError(f'no CNF header: {path}')
 
 
-original = header(source)
-with tempfile.TemporaryDirectory(prefix='hard-transfer-', dir='/tmp') as tmp:
-    reduced = Path(tmp) / 'reduced.cnf'
+with scratch() as tmp:
+    canonical = tmp / 'input.cnf'
+    original = canonicalize(source, canonical)
+    reduced = tmp / 'reduced.cnf'
     log = Path(tmp) / 'pre.log'
     if arm == 'satsuma':
-        cmd = [str(ROOT/'tools/bin/satsuma'), 'fix', str(source), '--add-reduced-as-unit', '--out-file', str(reduced)]
+        cmd = [str(ROOT/'tools/bin/satsuma'), 'fix', str(canonical), '--add-reduced-as-unit', '--out-file', str(reduced)]
     else:
-        cmd = [str(ROOT/'tools/bin/sbva'), '-i', str(source), '-o', str(reduced), '-t', '10']
+        cmd = [str(ROOT/'tools/bin/sbva'), '-i', str(canonical), '-o', str(reduced), '-t', '10']
     start = time.monotonic()
     with log.open('w') as f:
         proc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='hard-transfer-', dir='/tmp') as tmp:
               'pre_exit': proc.returncode, 'before': original,
               'after': header(reduced) if reduced.exists() else None,
               'pre_log': log.read_text(errors='replace')}
-    with (telemetry / f'{source.name}.{arm}.json').open('w') as f:
+    with (telemetry / f'{input_key(source)}.{arm}.json').open('w') as f:
         json.dump(record, f)
     if proc.returncode != 0 or record['after'] is None:
         print('c preprocessing failed')
