@@ -10,6 +10,11 @@ extern "C" {
  * unregistered, or the handle is released. The learned-clause pointer is
  * zero-terminated and valid only for the duration of the learn callback.
  *
+ * A nonzero terminate result is latched for the rest of that solve call, which
+ * then returns 0 without a model, with one exception: if the formula is
+ * proved unsatisfiable without assumptions while the interrupted pass cleans
+ * up, the call returns 20, since that answer is final for every later call.
+ *
  * Null handles and invalid literals are ignored. Solving with an unfinished
  * clause returns 0, consumes assumptions, and leaves that clause open; finish
  * it before solving again. A panic aborts the process rather than crossing the
