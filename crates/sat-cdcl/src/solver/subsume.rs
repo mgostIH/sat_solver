@@ -102,6 +102,7 @@ impl Solver {
         debug_assert_eq!(self.qhead, self.trail.len());
         let start = Instant::now();
         let terminate = self.terminate.clone();
+        let terminate_callback = self.terminate_callback.clone();
         let deadline = self.deadline;
         let remaining_work = self.work_limit.map(|limit| limit.saturating_sub(self.stats.work_ticks()));
         let mut next_poll = 0u64;
@@ -111,6 +112,7 @@ impl Solver {
             }
             next_poll = ticks.saturating_add(4096);
             terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || terminate_callback.as_ref().is_some_and(|callback| callback())
                 || deadline.is_some_and(|limit| Instant::now() >= limit)
                 || remaining_work.is_some_and(|remaining| ticks >= remaining)
         };

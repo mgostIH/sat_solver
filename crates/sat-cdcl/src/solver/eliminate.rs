@@ -10,6 +10,20 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+#[inline(never)]
+fn poll_interrupt(
+    terminate: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<Instant>,
+    remaining_work: Option<u64>,
+    ticks: u64,
+    callback: &Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> bool {
+    terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+        || deadline.is_some_and(|limit| Instant::now() >= limit)
+        || remaining_work.is_some_and(|remaining| ticks >= remaining)
+        || callback.as_ref().is_some_and(|callback| callback())
+}
+
 pub(super) struct Elimination {
     variable: usize,
     clauses: Vec<(Lit, Vec<Lit>)>,
@@ -23,6 +37,7 @@ impl Solver {
         debug_assert_eq!(self.qhead, self.trail.len());
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.callback_terminated()
             || self.work_limit_reached()
         {
             return;
@@ -43,6 +58,7 @@ impl Solver {
             return;
         }
         let terminate = self.terminate.clone();
+        let terminate_callback = self.terminate_callback.clone();
         let deadline = self.deadline;
         let remaining_work = self.work_limit.map(|limit| limit.saturating_sub(self.stats.work_ticks()));
         let mut next_poll = 0u64;
@@ -51,9 +67,7 @@ impl Solver {
                 return false;
             }
             next_poll = ticks.saturating_add(4096);
-            terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                || deadline.is_some_and(|limit| Instant::now() >= limit)
-                || remaining_work.is_some_and(|remaining| ticks >= remaining)
+            poll_interrupt(&terminate, deadline, remaining_work, ticks, &terminate_callback)
         };
         let mut work = 0u64;
         self.simplify();

@@ -138,6 +138,7 @@ impl Solver {
         debug_assert_eq!(self.qhead, self.trail.len());
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.callback_terminated()
             || self.work_limit_reached()
         {
             return;
@@ -146,6 +147,7 @@ impl Solver {
         self.stats.substitute_rounds += 1;
         self.simplify();
         let terminate = self.terminate.clone();
+        let terminate_callback = self.terminate_callback.clone();
         let deadline = self.deadline;
         let remaining_work = self.work_limit.map(|limit| limit.saturating_sub(self.stats.work_ticks()));
         let local_ticks = std::cell::Cell::new(0u64);
@@ -158,6 +160,7 @@ impl Solver {
                 return false;
             }
             terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || terminate_callback.as_ref().is_some_and(|callback| callback())
                 || remaining_work
                     .is_some_and(|remaining| local_ticks.get().saturating_add(poll_work.get()) >= remaining)
                 || deadline.is_some_and(|limit| Instant::now() >= limit)
