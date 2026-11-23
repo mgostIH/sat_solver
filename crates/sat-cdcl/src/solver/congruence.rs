@@ -121,6 +121,12 @@ fn reduce_gate(gate: &Gate, parent: &mut [usize]) -> ReducedGate {
                 return ReducedGate::Equivalent(output, t);
             }
             if t == !e {
+                if c == t {
+                    return ReducedGate::Unit(output);
+                }
+                if c == !t {
+                    return ReducedGate::Unit(!output);
+                }
                 let mut xor = vec![c, t];
                 output = !output;
                 for lit in &mut xor {
@@ -186,25 +192,68 @@ fn gate_clauses(key: &GateKey, output: Lit) -> Vec<Vec<Lit>> {
     }
 }
 
+/// Prove a clause of a reduced XOR by resolving out cancelled input pairs.
+/// The full-width mapped XOR clauses are already present. At most two
+/// distinct variables can disappear from a four-input XOR, so at most two
+/// intermediate additions (and their deletions) are needed per target.
+fn add_gate_lemma(proof: &mut crate::proof::ProofWriter, mapped: &GateKey, mut clause: Vec<Lit>) {
+    clause.sort_unstable();
+    clause.dedup();
+    if clause.windows(2).any(|w| w[0] == !w[1]) {
+        return;
+    }
+    let mut eliminated = Vec::new();
+    if let GateKey::Xor(inputs) = mapped {
+        for &input in inputs {
+            let positive = input.var().positive();
+            if !clause.iter().any(|lit| lit.var() == input.var()) && !eliminated.contains(&positive) {
+                eliminated.push(positive);
+            }
+        }
+    }
+    debug_assert!(eliminated.len() <= 2, "four-input XOR can cancel at most two distinct inputs");
+    let mut intermediates = Vec::new();
+    for width in (1..eliminated.len()).rev() {
+        for signs in 0..(1usize << width) {
+            let mut lemma = clause.clone();
+            for (i, &lit) in eliminated[..width].iter().enumerate() {
+                lemma.push(if signs & (1 << i) == 0 { lit } else { !lit });
+            }
+            proof.add(&lemma);
+            intermediates.push(lemma);
+        }
+    }
+    proof.add(&clause);
+    for lemma in intermediates {
+        proof.delete(&lemma);
+    }
+}
+
 struct CongruenceBudget {
     ticks: u64,
     limit: u64,
     next_poll: u64,
+    stopped: bool,
     terminate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    terminate_callback: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     deadline: Option<Instant>,
 }
 
 impl CongruenceBudget {
     fn charge(&mut self, amount: u64) -> bool {
+        if self.stopped {
+            return false;
+        }
         self.ticks = self.ticks.saturating_add(amount).min(self.limit);
         if self.ticks >= self.limit {
             return false;
         }
         if self.ticks >= self.next_poll {
             self.next_poll = self.ticks.saturating_add(1024);
-            if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            {
+            self.stopped = self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || self.terminate_callback.as_ref().is_some_and(|callback| callback())
+                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            if self.stopped {
                 return false;
             }
         }
@@ -213,7 +262,13 @@ impl CongruenceBudget {
 }
 
 impl Solver {
-    fn proof_gate(&mut self, gate: &Gate, parent: &mut [usize], normalized: Option<(&GateKey, Lit)>) {
+    fn proof_gate(
+        &mut self,
+        gate: &Gate,
+        parent: &mut [usize],
+        normalized: Option<(&GateKey, Lit)>,
+        reduced: &[&[Lit]],
+    ) {
         // The database still contains the original definitions. First make
         // their input-rewritten clauses visible using the previously emitted
         // binary equivalences, then expose the canonical reduced definition.
@@ -227,16 +282,20 @@ impl Solver {
             GateKey::Xor(inputs) => GateKey::Xor(inputs.iter().map(|&lit| representative(parent, lit)).collect()),
             GateKey::Ite(inputs) => GateKey::Ite(inputs.map(|lit| representative(parent, lit))),
         };
-        let mut clauses = gate_clauses(&mapped, gate.original_output);
-        if let Some((key, output)) = normalized {
-            clauses.extend(gate_clauses(key, output));
-        }
-        for mut clause in clauses {
+        for mut clause in gate_clauses(&mapped, gate.original_output) {
             clause.sort_unstable();
             clause.dedup();
             if !clause.windows(2).any(|w| w[0] == !w[1]) {
                 proof.add(&clause);
             }
+        }
+        if let Some((key, output)) = normalized {
+            for clause in gate_clauses(key, output) {
+                add_gate_lemma(proof, &mapped, clause);
+            }
+        }
+        for clause in reduced {
+            add_gate_lemma(proof, &mapped, clause.to_vec());
         }
     }
 
@@ -459,15 +518,13 @@ impl Solver {
                     }) {
                         break;
                     }
-                    self.proof_gate(&gates[id], parent, None);
-                    if let Some(proof) = &mut self.proof {
-                        proof.add(&[lit]);
-                    }
+                    self.proof_gate(&gates[id], parent, None, &[&[lit]]);
+                    self.stats.congruence_units += 1;
                     self.add_internal_clause(&[lit]);
                     gates[id].active = false;
                 }
                 ReducedGate::Equivalent(a, b) => {
-                    self.proof_gate(&gates[id], parent, None);
+                    self.proof_gate(&gates[id], parent, None, &[&[!a, b], &[a, !b]]);
                     equivalent = Some((a, b, None));
                     gates[id].active = false;
                 }
@@ -484,8 +541,8 @@ impl Solver {
                         let b = output;
                         if representative(parent, a) != representative(parent, b) {
                             let key = gates[id].key.clone();
-                            self.proof_gate(&gates[other], parent, Some((&key, a)));
-                            self.proof_gate(&gates[id], parent, Some((&key, b)));
+                            self.proof_gate(&gates[other], parent, Some((&key, a)), &[]);
+                            self.proof_gate(&gates[id], parent, Some((&key, b)), &[]);
                             equivalent = Some((a, b, Some(key)));
                         }
                     } else {
@@ -512,7 +569,7 @@ impl Solver {
                         Some(GateKey::And(_)) => self.stats.congruence_merges += 1,
                         Some(GateKey::Xor(_)) => self.stats.congruence_xor_merges += 1,
                         Some(GateKey::Ite(_)) => self.stats.congruence_ite_merges += 1,
-                        None => {}
+                        None => self.stats.congruence_unary += 1,
                     }
                     if !self.ok {
                         break;
@@ -558,7 +615,9 @@ impl Solver {
                 ticks: 0,
                 limit: effort.min(remaining),
                 next_poll: 0,
+                stopped: false,
                 terminate: self.terminate.clone(),
+                terminate_callback: self.terminate_callback.clone(),
                 deadline: self.deadline,
             };
             let mut parent: Vec<_> = (0..self.vals.len()).collect();
@@ -793,6 +852,61 @@ mod tests {
     }
 
     #[test]
+    fn congruence_polls_terminate_callback_during_indexing() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+        for i in 1..3000 {
+            solver.add_clause(&[Var::from_index(0).positive(), Var::from_index(i).positive()]);
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        solver.set_terminate_callback(Some(Arc::new(move || observed.fetch_add(1, Ordering::Relaxed) == 1)));
+        let before = solver.stats.work_ticks();
+        solver.congruence();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(solver.work_limit_reached());
+        assert!(solver.stats.work_ticks() - before < 10_000);
+    }
+
+    #[test]
+    fn congruence_polls_terminate_callback_during_queue() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+        let a = Var::from_index(0).positive();
+        let b = Var::from_index(1).positive();
+        let mut gates = Vec::new();
+        for i in 2..602 {
+            let out = Var::from_index(i).positive();
+            for clause in [vec![!out, a], vec![!out, b], vec![out, !a, !b]] {
+                solver.add_clause(&clause);
+            }
+            gates.push(Gate::new(GateKey::And(vec![a, b]), out));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        solver.set_terminate_callback(Some(Arc::new(move || observed.fetch_add(1, Ordering::Relaxed) == 3)));
+        let mut budget = CongruenceBudget {
+            ticks: 0,
+            limit: 1_000_000,
+            next_poll: 0,
+            stopped: false,
+            terminate: None,
+            terminate_callback: solver.terminate_callback.clone(),
+            deadline: None,
+        };
+        let mut parent: Vec<_> = (0..solver.vals.len()).collect();
+        solver.close_congruence(gates, &mut budget, &mut parent, false);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert!(solver.work_limit_reached());
+        assert!(solver.stats.congruence_merges > 0);
+        assert!(solver.stats.congruence_merges < 599);
+    }
+
+    #[test]
     fn empty_closure_skips_substitution_and_later_rounds() {
         let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
         let a = Var::from_index(0).positive();
@@ -836,7 +950,15 @@ mod tests {
             }
             gates.push(Gate::new(GateKey::And(vec![a, b]), output));
         }
-        let mut budget = CongruenceBudget { ticks: 0, limit: 19, next_poll: 0, terminate: None, deadline: None };
+        let mut budget = CongruenceBudget {
+            ticks: 0,
+            limit: 19,
+            next_poll: 0,
+            stopped: false,
+            terminate: None,
+            terminate_callback: None,
+            deadline: None,
+        };
         let mut parent: Vec<_> = (0..solver.vals.len()).collect();
         solver.close_congruence(gates, &mut budget, &mut parent, false);
         assert_eq!(budget.ticks, 19);
@@ -865,7 +987,15 @@ mod tests {
             }
             let limit = solver.stats.work_ticks() + extra;
             solver.set_tick_limit(Some(limit));
-            let mut budget = CongruenceBudget { ticks: 0, limit: extra, next_poll: 0, terminate: None, deadline: None };
+            let mut budget = CongruenceBudget {
+                ticks: 0,
+                limit: extra,
+                next_poll: 0,
+                stopped: false,
+                terminate: None,
+                terminate_callback: None,
+                deadline: None,
+            };
             let mut parent: Vec<_> = (0..solver.vals.len()).collect();
             solver.close_congruence(gates, &mut budget, &mut parent, false);
             assert!(solver.stats.work_ticks() + budget.ticks <= limit);
