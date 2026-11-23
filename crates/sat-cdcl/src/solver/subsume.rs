@@ -94,9 +94,9 @@ impl Solver {
     ///
     /// Setup includes root shortening, arena scans, occurrence construction and
     /// watch cleanup. Reserve at least half the budget for candidate visits.
-    /// The first attempt (preprocessing, before any search effort exists) gets a
-    /// budget of four times its setup cost, i.e. it is linear in the formula size.
-    /// Later rounds are paid from search ticks; skipped attempts retain that effort.
+    /// The first attempt reserves one setup cost for candidate visits. Finding
+    /// a reduction earns the former four-setup startup allowance; later rounds
+    /// are paid from search ticks and skipped attempts retain that effort.
     pub(super) fn try_simplify_round(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         debug_assert_eq!(self.qhead, self.trail.len());
@@ -124,8 +124,10 @@ impl Solver {
         let search_ticks = self.stats.ticks.saturating_sub(self.last_subsume_ticks);
         let mut budget =
             self.config.subsume_min_effort.max(search_ticks.saturating_mul(self.config.subsume_effort_permille) / 1000);
-        if self.stats.subsume_rounds == 0 && self.stats.subsume_skipped == 0 {
-            budget = budget.max(setup.saturating_mul(4));
+        let startup = self.stats.subsume_rounds == 0 && self.stats.subsume_skipped == 0;
+        let productive_budget = if startup { budget.max(setup.saturating_mul(4)) } else { budget };
+        if startup {
+            budget = budget.max(setup.saturating_mul(2));
         }
         if budget < setup.saturating_mul(2) {
             self.stats.subsume_skipped += 1;
@@ -211,6 +213,7 @@ impl Solver {
                 if matched == source.len() {
                     self.delete_clause(target);
                     self.stats.subsumed += 1;
+                    budget = productive_budget;
                 }
             }
             // Resolve each pivot against targets containing its complement.
@@ -239,6 +242,7 @@ impl Solver {
                         scratch.clear();
                         scratch.extend(target_lits.iter().copied().filter(|&l| l != !pivot));
                         ticks = ticks.saturating_add(4 * target_lits.len() as u64);
+                        budget = productive_budget;
                         if let Some(new) = self.subsume_replace(target, &scratch) {
                             let id = occurs.insert(new, self.db.lits(new));
                             occurs.queue.push(id);
@@ -291,6 +295,31 @@ mod tests {
         let second = occurrences.insert(ClauseRef::NONE, &[a, b]);
         occurrences.queue.push(second);
         assert_eq!(occurrences.queue, [2, 0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn unproductive_first_round_stops_at_two_setup_costs() {
+        use super::Solver;
+        use crate::Config;
+        use sat_types::Var;
+
+        let mut solver = Solver::new(Config::baseline());
+        for a in 0..12 {
+            for b in a + 1..12 {
+                for c in b + 1..12 {
+                    for d in c + 1..12 {
+                        solver.add_clause(&[a, b, c, d].map(|v| Var::from_index(v).positive()));
+                    }
+                }
+            }
+        }
+        let setup = (solver.db.arena_words() as u64) * 4
+            + (solver.db.irredundant_literals() as u64) * 4
+            + (solver.vals.len() as u64) * 2;
+        solver.try_simplify_round();
+        assert_eq!(solver.stats.subsumed + solver.stats.strengthened, 0);
+        assert!(solver.stats.subsume_ticks >= 2 * setup);
+        assert!(solver.stats.subsume_ticks <= 2 * setup + 16);
     }
 
     #[test]
