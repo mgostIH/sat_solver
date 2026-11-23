@@ -1,0 +1,2 @@
+{"trace":"bones","sample":"first 200","sat_models_checked":156,"unsat_core_proofs_checked":44,"full_log_sha256":"fa71383ea55ab2f225ec5c152b10a3f107a5b2ec947bcb305fb741f2092c5c19"}
+{"trace":"essentials","sample":"first 200","sat_models_checked":86,"unsat_core_proofs_checked":114,"full_log_sha256":"59c48b2fec3d280ff26663af0055531ebe59e49aa4866085b7e7a9e8c67b8263"}
