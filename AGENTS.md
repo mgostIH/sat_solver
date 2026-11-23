@@ -101,7 +101,7 @@ The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buy
   - every UNSAT answer the candidate reaches in under 3 s on `dev-race` proof-checked, plus the usual correctness gates.
 - **Report family flips.** List every family whose solved count changes by three or more. Pooled statistics hide whole-family effects.
 - **Ablate from the full configuration.** Features interact. Screen a feature as leave-one-out from everything-on, as well as add-one to the default.
-- **Wall-clock runs take the machine lock:** `flock /tmp/sat-machine.lock <command>` around every multi-job solver run, in chunks of at most about 20 minutes. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
+- **Wall-clock runs take the machine lock:** `/usr/bin/flock /tmp/sat-machine.lock <command>` around every multi-job solver run, in chunks of at most about 20 minutes. Use the binary by its full path: the omp harness's built-in `flock` keeps the lock until the whole shell job ends, which starved a waiting run for 30 minutes on 2026-11-23. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
 - **Do not review what is cheaper to run.** An experiment on dev data under one machine-hour needs a hypothesis and a stop criterion, not a design review.
 - **Prototype novel techniques on a strong host first** when that is cheaper: a CNF preprocessor in front of kissat, CaDiCaL's IPASIR-UP, or a patch to `tools/src/kissat`. Port what works.
 
