@@ -788,7 +788,7 @@ Nothing here changes a default. `--focused-phase-cycle` and `--sweep` are the fi
 
 ### State of main (`c0145ba` plus this commit)
 
-- Default configuration now includes congruence closure. 96 unit and 33 differential tests, clippy, fmt pass.
+- Default configuration now includes congruence closure. The workspace suite (94 solver unit tests, 33 differential tests, proof and CLI tests), clippy and fmt pass on the merged tree.
 - New opt-in switches: `--focused-phase-cycle`, `--rephase-stable-only`, `--walk-from-decision-phases`; `--sweep` redraws mini-solver phases per query.
 - Tooling: IPASIR trace shim, replay and verifier; `sat-bench check-proof`; `sat-scramble`.
 - Binary of main's solver: `/tmp/review-bins/main-da6ac3d` (tmpfs, gone after a reboot; rebuild with `cargo build --release`).
