@@ -194,3 +194,27 @@ With screen 1 (symmetry: coloring-clique 5/5), two of eleven hard families respo
 **Incremental track started.** Subagent `Ipasir` (branch `ipasir`): IPASIR C ABI, terminate and learnt-clause hooks, an `.icnf` replay tool and a first synthetic path-condition query stream against CaDiCaL.
 
 **Congruence closure works.** `Closure` replaced the rescan loop: the target instance now takes 1.18 s (closure 0.23 s) with a forward-verified proof and 11295/3858/8842 of kissat's 11309/3858/8850 merges; 1,232 generated miters verified. In adversarial review before any merge.
+
+## 17:20 Lucky phases gated; random sequences and congruence are not defaults yet
+
+**`SatGap` (branch `satgap`, `bd29602`).**
+
+- *Lucky phases* (pre-search trivial assignments, as kissat's `lucky.c`): kissat reports a lucky solve on 15 of the 149 SAT instances of `dev-race`; ours now solves all 15.
+- *Cryptography `2dcc525c`: the 70× is two missing mechanisms that interact.* Kissat's own ablation, inprocessing off: 666 conflicts; without chronological backtracking 3,827; without random decision sequences 14,475; without both a timeout at 63,429 conflicts, which is where our solver was. `--randec` (kissat's schedule, opt-in) brings ours to 1,125 conflicts and 0.6 s on that instance in focused mode.
+- *Chronological backtracking:* not implemented; the note has a design brief listing every invariant of `solver.rs` it changes. On 25 instances kissat with and without it solves the same number in 5 s, so the general prize is unproven; the specific prizes are this instance and the miter instance of the review (2.2×).
+
+Gate on `dev-race`, 20 s, incumbent = main twice, 0 flips (`runs/gate-2026-11-23-satgap-dev-race.jsonl`):
+
+| Arm | Solved | SAT | UNSAT | PAR-2 SAT | Only arm / only incumbent | Time ratio SAT / UNSAT |
+|---|---:|---:|---:|---:|---:|---|
+| main | 252 | 118 | 134 | 10.2 | — | — |
+| lucky on | 255 | 121 | 134 | 9.4 | 3 / 0 | 0.98 / 1.02 |
+| lucky + `--randec` | 251 | 117 | 134 | 10.9 | 10 / 11 | 1.11 / 1.02 |
+
+Lucky passes and will be merged after its review. Random sequences reshuffle SAT instances (7 gained, 11 lost against lucky alone) with no net gain: they stay opt-in. In kissat they come together with chronological backtracking, and the ablation above says the two interact, so the pair is the unit to evaluate.
+
+**Congruence as a default: not yet.** Preview against main (`runs/gate-2026-11-23-congruence-dev-race.jsonl`, one flip between incumbent copies, so indicative only): 252 against 251, all three hardware-model-checking targets and `d2b6ef06` gained, two UNSAT instances near the limit lost, and commonly solved instances 1.11× (SAT) and 1.04× (UNSAT) slower. `Closure` measured that the pass itself is cheap on the slow instances (0.0004–0.04 s); the search afterwards needs more conflicts (parity-games: 147 XOR merges, 22.5k → 260k conflicts). Whether that is noise or an effect of the merges is being measured with seeds and with a derive-but-do-not-substitute variant. The adversarial review of the pass was cut off twice by the reviewer model's content filter; its test run got through 294 generated circuits × 7 configurations with 588 forward-verified proofs, 588 matching SAT answers, 882 tick-limited runs and no finding before it stopped. It still needs a completed review before it can become a default.
+
+**IPASIR (`ipasir`, `df5d74b`): review says merge after four fixes.** A termination request seen inside a pass is not latched for the rest of the solve; the `.icnf` replay parser splits on lines instead of zero terminators; assumptions survive a solve that returned early on an unfinished clause; a sparse variable number allocates all smaller ones. What passed: 4,440 statuses in randomised C-ABI sessions against fresh kissat solves, 886 failed-assumption sets, 3,514 exported learnt clauses implied by the user's formula, 2,000 replayed queries agreeing with CaDiCaL, identical search counters with hooks unset. Fixes are queued for the next free subagent slot. A side finding: variable elimination deduplicates resolvents with SipHash, 1.5–4.8% of instructions in short runs.
+
+**Hard-frontier tooling, stage 2: review says do not merge yet.** The PReLearn wrapper passes a spurious empty clause to kissat on a trivial satisfiable formula (false UNSAT), and the standalone OPB translator reads past the DIMACS end marker. The reviewer found no spurious empty clause in the three perfect-matching PR runs, and recounted every table cell of the note from the raw records. Consequence for the screen-2 table above: the PR column is weaker evidence than the cutting-planes column until the PR refutations are checked with dpr-trim. Fixes queued.
