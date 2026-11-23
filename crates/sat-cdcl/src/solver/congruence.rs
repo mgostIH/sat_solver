@@ -4,7 +4,7 @@
 //! emit explicit RUP case-split lemmas before the binary implications.
 
 use super::{Lit, Solver};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -16,6 +16,171 @@ fn triple(a: Lit, b: Lit, c: Lit) -> [Lit; 3] {
     let mut result = [a, b, c];
     result.sort_unstable();
     result
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum GateKey {
+    And(Vec<Lit>),
+    Xor(Vec<Lit>),
+    Ite([Lit; 3]),
+}
+
+impl GateKey {
+    fn inputs(&self) -> &[Lit] {
+        match self {
+            Self::And(inputs) | Self::Xor(inputs) => inputs,
+            Self::Ite(inputs) => inputs,
+        }
+    }
+}
+
+struct Gate {
+    original: GateKey,
+    original_output: Lit,
+    key: GateKey,
+    output: Lit,
+    indexed: bool,
+    active: bool,
+}
+
+impl Gate {
+    fn new(key: GateKey, output: Lit) -> Self {
+        Self { original: key.clone(), original_output: output, key, output, indexed: false, active: true }
+    }
+}
+
+enum ReducedGate {
+    Gate(GateKey, Lit),
+    Equivalent(Lit, Lit),
+    Unit(Lit),
+}
+
+fn representative(parent: &mut [usize], lit: Lit) -> Lit {
+    let mut root = lit.code();
+    while parent[root] != root {
+        root = parent[root];
+    }
+    let mut node = lit.code();
+    while parent[node] != node {
+        let next = parent[node];
+        parent[node] = root;
+        node = next;
+    }
+    Lit::from_code(root as u32)
+}
+
+fn reduce_gate(gate: &Gate, parent: &mut [usize]) -> ReducedGate {
+    let mut output = gate.original_output;
+    match &gate.original {
+        GateKey::And(original) => {
+            let mut inputs: Vec<_> = original.iter().map(|&lit| representative(parent, lit)).collect();
+            inputs.sort_unstable();
+            inputs.dedup();
+            if inputs.windows(2).any(|w| w[0] == !w[1]) {
+                ReducedGate::Unit(!output)
+            } else if inputs.len() == 1 {
+                ReducedGate::Equivalent(output, inputs[0])
+            } else {
+                ReducedGate::Gate(GateKey::And(inputs), output)
+            }
+        }
+        GateKey::Xor(original) => {
+            let mut inputs: Vec<_> = original.iter().map(|&lit| representative(parent, lit)).collect();
+            for lit in &mut inputs {
+                if lit.is_negative() {
+                    *lit = !*lit;
+                    output = !output;
+                }
+            }
+            inputs.sort_unstable();
+            let mut reduced = Vec::new();
+            for lit in inputs {
+                if reduced.last() == Some(&lit) {
+                    reduced.pop();
+                } else {
+                    reduced.push(lit);
+                }
+            }
+            match reduced.len() {
+                0 => ReducedGate::Unit(!output),
+                1 => ReducedGate::Equivalent(output, reduced[0]),
+                _ => ReducedGate::Gate(GateKey::Xor(reduced), output),
+            }
+        }
+        GateKey::Ite(original) => {
+            let mut inputs = original.map(|lit| representative(parent, lit));
+            if inputs[0].is_negative() {
+                inputs[0] = !inputs[0];
+                inputs.swap(1, 2);
+            }
+            let [c, t, e] = inputs;
+            if t == e {
+                return ReducedGate::Equivalent(output, t);
+            }
+            if t == !e {
+                let mut xor = vec![c, t];
+                output = !output;
+                for lit in &mut xor {
+                    if lit.is_negative() {
+                        *lit = !*lit;
+                        output = !output;
+                    }
+                }
+                xor.sort_unstable();
+                return ReducedGate::Gate(GateKey::Xor(xor), output);
+            }
+            let and = if t == c {
+                output = !output;
+                Some(vec![!c, !e])
+            } else if t == !c {
+                Some(vec![!c, e])
+            } else if e == c {
+                Some(vec![c, t])
+            } else if e == !c {
+                output = !output;
+                Some(vec![c, !t])
+            } else {
+                None
+            };
+            if let Some(mut and) = and {
+                and.sort_unstable();
+                return ReducedGate::Gate(GateKey::And(and), output);
+            }
+            if inputs[1].is_negative() {
+                inputs[1] = !inputs[1];
+                inputs[2] = !inputs[2];
+                output = !output;
+            }
+            ReducedGate::Gate(GateKey::Ite(inputs), output)
+        }
+    }
+}
+
+fn gate_clauses(key: &GateKey, output: Lit) -> Vec<Vec<Lit>> {
+    match key {
+        GateKey::And(inputs) => {
+            let mut clauses: Vec<_> = inputs.iter().map(|&lit| vec![!output, lit]).collect();
+            let mut large = Vec::with_capacity(inputs.len() + 1);
+            large.push(output);
+            large.extend(inputs.iter().map(|&lit| !lit));
+            clauses.push(large);
+            clauses
+        }
+        GateKey::Xor(inputs) => {
+            let mut lits = Vec::with_capacity(inputs.len() + 1);
+            lits.push(output);
+            lits.extend(inputs);
+            (0usize..(1 << lits.len()))
+                .filter(|mask| mask.count_ones() % 2 == 1)
+                .map(|mask| {
+                    lits.iter().enumerate().map(|(i, &lit)| if mask & (1 << i) == 0 { lit } else { !lit }).collect()
+                })
+                .collect()
+        }
+        GateKey::Ite([c, t, e]) => {
+            vec![vec![!*c, !*t, output], vec![!*c, *t, !output], vec![*c, !*e, output], vec![*c, *e, !output]]
+        }
+    }
 }
 
 struct CongruenceBudget {
@@ -45,10 +210,205 @@ impl CongruenceBudget {
 }
 
 impl Solver {
+    fn proof_gate(&mut self, gate: &Gate, parent: &mut [usize], normalized: Option<(&GateKey, Lit)>) {
+        // The database still contains the original definitions. First make
+        // their input-rewritten clauses visible using the previously emitted
+        // binary equivalences, then expose the canonical reduced definition.
+        // Keep these lemmas: deleting a duplicate could remove an original
+        // defining clause needed by a later match.
+        let Some(proof) = self.proof.as_mut() else {
+            return;
+        };
+        let mapped = match &gate.original {
+            GateKey::And(inputs) => GateKey::And(inputs.iter().map(|&lit| representative(parent, lit)).collect()),
+            GateKey::Xor(inputs) => GateKey::Xor(inputs.iter().map(|&lit| representative(parent, lit)).collect()),
+            GateKey::Ite(inputs) => GateKey::Ite(inputs.map(|lit| representative(parent, lit))),
+        };
+        let mut clauses = gate_clauses(&mapped, gate.original_output);
+        if let Some((key, output)) = normalized {
+            clauses.extend(gate_clauses(key, output));
+        }
+        for mut clause in clauses {
+            clause.sort_unstable();
+            clause.dedup();
+            if !clause.windows(2).any(|w| w[0] == !w[1]) {
+                proof.add(&clause);
+            }
+        }
+    }
+
+    fn congruence_pair(&mut self, a: Lit, b: Lit, key: Option<&GateKey>) {
+        for binary in [[!a, b], [a, !b]] {
+            let mut intermediates = Vec::new();
+            if let Some(proof) = &mut self.proof {
+                match key {
+                    Some(GateKey::Xor(inputs)) => {
+                        for width in (1..inputs.len()).rev() {
+                            for signs in 0..(1usize << width) {
+                                let mut lemma = Vec::with_capacity(width + 2);
+                                lemma.extend(binary);
+                                for (i, &input) in inputs[..width].iter().enumerate() {
+                                    lemma.push(if signs & (1 << i) == 0 { input } else { !input });
+                                }
+                                proof.add(&lemma);
+                                intermediates.push(lemma);
+                            }
+                        }
+                    }
+                    Some(GateKey::Ite(inputs)) => {
+                        intermediates.push(vec![binary[0], binary[1], inputs[0]]);
+                        intermediates.push(vec![binary[0], binary[1], !inputs[0]]);
+                        for lemma in &intermediates {
+                            proof.add(lemma);
+                        }
+                    }
+                    _ => {}
+                }
+                proof.add(&binary);
+            }
+            self.add_internal_clause(&binary);
+            if let Some(proof) = &mut self.proof {
+                for lemma in intermediates {
+                    proof.delete(&lemma);
+                }
+            }
+            if !self.ok {
+                break;
+            }
+        }
+    }
+
+    fn close_congruence(&mut self, mut gates: Vec<Gate>, budget: &mut CongruenceBudget) {
+        let mut parent: Vec<_> = (0..self.vals.len()).collect();
+        let mut occurrences = vec![Vec::new(); self.vals.len()];
+        for (id, gate) in gates.iter().enumerate() {
+            if !budget.charge(1 + gate.key.inputs().len() as u64) {
+                return;
+            }
+            for &input in gate.key.inputs() {
+                occurrences[input.code()].push(id);
+            }
+        }
+        let mut table = HashMap::<GateKey, usize>::new();
+        // An occurrence can become stale after a rewrite. Reprocessing it
+        // is harmless; pending coalesces affected literals into one visit,
+        // and only the table owner may remove a key.
+        let mut pending = vec![true; gates.len()];
+        let mut queue: Vec<_> = (0..gates.len()).rev().collect();
+        while let Some(id) = queue.pop() {
+            pending[id] = false;
+            if !gates[id].active {
+                continue;
+            }
+            if let Some(limit) = self.work_limit {
+                budget.limit = budget.limit.min(limit.saturating_sub(self.stats.work_ticks()));
+            }
+            if !budget.charge(1 + gates[id].original.inputs().len() as u64) || self.work_limit_reached() {
+                break;
+            }
+            if gates[id].indexed && table.get(&gates[id].key) == Some(&id) {
+                table.remove(&gates[id].key);
+            }
+            gates[id].indexed = false;
+            let reduced = reduce_gate(&gates[id], &mut parent);
+            let mut equivalent = None;
+            match reduced {
+                ReducedGate::Unit(lit) => {
+                    if self.work_limit.is_some_and(|limit| {
+                        limit.saturating_sub(self.stats.work_ticks()).saturating_sub(budget.ticks) < 3
+                    }) {
+                        break;
+                    }
+                    self.proof_gate(&gates[id], &mut parent, None);
+                    if let Some(proof) = &mut self.proof {
+                        proof.add(&[lit]);
+                    }
+                    self.add_internal_clause(&[lit]);
+                    gates[id].active = false;
+                }
+                ReducedGate::Equivalent(a, b) => {
+                    self.proof_gate(&gates[id], &mut parent, None);
+                    equivalent = Some((a, b, None));
+                    gates[id].active = false;
+                }
+                ReducedGate::Gate(key, output) => {
+                    if key != gates[id].key {
+                        for &input in key.inputs() {
+                            occurrences[input.code()].push(id);
+                        }
+                    }
+                    gates[id].key = key;
+                    gates[id].output = output;
+                    if let Some(&other) = table.get(&gates[id].key) {
+                        let a = gates[other].output;
+                        let b = output;
+                        if representative(&mut parent, a) != representative(&mut parent, b) {
+                            let key = gates[id].key.clone();
+                            self.proof_gate(&gates[other], &mut parent, Some((&key, a)));
+                            self.proof_gate(&gates[id], &mut parent, Some((&key, b)));
+                            equivalent = Some((a, b, Some(key)));
+                        }
+                    } else {
+                        table.insert(gates[id].key.clone(), id);
+                        gates[id].indexed = true;
+                    }
+                }
+            }
+            if let Some((a, b, key)) = equivalent {
+                let ra = representative(&mut parent, a);
+                let rb = representative(&mut parent, b);
+                if ra != rb {
+                    // Installing both binary clauses costs at least ten work
+                    // ticks; finish neither if that would exceed the limit.
+                    if self.work_limit.is_some_and(|limit| {
+                        limit.saturating_sub(self.stats.work_ticks()).saturating_sub(budget.ticks) < 10
+                    }) {
+                        break;
+                    }
+                    self.congruence_pair(a, b, key.as_ref());
+                    match &key {
+                        Some(GateKey::And(_)) => self.stats.congruence_merges += 1,
+                        Some(GateKey::Xor(_)) => self.stats.congruence_xor_merges += 1,
+                        Some(GateKey::Ite(_)) => self.stats.congruence_ite_merges += 1,
+                        None => {}
+                    }
+                    if !self.ok {
+                        break;
+                    }
+                    if ra == !rb {
+                        break;
+                    }
+                    // Representatives are paired with their complements.
+                    // Both occurrence lists must be revisited after a union.
+                    let (old, new) = if ra.var().index() > rb.var().index() { (ra, rb) } else { (rb, ra) };
+                    parent[old.code()] = new.code();
+                    parent[(!old).code()] = (!new).code();
+                    if let Some(limit) = self.work_limit {
+                        budget.limit = budget.limit.min(limit.saturating_sub(self.stats.work_ticks()));
+                    }
+                    for lit in [old, !old] {
+                        for affected in std::mem::take(&mut occurrences[lit.code()]) {
+                            if !budget.charge(1) {
+                                return;
+                            }
+                            if !pending[affected] {
+                                pending[affected] = true;
+                                queue.push(affected);
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.ok {
+                break;
+            }
+        }
+    }
+
     pub(super) fn congruence(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         self.stats.congruence_rounds += 1;
-        loop {
+        {
             let remaining = self.work_limit.map_or(u64::MAX, |limit| limit.saturating_sub(self.stats.work_ticks()));
             let mut budget = CongruenceBudget {
                 ticks: 0,
@@ -104,8 +464,7 @@ impl Solver {
                     *xor_clauses.entry(vars).or_default() |= 1u32 << mask;
                 }
             }
-            let mut gates = BTreeMap::<Vec<Lit>, Lit>::new();
-            let mut merges = Vec::new();
+            let mut extracted = Vec::new();
             'scan: for cref in self.db.refs() {
                 if !budget.charge(1) {
                     break;
@@ -134,18 +493,10 @@ impl Solver {
                             clause.iter().copied().filter(|&lit| lit != output).map(|lit| !lit).collect();
                         inputs.sort_unstable();
                         self.stats.congruence_and_gates += 1;
-                        if let Some(&other) = gates.get(&inputs) {
-                            if other != output {
-                                merges.push((other, output));
-                            }
-                        } else {
-                            gates.insert(inputs, output);
-                        }
+                        extracted.push(Gate::new(GateKey::And(inputs), output));
                     }
                 }
             }
-            let mut xor_gates = BTreeMap::<Vec<usize>, Lit>::new();
-            let mut xor_merges = Vec::<(Lit, Lit, Vec<usize>)>::new();
             'xor: for (vars, present) in xor_clauses {
                 let mut required = [0u32; 2];
                 for mask in 0..(1u32 << vars.len()) {
@@ -167,19 +518,12 @@ impl Solver {
                         // Clauses with sign parity p exclude assignments of parity p.
                         let output = Lit::from_code((2 * output + usize::from(parity == 0)) as u32);
                         self.stats.congruence_xor_gates += 1;
-                        if let Some(&other) = xor_gates.get(&inputs) {
-                            if other != output {
-                                xor_merges.push((other, output, inputs));
-                            }
-                        } else {
-                            xor_gates.insert(inputs, output);
-                        }
+                        let inputs = inputs.into_iter().map(|var| Lit::from_code((2 * var) as u32)).collect();
+                        extracted.push(Gate::new(GateKey::Xor(inputs), output));
                     }
                 }
             }
-            let mut ite_gates = BTreeMap::<[Lit; 3], Lit>::new();
             let mut ite_seen = HashSet::<([Lit; 3], Lit)>::new();
-            let mut ite_merges = Vec::<(Lit, Lit, Lit)>::new();
             let mut ternary_order: Vec<_> = ternaries.iter().copied().collect();
             ternary_order.sort_unstable();
             'ite: for first in &ternary_order {
@@ -230,111 +574,15 @@ impl Solver {
                                 continue;
                             }
                             self.stats.congruence_ite_gates += 1;
-                            if let Some(&other) = ite_gates.get(&rhs) {
-                                if other != lhs {
-                                    ite_merges.push((other, lhs, rhs[0]));
-                                }
-                            } else {
-                                ite_gates.insert(rhs, lhs);
-                            }
+                            extracted.push(Gate::new(GateKey::Ite(rhs), lhs));
                         }
                     }
                 }
             }
+            self.close_congruence(extracted, &mut budget);
             self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
-            if self.work_limit_reached()
-                || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                break;
-            }
-            for (a, b) in merges {
-                if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    || self.work_limit_reached()
-                {
-                    return;
-                }
-                self.stats.work_extra = self.stats.work_extra.saturating_add(1);
-                for binary in [[!a, b], [a, !b]] {
-                    if let Some(proof) = &mut self.proof {
-                        proof.add(&binary);
-                    }
-                    self.add_internal_clause(&binary);
-                    if !self.ok {
-                        return;
-                    }
-                }
-                self.stats.congruence_merges += 1;
-            }
-            for (a, b, inputs) in xor_merges {
-                if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    || self.work_limit_reached()
-                {
-                    return;
-                }
-                self.stats.work_extra = self.stats.work_extra.saturating_add((1usize << inputs.len()) as u64);
-                for binary in [[!a, b], [a, !b]] {
-                    // Resolve over all but one XOR input, from the leaves up.
-                    let mut intermediates = Vec::new();
-                    if let Some(proof) = &mut self.proof {
-                        for width in (1..inputs.len()).rev() {
-                            for signs in 0..(1usize << width) {
-                                let mut lemma = Vec::with_capacity(width + 2);
-                                lemma.extend(binary);
-                                for (i, &var) in inputs[..width].iter().enumerate() {
-                                    lemma.push(Lit::from_code((2 * var + ((signs >> i) & 1)) as u32));
-                                }
-                                proof.add(&lemma);
-                                intermediates.push(lemma);
-                            }
-                        }
-                        proof.add(&binary);
-                    }
-                    self.add_internal_clause(&binary);
-                    if let Some(proof) = &mut self.proof {
-                        for lemma in intermediates {
-                            proof.delete(&lemma);
-                        }
-                    }
-                    if !self.ok {
-                        return;
-                    }
-                }
-                self.stats.congruence_xor_merges += 1;
-            }
-            for (a, b, condition) in ite_merges {
-                if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    || self.work_limit_reached()
-                {
-                    return;
-                }
-                self.stats.work_extra = self.stats.work_extra.saturating_add(4);
-                for binary in [[!a, b], [a, !b]] {
-                    let left = [binary[0], binary[1], condition];
-                    let right = [binary[0], binary[1], !condition];
-                    if let Some(proof) = &mut self.proof {
-                        proof.add(&left);
-                        proof.add(&right);
-                        proof.add(&binary);
-                    }
-                    self.add_internal_clause(&binary);
-                    if let Some(proof) = &mut self.proof {
-                        proof.delete(&left);
-                        proof.delete(&right);
-                    }
-                    if !self.ok {
-                        return;
-                    }
-                }
-                self.stats.congruence_ite_merges += 1;
-            }
-            let previous = self.stats.substituted_vars;
-            self.substitute();
-            if !self.ok || self.stats.substituted_vars == previous {
-                break;
+            if self.ok {
+                self.substitute();
             }
         }
     }
@@ -348,7 +596,7 @@ mod tests {
 
     #[test]
     fn index_respects_remaining_work() {
-        let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+        let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
         for i in 1..200 {
             solver.add_clause(&[Var::from_index(0).positive(), Var::from_index(i).positive()]);
         }
@@ -357,5 +605,112 @@ mod tests {
         solver.congruence();
         assert_eq!(solver.stats.work_ticks(), limit);
         assert_eq!(solver.stats.congruence_merges, 0);
+    }
+
+    #[test]
+    fn interrupted_queue_keeps_completed_equivalences() {
+        let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+        let a = Var::from_index(0).positive();
+        let b = Var::from_index(1).positive();
+        let mut gates = Vec::new();
+        for var in 2..6 {
+            let output = Var::from_index(var).positive();
+            for clause in [vec![!output, a], vec![!output, b], vec![output, !a, !b]] {
+                solver.add_clause(&clause);
+            }
+            gates.push(Gate::new(GateKey::And(vec![a, b]), output));
+        }
+        let mut budget = CongruenceBudget { ticks: 0, limit: 19, next_poll: 0, terminate: None, deadline: None };
+        solver.close_congruence(gates, &mut budget);
+        assert_eq!(budget.ticks, 19);
+        assert_eq!(solver.stats.congruence_merges, 1);
+        solver.stats.congruence_rounds = 1;
+        let x = Var::from_index(2).positive();
+        let y = Var::from_index(3).positive();
+        assert_eq!(solver.solve_with_assumptions(&[x, !y]), sat_types::Status::Unsat);
+        assert_eq!(solver.solve_with_assumptions(&[!x, y]), sat_types::Status::Unsat);
+        assert_eq!(solver.solve(), sat_types::Status::Sat);
+    }
+
+    #[test]
+    fn queue_reserves_work_for_both_implications() {
+        for extra in [21, 22] {
+            let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+            let a = Var::from_index(0).positive();
+            let b = Var::from_index(1).positive();
+            let mut gates = Vec::new();
+            for var in 2..4 {
+                let output = Var::from_index(var).positive();
+                for clause in [vec![!output, a], vec![!output, b], vec![output, !a, !b]] {
+                    solver.add_clause(&clause);
+                }
+                gates.push(Gate::new(GateKey::And(vec![a, b]), output));
+            }
+            let limit = solver.stats.work_ticks() + extra;
+            solver.set_tick_limit(Some(limit));
+            let mut budget = CongruenceBudget { ticks: 0, limit: extra, next_poll: 0, terminate: None, deadline: None };
+            solver.close_congruence(gates, &mut budget);
+            assert!(solver.stats.work_ticks() + budget.ticks <= limit);
+            assert_eq!(solver.stats.congruence_merges, u64::from(extra == 22));
+        }
+    }
+
+    #[test]
+    fn rewritten_gates_preserve_all_signed_input_identifications() {
+        fn value(lit: Lit, assignment: usize) -> bool {
+            (assignment & (1 << lit.var().index()) != 0) ^ lit.is_negative()
+        }
+        fn function(key: &GateKey, assignment: usize) -> bool {
+            match key {
+                GateKey::And(inputs) => inputs.iter().all(|&lit| value(lit, assignment)),
+                GateKey::Xor(inputs) => inputs.iter().fold(false, |acc, &lit| acc ^ value(lit, assignment)),
+                GateKey::Ite([c, t, e]) => {
+                    if value(*c, assignment) {
+                        value(*t, assignment)
+                    } else {
+                        value(*e, assignment)
+                    }
+                }
+            }
+        }
+        let inputs: Vec<_> = (3..6).map(|var| Var::from_index(var).positive()).collect();
+        let output = Var::from_index(6).positive();
+        for original in [
+            GateKey::And(inputs.clone()),
+            GateKey::Xor(inputs.clone()),
+            GateKey::Ite([inputs[0], inputs[1], inputs[2]]),
+        ] {
+            for pattern in 0..216 {
+                let mut parent: Vec<_> = (0..14).collect();
+                let mut choices = pattern;
+                for &input in &inputs {
+                    let choice = choices % 6;
+                    choices /= 6;
+                    parent[input.code()] = choice;
+                    parent[(!input).code()] = choice ^ 1;
+                }
+                let gate = Gate::new(original.clone(), output);
+                let reduced = reduce_gate(&gate, &mut parent);
+                for assignment in 0..128 {
+                    let mut mapped_assignment = assignment;
+                    for &input in &inputs {
+                        let target = representative(&mut parent, input);
+                        let bit = 1 << input.var().index();
+                        if value(target, assignment) {
+                            mapped_assignment |= bit;
+                        } else {
+                            mapped_assignment &= !bit;
+                        }
+                    }
+                    let expected = value(output, assignment) == function(&original, mapped_assignment);
+                    let actual = match &reduced {
+                        ReducedGate::Gate(key, out) => value(*out, assignment) == function(key, assignment),
+                        ReducedGate::Equivalent(a, b) => value(*a, assignment) == value(*b, assignment),
+                        ReducedGate::Unit(lit) => value(*lit, assignment),
+                    };
+                    assert_eq!(actual, expected, "pattern {pattern}, assignment {assignment}");
+                }
+            }
+        }
     }
 }
