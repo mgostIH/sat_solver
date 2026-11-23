@@ -65,6 +65,8 @@ fn configs() -> Vec<(&'static str, Config)> {
     vec![
         ("default", Config::default()),
         ("baseline", Config::baseline()),
+        ("lucky", Config { lucky: true, ..Config::baseline() }),
+        ("randec", Config { randec: true, ..Config::baseline() }),
         ("all-passes", all_passes.clone()),
         ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
         (
@@ -585,6 +587,31 @@ fn incremental_assumption_sessions_match_brute_force() {
             solver.set_conflict_limit(None);
         }
     }
+}
+
+#[test]
+fn lucky_incremental_sessions_with_assumptions() {
+    let mut rng = Rng::new(0x1ac7);
+    let mut lucky_models = 0;
+    for _ in 0..100 {
+        let n = 2 + rng.below(7) as u32;
+        let mut solver = Solver::new(Config { lucky: true, ..Config::baseline() });
+        let mut cnf = Cnf::with_vars(n);
+        solver.ensure_vars(n);
+        for _ in 0..8 {
+            let count = rng.below(3) as usize;
+            let extra = generate::messy(&mut rng, n, count, 3);
+            for clause in extra.clauses() {
+                cnf.add_clause(clause);
+                solver.add_clause(clause);
+            }
+            check_query(&mut solver, &cnf, &[], false, "lucky incremental");
+            let assumptions = random_assumptions(&mut rng, n, 4);
+            check_query(&mut solver, &cnf, &assumptions, false, "lucky assumptions");
+        }
+        lucky_models += solver.stats().lucky_success.iter().sum::<u64>();
+    }
+    assert!(lucky_models > 0);
 }
 
 #[test]
