@@ -127,6 +127,9 @@ impl RestartAverage {
     }
 }
 
+type LearnFn = dyn Fn(&[Lit]) + Send + Sync;
+type LearnCallback = (usize, Arc<LearnFn>);
+
 pub struct Solver {
     config: Config,
     ok: bool,
@@ -258,6 +261,8 @@ pub struct Solver {
     /// Decision points visited in the current `solve` call; the clock is read every 64th.
     limit_polls: u64,
     rng: u64,
+    terminate_callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    learn_callback: Option<LearnCallback>,
 }
 
 impl Default for Solver {
@@ -386,6 +391,8 @@ impl Solver {
             work_limit: None,
             limit_polls: 0,
             rng,
+            terminate_callback: None,
+            learn_callback: None,
         }
     }
 
@@ -419,6 +426,20 @@ impl Solver {
     /// Cooperative interruption: `solve` returns `Unknown` soon after the flag is set.
     pub fn set_terminate_flag(&mut self, flag: Arc<AtomicBool>) {
         self.terminate = Some(flag);
+    }
+
+    /// Sets a cooperative interruption callback, polled alongside the termination flag.
+    pub fn set_terminate_callback(&mut self, callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+        self.terminate_callback = callback;
+    }
+
+    /// Exports learned clauses over external variables, omitting internal extensions.
+    pub fn set_learn_callback(&mut self, callback: Option<LearnCallback>) {
+        self.learn_callback = callback;
+    }
+
+    fn callback_terminated(&self) -> bool {
+        self.terminate_callback.as_ref().is_some_and(|callback| callback())
     }
 
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
@@ -672,6 +693,7 @@ impl Solver {
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || self.work_limit_reached()
+            || self.callback_terminated()
         {
             return Some(Status::Unknown);
         }
@@ -1342,9 +1364,34 @@ impl Solver {
         learnt.truncate(out);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn export_learnt(&self, learnt: &[Lit], callback: &Arc<LearnFn>) {
+        let external: Option<Vec<_>> = learnt
+            .iter()
+            .map(|lit| {
+                let index = lit.var().index();
+                let external = match &self.external_to_internal {
+                    Some(map) => map.binary_search(&(index as u32)).ok()?,
+                    None => index,
+                };
+                (external < self.external_vars as usize)
+                    .then(|| Lit::from_code(2 * external as u32 + u32::from(lit.is_negative())))
+            })
+            .collect();
+        if let Some(external) = external {
+            callback(&external);
+        }
+    }
+
     /// Adds `self.learnt` (after backjumping) and assigns its asserting literal.
     fn learn(&mut self, lbd: u32) {
         let learnt = std::mem::take(&mut self.learnt);
+        if let Some((max_length, callback)) = &self.learn_callback
+            && learnt.len() <= *max_length
+        {
+            self.export_learnt(&learnt, callback);
+        }
         if let Some(p) = &mut self.proof {
             p.add(&learnt);
         }
@@ -1605,7 +1652,7 @@ impl Solver {
         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return true;
         }
-        check_clock && self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        check_clock && (self.callback_terminated() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline))
     }
 
     fn next_random(&mut self) -> u64 {
@@ -1917,9 +1964,12 @@ impl Solver {
         }
         let budget = self.work_limit.map_or(budget, |limit| budget.min(limit.saturating_sub(self.stats.work_ticks())));
         // Captures only the limit fields, so `self.phase` can be lent to the walker.
+        let terminate_callback = self.terminate_callback.clone();
         let mut stop = || {
             let terminated = self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
-            terminated || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            terminated
+                || terminate_callback.as_ref().is_some_and(|callback| callback())
+                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
         };
         let outcome = walker.run(&mut self.phase, seed, budget, &mut stop);
         self.last_walk_ticks = self.search_ticks();
@@ -2209,6 +2259,20 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn learned_export_maps_external_variables_and_rejects_extensions() {
+        let mut solver = Solver::new(Config::baseline());
+        solver.ensure_vars(2);
+        solver.ensure_internal_vars(3);
+        solver.external_to_internal = Some(vec![0, 2]);
+        let output = Arc::new(std::sync::Mutex::new(Vec::<Vec<Lit>>::new()));
+        let captured = output.clone();
+        let callback: Arc<LearnFn> = Arc::new(move |clause| captured.lock().unwrap().push(clause.to_vec()));
+        solver.export_learnt(&lits(&[1, -3]), &callback);
+        solver.export_learnt(&lits(&[1, 2]), &callback);
+        assert_eq!(*output.lock().unwrap(), vec![lits(&[1, -2])]);
     }
 
     #[test]

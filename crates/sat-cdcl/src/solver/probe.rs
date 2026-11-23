@@ -59,6 +59,7 @@ impl Solver {
                 || !self.ok
                 || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
                 || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || self.callback_terminated()
                 || self.work_limit_reached()
             {
                 break;

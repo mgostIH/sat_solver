@@ -296,6 +296,7 @@ impl Solver {
         self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || self.work_limit_reached()
+            || self.callback_terminated()
     }
 
     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {

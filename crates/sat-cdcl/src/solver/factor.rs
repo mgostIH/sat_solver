@@ -45,6 +45,7 @@ struct FactorLimit {
     next_poll: u64,
     stopped: bool,
     terminate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    terminate_callback: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     deadline: Option<Instant>,
 }
 
@@ -62,6 +63,7 @@ impl FactorLimit {
         }
         self.next_poll = ticks.saturating_add(1024);
         self.stopped = self.terminate.as_ref().is_some_and(|t| t.load(Ordering::Relaxed))
+            || self.terminate_callback.as_ref().is_some_and(|callback| callback())
             || self.deadline.is_some_and(|d| Instant::now() >= d);
         self.stopped
     }
@@ -110,6 +112,7 @@ impl Solver {
             next_poll: 0,
             stopped: false,
             terminate: self.terminate.clone(),
+            terminate_callback: self.terminate_callback.clone(),
             deadline: self.deadline,
         };
         let initial_lits = self.vals.len();
@@ -484,8 +487,14 @@ mod tests {
     #[test]
     fn factor_limit_polls_during_growth_and_before_commit() {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut limit =
-            FactorLimit { budget: 10_000, next_poll: 0, stopped: false, terminate: Some(stop.clone()), deadline: None };
+        let mut limit = FactorLimit {
+            budget: 10_000,
+            next_poll: 0,
+            stopped: false,
+            terminate: Some(stop.clone()),
+            terminate_callback: None,
+            deadline: None,
+        };
         assert!(!limit.interrupted(1, false));
         stop.store(true, Ordering::Relaxed);
         assert!(!limit.interrupted(2, false));
@@ -522,7 +531,14 @@ mod tests {
         assert!(solver.stats.factor_variables > 0);
         assert!(solver.stats.factor_clauses_removed > 0);
 
-        let mut limit = FactorLimit { budget: 10, next_poll: 0, stopped: false, terminate: None, deadline: None };
+        let mut limit = FactorLimit {
+            budget: 10,
+            next_poll: 0,
+            stopped: false,
+            terminate: None,
+            terminate_callback: None,
+            deadline: None,
+        };
         assert!(limit.interrupted(10, false));
         assert!(limit.allow_commit(10, None));
         assert!(!limit.allow_commit(10, Some(10)));
