@@ -3,8 +3,6 @@
 //! deleted entries are skipped and rebuilt next round.
 
 use super::{ClauseRef, Lit, Solver};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -17,7 +15,7 @@ struct Occurrences {
     crefs: Vec<ClauseRef>,
     signatures: Vec<u64>,
     sizes: Vec<u32>,
-    queue: BinaryHeap<Reverse<(usize, u32)>>,
+    queue: Vec<u32>,
 }
 
 impl Occurrences {
@@ -27,20 +25,20 @@ impl Occurrences {
             crefs: Vec::new(),
             signatures: Vec::new(),
             sizes: Vec::new(),
-            queue: BinaryHeap::new(),
+            queue: Vec::new(),
         }
     }
 
-    fn insert(&mut self, cref: ClauseRef, lits: &[Lit]) {
+    fn insert(&mut self, cref: ClauseRef, lits: &[Lit]) -> u32 {
         let id = self.crefs.len() as u32;
         let size = lits.len() as u32;
         self.crefs.push(cref);
         self.signatures.push(signature(lits));
         self.sizes.push(size);
-        self.queue.push(Reverse((id as usize, id)));
         for &lit in lits {
             self.lists[lit.code()].push(id);
         }
+        id
     }
 
     /// Rotate the size-ordered initial candidates so repeated capped rounds
@@ -54,8 +52,10 @@ impl Occurrences {
         order.sort_unstable_by_key(|&id| (self.sizes[id as usize], id));
         let start = cursor % count;
         order.rotate_left(start);
-        self.queue.clear();
-        self.queue.extend(order.into_iter().enumerate().map(|(rank, id)| Reverse((rank, id))));
+        // Initial ranks are 0..count; replacement IDs are appended in
+        // increasing order starting at count, so a FIFO has the same order
+        // as the former rank-ordered heap.
+        self.queue = order;
         start
     }
 }
@@ -165,11 +165,13 @@ impl Solver {
         let initial_count = occurs.crefs.len();
         let start_cursor = occurs.start_sweep(self.subsume_cursor);
         let mut initial_popped = 0usize;
+        let mut next_candidate = 0;
         let mut replacement_literals = 0usize;
         let mut marks = vec![0u32; self.vals.len()];
         let mut source = Vec::new();
         'candidates: while self.ok && ticks < budget && !interrupted(ticks) {
-            let Some(Reverse((_, id))) = occurs.queue.pop() else { break };
+            let Some(&id) = occurs.queue.get(next_candidate) else { break };
+            next_candidate += 1;
             ticks = ticks.saturating_add(1);
             if (id as usize) < initial_count {
                 initial_popped += 1;
@@ -238,7 +240,8 @@ impl Solver {
                         scratch.extend(target_lits.iter().copied().filter(|&l| l != !pivot));
                         ticks = ticks.saturating_add(4 * target_lits.len() as u64);
                         if let Some(new) = self.subsume_replace(target, &scratch) {
-                            occurs.insert(new, self.db.lits(new));
+                            let id = occurs.insert(new, self.db.lits(new));
+                            occurs.queue.push(id);
                             replacement_literals = replacement_literals.saturating_add(scratch.len());
                             // Old occurrence entries persist until this round ends;
                             // cap replacement storage at one initial database's literals.
@@ -270,6 +273,25 @@ impl Solver {
 #[cfg(test)]
 mod tests {
     use super::signature;
+
+    #[test]
+    fn sweep_orders_replacements_after_rotated_initial_candidates() {
+        use super::{ClauseRef, Occurrences};
+
+        let mut occurrences = Occurrences::new(6);
+        let a = Lit::from_code(0);
+        let b = Lit::from_code(2);
+        let c = Lit::from_code(4);
+        occurrences.insert(ClauseRef::NONE, &[a, b, c]);
+        occurrences.insert(ClauseRef::NONE, &[a, b]);
+        occurrences.insert(ClauseRef::NONE, &[b, c]);
+        assert_eq!(occurrences.start_sweep(1), 1);
+        let first = occurrences.insert(ClauseRef::NONE, &[a, c]);
+        occurrences.queue.push(first);
+        let second = occurrences.insert(ClauseRef::NONE, &[a, b]);
+        occurrences.queue.push(second);
+        assert_eq!(occurrences.queue, [2, 0, 1, 3, 4]);
+    }
 
     #[test]
     fn interrupted_round_stops_before_candidate_work() {
