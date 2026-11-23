@@ -151,6 +151,8 @@ impl Solver {
             scratch.extend(self.db.lits(cref).iter().copied().filter(|l| self.vals[l.code()] >= 0));
             if scratch.len() != self.db.len(cref) {
                 self.subsume_replace(cref, &scratch);
+                // Shortening by root units is a reduction too: it earns the full allowance.
+                budget = productive_budget;
                 if !self.ok {
                     break;
                 }
