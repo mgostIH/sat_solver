@@ -309,3 +309,34 @@ Ten times the inference does not reduce the search on this set: the median insta
 | `5ba5f8` | 342,886 (312,915–398,227) | 355,059 (281,938–367,715) |
 
 Two things follow. The fix was the missing merges (ours 1,152 gate merges where kissat has 6,270 on `bd4d39`, because the 560 binary equivalences were found after closure instead of seeding it); with them the counts match kissat's exactly and the cost disappears into the noise. And the noise is large: the same formula under renaming ranges over ±20% in conflicts, so the single-trajectory comparisons earlier in this log (65,700 against 25,120 was real, 35,488 against 25,120 was not) need this yardstick. The UNSAT outcomes of the scramble runs were not proof-checked.
+
+## 18:50 More inference does pay on hard instances; probing was overwriting saved phases; chronological backtracking written
+
+**The 10× inprocessing test on kissat's own timeouts** (37 of the 294 `dev-hard` instances, every eighth; 120 s process time; raw `runs/effort-prize-2026-11-23-dev-hard37.jsonl`). Two extra default-effort seeds serve as the control for "any perturbation solves some".
+
+| Arm | Solved of 37 | SAT | UNSAT |
+|---|---:|---:|---:|
+| default, seed 0 / 1 / 2 | 9 / 8 / 9 (11 by any of the three) | 5 / 4 / 5 | 4 / 4 / 4 |
+| all inprocessing efforts 10× | 10 | 7 | 3 |
+
+Solved counts hide the effect. Four instances are solved by the 10× arm in 21–42 s and by none of the three default seeds in 120 s, with 3–17× fewer conflicts, and one UNSAT instance drops from 101 s to 40 s. Raising one effort at a time on those instances:
+
+| Instance | Default | All 10× | The single 10× effort that reproduces it |
+|---|---|---|---|
+| parity-games `84b7b617` (SAT) | unsolved, 1.74M conflicts | 21 s, 0.11M | vivification: 11 s, 0.06M |
+| crafted-cec `46241e4c` (UNSAT) | 101 s, 2.48M | 40 s, 0.53M | sweeping: 38 s, 0.62M |
+| edge-matching `64cb3656` (SAT) | unsolved, 2.92M | 42 s, 1.02M | sweeping: 52 s, 1.31M |
+| tree-decomposition `f746dae2` (SAT) | unsolved, 2.15M | 33 s, 0.31M | backbone: 38 s, 0.53M |
+| argumentation `4c6e57f5` (SAT) | unsolved, 3.83M | 27 s, 0.78M | none alone |
+
+Against that, the 10× arm loses five instances that some default seed solves, four of them at 70–116 s in the default arm, where the extra inprocessing time pushes them over the limit at an unchanged conflict count.
+
+Reading, with the `dev-race` result of the previous entry: on instances kissat finds easy, more inference buys nothing; on its 60 s timeouts about one instance in eight responds strongly, to a different kind of inference each time. Two consequences. For the CPU solver, an inprocessing effort that grows with the run (kissat's is a fixed share) is a candidate improvement on long runs that needs no GPU; the other half of the sample is running to check the rate. For the GPU, this is the first measured prize: inference that is cheap enough to be raised tenfold without the time penalty would keep the gains and avoid the five losses. Vivification and backbone extraction are batches of independent propagations, which is the GPU-shaped part; sweeping needs incremental SAT calls and is not `[INFERENCE]`.
+
+**Probing overwrote saved phases** (`PhaseHint`, found while testing how accurate external phase hints must be). With a satisfying assignment as initial phases the solver should finish without a single conflict; it needed 1,001 or failed. Cause one: failed-literal probing backtracked with phase saving, so every probing round replaced the search's saved phases with whatever the probes assigned (kissat backtracks without updating phases there). Cause two: variables introduced by factoring started with a phase that contradicts their definition. Both fixed as separate default commits (`c7ad059`, `32a97e2`); learnt-clause vivification, sweeping, lucky phases, substitution and elimination were checked and do not write phases. With both fixes the oracle case solves at 0 conflicts in every pass combination. A gate is queued.
+
+**Vivification, second version** (`satgap@6bf8d6d`: deletion of clauses subsumed by a reason clause, occurrence ordering, trail reuse). On `adf6dacd` the clause count after 100k and 200k conflicts is 153.9k and 73.8k (first version 182k and 182k, kissat 62.6k and 33.8k), and random-circuits goes to 12 of 15 solved. Review: no soundness defect in 450 formulas with verified proofs; two scheduling defects (starvation when the occurrence tables exceed the budget; two expensive candidates alternating forever), being fixed. Gate (`runs/gate-2026-11-23-viv2-dev-race.jsonl`, 0 flips between copies of main): with the option 247 against 255, 7 gained and 15 lost, 11 of the losses SAT. So it is further from a default than the first version (254): it now does more, and doing more costs SAT instances. The option's share of the vivification budget is being matched to kissat's (30%). The flag-off arm lost two UNSAT instances at 18.1 s and 19.5 s; both have conflict, tick and instruction counts identical to main and 3–4% more wall time, which is binary layout or load.
+
+**Chronological backtracking exists** (`chrono@b4c25bf`, opt-in `--chrono`, kissat's rule with threshold 100). 153 tests pass with forced-chronological configurations; with the option off, counters and proof bytes equal main on eight inputs and the instruction count differs by at most 0.14%; proof-checked generated sweep without disagreement. On the cryptography target, with `--randec`: SAT at 4,080 conflicts (83 chronological backtracks); without `--randec`: not solved in 20,000. In review and queued for a gate.
+
+**Congruence** (`equiv@31f0495`, merged with main in a scratch checkout, 164 tests): the specialised reviewer failed a third time on its content filter right after reading the diff, so the review is being done by a general agent; gate queued.
