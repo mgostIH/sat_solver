@@ -197,16 +197,18 @@ impl Solver {
             let mut index = 0;
             while index < occurs.lists[least.code()].len() && ticks < budget {
                 let target_id = occurs.lists[least.code()][index] as usize;
-                let target = occurs.crefs[target_id];
                 index += 1;
                 ticks += 1;
                 if interrupted(ticks) {
                     break 'candidates;
                 }
-                if target == cref || self.db.is_deleted(target) || occurs.sizes[target_id] < source.len() as u32 {
+                // Most candidates fail the cached signature. Check it before
+                // touching their clause headers or the rest of their metadata.
+                if sig & !occurs.signatures[target_id] != 0 {
                     continue;
                 }
-                if sig & !occurs.signatures[target_id] != 0 {
+                let target = occurs.crefs[target_id];
+                if target == cref || occurs.sizes[target_id] < source.len() as u32 || self.db.is_deleted(target) {
                     continue;
                 }
                 let target_lits = self.db.lits(target);
@@ -225,16 +227,16 @@ impl Solver {
                 let mut index = 0;
                 while index < occurs.lists[(!pivot).code()].len() && ticks < budget && self.ok {
                     let target_id = occurs.lists[(!pivot).code()][index] as usize;
-                    let target = occurs.crefs[target_id];
                     index += 1;
                     ticks += 1;
                     if interrupted(ticks) {
                         break 'candidates;
                     }
-                    if target == cref || self.db.is_deleted(target) || occurs.sizes[target_id] < source.len() as u32 {
+                    if required_sig & !occurs.signatures[target_id] != 0 {
                         continue;
                     }
-                    if required_sig & !occurs.signatures[target_id] != 0 {
+                    let target = occurs.crefs[target_id];
+                    if target == cref || occurs.sizes[target_id] < source.len() as u32 || self.db.is_deleted(target) {
                         continue;
                     }
                     let target_lits = self.db.lits(target);
