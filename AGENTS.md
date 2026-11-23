@@ -19,6 +19,7 @@ Research SAT solver in Rust. We explore CPU CDCL techniques, GPU-assisted compon
 | `sat-cli` | `sat-solver` binary (competition I/O, exit codes 10/20/0, error 1) | Checks every model before printing it. |
 | `sat-testkit` | Frozen RNG, generators, `sat-gen` binary, brute-force oracle, naive DRUP checker, metamorphic transforms | Must not depend on solver internals. |
 | `sat-bench` | `run` / `race` / `summarize`: supervised runs, paired sequential races, verdicts, JSONL, PAR-2 | |
+| `sat-ipasir` | IPASIR v1 C ABI over `sat-cdcl`; `ipasir-replay` binary for `.icnf` query streams | Maps the user's variable numbers to dense internal ones; exported learnt clauses never contain internal extension variables. |
 
 Add a crate when a real ownership or dependency boundary appears. A planned GPU crate (`sat-gpu`) must sit behind a cargo feature, so the default build needs no ROCm.
 

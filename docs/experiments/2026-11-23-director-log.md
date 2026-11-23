@@ -219,7 +219,7 @@ Lucky passes and will be merged after its review. Random sequences reshuffle SAT
 
 **Hard-frontier tooling, stage 2: review says do not merge yet.** The PReLearn wrapper passes a spurious empty clause to kissat on a trivial satisfiable formula (false UNSAT), and the standalone OPB translator reads past the DIMACS end marker. The reviewer found no spurious empty clause in the three perfect-matching PR runs, and recounted every table cell of the note from the raw records. Consequence for the screen-2 table above: the PR column is weaker evidence than the cutting-planes column until the PR refutations are checked with dpr-trim. Fixes queued.
 
-## 18:00 Lucky phases merged; where the random-circuits and congruence costs come from
+## 17:30 Lucky phases merged; where the random-circuits and congruence costs come from
 
 **Merged `satgap@ff9a056`** (merge `148af83`): lucky phases on by default, `--randec` opt-in. The review of `bd29602` found three defects: lucky ran before pending root assignments were propagated (debug assertion on an incremental resume after a conflict-limited solve), its work limit was not enforced inside propagation or before the state copy, and a random sequence could start one level too deep. All three were fixed with regression tests, and the reviewer re-checked the fix: the reproducers pass, an expired deadline or termination request discards a tentative model, and a failed attempt leaves every shared counter identical to `--no-lucky` on four instances. After the merge 139 tests pass and all 67 SAT instances that the gated binary solved in under 1 s are still solved, including the three gains. Main solves 255 of 292 on `dev-race` by the gate above (the gate ran `bd29602`; the fix only restricts when lucky runs).
 
@@ -242,7 +242,7 @@ The last row beats the baseline on both but leaves all four congruence showcase 
 
 **A measurement flaw found on the way:** on these instances our `--seed` gives the same conflict count for all five seeds; it only matters once a randomised component (walk, random sequences) runs. Seed repetitions therefore under-sample our solver's variation, and the "20 of 155" figure of the 16:45 entry contains fewer independent runs than it appears to. Perturb by scrambling the formula in the next study.
 
-## 18:45 What chronological backtracking is worth, measured on the reference solvers
+## 17:45 What chronological backtracking is worth, measured on the reference solvers
 
 Question from the user: build it if it is promising and worth the complexity. Measured before building, on `dev-race` at 20 s with 16 jobs under the machine lock while two agents ran up to four solver processes each (so not idle; kissat's two identical arms differ by 2 instances). Raw: `runs/chrono-prize-2026-11-23-dev-race.jsonl`.
 
@@ -267,3 +267,20 @@ sat-bench run --solver 'kissat=tools/bin/kissat -q {input}' --solver 'kissat-dup
 - On commonly solved instances kissat's mean time is unchanged (0.998), with 8 instances more than 2× slower and 10 more than 2× faster.
 
 Reading: the effect is on SAT instances, worth roughly 3 (CaDiCaL, unbiased) to 10 (kissat, biased upward) of 292 instances and up to 1.15× in SAT time. Our distance to kissat is 36 instances, 28 of them SAT. That makes it the largest identified mechanism left after vivification, and the earlier 25-instance sample was simply too small to see it. **Decision: build it**, on its own branch from the design brief in `2026-11-23-satgap.md`, with a review of the trail invariants before merge, when a subagent slot is free.
+
+## 18:00 IPASIR and the subsumption fix merged; irredundant vivification stays opt-in
+
+Main is at `8deebdc`: 148 tests pass, clippy is clean, and decisions, propagations, conflicts, ticks and subsumption counters after 5,000 conflicts are identical to the previous main on five instances.
+
+- **`satgap@6ffa904`, signature before clause header** (review: merge; identical counters and byte-identical proofs on eight instances).
+- **`ipasir@70cd8f1`, the IPASIR C ABI.** The four review findings were fixed (`4d7df18`) and re-checked: the reproducers pass, the sparse-to-dense variable mapping holds for model, failed-assumption and exported-clause queries after factoring (drat-trim verified 143 exported clauses, 141 of them produced after variables were introduced), and search counters with hooks unset match main. The reviewer wanted one more change, which I did not make: when a termination request arrives inside a pass and the cleanup of that pass proves the formula unsatisfiable at root level, the call returns 20 instead of 0. That answer is correct and final for every later call, and the IPASIR text only says the solver *may* stop after a nonzero callback result. The behaviour is now documented in `ipasir.h`; what CaDiCaL does in this case was not tested.
+
+Gate for the two `satgap` commits on `dev-race`, 20 s, incumbent = main `148af83` twice with 0 flips (`runs/gate-2026-11-23-vivirr-dev-race.jsonl`):
+
+| Arm | Solved | SAT | UNSAT | PAR-2 SAT | PAR-2 UNSAT | Only arm / only incumbent | Time ratio SAT / UNSAT |
+|---|---:|---:|---:|---:|---:|---:|---|
+| main | 255 | 121 | 134 | 9.5 | 4.6 | — | — |
+| signature first | 255 | 121 | 134 | 9.4 | 4.5 | 0 / 0 | 0.97 / 0.98 |
+| + `--vivify-irredundant` (`0fa77d2`) | 254 | 120 | 134 | 10.4 | 4.5 | 7 / 8 | 1.07 / 0.96 |
+
+Irredundant vivification as first written is not a default: it reshuffles SAT instances and gains nothing net, although it takes the five random-circuits targets from 4 to 10 solved of 15 runs. `SatGap` measured why it is weaker than kissat's on `adf6dacd`: after 100k and 200k conflicts we still have 182k clauses where kissat has 62.6k and 33.8k. In kissat 113,690 and 137,252 vivified clauses were *deleted* because a reason clause met during the propagation subsumes them, 109,665 and 128,437 were shortened, and only 2,649 and 8,091 were removed as asymmetric tautologies. Scratch builds of kissat: without the ordering of literals and candidates that lets consecutive clauses reuse the trail it keeps 137k and 86k clauses; without asymmetric deletion or without conflict analysis the counts barely change. So the two mechanisms to build are subsumption by the reason clause and ordering with trail reuse. In progress, together with the review's finding that candidate collection is not charged to the budget.
