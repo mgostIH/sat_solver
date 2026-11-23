@@ -33,10 +33,10 @@ EIGEN_SHA256=8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72
 checkout() { # name repo ref
   local dir="$TOOLS/src/$1"
   if [[ ! -d "$dir/.git" ]]; then
-    git clone --quiet "$2" "$dir"
+    git clone --quiet "$2" "$dir" || return 1
   fi
-  git -C "$dir" fetch --quiet --tags origin
-  git -C "$dir" -c advice.detachedHead=false checkout --quiet "$3"
+  git -C "$dir" fetch --quiet --tags origin || return 1
+  git -C "$dir" -c advice.detachedHead=false checkout --quiet "$3" || return 1
 }
 
 checkout kissat "$KISSAT_REPO" "$KISSAT_REF"
@@ -84,50 +84,67 @@ cmake -S "$TOOLS/src/satsuma" -B "$TOOLS/src/satsuma/build" \
 cmake --build "$TOOLS/src/satsuma/build" --target satsuma -j4
 cp "$TOOLS/src/satsuma/build/satsuma" "$TOOLS/bin/satsuma"
 
-checkout roundingsat "$ROUNDINGSAT_REPO" "$ROUNDINGSAT_REF"
-if [[ ! -f "$TOOLS/src/boost_1_87_0/boost/version.hpp" ]]; then
-  archive="$(mktemp)"
-  trap 'rm -f "$archive"' EXIT
-  curl -fsSL https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.bz2 -o "$archive"
-  echo "$BOOST_SHA256  $archive" | sha256sum -c -
-  tar xjf "$archive" -C "$TOOLS/src"
-  rm -f "$archive"
-  trap - EXIT
-fi
-# CMake 4 removed FindBoost; the pinned compatibility build uses CMake 3.29.
-uvx --from cmake==3.29.6 cmake -S "$TOOLS/src/roundingsat" -B "$TOOLS/src/roundingsat/build-compat" \
-  -DCMAKE_BUILD_TYPE=Release -Dsoplex=OFF -DBoost_NO_BOOST_CMAKE=ON -DBOOST_ROOT="$TOOLS/src/boost_1_87_0"
-uvx --from cmake==3.29.6 cmake --build "$TOOLS/src/roundingsat/build-compat" -j4
-cp "$TOOLS/src/roundingsat/build-compat/roundingsat" "$TOOLS/bin/roundingsat"
-
-checkout PReLearn "$PRELEARN_REPO" "$PRELEARN_REF"
-(cd "$TOOLS/src/PReLearn/PReLearn" && ./configure.sh && make -j4)
-cp "$TOOLS/src/PReLearn/PReLearn/sadical" "$TOOLS/bin/prelearn"
-
-checkout cryptominisat "$CRYPTOMINISAT_REPO" "$CRYPTOMINISAT_REF"
-if [[ ! -f "$TOOLS/src/gmp-install/lib/pkgconfig/gmp.pc" ]]; then
-  archive="$(mktemp)"
-  trap 'rm -f "$archive"' EXIT
-  curl -fsSL https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz -o "$archive"
-  echo "$GMP_SHA256  $archive" | sha256sum -c -
-  tar xJf "$archive" -C "$TOOLS/src"
-  rm -f "$archive"
-  trap - EXIT
-  (cd "$TOOLS/src/gmp-6.3.0" && CC=gcc CFLAGS='-O2 -std=gnu17' \
-    ./configure --prefix="$TOOLS/src/gmp-install" --enable-cxx --disable-shared && make -j4 && make install)
-fi
-PKG_CONFIG_PATH="$TOOLS/src/gmp-install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-  cmake -S "$TOOLS/src/cryptominisat" -B "$TOOLS/src/cryptominisat/build" \
-    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSTATIC_BINARY=OFF -DNOCADICAL=ON -DENABLE_TESTING=OFF
-PKG_CONFIG_PATH="$TOOLS/src/gmp-install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-  cmake --build "$TOOLS/src/cryptominisat/build" -j4
-cp "$TOOLS/src/cryptominisat/build/cryptominisat5" "$TOOLS/bin/cryptominisat5"
+# Optional tools build in isolated /tmp directories.  Failure leaves any
+# existing binary untouched and never prevents other optional tools building.
+publish_optional() {
+  local tmp
+  tmp="$(mktemp "$TOOLS/bin/.optional.XXXXXX")" || return 1
+  cp "$1" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$TOOLS/bin/$2" || {
+    rm -f "$tmp"
+    return 1
+  }
+}
+build_roundingsat() {
+  local work="$1"
+  checkout roundingsat "$ROUNDINGSAT_REPO" "$ROUNDINGSAT_REF" || return 1
+  curl -fsSL https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.bz2 -o "$work/boost.tar.bz2" || return 1
+  echo "$BOOST_SHA256  $work/boost.tar.bz2" | sha256sum -c - || return 1
+  tar xjf "$work/boost.tar.bz2" -C "$work" || return 1
+  mkdir "$work/source" && git -C "$TOOLS/src/roundingsat" archive HEAD | tar xf - -C "$work/source" || return 1
+  uvx --from cmake==3.29.6 cmake -S "$work/source" -B "$work/build" \
+    -DCMAKE_BUILD_TYPE=Release -Dsoplex=OFF -DBoost_NO_BOOST_CMAKE=ON -DBOOST_ROOT="$work/boost_1_87_0" || return 1
+  uvx --from cmake==3.29.6 cmake --build "$work/build" -j4 || return 1
+  publish_optional "$work/build/roundingsat" roundingsat
+}
+build_prelearn() {
+  local work="$1"
+  checkout PReLearn "$PRELEARN_REPO" "$PRELEARN_REF" || return 1
+  mkdir "$work/source" && git -C "$TOOLS/src/PReLearn" archive HEAD PReLearn | tar xf - -C "$work/source" || return 1
+  (cd "$work/source/PReLearn" && ./configure.sh && make -j4) || return 1
+  publish_optional "$work/source/PReLearn/sadical" prelearn
+}
+build_cryptominisat() {
+  local work="$1"
+  checkout cryptominisat "$CRYPTOMINISAT_REPO" "$CRYPTOMINISAT_REF" || return 1
+  curl -fsSL https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz -o "$work/gmp.tar.xz" || return 1
+  echo "$GMP_SHA256  $work/gmp.tar.xz" | sha256sum -c - || return 1
+  tar xJf "$work/gmp.tar.xz" -C "$work" || return 1
+  (cd "$work/gmp-6.3.0" && CC=gcc CFLAGS='-O2 -std=gnu17' \
+    ./configure --prefix="$work/gmp-install" --enable-cxx --disable-shared && make -j4 && make install) || return 1
+  mkdir "$work/source" && git -C "$TOOLS/src/cryptominisat" archive HEAD | tar xf - -C "$work/source" || return 1
+  PKG_CONFIG_PATH="$work/gmp-install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+    cmake -S "$work/source" -B "$work/build" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF -DSTATIC_BINARY=OFF -DNOCADICAL=ON -DENABLE_TESTING=OFF || return 1
+  PKG_CONFIG_PATH="$work/gmp-install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+    cmake --build "$work/build" -j4 || return 1
+  publish_optional "$work/build/cryptominisat5" cryptominisat5
+}
+for optional in roundingsat prelearn cryptominisat; do
+  work="$(mktemp -d /tmp/sat-tool-build.XXXXXX)"
+  if ! "build_$optional" "$work"; then
+    echo "warning: optional $optional build failed; existing binary unchanged" >&2
+  fi
+  rm -rf "$work"
+done
 
 {
   echo "# Generated by scripts/fetch-tools.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  for t in kissat cadical drat-trim SBVA satsuma dejavu roundingsat PReLearn cryptominisat; do
+  for t in kissat cadical drat-trim SBVA satsuma dejavu; do
     echo "$t $(git -C "$TOOLS/src/$t" rev-parse HEAD) $(git -C "$TOOLS/src/$t" describe --tags --always)"
   done
+  echo "roundingsat pin:$ROUNDINGSAT_REF"
+  echo "PReLearn pin:$PRELEARN_REF"
+  echo "cryptominisat pin:$CRYPTOMINISAT_REF"
   echo "eigen 3.4.0 sha256:$EIGEN_SHA256"
   echo "boost 1.87.0 sha256:$BOOST_SHA256"
   echo "gmp 6.3.0 sha256:$GMP_SHA256"

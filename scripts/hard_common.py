@@ -26,7 +26,7 @@ def canonicalize(source, target):
             line = line.strip()
             if not line or line.startswith('c'):
                 continue
-            if line.startswith('p '):
+            if line.split()[0] == 'p':
                 fields = line.split()
                 if declared is not None or len(fields) != 4 or fields[:2] != ['p', 'cnf']:
                     raise ValueError('invalid CNF header')
@@ -56,6 +56,34 @@ def canonicalize(source, target):
         out.seek(0)
         out.write(header.ljust(100))
     return [variables, count]
+
+
+def validate_sat(cnf, text):
+    """Validate a competition-format witness against every original clause."""
+    assignments = {}
+    witness = False
+    for line in text.splitlines():
+        words = line.split()
+        if not words or words[0] != 'v':
+            continue
+        witness = True
+        for word in words[1:]:
+            lit = int(word)
+            if lit:
+                variable, value = abs(lit), lit > 0
+                if variable in assignments and assignments[variable] != value:
+                    raise ValueError('contradictory witness literals')
+                assignments[variable] = value
+    if not witness:
+        raise ValueError('SAT answer has no witness')
+    with open(cnf) as f:
+        for line in f:
+            words = line.split()
+            if not words or words[0] in ('c', 'p'):
+                continue
+            literals = [int(x) for x in words if x != '0']
+            if not any(assignments.get(abs(x)) == (x > 0) for x in literals):
+                raise ValueError('witness does not satisfy original CNF')
 
 
 def sweep():

@@ -15,7 +15,7 @@ No held-out instances or Rust solver changes.
 
 The table aggregates all five instances per family (45 total), rather than
 pretending the numbers are per-instance. Exact per-instance histograms and
-structure counts are saved as `runs/hard-structure-features.jsonl` (gitignored).
+structure counts are saved in `2026-11-23-hard-structure-features.jsonl`.
 GBD filenames and author fields are from `candidates-v2.tsv` and `.cache/gbd/meta.db`;
 the input CNF headers of these 45 instances contain no description comments.
 The filename identifies the task; where more precise semantics cannot be derived
@@ -49,10 +49,12 @@ five inputs; orbits are not printed by the tool in this configuration.
 `116bae11` has a declared CNF header of 306 variables but GBD metadata lists
 305; use the 306 actual header count when reproducing. `scripts/hard-structure.py`
 scans actual clauses. The OPB translator replaces only the complete set of binary
-edges inside each recovered clique by the equivalent `sum x_i <= 1`, preserving
-all other clauses as linear inequalities on original variables; it is exactly
-equivalent, not merely equisatisfiable. SAT output from RoundingSat is mapped
-back from `xN` literals and checked by `sat-bench` against the original CNF.
+edges inside each recovered clique by `sum x_i <= 1`, preserving all other
+clauses as linear inequalities on original variables. This translation is
+intended to be equivalent; conclusions about equisatisfiability and UNSAT
+depend on verification of both the translation and the external reasoning.
+SAT output is independently checked against the original CNF by the wrapper
+and by `sat-bench`.
 
 ## Setup and commands
 
@@ -143,10 +145,13 @@ necessarily DRAT derivable, and their proof witnesses were not checked.
 | `9a296539` | 0.156 | 2 / 1251 | 1255 | 21.74 | timeout |
 | `b5c3e33e` | 0.202 | 0 / 493 | 498 | 7.12 | timeout |
 
-The emitted count also includes non-PR propagated units. Solving the
-equisatisfiable strengthened formula is evidence for this external pipeline,
-not yet evidence of a proof-producing native solver. Confirm the generated PR
-and complete refutation with DPR checking before relying on these UNSAT claims.
+The emitted count also includes non-PR propagated units. The strengthened
+formula is equisatisfiable only if the translation and the PR reasoning are
+correct; neither has been independently proof-verified. The original screen
+also forwarded an upstream empty-clause artifact, so its PR column is weaker
+evidence than the cutting-planes column. The fixed pipeline filters empty
+artifacts and the three PR claims were reproduced, still without checked proofs.
+Confirm the PR derivation and complete refutation with DPR checking.
 
 ## Results and decision
 
@@ -202,7 +207,56 @@ solve in its two XOR-rich control families at this budget; this does not show
 Gaussian reasoning is useless in other encodings. Rooks, interval-matching,
 tournament, sgen, cellular-automata and rubikcube remain open.
 
-Raw data: `runs/hard-structure-stage2-{0,1,2,3,rest}.jsonl`,
-`runs/hard-structure-parity.jsonl`, `runs/hard-structure-features.jsonl`,
-`runs/hard-structure-pr-telemetry.jsonl`, and
-`runs/hard-structure-cohort.txt` (all gitignored).
+Raw evidence next to this note: `2026-11-23-hard-structure-runs.jsonl`,
+`2026-11-23-hard-structure-features.jsonl`,
+`2026-11-23-hard-structure-pr-telemetry.jsonl`, and
+`2026-11-23-hard-structure-replays.jsonl`.
+
+## Review fixes and replay
+
+After merging main, the wrapper was changed to reject malformed PR clauses and
+discard empty PR output clauses, explicitly label all UNSAT as unchecked, and
+independently validate every SAT witness against canonical original input.
+The scanner now stops at `%`, accepts tab-separated headers, rejects an
+unterminated final clause, and emits accurate OPB counts. Optional tool builds
+now use temporary build directories and atomic binary publication; failure
+does not replace an existing binary or prevent the other optional builds.
+
+`uv run scripts/test_hard_common.py` passed four tests, covering CNF framing,
+tab headers/end marker/unterminated clause, OPB counts, empty and invalid
+witnesses, and SIGTERM scratch cleanup. The reported PR regression was run:
+
+```sh
+printf 'p cnf 5 1\n3 0\n' >/tmp/hard-review-pr-sat.cnf
+uv run scripts/hard-reason.py prelearn /tmp/hard-review-pr-sat.cnf
+# s SATISFIABLE; v 1 2 3 4 5 0; exit 10
+printf 'p cnf 0 0\n' >/tmp/hard-review-empty.cnf
+uv run scripts/hard-reason.py pb-opb /tmp/hard-review-empty.cnf
+# s SATISFIABLE; v 0; exit 10
+```
+
+Optional-build failure handling was reproduced with a fake `checkout` returning
+failure for all three tools; the loop warned three times, returned success,
+and preserved a pre-existing `prelearn` binary:
+
+```sh
+mkdir -p /tmp/hard-review/installer/bin
+printf 'previous-binary\n' >/tmp/hard-review/installer/bin/prelearn
+/usr/bin/bash -e -c 'set -o pipefail; TOOLS=/tmp/hard-review/installer; ROUNDINGSAT_REPO=x ROUNDINGSAT_REF=x PRELEARN_REPO=x PRELEARN_REF=x CRYPTOMINISAT_REPO=x CRYPTOMINISAT_REF=x; checkout() { return 1; }; source <(awk "/^publish_optional\\(\\)/,/^done$/" scripts/fetch-tools.sh); cat "$TOOLS/bin/prelearn"; test ! -e "$TOOLS/bin/roundingsat"; test ! -e "$TOOLS/bin/cryptominisat5"'
+```
+
+The requested five matching runs were replayed with 120 s limits (three jobs
+for PR, then two for PB; no machine lock required):
+
+```sh
+mkdir -p /tmp/hard-review/{pr,pb}
+for h in 116bae11adddfa555f2e21f8ee678de5 9a296539e33398c9ae36663371a63b39 b5c3e33e90f4c95502754c7e2e92a6d2; do ln -sfn "$PWD/benchmarks/gbd/dev-hard/$h.cnf.xz" /tmp/hard-review/pr/; done
+for h in 116bae11adddfa555f2e21f8ee678de5 50d081a4b18eecdd0bc120f634d57a26; do ln -sfn "$PWD/benchmarks/gbd/dev-hard/$h.cnf.xz" /tmp/hard-review/pb/; done
+target/release/sat-bench run --solver 'prelearn=uv run scripts/hard-reason.py prelearn {input}' --instances /tmp/hard-review/pr --timeout 120 --jobs 3 --cache-dir /tmp/sat-bench-cache --out runs/hard-review-pr.jsonl --tag hard-review-pr
+target/release/sat-bench run --solver 'pb-opb=uv run scripts/hard-reason.py pb-opb {input}' --instances /tmp/hard-review/pb --timeout 120 --jobs 2 --cache-dir /tmp/sat-bench-cache --out runs/hard-review-pb.jsonl --tag hard-review-pb
+```
+
+All five again returned `unsat_unchecked`: PR `b5c3e33e` 8.32 s,
+`9a296539` 23.59 s, `116bae11` 27.51 s; PB `116bae11` 0.045 s and
+`50d081a4` 0.045 s. These replays confirm the reported outcomes, not their
+proofs; no DPR, DRAT or VeriPB proof was checked.

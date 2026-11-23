@@ -20,7 +20,9 @@ def clauses(path):
     with open(path) as f:
         for line in f:
             line = line.strip()
-            if not line or line[0] in 'cp%':
+            if line.startswith('%'):
+                break
+            if not line or line[0] in 'cp':
                 continue
             for token in line.split():
                 lit = int(token)
@@ -99,20 +101,25 @@ def opb(path, output, data):
     removed = set()
     for c in data['cliques']:
         removed.update(itertools.combinations(c, 2))
-    with open(output, 'w') as out:
-        with open(path) as f:
-            header = next(line.split() for line in f if line.startswith('p cnf '))
-        out.write(f'* #variable= {header[2]} #constraint= {header[3]}\n')
+    def constraints():
         for c in data['cliques']:
-            out.write(' '.join(f'-1 x{x}' for x in c) + ' >= -1 ;\n')
+            yield c, ' '.join(f'-1 x{x}' for x in c) + ' >= -1 ;\n'
         for c in clauses(path):
             if len(c) == 2 and c[0] < 0 and c[1] < 0 and tuple(sorted((-c[0], -c[1]))) in removed:
                 continue
             if not c:
-                out.write('0 x1 >= 1 ;\n')
+                yield [1], '0 x1 >= 1 ;\n'
             else:
-                out.write(' '.join(f'{"+1" if x > 0 else "-1"} x{abs(x)}' for x in c)
+                yield c, (' '.join(f'{"+1" if x > 0 else "-1"} x{abs(x)}' for x in c)
                           + f' >= {1 - sum(x < 0 for x in c)} ;\n')
+    variables = count = 0
+    for c, _ in constraints():
+        variables = max(variables, max(map(abs, c), default=0))
+        count += 1
+    with open(output, 'w') as out:
+        out.write(f'* #variable= {variables} #constraint= {count}\n')
+        for _, text in constraints():
+            out.write(text)
 
 
 if __name__ == '__main__':
