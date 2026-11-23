@@ -290,7 +290,7 @@ mod tests {
         use crate::Config;
         use sat_types::Var;
 
-        let config = Config { subsume_min_effort: 100_000, subsume_effort_permille: 0, ..Config::default() };
+        let config = Config { subsume_min_effort: 100_000, subsume_effort_permille: 0, ..Config::baseline() };
         let mut solver = Solver::new(config);
         let a = Var::from_index(0).lit(true);
         for i in 1..=1000 {

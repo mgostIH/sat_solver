@@ -359,9 +359,9 @@ impl Solver {
             let record = self.extension[self.elimination_index[v]].take().expect("elimination record");
             self.elimination_index[v] = usize::MAX;
             self.stats.eliminate_restored += 1;
-            // Restored variables may be newer than the focused queue cursor.
-            if self.config.focused_vmtf && self.vals[2 * v] == 0 {
-                self.vmtf.unassign(v);
+            // The focused queue drops eliminated variables when it meets them.
+            if self.config.focused_vmtf {
+                self.vmtf.relink(v, self.vals[2 * v] == 0);
             }
             if !self.heap.contains(v as u32) {
                 self.heap.insert(v as u32, &self.activity);
@@ -441,7 +441,7 @@ mod tests {
                 mode: ModePolicy::Focused,
                 eliminate: true,
                 subsume: false,
-                ..Config::default()
+                ..Config::baseline()
             });
             solver.add_clause(&[!x, z]);
             solver.add_clause(&[y, z]);
@@ -467,7 +467,7 @@ mod tests {
     fn restoring_transitive_dependencies_reactivates_vmtf() {
         let [x, y, z, w] = [0, 1, 2, 3].map(|v| Var::from_index(v).positive());
         let mut solver =
-            Solver::new(Config { focused_vmtf: true, eliminate: true, subsume: false, ..Config::default() });
+            Solver::new(Config { focused_vmtf: true, eliminate: true, subsume: false, ..Config::baseline() });
         for clause in [[x, y], [!x, z], [!y, w]] {
             solver.add_clause(&clause);
         }
@@ -497,7 +497,7 @@ mod tests {
         let y = Var::from_index(1).positive();
         let z = Var::from_index(2).positive();
         for substitute_first in [false, true] {
-            let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::default() });
+            let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::baseline() });
             let mut cnf = Cnf::with_vars(3);
             for clause in [&[x, y][..], &[!x, z][..]] {
                 cnf.add_clause(clause);
@@ -533,7 +533,7 @@ mod tests {
         let y = Var::from_index(1).positive();
         let z = Var::from_index(2).positive();
         let w = Var::from_index(3).positive();
-        let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::default() });
+        let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::baseline() });
         let mut cnf = Cnf::with_vars(4);
         for clause in [&[x, y][..], &[!x, z][..], &[!y, w][..]] {
             cnf.add_clause(clause);
@@ -557,7 +557,7 @@ mod tests {
             eliminate: true,
             eliminate_min_effort: 1_000_000,
             subsume: false,
-            ..Config::default()
+            ..Config::baseline()
         });
         let mut cnf = Cnf::with_vars(6);
         for clause in [&[x, y][..], &[!x, z][..], &[t, w][..], &[!t, u][..]] {
@@ -589,7 +589,7 @@ mod tests {
         let x = Var::from_index(0).positive();
         let a = Var::from_index(1).positive();
         let b = Var::from_index(2).positive();
-        let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::default() });
+        let mut solver = Solver::new(Config { eliminate: true, subsume: false, ..Config::baseline() });
         for clause in [&[x, a, b][..], &[x, a][..], &[!x, b][..]] {
             solver.add_clause(clause);
         }
@@ -605,7 +605,7 @@ mod tests {
         let a = Var::from_index(1).positive();
         let b = Var::from_index(2).positive();
         let mut solver =
-            Solver::new(Config { eliminate: true, eliminate_occ_limit: 3, subsume: false, ..Config::default() });
+            Solver::new(Config { eliminate: true, eliminate_occ_limit: 3, subsume: false, ..Config::baseline() });
         for clause in [&[x, a][..], &[x, b][..], &[!x, a][..], &[!x, b][..]] {
             solver.add_clause(clause);
         }

@@ -44,7 +44,7 @@ fn literal_reordering_does_not_emit_proof_lemma() {
 /// learnt database and collects garbage after a handful of conflicts.
 fn configs() -> Vec<(&'static str, Config)> {
     let stress =
-        Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, shrink: false, ..Config::default() };
+        Config { reduce_first: 4, reduce_increment: 1, tier1: 0, tier2: 0, shrink: false, ..Config::baseline() };
     let all_passes = Config {
         factor: true,
         sweep: true,
@@ -64,6 +64,7 @@ fn configs() -> Vec<(&'static str, Config)> {
     };
     vec![
         ("default", Config::default()),
+        ("baseline", Config::baseline()),
         ("all-passes", all_passes.clone()),
         ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
         (
@@ -84,7 +85,7 @@ fn configs() -> Vec<(&'static str, Config)> {
                 eliminate_min_effort: 1_000_000,
                 subsume: false,
                 restart: RestartPolicy::Luby { unit: 1 },
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
         (
@@ -97,7 +98,7 @@ fn configs() -> Vec<(&'static str, Config)> {
                 probe: true,
                 inprocess_int: 1,
                 restart: RestartPolicy::Luby { unit: 1 },
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
         (
@@ -108,7 +109,7 @@ fn configs() -> Vec<(&'static str, Config)> {
                 probe_min_effort: 100_000,
                 subsume: false,
                 restart: RestartPolicy::Luby { unit: 1 },
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
         (
@@ -123,7 +124,7 @@ fn configs() -> Vec<(&'static str, Config)> {
                 subsume: false,
                 mode: ModePolicy::Focused,
                 restart: RestartPolicy::Luby { unit: 1 },
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
         (
@@ -134,7 +135,7 @@ fn configs() -> Vec<(&'static str, Config)> {
                 inprocess_int: 1,
                 subsume: false,
                 restart: RestartPolicy::Luby { unit: 1 },
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
         (
@@ -143,14 +144,14 @@ fn configs() -> Vec<(&'static str, Config)> {
                 restart: RestartPolicy::Luby { unit: 1 },
                 inprocess_int: 1,
                 subsume_min_effort: 1_000_000,
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
-        ("luby", Config { restart: RestartPolicy::Luby { unit: 4 }, ..Config::default() }),
-        ("never", Config { restart: RestartPolicy::Never, ..Config::default() }),
-        ("no-minimize", Config { minimize: false, ..Config::default() }),
-        ("random", Config { random_var_freq: 0.2, seed: 11, initial_phase: true, ..Config::default() }),
-        ("focused", Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Off, ..Config::default() }),
+        ("luby", Config { restart: RestartPolicy::Luby { unit: 4 }, ..Config::baseline() }),
+        ("never", Config { restart: RestartPolicy::Never, ..Config::baseline() }),
+        ("no-minimize", Config { minimize: false, ..Config::baseline() }),
+        ("random", Config { random_var_freq: 0.2, seed: 11, initial_phase: true, ..Config::baseline() }),
+        ("focused", Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Off, ..Config::baseline() }),
         ("focused-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..stress.clone() }),
         ("bump-reasons", Config { bump_reasons: true, ..stress.clone() }),
         ("kissat-restarts", Config { kissat_restarts: true, mode: ModePolicy::Focused, ..stress.clone() }),
@@ -176,7 +177,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         ),
         (
             "focused-target-always",
-            Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Always, ..Config::default() },
+            Config { mode: ModePolicy::Focused, target_phases: TargetPhases::Always, ..Config::baseline() },
         ),
         (
             "stable-rephase",
@@ -187,7 +188,7 @@ fn configs() -> Vec<(&'static str, Config)> {
                 rephase_int: 1,
                 walk_min_effort: 20_000,
                 walk_effort_permille: 0,
-                ..Config::default()
+                ..Config::baseline()
             },
         ),
         ("switch-walk", switch_walk()),
@@ -211,7 +212,7 @@ fn switch_walk() -> Config {
         // Above twice the setup cost of every test formula, so walks are not skipped.
         walk_min_effort: 20_000,
         walk_effort_permille: 0,
-        ..Config::default()
+        ..Config::baseline()
     }
 }
 
@@ -221,7 +222,7 @@ fn vivify_stress() -> Config {
         vivify_lbd: u32::MAX,
         vivify_min_effort: 100_000,
         vivify_effort_permille: 0,
-        ..Config::default()
+        ..Config::baseline()
     }
 }
 
@@ -263,7 +264,7 @@ fn solve_certified(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> (S
 }
 #[test]
 fn failed_literal_probing_derives_root_unit() {
-    let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::default() });
+    let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::baseline() });
     let x = Var::from_index(0).positive();
     let y = Var::from_index(1).positive();
     solver.add_clause(&[!x, y]);
@@ -277,7 +278,7 @@ fn failed_literal_probing_derives_root_unit() {
 
 #[test]
 fn probing_derives_common_implication() {
-    let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::default() });
+    let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::baseline() });
     let x = Var::from_index(0).positive();
     let a = Var::from_index(1).positive();
     let b = Var::from_index(2).positive();
@@ -299,7 +300,7 @@ fn common_implication_has_a_drup_proof() {
         let clause: Vec<_> = (5..=7).map(|v| if bits & (1 << (v - 5)) == 0 { v } else { -v }).collect();
         cnf.add_dimacs_clause(&clause);
     }
-    let config = Config { probe: true, subsume: false, ..Config::default() };
+    let config = Config { probe: true, subsume: false, ..Config::baseline() };
     let (status, stats) = solve_certified(&cnf, &config, Some(false));
     assert_eq!(status, Status::Unsat);
     assert!(stats.probe_units > 0);
@@ -368,14 +369,14 @@ fn restart_inprocessing_conflict_regression() {
         target_phases: TargetPhases::Always,
         random_var_freq: 0.3,
         seed: 2,
-        ..Config::default()
+        ..Config::baseline()
     };
     assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
 }
 
 #[test]
 fn substitution_preserves_incremental_assumptions_and_models() {
-    let mut solver = Solver::new(Config { substitute: true, subsume: false, ..Config::default() });
+    let mut solver = Solver::new(Config { substitute: true, subsume: false, ..Config::baseline() });
     let x = Var::from_index(0).positive();
     let y = Var::from_index(1).positive();
     let z = Var::from_index(2).positive();
@@ -399,7 +400,7 @@ fn substitution_preserves_incremental_assumptions_and_models() {
 #[test]
 fn swept_equivalence_supports_incremental_clauses_and_original_assumptions() {
     let mut solver =
-        Solver::new(Config { sweep: true, subsume: false, sweep_min_effort: 1_000_000, ..Config::default() });
+        Solver::new(Config { sweep: true, subsume: false, sweep_min_effort: 1_000_000, ..Config::baseline() });
     let x = Var::from_index(0).positive();
     let y = Var::from_index(1).positive();
     let z = Var::from_index(2).positive();
@@ -461,7 +462,7 @@ fn subsumption_runs_on_generated_redundancy() {
             resolvent[0] = !resolvent[0];
             cnf.add_clause(&resolvent);
         }
-        let (_, stats) = solve_certified(&cnf, &Config::default(), None);
+        let (_, stats) = solve_certified(&cnf, &Config::baseline(), None);
         subsumed += stats.subsumed;
         strengthened += stats.strengthened;
     }
@@ -602,9 +603,9 @@ fn elimination_incremental_random_sessions() {
             restart: RestartPolicy::Luby { unit: 1 },
             inprocess_int: 1,
             subsume: false,
-            ..Config::default()
+            ..Config::baseline()
         });
-        let mut baseline = Solver::new(Config { subsume: false, ..Config::default() });
+        let mut baseline = Solver::new(Config { subsume: false, ..Config::baseline() });
         let mut cnf = Cnf::with_vars(n);
         solver.ensure_vars(n);
         baseline.ensure_vars(n);
@@ -651,7 +652,7 @@ fn factor_incremental_user_variables_and_assumptions() {
             focused_vmtf: eliminate && probe && substitute && sweep,
             kissat_restarts: eliminate && probe && substitute && sweep,
             subsume: false,
-            ..Config::default()
+            ..Config::baseline()
         });
         let mut cnf = Cnf::with_vars(6);
         for a in 0..3 {
@@ -678,6 +679,76 @@ fn factor_incremental_user_variables_and_assumptions() {
         }
         let exported = solver.simplified_cnf();
         assert!(exported.num_vars() >= solver.num_vars());
+    }
+}
+
+#[test]
+fn factor_after_substitution_deduplicates_incrementally() {
+    let mut cnf = Cnf::with_vars(6);
+    let x = Var::from_index(0);
+    let y = Var::from_index(1);
+    let z = Var::from_index(2);
+    cnf.add_clause(&[x.negative(), y.positive()]);
+    cnf.add_clause(&[x.positive(), y.negative()]);
+    for index in 3..6 {
+        let other = Var::from_index(index).positive();
+        for factor in [x, y, z] {
+            cnf.add_clause(&[factor.positive(), other]);
+        }
+    }
+    let mut solver =
+        Solver::new(Config { factor: true, probe: true, substitute: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    assert_eq!(solver.preprocess(), None);
+    assert_eq!(solver.stats().substituted_vars, 1);
+    assert!(solver.stats().factor_variables > 0);
+    assert!(solver.stats().factor_clauses_removed >= 4);
+    check_query(&mut solver, &cnf, &[], false, "substitute before factor");
+    let new = solver.new_var();
+    for clause in [[new.positive(), x.negative()], [new.negative(), z.negative()]] {
+        cnf.add_clause(&clause);
+        solver.add_clause(&clause);
+    }
+    for a in [x.positive(), x.negative()] {
+        for b in [new.positive(), new.negative()] {
+            check_query(&mut solver, &cnf, &[a, b], false, "substitute factor incremental");
+        }
+    }
+}
+
+#[test]
+fn factor_overlapping_matrices_incremental_sessions() {
+    let mut cnf = Cnf::with_vars(9);
+    for a in 0..3 {
+        for b in 3..6 {
+            cnf.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
+        }
+    }
+    // Duplicate matching rows in opposite input order must not count twice.
+    cnf.add_clause(&[Var::from_index(3).positive(), Var::from_index(0).positive()]);
+    for a in 3..6 {
+        for b in 6..9 {
+            cnf.add_clause(&[Var::from_index(a).negative(), Var::from_index(b).negative()]);
+        }
+    }
+    for (eliminate, sweep) in [(false, false), (true, true)] {
+        let mut solver = Solver::new(Config { factor: true, eliminate, sweep, subsume: false, ..Config::baseline() });
+        solver.add_cnf(&cnf);
+        let mut incremental = cnf.clone();
+        check_query(&mut solver, &incremental, &[], false, "overlapping matrices");
+        assert!(solver.stats().factor_variables >= 2);
+        let new = solver.new_var();
+        let clauses =
+            [[new.positive(), Var::from_index(3).negative()], [new.negative(), Var::from_index(6).positive()]];
+        for clause in clauses {
+            incremental.add_clause(&clause);
+            solver.add_clause(&clause);
+        }
+        for a in [new.positive(), new.negative()] {
+            for b in [Var::from_index(3).positive(), Var::from_index(3).negative()] {
+                check_query(&mut solver, &incremental, &[a, b], false, "overlapping matrices incremental");
+            }
+        }
     }
 }
 
@@ -713,7 +784,7 @@ fn factor_random_formulas_match_brute_force() {
                 focused_vmtf: eliminate && probe && substitute && sweep,
                 kissat_restarts: eliminate && probe && substitute && sweep,
                 subsume: false,
-                ..Config::default()
+                ..Config::baseline()
             });
             solver.add_cnf(&cnf);
             match solver.solve() {
@@ -734,7 +805,7 @@ fn scrambled_formulas_agree() {
     for _ in 0..40 {
         let n = 60 + rng.below(60) as u32;
         let cnf = generate::random_ksat(&mut rng, n, (f64::from(n) * 4.26) as usize, 3).unwrap();
-        let base = solve_and_certify(&cnf, &Config::default(), None);
+        let base = solve_and_certify(&cnf, &Config::baseline(), None);
         for _ in 0..3 {
             let (scrambled, _) = scramble(&mut rng, &cnf);
             assert_eq!(solve_and_certify(&scrambled, &Config::default(), None), base);
