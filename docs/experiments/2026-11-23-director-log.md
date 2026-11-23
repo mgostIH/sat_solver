@@ -589,3 +589,40 @@ The failing line is 1.8% on a PAR-2 that is dominated by 200 s penalties, with i
 4. If this run fails any line, congruence stays opt-in and I stop re-running it.
 
 The standing rule in `AGENTS.md` said that any status flip between twin arms invalidates a run; that was written from one idle-machine run with zero flips and is stricter than a 20 s wall-clock limit can deliver under load (both flips above are within half a second of the limit). It now reads as in line 2.
+
+## 21:20 The walk is not the difference; three phase rules of kissat that we do not have (read by the director, screen fixed before it runs)
+
+**The walk question is closed by the data already there.** Kissat's walk decides six instances on both copies (hgen, three uniform random, rbsat `2a1eb785`, sorting-networks `000a41cd`). On the first four our solver behaves the same: solved on every copy with the walk, on none without. The other two we solve or miss regardless of the walk. The rest of kissat's +17 is sixteen single-copy gains against eleven single-copy losses, which is what a changed trajectory produces. Walk volume also matches on the instance I compared (`97cf2fa8`: 3.2% of search ticks in both solvers). No walk comparison task will be started.
+
+**Reading kissat's `rephase.c`, `decide.c`, `backtrack.c` and `walk.c` against ours found three rules we do not follow:**
+
+1. Kissat rephases only in stable mode and records best phases only there. We do both in focused mode too, so our focused search has its saved phases reset to all-false, all-true or the best trail on a schedule.
+2. In the second and the fourth of every eight focused intervals kissat ignores saved phases and decides every variable with the initial phase, then with its inverse. We always use saved phases in focused mode.
+3. Kissat's walk starts from the decision phases (target phases where set, then saved) and writes its result to the saved phases only if it improved on that start. Ours starts from saved phases.
+
+Smaller differences not tested now: the walk alternates between the fitted break base and 2.0; rephase intervals grow as n·log³n against our linear growth.
+
+Our instability is on satisfiable instances and both earlier attempts to touch phases made things worse, so these are mechanism candidates in the right place, not proof of anything. Branch `phases` has one opt-in switch per rule (`--rephase-stable-only`, `--focused-phase-cycle`, `--walk-from-decision-phases`) and a differential configuration that runs all three.
+
+**Screen, fixed now:** `dev-race` copies 3 and 4, 20 s, 13 jobs under the lock, five arms from the branch binary: none (must reproduce main's search), each switch alone, all three. An arm goes on to a gate on fresh copies if it gains six or more pooled with the same sign on both copies and its SAT count is not lower on either copy. Anything else is dropped and stays recorded here. Nothing is promoted from this screen.
+
+## 21:30 The three undiagnosed robust losses (`RobustGap`, note merged) and a direct hit for rule 2
+
+Rechecked on seven renamed copies each, kissat's SAT answers model-checked and its seven xor-chain proofs verified (`2026-11-23-RobustGap.md`):
+
+| Instance | Kissat, 7 copies | Ours, 7 copies | Mechanism |
+|---|---|---|---|
+| `0bc5a5c4` (SAT) | 2 | 0 | none to find: order-dependent for kissat too; removed from the list |
+| xor-chain `37382b66` (UNSAT) | 7 | 0 | **sweeping**: kissat without it fails on 5 of 5 copies, without congruence it is unchanged. Not Gaussian elimination: the input has 70 two-input parity constraints and kissat matches none by congruence. Our `--sweep` finds 1,100 to 2,000 equivalences where kissat finds 4,000 to 4,500 |
+| multiplier `157c7496` (SAT) | 7 | 0 | not found by the agent; see below |
+
+**Multiplier, found by the director from the agent's table.** Kissat solves four of five copies at 10,000 to 10,017 conflicts, in focused mode, and needs far longer with mode switching off. That is the signature of rule 2 of the entry above: the second focused interval decides every variable with one constant phase. With the new switch on branch `phases`, one process, 20 s limit:
+
+| Copy | default | `--focused-phase-cycle` | `--initial-phase true` | both |
+|---|---|---|---|---|
+| 3 | unknown (29,409 conflicts) | **SAT at 3,777 conflicts, 2.0 s** | unknown | unknown |
+| 4 | unknown (28,334) | **SAT at 3,224 conflicts, 0.7 s** | unknown | unknown |
+
+Both solves happen right at the second mode switch, when the constant-phase interval begins. So on this instance the mechanism is established; whether the rule helps or costs elsewhere is what the screen fixed in the previous entry measures. On this instance our conflicts are also very expensive (1,160 literals per learnt clause before minimisation, 5,200 propagations per conflict), which is a separate observation.
+
+The corrected list of robust losses is now: four solved by congruence, four random-circuits (irredundant vivification, under study by `VivHarm`), two subsumptiontest instances where kissat itself needs 19 s, the multiplier (phase rule, in screening) and the xor-chain (sweeping). `SweepGap` started on the last: find where our sweeping and kissat's diverge per round, confirm by intervention, and account for the 6 to 9% our sweeping costs where it finds nothing.
