@@ -643,3 +643,40 @@ Two premises I had been carrying did not survive five fresh renamed copies of ea
 - Decision: branch `satgap` stays unmerged and gets no further work. The random-circuits family is back on the list as a robust loss **without** a known mechanism (kissat 20 of 20, ours 0 of 20). The phase screen now running includes these instances; if the constant-phase interval does not solve them, they get their own diagnosis.
 
 Method note: this is the second time today that a mechanism claim made on the original order dissolved on copies (after the 10×-effort responders). Mechanism claims now need the same copies as promotion claims before anyone builds on them.
+
+## 21:50 First real incremental workloads (`IncrTraces`, merged) and what the day's noise numbers mean for how we test
+
+**Incremental.** A tracing shim for any IPASIR application (`scripts/ipasir-trace.c`, static `--wrap` or shared), replay with per-query timing, and an independent verifier are in main. Two applications from the IPASIR distribution, replayed on the same recorded trace against CaDiCaL 3.1.0, statuses identical on all queries, the first 200 queries of each verified independently (models against all clauses and assumptions; failed cores by a kissat proof through `sat-bench`):
+
+| Trace | Solver | Whole trace (s), two runs | p50 | p95 | max |
+|---|---|---|---|---|---|
+| backbone, 458 queries | ours | 7.3 / 7.2 | 32 µs | 14 / 15 ms | 1.9 / 2.3 s |
+| | CaDiCaL | 6.2 / 6.4 | 22 µs | 3.3 / 3.0 ms | 1.1 / 1.1 s |
+| essentials, 251 queries | ours | 589 / 494 | 1.30 / 1.37 s | 8.8 / 6.8 s | 14.3 / 11.1 s |
+| | CaDiCaL | 422 / 421 | 1.60 / 1.57 s | 3.5 / 3.6 s | 4.8 / 6.0 s |
+
+Measured one process at a time but beside a 13-job gate, so only the pattern is claimed: our median query is as fast or faster, our tail is two to five times worse. Both traces come from a 250-variable random formula and are not concolic workloads. `IncrLatency` started: split the tail into time per conflict, conflicts per query and time outside search, by per-query counters against CaDiCaL, then test by intervention which state we lose between calls.
+
+**How many runs a claim needs** (asked by the user; numbers from today's runs on 292 instances at 20 s):
+
+- the same binary twice on one copy: 1 instance changes status;
+- a change that only perturbs the search (random decision sequences): about 20 change, net between −8 and +4 per copy, so the net of a null change has a standard deviation of about 4.5;
+- congruence: 5 to 7 gained and 0 to 3 lost per copy, 23 against 5 over four copies.
+
+So a gain of five per copy needs about four copies, a gain of two or three needs thirteen or more, and two copies only suffice for additions that lose almost nothing. Of the 292 instances the current default solves 223 on every one of five runs and 21 on none; 48 carry all the information about solved counts.
+
+**Changes to practice:** (1) a premise is checked on five copies of the named instances before any diagnosis or build (two minutes; would have saved the vivification branch and the 10× effort lead); (2) screens of search changes run on a fixed panel of the instances whose status is not constant for the incumbent, with at least four copies; (3) gates stay on the full sets with twin arms and tolerances. The phase screen already queued predates this and has two copies: it can only detect a large effect.
+
+## 21:55 Experiments become a bandit over a ledger of deterministic runs (user direction; `Explore` started)
+
+The user's point: choosing informative instances by hand is a patch; the framework itself should allocate runs where they inform, across candidate configurations and instances, with randomisation so stale or neglected cells are revisited. Design given to `Explore` (new `sat-bench explore`):
+
+- **Ledger of facts.** A run is tick-budgeted, so its outcome is a deterministic fact about (binary and arguments, instance, copy seed, tick limit) and is never repeated. The incumbent's cells are shared by every arm; today I re-ran the incumbent in every gate.
+- **Unit of repetition: a renamed copy, generated on demand.** Seeds 1 to 999 are for exploration, 1000 and above are reserved for gates.
+- **Allocation across instances:** after one pass, sample instance *i* in proportion to a posterior draw of the standard deviation of the paired PAR-2 difference there, divided by the square root of its cost. Constant instances get little, unstable ones much, expensive timeouts less; because the draw is random and the prior never reaches zero, nothing is abandoned for good.
+- **Allocation across arms:** budget in proportion to how uncertain each arm's mean effect still is; an arm stops when it is clearly promising, clearly worse, or cannot reach the minimum effect of interest.
+- **Randomised revisits:** a tenth of each batch goes uniformly over all arms and instances, including retired arms. After a promotion every old arm has no cells against the new incumbent, so its old verdict does not carry over silently.
+- **What it is not:** evidence for promotion. Optional stopping and selection bias the estimates upward for the arms that look good; promotion remains a fixed design on reserved seeds with wall-clock time. And a tick budget cannot see a slower tick, so the report carries CPU seconds per tick against the incumbent.
+- **Validation required before I rely on it:** a simulation with known true effects (false-positive and detection rates against the fixed two-copy design), and a real session with four arms whose answers we know from today, including an exact duplicate that must show zero differences.
+
+`sat-bench race` already had half of this (paired sequential test, tick budgets, incumbent cache) for one challenger, and I mostly used fixed `run` designs today instead. That was the avoidable part of the cost.
