@@ -17,6 +17,8 @@ int main(int argc, char **argv) {
     char *line = NULL;
     size_t cap = 0;
     int query = 0, header = 0, assume = 0, clause_pending = 0;
+    size_t clauses = 0, assumptions = 0;
+    double add_seconds = 0, solve_seconds = 0;
     ssize_t length;
     while ((length = getline(&line, &cap, input)) >= 0) {
         if (memchr(line, '\0', (size_t)length)) return 1;
@@ -52,17 +54,26 @@ int main(int argc, char **argv) {
                 int status = ipasir_solve(solver);
                 clock_gettime(CLOCK_MONOTONIC, &end_time);
                 double seconds = (end_time.tv_sec - start.tv_sec) + (end_time.tv_nsec - start.tv_nsec) * 1e-9;
+                solve_seconds += seconds;
                 printf("%d %d %.9f\n", ++query, status, seconds);
                 assume = 0;
             } else if (assume) {
+                assumptions++;
                 ipasir_assume(solver, (int)lit);
             } else {
+                struct timespec start, end_time;
+                clock_gettime(CLOCK_MONOTONIC, &start);
                 ipasir_add(solver, (int)lit);
+                clock_gettime(CLOCK_MONOTONIC, &end_time);
+                add_seconds += (end_time.tv_sec - start.tv_sec) + (end_time.tv_nsec - start.tv_nsec) * 1e-9;
+                clauses += lit == 0;
                 clause_pending = lit != 0;
             }
         }
     }
     if (!header || assume || clause_pending) return 1;
+    fprintf(stderr, "clauses=%zu assumptions=%zu add_seconds=%.9f solve_seconds=%.9f\n",
+            clauses, assumptions, add_seconds, solve_seconds);
     free(line);
     fclose(input);
     ipasir_release(solver);
