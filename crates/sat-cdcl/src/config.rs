@@ -161,7 +161,27 @@ impl RestartPolicy {
 }
 
 impl Default for Config {
+    /// The recommended configuration: [`Config::baseline`] plus the techniques that passed
+    /// the non-inferiority gate (`docs/experiments/2026-11-23-default-promotion.md`).
     fn default() -> Config {
+        Config {
+            focused_vmtf: true,
+            kissat_restarts: true,
+            eager_subsume: true,
+            factor: true,
+            probe: true,
+            substitute: true,
+            eliminate: true,
+            ..Config::baseline()
+        }
+    }
+}
+
+impl Config {
+    /// The plain engine: mode switching, target phases, rephasing, subsumption, vivification,
+    /// shrinking and reason bumping, with every later technique off. Tests build on this so
+    /// each one exercises a known set of passes.
+    pub fn baseline() -> Config {
         Config {
             var_decay: 0.95,
             focused_vmtf: false,

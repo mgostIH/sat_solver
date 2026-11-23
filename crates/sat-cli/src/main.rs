@@ -69,23 +69,37 @@ struct Args {
     /// Conflict limit; prints `s UNKNOWN` when reached.
     #[arg(long)]
     conflicts: Option<u64>,
-    /// Eagerly subsume recent learned clauses.
+    /// Start from the plain engine (`Config::baseline`): every technique promoted after
+    /// 2026-11-22 is off unless its flag is given.
     #[arg(long)]
+    baseline: bool,
+    /// Eagerly subsume recent learned clauses (default).
+    #[arg(long, conflicts_with = "no_eager_subsume")]
     eager_subsume: bool,
-    #[arg(long, value_enum, default_value_t = Restart::Glucose)]
-    restart: Restart,
-    /// Use Kissat's focused restart trigger and decision-trail reuse.
+    /// Disable eager subsumption of recent learned clauses.
     #[arg(long)]
+    no_eager_subsume: bool,
+    /// Focused-mode restart policy when Kissat restarts are off. Giving it turns them off.
+    #[arg(long, value_enum)]
+    restart: Option<Restart>,
+    /// Use Kissat's focused restart trigger and decision-trail reuse (default).
+    #[arg(long, conflicts_with_all = ["no_kissat_restarts", "restart"])]
     kissat_restarts: bool,
+    /// Disable Kissat's focused restarts; `--restart` (default glucose) applies instead.
+    #[arg(long)]
+    no_kissat_restarts: bool,
     /// Conflicts per Luby unit.
     #[arg(long, default_value_t = 100)]
     luby_unit: u64,
     /// Search mode policy.
     #[arg(long, value_enum, default_value_t = Mode::Switch)]
     mode: Mode,
-    /// Use move-to-front branching in focused mode.
-    #[arg(long)]
+    /// Use move-to-front branching in focused mode (default).
+    #[arg(long, conflicts_with = "no_focused_vmtf")]
     focused_vmtf: bool,
+    /// Branch on activity scores in focused mode too.
+    #[arg(long)]
+    no_focused_vmtf: bool,
     /// Bump reason-side variables during conflict analysis (default).
     #[arg(long, conflicts_with = "no_bump_reasons")]
     bump_reasons: bool,
@@ -125,12 +139,18 @@ struct Args {
     /// Subsumption effort as permille of search ticks.
     #[arg(long, default_value_t = 20)]
     subsume_effort_permille: u64,
-    /// Enable experimental structured bounded variable addition.
-    #[arg(long)]
+    /// Enable structured bounded variable addition (default).
+    #[arg(long, conflicts_with = "no_factor")]
     factor: bool,
-    /// Enable experimental failed-literal probing.
+    /// Disable structured bounded variable addition.
     #[arg(long)]
+    no_factor: bool,
+    /// Enable failed-literal probing (default).
+    #[arg(long, conflicts_with = "no_probe")]
     probe: bool,
+    /// Disable failed-literal probing.
+    #[arg(long)]
+    no_probe: bool,
     /// Initial probing interval in conflicts; zero disables later rounds.
     #[arg(long, default_value_t = 2000)]
     probe_int: u64,
@@ -140,9 +160,12 @@ struct Args {
     /// Probing effort in permille of search ticks.
     #[arg(long, default_value_t = 100)]
     probe_effort_permille: u64,
-    /// Enable experimental equivalent-literal substitution.
-    #[arg(long)]
+    /// Enable equivalent-literal substitution (default).
+    #[arg(long, conflicts_with = "no_substitute")]
     substitute: bool,
+    /// Disable equivalent-literal substitution.
+    #[arg(long)]
+    no_substitute: bool,
     /// Enable experimental gate congruence closure.
     #[arg(long)]
     congruence: bool,
@@ -173,9 +196,12 @@ struct Args {
     /// Conflict limit per sweeping query.
     #[arg(long, default_value_t = 1000)]
     sweep_query_conflicts: u64,
-    /// Enable bounded variable elimination.
-    #[arg(long)]
+    /// Enable bounded variable elimination (default).
+    #[arg(long, conflicts_with = "no_eliminate")]
     eliminate: bool,
+    /// Disable bounded variable elimination.
+    #[arg(long)]
+    no_eliminate: bool,
     /// Disable learnt-clause vivification.
     #[arg(long)]
     no_vivify: bool,
@@ -184,6 +210,9 @@ struct Args {
     watch_saved_position: bool,
     #[arg(long, default_value_t = 0.0)]
     random_freq: f64,
+    /// Value tried first for a variable that has no saved phase yet.
+    #[arg(long, action = clap::ArgAction::Set)]
+    initial_phase: Option<bool>,
     #[arg(long, default_value_t = 0)]
     seed: u64,
     #[arg(long)]
@@ -222,10 +251,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// A feature is on if asked for or on in the base configuration, unless switched off.
+fn switch(on: bool, off: bool, base: bool) -> bool {
+    !off && (on || base)
+}
+
 fn config(args: &Args) -> Config {
-    let defaults = Config::default();
+    let defaults = if args.baseline { Config::baseline() } else { Config::default() };
+    // An explicit focused restart policy would be ignored while Kissat restarts are on.
+    let kissat_restarts_base = defaults.kissat_restarts && args.restart.is_none();
     Config {
-        restart: match args.restart {
+        restart: match args.restart.unwrap_or(Restart::Glucose) {
             Restart::Glucose => RestartPolicy::glucose(),
             Restart::Luby => RestartPolicy::Luby { unit: args.luby_unit },
             Restart::Never => RestartPolicy::Never,
@@ -235,9 +271,9 @@ fn config(args: &Args) -> Config {
             Mode::Stable => ModePolicy::Stable,
             Mode::Switch => ModePolicy::Switch { mode_init: args.mode_init },
         },
-        focused_vmtf: args.focused_vmtf,
-        bump_reasons: if args.no_bump_reasons { false } else { args.bump_reasons || defaults.bump_reasons },
-        kissat_restarts: args.kissat_restarts,
+        focused_vmtf: switch(args.focused_vmtf, args.no_focused_vmtf, defaults.focused_vmtf),
+        bump_reasons: switch(args.bump_reasons, args.no_bump_reasons, defaults.bump_reasons),
+        kissat_restarts: switch(args.kissat_restarts, args.no_kissat_restarts, kissat_restarts_base),
         target_phases: match args.target_phases {
             Target::Off => TargetPhases::Off,
             Target::Stable => TargetPhases::Stable,
@@ -249,16 +285,16 @@ fn config(args: &Args) -> Config {
         walk_min_effort: args.walk_min_effort,
         walk_effort_permille: args.walk_effort_permille,
         subsume: !args.no_subsume,
-        eager_subsume: args.eager_subsume,
+        eager_subsume: switch(args.eager_subsume, args.no_eager_subsume, defaults.eager_subsume),
         inprocess_int: args.inprocess_int,
         subsume_min_effort: args.subsume_min_effort,
         subsume_effort_permille: args.subsume_effort_permille,
-        factor: args.factor,
-        probe: args.probe,
+        factor: switch(args.factor, args.no_factor, defaults.factor),
+        probe: switch(args.probe, args.no_probe, defaults.probe),
         probe_int: args.probe_int,
         probe_min_effort: args.probe_min_effort,
         probe_effort_permille: args.probe_effort_permille,
-        substitute: args.substitute,
+        substitute: switch(args.substitute, args.no_substitute, defaults.substitute),
         congruence: args.congruence,
         sweep: args.sweep,
         sweep_trace: args.sweep_trace,
@@ -269,13 +305,14 @@ fn config(args: &Args) -> Config {
         sweep_vars: args.sweep_vars,
         sweep_clauses: args.sweep_clauses,
         sweep_query_conflicts: args.sweep_query_conflicts,
-        eliminate: args.eliminate,
+        eliminate: switch(args.eliminate, args.no_eliminate, defaults.eliminate),
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         watch_saved_position: args.watch_saved_position,
         random_var_freq: args.random_freq,
+        initial_phase: args.initial_phase.unwrap_or(defaults.initial_phase),
         seed: args.seed,
         minimize: !args.no_minimize,
-        shrink: if args.no_shrink { false } else { args.shrink || defaults.shrink },
+        shrink: switch(args.shrink, args.no_shrink, defaults.shrink),
         tier1: args.tier1.unwrap_or(defaults.tier1),
         tier2: args.tier2.unwrap_or(defaults.tier2),
         reduce_first: args.reduce_first.unwrap_or(defaults.reduce_first),

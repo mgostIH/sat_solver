@@ -28,6 +28,7 @@ for decompressed copies, avoiding bulk SSD writes.
 | `dev-race` | 292 | 69 | 149 / 143 | ≤ 20 s (pool v2), up to 8 per family | race screening (20 s) |
 | `dev-confirm` | 72 | 43 | 34 / 38 | 20–60 s (pool v2), up to 8 per family | 100 s confirmation of race winners |
 | `dev-control` | 40 | 35 | 15 / 25 | 20 under 1 s, 20 at 1–20 s (subset of `dev-race`), one per family, chosen by kissat time and hash order | easy/negative-control slice of every confirmation |
+| `dev-hard` | 294 | 70 | 144 / 150 | kissat timeout at 60 s (pool v2) | novel-technique transfer against strong hosts |
 
 ## How the sets were selected
 
@@ -44,6 +45,16 @@ The timed sets are a kissat-defined cohort (medium difficulty *for kissat*), not
 `dev-quick` is chosen from kissat timings only. Its first version kept instances *our* solver of the day solved in 0.5–60 s. That biased every later A/B toward that build, because on SAT instances its lucky fast solves are lost by almost any change; subsumption + vivification looked like 25 → 14 solved on it.
 
 **Pool v2** (`candidates-v2.tsv`) widens the dev side for races: GBD main tracks 2017–2025 plus anni_2022, at most 1 million clauses, up to 8 per family, with the same family hash split, so no held-out family moves to dev. Its 658 dev candidates (96 families) were calibrated with kissat at 60 s, `--jobs 16`: 183 verified SAT, 181 UNSAT (unchecked), 294 timeouts ([`docs/experiments/2026-11-22-gbd-calibration-v2.jsonl`](../docs/experiments/2026-11-22-gbd-calibration-v2.jsonl)). `finalize --splits dev --per-family 8` with windows 0–20 s and 20–60 s gives `dev-race` and `dev-confirm`; only the dev split was fetched. Their instance directories are symlinks into `gbd/pool-v2/dev/`.
+
+`dev-hard` contains every dev-split pool-v2 candidate whose calibration verdict
+was `timeout`, not all missing or unknown results. Reproduce the manifest and
+link its already-fetched pool files with:
+
+```sh
+uv run scripts/select-gbd.py hard --candidates benchmarks/sets/candidates-v2.tsv --calibration docs/experiments/2026-11-22-gbd-calibration-v2.jsonl --instances benchmarks/gbd/pool-v2/dev --out benchmarks/sets/dev-hard.tsv
+mkdir -p benchmarks/gbd/dev-hard
+tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn "../pool-v2/dev/$h.cnf.xz" "benchmarks/gbd/dev-hard/$h.cnf.xz"; done
+```
 
 ## Rules
 

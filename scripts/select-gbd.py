@@ -151,6 +151,25 @@ def write_tsv(path: Path, rows: list[list]) -> None:
     path.write_text("".join("\t".join(map(str, r)) + "\n" for r in rows))
 
 
+def hard(args: argparse.Namespace) -> None:
+    """Select exactly the dev candidates whose reference run timed out."""
+    timeouts = set()
+    for line in Path(args.calibration).read_text().splitlines():
+        rec = json.loads(line)
+        if rec["solver"]["name"] == "kissat" and rec["verdict"] == "timeout":
+            timeouts.add(Path(rec["instance"]["path"]).name.split(".")[0])
+    rows = [row for row in read_tsv(Path(args.candidates))
+            if row["split"] == "dev" and row["hash"] in timeouts]
+    out = [["hash", "sha256", "family", "result", "track", "variables", "clauses", "kissat_seconds"]]
+    for row in sorted(rows, key=lambda r: (r["family"], r["hash"])):
+        path = Path(args.instances) / f"{row['hash']}.cnf.xz"
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        out.append([row["hash"], sha, row["family"], row["result"], row["track"],
+                    row["variables"], row["clauses"], "timeout"])
+    write_tsv(Path(args.out), out)
+    print(f"{args.out}: {len(rows)} instances", file=sys.stderr)
+
+
 def quick(args: argparse.Namespace) -> None:
     """A fast A/B subset of a set: one instance per family, in seeded hash order, among
     those the reference solver decided within `--reference-max` seconds.
@@ -196,6 +215,11 @@ def main() -> None:
     f.add_argument("--seed", default="2026-11")
     f.add_argument("--splits", default="dev,heldout", help="splits to write; each needs its instances fetched")
     f.add_argument("--out-dir", default=str(ROOT / "benchmarks" / "sets"))
+    h = sub.add_parser("hard")
+    h.add_argument("--candidates", required=True)
+    h.add_argument("--calibration", required=True)
+    h.add_argument("--instances", required=True, help="dev pool directory")
+    h.add_argument("--out", required=True)
     q = sub.add_parser("quick")
     q.add_argument("--set", required=True, help="set TSV to draw from, e.g. benchmarks/sets/dev.tsv")
     q.add_argument("--reference", default="kissat")
@@ -203,7 +227,7 @@ def main() -> None:
     q.add_argument("--seed", default="2026-11")
     q.add_argument("--out", required=True)
     args = p.parse_args()
-    {"candidates": candidates, "finalize": finalize, "quick": quick}[args.cmd](args)
+    {"candidates": candidates, "finalize": finalize, "quick": quick, "hard": hard}[args.cmd](args)
 
 
 if __name__ == "__main__":

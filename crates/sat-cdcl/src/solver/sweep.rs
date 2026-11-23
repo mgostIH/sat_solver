@@ -956,7 +956,7 @@ mod tests {
     }
 
     fn solver() -> Solver {
-        Solver::new(Config { sweep: true, sweep_min_effort: 1_000_000, subsume: false, ..Config::default() })
+        Solver::new(Config { sweep: true, sweep_min_effort: 1_000_000, subsume: false, ..Config::baseline() })
     }
 
     fn equivalence(solver: &mut Solver) -> (Lit, Lit, Lit) {
