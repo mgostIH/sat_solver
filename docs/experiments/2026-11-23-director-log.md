@@ -378,3 +378,27 @@ The user had the project reviewed independently while this session ran (`/tmp/sa
 What the review recommends beyond fixes, and where it meets what this log already found: stop adding switches and diagnose the SAT gap by cross-solving simplified formulas; evaluate chronological backtracking together with random sequences, with controls and with renamed copies instead of seeds; measure real incremental traces before any GPU integration; certify the hard-frontier wins before porting an engine; and freeze the gate rule before a run instead of amending it afterwards (it names the amendment I made at the first promotion).
 
 One finding of my own from the last two hours belongs here because it changes how gates are read. The same dozen SAT instances are lost by every candidate tested today (three hamiltonian instances that main solves in 0.8–9 s, three brent-equations, minimal-superpermutation, multiplier-circuits, …), whether the change was random sequences, either vivification version, the probing phase fix or chronological backtracking, while each candidate gains a different handful. Main was promoted through a chain of decisions on exactly this set in exactly this variable order, so it holds some instances by a trajectory that any change destroys: a selection effect that biases every later gate against the candidate. `sat-scramble` (new, in `sat-testkit`) writes renamed and permuted copies; two copies of `dev-race` are generated, and main, kissat and the candidates will be compared on those, where no arm has been selected.
+
+## 19:25 The 10× inprocessing lead, second half and verification
+
+- The six responders of the first half were re-run through `sat-bench` with checking (`runs/effort-prize-2026-11-23-verify.jsonl`): 5 SAT models and 1 UNSAT proof verified, none wrong.
+- Second half of the sample (37 more `dev-hard` instances, 120 s, exit codes only, `runs/effort-prize-2026-11-23-dev-hard37b.jsonl`): default seed 0 solves 3, default seed 1 solves 6, 10× effort solves 7. Three instances only the 10× arm solves (coloring in 12 s with a tenth of the conflicts, unknown-cases in 10 s with a sixteenth, argumentation); two only a default seed solves.
+- Both halves, 74 instances: the 10× arm solves 17; seed 0 solves 12; the union of the default seeds (three in the first half, two in the second) solves 18. Seven instances are solved only by the 10× arm, seven only by some default seed.
+
+So on solved counts tenfold inprocessing is no better than running a second seed. What remains is narrower: seven instances in 74 where it cuts the conflicts by 3–17×, a different pass each time, against a seed lottery of the same size on the SAT side and one UNSAT responder. That is a list of instances worth a mechanism study (why does vivification solve this parity-games instance), not a measured prize for cheaper inference, and the previous entry's "first measured prize" for a GPU is withdrawn to that extent.
+
+## 19:35 How accurate must phase hints be? (the question behind a GPU hint generator)
+
+`PhaseHint` (branch `phasehint@aac5deb`, opt-in `--phase-file`, note `2026-11-23-phase-hints.md` on the branch; not merged). Hints are kissat's model with a share of the values flipped; 500,000-conflict limit; sets: A = 28 SAT instances main does not solve in 20 s, B = 10 it solves, C = 20 SAT instances drawn without regard to either.
+
+| Hints | A, solved of 28 | B, of 10 | C (unselected), of 20 |
+|---|---:|---:|---:|
+| none | 15 | 7 | 17 |
+| the model itself | 28 | 10 | 20 |
+| 5% flipped | 19 | 5 | 17 |
+| 20% flipped | 6 | 5 | 13 |
+| 50% flipped | 10 | 5 | 14 |
+| random | 8 | 5 | 13 |
+| best assignment of the CPU local search | 11 | 9 | 17 |
+
+One corruption seed per level (three at 10% on C: 17, 16, 16), so the levels are coarse, but the shape is clear on the unselected set: with 5% of the values wrong the solved count equals no hints (the median conflict count on commonly solved instances is 0.64 of the baseline), and with 20% wrong hints are as harmful as random ones. A local-search assignment is 26% away from kissat's model on C (44% on A; distance to one model overstates the distance to the nearest) and changes nothing. A hint generator would therefore have to place about 95% of the variables correctly to buy a modest reduction in conflicts and no additional solved instances; nothing we could run on a GPU is known to do that on these families. **Decision: no GPU hint generator.** The experiment paid for itself differently: it exposed that failed-literal probing overwrote the search's saved phases and that factoring variables started with phases contradicting their definitions (both fixed on the branch; the gate above showed no net effect on `dev-race`, to be re-read on renamed copies).
