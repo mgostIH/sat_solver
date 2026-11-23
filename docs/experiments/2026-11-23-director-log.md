@@ -626,3 +626,20 @@ Rechecked on seven renamed copies each, kissat's SAT answers model-checked and i
 Both solves happen right at the second mode switch, when the constant-phase interval begins. So on this instance the mechanism is established; whether the rule helps or costs elsewhere is what the screen fixed in the previous entry measures. On this instance our conflicts are also very expensive (1,160 literals per learnt clause before minimisation, 5,200 propagations per conflict), which is a separate observation.
 
 The corrected list of robust losses is now: four solved by congruence, four random-circuits (irredundant vivification, under study by `VivHarm`), two subsumptiontest instances where kissat itself needs 19 s, the multiplier (phase rule, in screening) and the xor-chain (sweeping). `SweepGap` started on the last: find where our sweeping and kissat's diverge per round, confirm by intervention, and account for the 6 to 9% our sweeping costs where it finds nothing.
+
+## 21:40 Irredundant vivification: the gain was an artefact of the original order (`VivHarm`, negative result, note imported)
+
+Two premises I had been carrying did not survive five fresh renamed copies of each of the four random-circuits instances (20 s, model-checked, one `sat-bench` invocation under the lock):
+
+| Arm | Copies solved of 20 |
+|---|---:|
+| ours, default | 0 |
+| ours, `--vivify-irredundant` | 0 |
+| kissat | 20 |
+| kissat `--vivifyirr=0` | **20** |
+
+- The option does not solve this family on new orders, and kissat does not need its own version of it there. Both earlier statements ("the family needs it", "kissat loses the family without it") came from the original variable order.
+- The losses that motivated the diagnosis shrink to selection noise at equal ticks: on a panel chosen for losses, 13 model-checked losses against 10 gains over 78 paired copies.
+- Decision: branch `satgap` stays unmerged and gets no further work. The random-circuits family is back on the list as a robust loss **without** a known mechanism (kissat 20 of 20, ours 0 of 20). The phase screen now running includes these instances; if the constant-phase interval does not solve them, they get their own diagnosis.
+
+Method note: this is the second time today that a mechanism claim made on the original order dissolved on copies (after the 10×-effort responders). Mechanism claims now need the same copies as promotion claims before anyone builds on them.
