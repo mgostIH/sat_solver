@@ -6,46 +6,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).ok_or("usage: ipasir-replay FILE.icnf")?;
     let input = io::BufReader::new(std::fs::File::open(path)?);
     let solver = ipasir_init();
-    let mut query = 0;
-    for line in input.lines() {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('c') || line == "p inccnf" {
-            continue;
-        }
-        let assumption = line.starts_with('a');
-        let mut ended = false;
-        for token in line.split_whitespace().skip(usize::from(assumption)) {
-            let lit: i32 = token.parse()?;
-            if lit == 0 {
-                ended = true;
-                break;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut query = 0;
+        let mut assumption = false;
+        let mut clause_pending = false;
+        let mut header = false;
+        for line in input.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
             }
-            // SAFETY: `solver` remains live and exclusively owned until release.
-            unsafe {
-                if assumption {
-                    ipasir_assume(solver, lit);
-                } else {
-                    ipasir_add(solver, lit);
+            if !header {
+                if line != "p inccnf" {
+                    return Err("expected p inccnf header".into());
+                }
+                header = true;
+                continue;
+            }
+            for token in line.split_whitespace() {
+                if token == "a" {
+                    if assumption || clause_pending {
+                        return Err("assumption query inside an unfinished clause".into());
+                    }
+                    assumption = true;
+                    continue;
+                }
+                let lit: i32 = token.parse()?;
+                if lit == i32::MIN {
+                    return Err("invalid literal".into());
+                }
+                // SAFETY: the handle remains live and exclusively owned until release.
+                unsafe {
+                    if assumption {
+                        if lit == 0 {
+                            query += 1;
+                            let start = Instant::now();
+                            let status = ipasir_solve(solver);
+                            println!("{query} {status} {:.9}", start.elapsed().as_secs_f64());
+                            assumption = false;
+                        } else {
+                            ipasir_assume(solver, lit);
+                        }
+                    } else {
+                        ipasir_add(solver, lit);
+                        clause_pending = lit != 0;
+                    }
                 }
             }
         }
-        if !ended {
-            return Err("unterminated ICNF line".into());
+        if !header || clause_pending || assumption {
+            return Err("unterminated ICNF input".into());
         }
-        // SAFETY: the handle is live and exclusively owned by this process.
-        unsafe {
-            if assumption {
-                query += 1;
-                let start = Instant::now();
-                let status = ipasir_solve(solver);
-                println!("{query} {status} {:.9}", start.elapsed().as_secs_f64());
-            } else {
-                ipasir_add(solver, 0);
-            }
-        }
-    }
+        Ok(())
+    })();
     // SAFETY: this is the unique, live handle returned by `ipasir_init`.
     unsafe { ipasir_release(solver) };
-    Ok(())
+    result
 }

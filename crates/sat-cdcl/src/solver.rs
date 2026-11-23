@@ -262,6 +262,7 @@ pub struct Solver {
     limit_polls: u64,
     rng: u64,
     terminate_callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    callback_latch: Option<Arc<AtomicBool>>,
     learn_callback: Option<LearnCallback>,
 }
 
@@ -392,6 +393,7 @@ impl Solver {
             limit_polls: 0,
             rng,
             terminate_callback: None,
+            callback_latch: None,
             learn_callback: None,
         }
     }
@@ -430,7 +432,20 @@ impl Solver {
 
     /// Sets a cooperative interruption callback, polled alongside the termination flag.
     pub fn set_terminate_callback(&mut self, callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
-        self.terminate_callback = callback;
+        self.callback_latch = callback.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+        self.terminate_callback = callback.map(|callback| {
+            let latch = self.callback_latch.as_ref().unwrap().clone();
+            Arc::new(move || {
+                if latch.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if callback() {
+                    latch.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }) as Arc<dyn Fn() -> bool + Send + Sync>
+        });
     }
 
     /// Exports learned clauses over external variables, omitting internal extensions.
@@ -458,6 +473,7 @@ impl Solver {
 
     pub(crate) fn work_limit_reached(&self) -> bool {
         self.work_limit.is_some_and(|limit| self.stats.work_ticks() >= limit)
+            || self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed))
     }
 
     pub fn stats(&self) -> &Stats {
@@ -622,6 +638,9 @@ impl Solver {
     /// Returns a definite UNSAT or an interruption; `None` means preprocessing
     /// completed without deciding satisfiability.
     pub fn preprocess(&mut self) -> Option<Status> {
+        if let Some(latch) = &self.callback_latch {
+            latch.store(false, Ordering::Relaxed);
+        }
         self.preprocess_with_assumptions(&[])
     }
 
@@ -760,6 +779,9 @@ impl Solver {
 
     /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
     pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
+        if let Some(latch) = &self.callback_latch {
+            latch.store(false, Ordering::Relaxed);
+        }
         debug_assert_eq!(self.decision_level(), 0);
         self.stats.solves += 1;
         self.model = None;

@@ -3,6 +3,18 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* A handle must be used by only one thread at a time. It may be moved between
+ * threads when no call is in progress; callbacks execute on the solving thread.
+ * Do not call any IPASIR function on the same handle from a callback.
+ * Callback state and function pointers must remain valid until replaced,
+ * unregistered, or the handle is released. The learned-clause pointer is
+ * zero-terminated and valid only for the duration of the learn callback.
+ *
+ * Null handles and invalid literals are ignored. Solving with an unfinished
+ * clause returns 0, consumes assumptions, and leaves that clause open; finish
+ * it before solving again. A panic aborts the process rather than crossing the
+ * C boundary. Stale or fabricated handles, double release, concurrent access,
+ * and callback reentrancy are invalid and have undefined behavior. */
 const char *ipasir_signature(void);
 void *ipasir_init(void);
 void ipasir_release(void *solver);

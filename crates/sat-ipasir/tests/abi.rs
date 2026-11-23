@@ -32,6 +32,49 @@ unsafe extern "C" fn stop(state: *mut c_void) -> c_int {
     1
 }
 
+unsafe extern "C" fn stop_second(state: *mut c_void) -> c_int {
+    // SAFETY: the test passes a live counter for the duration of the solve.
+    let count = unsafe { &mut *state.cast::<i32>() };
+    *count += 1;
+    i32::from(*count == 2)
+}
+
+#[test]
+fn termination_is_latched_per_solve() {
+    let solver = ipasir_init();
+    let mut calls = 0;
+    // SAFETY: the solver and counter remain live and exclusively accessed.
+    unsafe {
+        ipasir_add(solver, 1);
+        ipasir_add(solver, 2);
+        ipasir_add(solver, 0);
+        ipasir_set_terminate(solver, (&mut calls as *mut i32).cast(), Some(stop_second));
+        assert_eq!(ipasir_solve(solver), 0);
+        assert_eq!(calls, 2);
+        assert_eq!(ipasir_solve(solver), 10);
+        ipasir_release(solver);
+    }
+}
+
+#[test]
+fn sparse_variables_and_unfinished_solve() {
+    let solver = ipasir_init();
+    // SAFETY: the solver is live and exclusively accessed until release.
+    unsafe {
+        ipasir_assume(solver, -i32::MAX);
+        ipasir_add(solver, i32::MAX);
+        assert_eq!(ipasir_solve(solver), 0);
+        ipasir_add(solver, 0);
+        assert_eq!(ipasir_solve(solver), 10);
+        assert_eq!(ipasir_val(solver, i32::MAX), i32::MAX);
+        assert_eq!(ipasir_val(solver, 123456), 0);
+        ipasir_assume(solver, -i32::MAX);
+        assert_eq!(ipasir_solve(solver), 20);
+        assert_eq!(ipasir_failed(solver, -i32::MAX), 1);
+        ipasir_release(solver);
+    }
+}
+
 #[test]
 fn state_and_termination() {
     let solver = ipasir_init();

@@ -23,6 +23,7 @@ unsafe extern "C" fn collect(state: *mut c_void, clause: *mut c_int) {
 #[test]
 fn exported_clauses_are_unconditional_consequences() {
     let mut random = 0x23456789abcdefu64;
+    let mut sparse_exports = 0;
     let mut count = 0;
     for _ in 0..100 {
         let solver = ipasir_init();
@@ -43,20 +44,27 @@ fn exported_clauses_are_unconditional_consequences() {
                     .collect();
                 cnf.add_dimacs_clause(&clause);
                 for lit in clause {
-                    ipasir_add(solver, lit);
+                    let external = if lit.unsigned_abs() == 1 { lit.signum() * i32::MAX } else { lit };
+                    ipasir_add(solver, external);
                 }
                 ipasir_add(solver, 0);
             }
-            ipasir_assume(solver, 1);
+            ipasir_assume(solver, i32::MAX);
             let _ = ipasir_solve(solver);
             ipasir_set_learn(solver, std::ptr::null_mut(), 0, None);
             ipasir_release(solver);
         }
         count += exported.len();
         for clause in exported {
-            let negated: Vec<_> = clause.into_iter().map(|lit| !lit).collect();
+            sparse_exports += usize::from(clause.iter().any(|lit| lit.var().to_dimacs() == i32::MAX));
+            let negated: Vec<_> = clause.into_iter().map(|lit| {
+                let external = lit.to_dimacs();
+                let dense = if external.unsigned_abs() == i32::MAX as u32 { external.signum() } else { external };
+                !Lit::from_dimacs(dense).unwrap()
+            }).collect();
             assert!(brute_force_under(&cnf, &negated).is_none());
         }
     }
     assert!(count > 0);
+    assert!(sparse_exports > 0);
 }
