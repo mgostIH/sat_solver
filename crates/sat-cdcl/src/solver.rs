@@ -2126,7 +2126,12 @@ impl Solver {
             let mut start: Vec<bool> = (0..self.phase.len()).map(|v| self.branch_phase(v)).collect();
             let outcome = walker.run(&mut start, seed, budget, &mut stop);
             if outcome.best_unsat < outcome.initial_unsat {
-                self.phase.copy_from_slice(&start);
+                // Eliminated variables are not in the walker's clauses: keep their saved phases.
+                for ((phase, &walked), &eliminated) in self.phase.iter_mut().zip(&start).zip(&self.eliminated) {
+                    if !eliminated {
+                        *phase = walked;
+                    }
+                }
             }
             outcome
         } else {
@@ -2419,6 +2424,34 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn forced_phase_follows_the_focused_interval_index() {
+        let config = Config { focused_phase_cycle: true, initial_phase: false, ..Config::baseline() };
+        let mut solver = Solver::new(config);
+        solver.add_clause(&lits(&[1, 2]));
+        solver.phase[0] = true;
+        assert!(!solver.stable);
+        assert_eq!(solver.forced_phase, None);
+        // Switches alternate stable, focused, ...; focused intervals are numbered 0, 1, 2, ...
+        // Interval 1 (after switch 2) decides the initial phase, interval 3 (after switch 6) its inverse.
+        let expected = [None, Some(false), None, None, None, Some(true), None, None];
+        for (switch, &forced) in expected.iter().enumerate() {
+            solver.switch_mode();
+            assert_eq!(solver.forced_phase, forced, "after switch {}", switch + 1);
+            if let Some(forced) = forced {
+                assert!(!solver.stable);
+                assert_eq!(solver.branch_phase(0), forced);
+            } else {
+                assert!(solver.branch_phase(0));
+            }
+        }
+        // Sixteen switches later the cycle repeats.
+        for _ in 0..10 {
+            solver.switch_mode();
+        }
+        assert_eq!(solver.forced_phase, Some(false));
     }
 
     #[test]

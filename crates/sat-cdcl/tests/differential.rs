@@ -736,6 +736,29 @@ fn phase_machinery_runs_on_small_formulas() {
     assert!(total.rephase_original > 0 && total.rephase_inverted > 0 && total.rephase_best > 0, "{total}");
     assert!(total.rephase_walk > total.walks_skipped && total.walk_flips > 0, "{total}");
 }
+
+#[test]
+fn kissat_phase_rules_run_on_small_formulas() {
+    // The configuration `switch-walk-kissat-phases` must reach a constant-phase focused
+    // interval of each polarity (mode switches 2 and 6) and real walks in stable mode.
+    let config =
+        Config { rephase_stable_only: true, focused_phase_cycle: true, walk_from_decision_phases: true, ..switch_walk() };
+    let mut rng = Rng::new(78);
+    let mut most_switches = 0;
+    let mut total = Stats::default();
+    for _ in 0..20 {
+        let cnf = generate::random_ksat(&mut rng, 60, 256, 3).unwrap();
+        let (_, stats) = solve_certified(&cnf, &config, None);
+        most_switches = most_switches.max(stats.mode_switches);
+        total.rephase_walk += stats.rephase_walk;
+        total.walks_skipped += stats.walks_skipped;
+        total.walk_flips += stats.walk_flips;
+        total.walk_improvements += stats.walk_improvements;
+    }
+    assert!(most_switches >= 7, "most mode switches in one solve: {most_switches}");
+    assert!(total.rephase_walk > total.walks_skipped && total.walk_flips > 0, "{total}");
+    assert!(total.walk_improvements > 0, "{total}");
+}
 #[test]
 fn subsumption_runs_on_generated_redundancy() {
     let mut rng = Rng::new(1701);
