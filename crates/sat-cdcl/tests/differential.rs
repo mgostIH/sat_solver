@@ -742,8 +742,12 @@ fn phase_machinery_runs_on_small_formulas() {
 fn kissat_phase_rules_run_on_small_formulas() {
     // The configuration `switch-walk-kissat-phases` must reach a constant-phase focused
     // interval of each polarity (mode switches 2 and 6) and real walks in stable mode.
-    let config =
-        Config { rephase_stable_only: true, focused_phase_cycle: true, walk_from_decision_phases: true, ..switch_walk() };
+    let config = Config {
+        rephase_stable_only: true,
+        focused_phase_cycle: true,
+        walk_from_decision_phases: true,
+        ..switch_walk()
+    };
     let mut rng = Rng::new(78);
     let mut most_switches = 0;
     let mut total = Stats::default();
