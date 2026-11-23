@@ -422,3 +422,22 @@ One renamed and permuted copy of each `dev-race` instance (`sat-scramble seed=1`
 4. **Congruence is the one clean result:** 5 gained, none lost, UNSAT time 0.93, on a set where it was never tuned. It becomes a default once its proof defect is fixed and re-reviewed.
 
 For the protocol: a gate on the original order measures the change plus the loss of the incumbent's selected trajectories. From now on a default is promoted on renamed copies (at least two, generated after the code is frozen), and the original order is kept as a second, separately reported number.
+
+## 19:55 Second renamed copy: point 3 of the previous entry was one draw
+
+Copy 2 (`seed=2`), same protocol, machine less busy (`runs/scr2-2026-11-23-dev-race.jsonl`):
+
+| Arm | Copy 1 | Copy 2 | Pooled of 584 | Only arm / only main, pooled |
+|---|---:|---:|---:|---:|
+| main | 242 | 251 | 493 (SAT 235, UNSAT 258) | — |
+| `--randec` | 246 | 243 | 489 | 22 / 26 |
+| `--congruence` | 247 | 253 | 500 (SAT 234, UNSAT 266) | 10 / 3 |
+| kissat | 265 | 266 | 531 (SAT 257, UNSAT 274) | 54 / 16 |
+| vivification of irredundant clauses (`satgap@f4a10a2`) | — | 239 | — | 7 / 19 on copy 2 |
+| probing phase fix + factor phases (`phasehint@aac5deb`) | — | 234 | — | 3 / 20 on copy 2 |
+
+- **Correction.** On copy 1 random sequences were 4 ahead of main, on copy 2 they are 8 behind; pooled 22 gained, 26 lost. The previous entry read copy 1 as "the deficit is gone". What the two copies show instead is how large one draw is: the same main binary solves 255, 242 and 251 on three orders of the same formulas, and 38 instances (31 SAT, 7 UNSAT) change status among them. Kissat is steadier between copies (13 change). Random sequences are neutral within that noise and stay opt-in. The rule in `AGENTS.md` now says pooled copies and "a sign change between copies is noise".
+- **Congruence holds on both copies:** 5/0 and 5/3, UNSAT +8 pooled, UNSAT time 0.93–0.94. That is the only candidate of the day with a consistent sign.
+- **The phase "fixes" are harmful, not neutral:** 3 gained, 20 lost, all SAT, on copy 2 (original order: 249 against 252). Probing that overwrites the saved phases was a defect by intent and a benefit in effect: after a probing round the saved phases are consistent with unit propagation, which is what kissat produces on purpose with its warm-up before local search `[INFERENCE: from what I know of kissat's warmup; its source was not read or compared today]`. So the fix is rejected, the oracle experiment's "0 conflicts with a perfect model" keeps its fix on its branch only, and the mechanism (propagation-consistent phases help SAT search) is a lead for the SAT gap.
+- **Irredundant vivification costs SAT instances on a renamed copy too** (7 gained, 19 lost, 16 of the losses SAT), as in the original order. It stays opt-in and unmerged; the open question is why shortening and deleting irredundant clauses hurts our SAT search when it helps kissat's.
+- **Distance to kissat on renamed copies:** 38 of 584 (6.5%), 22 SAT and 16 UNSAT, against 36 of 292 in the original order.
