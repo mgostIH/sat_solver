@@ -16,6 +16,12 @@ pub struct ConfirmArgs {
     control: PathBuf,
     #[arg(long, default_value_t = 100.0)]
     timeout: f64,
+    /// Expected number of seeds, numbered from zero.
+    #[arg(long, default_value_t = 1)]
+    repeat: u64,
+    /// Expected worker count for every record.
+    #[arg(long, default_value_t = 1)]
+    jobs: u64,
     #[arg(long, default_value_t = 0.0228)]
     alpha: f64,
     #[arg(long, default_value_t = 99999)]
@@ -28,6 +34,7 @@ struct InstanceInfo {
     family: String,
     result: String,
     cohort: usize,
+    source_sha256: Option<String>,
 }
 
 fn manifest(path: &Path, cohort: usize, instances: &mut BTreeMap<String, InstanceInfo>) -> Result<()> {
@@ -46,7 +53,18 @@ fn manifest(path: &Path, cohort: usize, instances: &mut BTreeMap<String, Instanc
                 .ok_or_else(|| format!("{}:{}: missing field", path.display(), i + 2))
         };
         let key = get(hash)?.to_owned();
-        let info = InstanceInfo { family: get(family)?.to_owned(), result: get(result)?.to_ascii_uppercase(), cohort };
+        let source_sha256 = header
+            .iter()
+            .position(|s| *s == "sha256")
+            .and_then(|index| fields.get(index))
+            .filter(|s| !s.is_empty())
+            .map(|s| (*s).to_owned());
+        let info = InstanceInfo {
+            family: get(family)?.to_owned(),
+            result: get(result)?.to_ascii_uppercase(),
+            cohort,
+            source_sha256,
+        };
         if !matches!(info.result.as_str(), "SAT" | "UNSAT") || instances.insert(key.clone(), info).is_some() {
             return Err(format!("{}:{}: invalid result or duplicate hash {key}", path.display(), i + 2).into());
         }
@@ -165,6 +183,8 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
         || !(0.0..=1.0).contains(&args.alpha)
         || args.draws == 0
         || args.draws == usize::MAX
+        || args.repeat == 0
+        || args.jobs == 0
     {
         return Err("invalid arms, timeout, alpha, or draws".into());
     }
@@ -173,7 +193,7 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
     manifest(&args.control, 1, &mut instances)?;
     let mut issues = Vec::new();
     let mut records: BTreeMap<(String, u64, usize), Value> = BTreeMap::new();
-    let mut repeats = BTreeSet::new();
+    let repeats: BTreeSet<u64> = (0..args.repeat).collect();
     for path in &args.files {
         for (line_no, line) in BufReader::new(fs::File::open(path)?).lines().enumerate() {
             let line = line?;
@@ -190,24 +210,51 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
             } else if name == args.candidate {
                 1
             } else {
+                issues.push(format!("unexpected arm {name}"));
                 continue;
             };
             let path_str = v["instance"]["path"].as_str().unwrap_or("");
-            let filename = Path::new(path_str).file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let hash = filename.split('.').next().unwrap_or("");
-            let Some(info) = instances.get(hash) else {
+            let input_sha = v["instance"]["sha256"].as_str().unwrap_or("");
+            let source_sha = sha_file(Path::new(path_str)).ok();
+            let matching: Vec<_> = instances
+                .iter()
+                .filter(|(hash, info)| {
+                    input_sha == hash.as_str()
+                        || info.source_sha256.as_deref().is_some_and(|sha| Some(sha) == source_sha.as_deref())
+                })
+                .collect();
+            let [(hash, info)] = matching.as_slice() else {
                 issues.push(format!("{}:{}: unexpected instance {path_str}", path.display(), line_no + 1));
                 continue;
             };
+            if source_sha.is_some() {
+                match load_instance(Path::new(path_str), &std::env::temp_dir().join("sat-bench-confirm-cache")) {
+                    Ok(instance) if instance.hash == input_sha => {}
+                    _ => {
+                        issues.push(format!("{hash} {name}: input digest does not match source"));
+                        continue;
+                    }
+                }
+            }
             let Some(repeat) = v["repeat"].as_u64() else {
                 issues.push(format!("{hash} {name}: missing repeat"));
                 continue;
             };
-            repeats.insert(repeat);
+            if !repeats.contains(&repeat) {
+                issues.push(format!("{hash} {name}: unexpected repeat {repeat}"));
+                continue;
+            }
+            if v["timeout_seconds"].as_f64() != Some(args.timeout)
+                || v["jobs"].as_u64() != Some(args.jobs)
+                || !v["tick_limit"].is_null()
+                || v.pointer("/race/capped").and_then(Value::as_bool) == Some(true)
+            {
+                issues.push(format!("{hash} repeat {repeat} {name}: unequal or invalid resources"));
+            }
             for error in check_record(&v, info) {
                 issues.push(format!("{hash} repeat {repeat} {name}: {error}"));
             }
-            let key = (hash.to_owned(), repeat, arm);
+            let key = ((*hash).clone(), repeat, arm);
             match records.entry(key) {
                 std::collections::btree_map::Entry::Occupied(_) => {
                     issues.push(format!("{hash} repeat {repeat} {name}: duplicate"));
@@ -256,11 +303,13 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
             } else if coverage < 0 {
                 family_flips[1] += 1;
             }
-            let group = groups.entry(info.family.clone()).or_default();
-            group.0 += 1;
-            for (i, score) in [sign, coverage].into_iter().enumerate() {
-                group.1[i] += f64::from(score);
-                counts[i][(1 - score) as usize] += 1;
+            if info.cohort == 0 {
+                let group = groups.entry(info.family.clone()).or_default();
+                group.0 += 1;
+                for (i, score) in [sign, coverage].into_iter().enumerate() {
+                    group.1[i] += f64::from(score);
+                    counts[i][(1 - score) as usize] += 1;
+                }
             }
             cohorts[info.cohort].observe(a, b, args.timeout);
         }
@@ -357,7 +406,7 @@ mod tests {
     }
     #[test]
     fn invalid_records_are_rejected() {
-        let info = InstanceInfo { family: "f".into(), result: "SAT".into(), cohort: 0 };
+        let info = InstanceInfo { family: "f".into(), result: "SAT".into(), cohort: 0, source_sha256: None };
         assert!(!check_record(&json!({"verdict":"crash", "wall_seconds":1.0}), &info).is_empty());
         assert!(
             !check_record(&json!({"verdict":"unsat_unchecked", "claimed_status":"UNSAT", "wall_seconds":1.0}), &info)
@@ -371,13 +420,13 @@ mod tests {
         let set = dir.path().join("set.tsv");
         let control = dir.path().join("control.tsv");
         let file = dir.path().join("records.jsonl");
-        fs::write(&set, "hash\tfamily\tresult\na\tone\tsat\n").unwrap();
+        fs::write(&set, "hash\tfamily\tresult\na\tone\tsat\nc\tthree\tsat\n").unwrap();
         fs::write(&control, "hash\tfamily\tresult\nb\ttwo\tsat\n").unwrap();
         let record = |hash: &str, arm: &str| {
             json!({
-                "instance": {"path": format!("{hash}.cnf.xz")}, "solver": {"name": arm},
+                "instance": {"path": format!("{hash}.cnf.xz"), "sha256": hash}, "solver": {"name": arm},
                 "repeat": 0, "verdict": "sat_verified", "claimed_status": "SAT",
-                "wall_seconds": 1.0, "error": null
+                "wall_seconds": 1.0, "timeout_seconds":100, "jobs":1, "error": null
             })
         };
         let args = || ConfirmArgs {
@@ -387,6 +436,8 @@ mod tests {
             set: set.clone(),
             control: control.clone(),
             timeout: 100.0,
+            repeat: 1,
+            jobs: 1,
             alpha: 0.0228,
             draws: 9,
             rng_seed: 1,
@@ -395,11 +446,33 @@ mod tests {
         let ac = record("a", "candidate");
         let b = record("b", "base");
         let bc = record("b", "candidate");
-        fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n")).unwrap();
+        let c = record("c", "base");
+        let cc = record("c", "candidate");
+        fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n{c}\n{cc}\n")).unwrap();
         assert!(!confirm(args()).unwrap());
-        fs::write(&file, format!("{a}\n{ac}\n{b}\n")).unwrap();
+        fs::write(&file, format!("{a}\n{ac}\n{b}\n{c}\n{cc}\n")).unwrap();
         assert!(confirm(args()).unwrap());
-        fs::write(&file, format!("{a}\n{a}\n{ac}\n{b}\n{bc}\n")).unwrap();
+        fs::write(&file, format!("{a}\n{a}\n{ac}\n{b}\n{bc}\n{c}\n{cc}\n")).unwrap();
         assert!(confirm(args()).unwrap());
+    }
+    #[test]
+    fn review_fixtures_fail_integrity() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/review");
+        for file in ["only-controls-win.jsonl", "unequal-budgets.jsonl"] {
+            let args = ConfirmArgs {
+                files: vec![root.join(file)],
+                incumbent: "base".into(),
+                candidate: "candidate".into(),
+                set: root.join("primary.tsv"),
+                control: root.join("control.tsv"),
+                timeout: 100.0,
+                repeat: 1,
+                jobs: 1,
+                alpha: 0.0228,
+                draws: 999,
+                rng_seed: 1,
+            };
+            assert!(confirm(args).unwrap());
+        }
     }
 }

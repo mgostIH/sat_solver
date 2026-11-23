@@ -1,6 +1,9 @@
 /* Build: cc -O3 -c scripts/ipasir-reference.c -o /tmp/ipasir-reference.o
    c++ /tmp/ipasir-reference.o tools/src/cadical/build/libcadical.a -lpthread -o /tmp/cadical-replay */
 #include "../crates/sat-ipasir/ipasir.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,29 +16,47 @@ int main(int argc, char **argv) {
     void *solver = ipasir_init();
     char *line = NULL;
     size_t cap = 0;
-    int query = 0;
+    int query = 0, header = 0, assume = 0, clause_pending = 0;
     while (getline(&line, &cap, input) >= 0) {
-        if (line[0] == 'c' || line[0] == 'p' || line[0] == '\n') continue;
-        int assume = line[0] == 'a';
-        char *p = line + assume;
-        for (;;) {
-            char *end;
-            long lit = strtol(p, &end, 10);
-            if (end == p) return 1;
-            p = end;
-            if (!lit) break;
-            if (assume) ipasir_assume(solver, (int)lit);
-            else ipasir_add(solver, (int)lit);
+        char *p = line;
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p || *p == 'c') continue;
+        if (!header) {
+            char *end = p + strlen(p);
+            while (end > p && isspace((unsigned char)end[-1])) *--end = '\0';
+            if (strcmp(p, "p inccnf")) return 1;
+            header = 1;
+            continue;
         }
-        if (assume) {
-            struct timespec start, end;
-            clock_gettime(CLOCK_MONOTONIC, &start);
-            int status = ipasir_solve(solver);
-            clock_gettime(CLOCK_MONOTONIC, &end);
-            double seconds = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) * 1e-9;
-            printf("%d %d %.9f\n", ++query, status, seconds);
-        } else ipasir_add(solver, 0);
+        char *save = NULL;
+        for (char *token = strtok_r(p, " \t\r\n\v\f", &save); token;
+             token = strtok_r(NULL, " \t\r\n\v\f", &save)) {
+            if (!strcmp(token, "a")) {
+                if (assume || clause_pending) return 1;
+                assume = 1;
+                continue;
+            }
+            char *end;
+            errno = 0;
+            long lit = strtol(token, &end, 10);
+            if (errno || *end || end == token || lit <= INT_MIN || lit > INT_MAX) return 1;
+            if (assume && !lit) {
+                struct timespec start, end_time;
+                clock_gettime(CLOCK_MONOTONIC, &start);
+                int status = ipasir_solve(solver);
+                clock_gettime(CLOCK_MONOTONIC, &end_time);
+                double seconds = (end_time.tv_sec - start.tv_sec) + (end_time.tv_nsec - start.tv_nsec) * 1e-9;
+                printf("%d %d %.9f\n", ++query, status, seconds);
+                assume = 0;
+            } else if (assume) {
+                ipasir_assume(solver, (int)lit);
+            } else {
+                ipasir_add(solver, (int)lit);
+                clause_pending = lit != 0;
+            }
+        }
     }
+    if (!header || assume || clause_pending) return 1;
     free(line);
     fclose(input);
     ipasir_release(solver);

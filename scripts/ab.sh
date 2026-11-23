@@ -38,6 +38,10 @@ INSTANCES="$ROOT/benchmarks/gbd/$SET"
 REFERENCE="$ROOT/docs/experiments/reference-$SET.jsonl"
 [[ -x "$BENCH" ]] || (cd "$ROOT" && cargo build --release -q -p sat-bench)
 [[ -d "$INSTANCES" ]] || "$ROOT/scripts/fetch-gbd.sh" "$ROOT/benchmarks/sets/$SET.tsv" "$INSTANCES"
+if ((${JOBS:-16} > 4)); then
+  exec 9>/tmp/sat-machine.lock
+  /usr/bin/flock 9
+fi
 
 solvers=()
 if [[ "$1" == --refs ]]; then

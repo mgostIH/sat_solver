@@ -10,6 +10,19 @@ SET="$ROOT/benchmarks/sets/dev-race.tsv"
 [[ -d "$INSTANCES" ]] || "$ROOT/scripts/fetch-gbd.sh" "$SET" "$INSTANCES"
 mkdir -p "$ROOT/runs"
 OUT="$ROOT/runs/race-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+jobs="${JOBS:-16}"
+[[ "${BUDGET:-time}" == ticks ]] && jobs="${JOBS:-32}"
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --jobs) ((i+=1)); jobs="${args[i]}" ;;
+    --jobs=*) jobs="${args[i]#--jobs=}" ;;
+  esac
+done
+if ((jobs > 4)); then
+  exec 9>/tmp/sat-machine.lock
+  /usr/bin/flock 9
+fi
 if [[ "${BUDGET:-time}" == ticks ]]; then
   exec "$BENCH" race --instances "$INSTANCES" --set "$SET" --timeout "${TIMEOUT:-400}" \
     --tick-limit "${TICKS:-5300000000}" --jobs "${JOBS:-32}" \

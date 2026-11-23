@@ -11,7 +11,7 @@ mod summary;
 use clap::{Parser, Subcommand};
 use sat_types::{
     Cnf, Status, check_model,
-    dimacs::{ParseOptions, parse_dimacs, parse_solver_output, write_dimacs},
+    dimacs::{ParseOptions, parse_dimacs, parse_solver_output_bounded, write_dimacs},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,6 +71,9 @@ enum Action {
         /// Override the per-record timeout used for PAR-2 penalties, in seconds.
         #[arg(long)]
         timeout: Option<f64>,
+        /// Manifest defining the complete status-labelled cohort.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
     },
 }
 #[derive(Parser, Clone)]
@@ -408,7 +411,10 @@ fn check_output(process: &Process, instance: &Instance) -> CheckedOutput {
     result.work_ticks = std::str::from_utf8(&process.stdout)
         .ok()
         .and_then(|text| text.lines().find_map(|line| line.strip_prefix("c work-ticks ")?.trim().parse().ok()));
-    match std::str::from_utf8(&process.stdout).map_err(|e| e.to_string()).and_then(parse_solver_output) {
+    match std::str::from_utf8(&process.stdout)
+        .map_err(|e| e.to_string())
+        .and_then(|text| parse_solver_output_bounded(text, instance.cnf.num_vars()))
+    {
         Ok(output) => {
             result.parsed = true;
             result.claimed = output.status;
@@ -436,7 +442,14 @@ fn canonical_cnf(instance: &Instance, temp: &Path) -> Result<tempfile::NamedTemp
     Ok(file)
 }
 
-fn check_proof(checker: &Path, timeout: u64, forward: bool, instance: &Instance, proof: &Path, temp: &Path) -> (ProofCheck, Value) {
+fn check_proof(
+    checker: &Path,
+    timeout: u64,
+    forward: bool,
+    instance: &Instance,
+    proof: &Path,
+    temp: &Path,
+) -> (ProofCheck, Value) {
     if !proof.is_file() {
         return (ProofCheck::Missing, json!({"verified": false, "error": "proof file missing"}));
     }
@@ -522,7 +535,8 @@ fn build_record(
         "wall_seconds": p.wall,
         "user_seconds": p.user,
         "sys_seconds": p.sys,
-        "max_rss_kb": p.rss,
+        // wait4 includes the forked harness image before exec; not a solver-only measurement.
+        "max_rss_kb_including_pre_exec_harness": p.rss,
         "exit_code": p.exit,
         "signal": p.signal,
         "claimed_status": claimed,
@@ -688,16 +702,27 @@ fn main() {
                 Ok(check)
             })();
             match result {
-                Ok(ProofCheck::Verified) => { println!("verified"); Ok(false) }
-                Ok(ProofCheck::Rejected) => { println!("rejected"); Ok(true) }
-                Ok(ProofCheck::Inconclusive) => { println!("inconclusive"); std::process::exit(3) }
+                Ok(ProofCheck::Verified) => {
+                    println!("verified");
+                    Ok(false)
+                }
+                Ok(ProofCheck::Rejected) => {
+                    println!("rejected");
+                    Ok(true)
+                }
+                Ok(ProofCheck::Inconclusive) => {
+                    println!("inconclusive");
+                    std::process::exit(3)
+                }
                 Ok(ProofCheck::Missing) => unreachable!(),
                 Err(e) => Err(e),
             }
         }
         Action::Race(args) => race::race(args).map(|()| false),
         Action::Confirm(args) => confirm::confirm(args),
-        Action::Summarize { files, timeout } => summary::summarize(&files, timeout).map_err(|e| e.to_string().into()),
+        Action::Summarize { files, timeout, manifest } => {
+            summary::summarize(&files, timeout, manifest.as_deref()).map_err(|e| e.to_string().into())
+        }
     };
     match result {
         Ok(false) => {}

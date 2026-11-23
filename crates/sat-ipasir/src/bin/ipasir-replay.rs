@@ -1,3 +1,8 @@
+//! ICNF stream grammar shared with scripts/ipasir-reference.c: after a `p inccnf`
+//! header, whitespace separates signed i32 literals, `0` ends a permanent clause,
+//! and `a` starts an assumption query ended by `0`. Records can cross lines or
+//! share a line. Blank lines and lines beginning with `c` after trimming are ignored.
+
 use sat_ipasir::{ipasir_add, ipasir_assume, ipasir_init, ipasir_release, ipasir_solve};
 use std::io::{self, BufRead};
 use std::time::Instant;

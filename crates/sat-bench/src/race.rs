@@ -412,7 +412,8 @@ fn truncate_ticks(record: &Value, limit: f64) -> Result<(Value, f64)> {
     }
     let elapsed = record["work_ticks"].as_u64().ok_or("missing work_ticks")? as f64;
     let spent = elapsed.min(limit);
-    if elapsed > limit {
+    let recorded_limit = record["tick_limit"].as_u64().ok_or("missing tick_limit")? as f64;
+    if elapsed > limit && limit < recorded_limit {
         result["verdict"] = json!("unknown");
         result["work_ticks"] = json!(spent as u64);
     }
@@ -455,6 +456,11 @@ fn report(stats: &BTreeMap<String, Stats>) {
 
 fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<BTreeMap<String, Stats>> {
     let (blocks, names) = replay_blocks(args, family_map)?;
+    for block in &blocks {
+        if !block.records.contains_key(&args.incumbent) || names.iter().any(|name| !block.records.contains_key(name)) {
+            return Err("replay block missing paired record".into());
+        }
+    }
     let mut stats: BTreeMap<String, Stats> = names.into_iter().map(|n| (n, Stats::default())).collect();
     let mut out = args.out.as_ref().map(|p| OpenOptions::new().create(true).append(true).open(p)).transpose()?;
     let mut observed = 0;
@@ -462,9 +468,7 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
         if stats.values().all(|s| s.decision.is_some()) {
             break;
         }
-        let Some(original_inc) = block.records.get(&args.incumbent) else {
-            continue;
-        };
+        let original_inc = block.records.get(&args.incumbent).ok_or("replay block missing incumbent")?;
         let full_limit = args.tick_limit.map_or(args.timeout, |n| n as f64);
         let (mut inc, _) = if args.tick_limit.is_some() {
             truncate_ticks(original_inc, full_limit)?
@@ -478,11 +482,12 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
             if stat.decision.is_some() {
                 continue;
             }
-            let Some(original) = block.records.get(name) else {
-                continue;
-            };
+            let original = block.records.get(name).ok_or("replay block missing challenger")?;
             let (mut arm, spent) =
                 if args.tick_limit.is_some() { truncate_ticks(original, limit)? } else { truncate(original, limit)? };
+            if args.tick_limit.is_some() && original["tick_limit"].as_u64().is_some_and(|n| n as f64 != limit) {
+                arm["race_extrapolated"] = json!(true);
+            }
             let capped = limit < full_limit
                 && if args.tick_limit.is_some() {
                     arm["verdict"] == "unknown" && spent >= limit
@@ -759,6 +764,13 @@ pub fn race(args: RaceArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tick_replay_preserves_verdict_at_recorded_limit() {
+        let record = json!({"verdict":"unsat_unchecked","work_ticks":7,"tick_limit":1});
+        assert_eq!(truncate_ticks(&record, 1.0).unwrap().0["verdict"], "unsat_unchecked");
+        let record = json!({"verdict":"unsat_unchecked","work_ticks":7,"tick_limit":10});
+        assert_eq!(truncate_ticks(&record, 1.0).unwrap().0["verdict"], "unknown");
+    }
     #[test]
     fn family_set_matches_compressed_instance_name() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
