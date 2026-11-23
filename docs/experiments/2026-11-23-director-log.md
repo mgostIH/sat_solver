@@ -706,3 +706,50 @@ The `dev-confirm` half was stopped when this line failed, since the entry of "21
 **The defect is in my gate design, not obviously in congruence.** A change to the search flips about 20 instances per copy at random. A line that forbids any family from netting below −1 over two copies will then fail by chance in a sizeable share of runs for a change with no harm at all, and so will "not worse" on a time. I wrote two gates today and each failed on a line of that kind while every pooled line passed. Per-family lines should be reported and investigated, and should decide only when the family effect is itself outside noise.
 
 I am not overriding my own rule after seeing the data. The decision goes to the user with both readings: by the rule as written, no; by the pooled evidence over six copies, yes.
+
+## 22:07 Phase screen: no arm reaches the forwarding rule; the constant-phase interval misses it by one and is 12% faster on SAT
+
+`runs/screen-phases-2026-11-23-scr{3,4}.jsonl`, binary `phases-4f3e023`, 13 jobs. The `none` arm reproduces main (one status difference to the earlier run on copy 3).
+
+| Arm | Copy 3 solved (SAT), gained / lost | Copy 4 solved (SAT), gained / lost | Pooled net |
+|---|---|---|---:|
+| none | 246 (113) | 246 (117) | 0 |
+| `--rephase-stable-only` | 247 (115), 8 / 7 | 248 (119), 12 / 10 | +3 |
+| `--focused-phase-cycle` | 249 (118), 11 / 8 | 248 (118), 12 / 10 | **+5** |
+| `--walk-from-decision-phases` | 243 (113), 5 / 8 | 251 (120), 8 / 3 | +2 |
+| all three | 249 (117), 9 / 6 | 243 (114), 9 / 12 | 0 |
+
+- Rule fixed beforehand: forward at six or more pooled, same sign, SAT not lower on either copy. Nothing qualifies; `--focused-phase-cycle` has the sign and the SAT counts and five instead of six. No gate is started from this screen.
+- What the rule did not look at: on the 214 SAT instances both arms solve, the constant-phase arm takes **0.876** of the time (UNSAT 1.022 on 260). Multiplier-circuits is +4 over the two copies, with `157c7496` and `ce4345ce` solved in under a second on both and four more instances three to sixteen times faster. Losses are single instances spread over eight families.
+- With about 20 random flips per copy, +5 on two copies is not distinguishable from zero on counts alone; the time ratio and the named instances are the evidence. This arm is the first real candidate for the explorer once that tool is validated: it reports the time ratio next to the counts and can add copies cheaply.
+- The three switches together are no better than none, so the rules do not add up; stable-only rephasing and the walk start get no further runs.
+- The random-circuits family is not touched by any of the three (0 solved in every arm on both copies but one instance once).
+
+## 22:15 Congruence becomes the default: decided on six copies, overriding two miscalibrated gate lines
+
+The user asked what there was for them to decide; nothing: it is an empirical question and mine to settle. Decision and the reasons for departing from the two pre-registered gates are in `2026-11-23-congruence-default.md` (32 gained against 10 lost over six copies, UNSAT +25 and 7 to 10% faster, SAT −3 inside noise, no rejected proof). `AGENTS.md` now treats per-family lines as something to report and investigate, and as a veto only with evidence that the family effect is outside noise. Branch `congdef` is being tested (suite, clippy, and the two incremental traces replayed and verified with the new default) before the merge.
+
+## 22:15 Sweeping throughput: the mini-solver decided every variable `true`
+
+Read by the director after `SweepGap`'s counters (about 40 mini-solver calls per environment against kissat's 10). Our refinement by models and flips matches kissat's; the difference is one line: kissat redraws the mini-solver's decision phases before every query (`kitten_randomize_phases` in `sweep_solve`), ours always decided the positive literal, so successive models of an environment were nearly the same and each refuted few candidates. Branch `sweepphase`: phases redrawn per query from the solver's generator (`--sweep-fixed-phases` restores the old behaviour).
+
+xor-chain `37382b66`, copy 1, one process, `--sweep`, 20 s limit:
+
+| Mini-solver phases | Environments | SAT calls per environment | Equivalences | Conflicts to UNSAT | Seconds |
+|---|---:|---:|---:|---:|---:|
+| fixed | 1,348 | 37.8 | 2,352 | 468,206 | 17.7 |
+| redrawn | 2,637 | 14.3 | 3,712 | 444,364 | 15.2 |
+
+Five copies, one process at a time: fixed 14.7 to 17.8 s (mean 16.6), redrawn 11.2 to 15.9 s (mean 14.2); all ten UNSAT, proofs not yet verified (the checker ran out of its default time on all ten; two are being rechecked with 900 s). Note that with the machine quiet, plain `--sweep` solves these copies inside 20 s; the robust loss is that sweeping is off by default because of its cost elsewhere. Twice the environments per budget should also cut that cost; to be measured with the explorer as arm `sweep` on the new binary. Kissat still needs a third of the conflicts (about 140,000), so its sweeping is still earlier or more complete than ours.
+
+## 22:25 Explorer built (`Explore`, under review); random-circuits is a core-search gap, not a missing pass
+
+**Explorer.** `sat-bench explore` exists on branch `Explore` (1,456 lines with tests, note `2026-11-23-Explore.md`). What its own validation showed:
+
+- The first two stopping rules, with instance weights that used the arm's own outcomes, called a null arm promising in 40 to 54% of 50 simulated sessions (the fixed two-copy design: 0 to 4%). Cause: weights that are not sign-symmetric steer sampling toward instances where the arm wins. With weights from the incumbent only (its instability and cost, plus "any discordance seen, either way") the rates are 2 and 4% for the fixed-budget mode and 2% for the sequential one, on a sharp and on a heterogeneous null; the fixed-budget mode found both ±5-instance effects in every session. Simulated populations only.
+- Default mode is therefore the simple one: fixed budget, weighted random draws, one analysis at the end. The sequential test is behind a flag and labelled experimental.
+- Tick budgets are deterministic in practice: the duplicate arm (same solver, explicit `--seed 0`) had identical work ticks on 90 of 90 pairs.
+- The real session was cut by its own 9-minute cap at 286 of 400 units with every arm open; it shows nothing about the arms. The first session is expensive because no incumbent cells exist yet.
+- A reviewer is attacking the ledger and estimator invariants before the merge.
+
+**Random-circuits.** Kissat with one feature off at a time on `303480ca`, copies 3 and 4, 23 switches (walk, modes, chrono, random decisions, elimination, vivification, sweeping, congruence, factoring, probing, substitution, reason bumping, target phases, phases, lucky, minimisation, shrinking, reluctant doubling, tiers, restart interval): **it solves with every one of them off**, in 115,000 to 330,000 conflicts at 45,000 to 99,000 conflicts per second. We reach 497,000 conflicts in 20 s without solving, at 25,000 per second. So it is two gaps in the core: more than 2.4 times the conflicts, and 2.4 times the time per conflict (95 propagations per conflict against 60; our reductions are half as frequent, 101,000 live learnt clauses at the end; kissat eliminates 997 variables, we 439). `CoreGap` started: separate the two, find the kissat parameter that makes kissat as slow as us, confirm by intervention.

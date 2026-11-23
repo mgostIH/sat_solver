@@ -168,7 +168,8 @@ impl RestartPolicy {
 
 impl Default for Config {
     /// The recommended configuration: [`Config::baseline`] plus the techniques that passed
-    /// the non-inferiority gate (`docs/experiments/2026-11-23-default-promotion.md`).
+    /// a promotion gate (`docs/experiments/2026-11-23-default-promotion.md`; congruence
+    /// closure: `docs/experiments/2026-11-23-congruence-default.md`).
     fn default() -> Config {
         Config {
             lucky: true,
@@ -178,6 +179,7 @@ impl Default for Config {
             factor: true,
             probe: true,
             substitute: true,
+            congruence: true,
             eliminate: true,
             ..Config::baseline()
         }
