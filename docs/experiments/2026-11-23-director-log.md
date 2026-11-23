@@ -340,3 +340,19 @@ Reading, with the `dev-race` result of the previous entry: on instances kissat f
 **Chronological backtracking exists** (`chrono@b4c25bf`, opt-in `--chrono`, kissat's rule with threshold 100). 153 tests pass with forced-chronological configurations; with the option off, counters and proof bytes equal main on eight inputs and the instruction count differs by at most 0.14%; proof-checked generated sweep without disagreement. On the cryptography target, with `--randec`: SAT at 4,080 conflicts (83 chronological backtracks); without `--randec`: not solved in 20,000. In review and queued for a gate.
 
 **Congruence** (`equiv@31f0495`, merged with main in a scratch checkout, 164 tests): the specialised reviewer failed a third time on its content filter right after reading the diff, so the review is being done by a general agent; gate queued.
+
+## 19:00 Congruence closure merged as opt-in; default-on needs one quiet run
+
+Main is at `1ef7a0c` (merge `c0cff3e` of `equiv@31f0495`; 164 tests pass).
+
+- **Review** (general agent, after three content-filter failures of the reviewer model): 400 planted-gate formulas with the degenerate shapes (repeated and complementary inputs, output as input, root units, missing definition clauses, equal if-then-else branches) in three pass combinations against kissat: 486 UNSAT proofs accepted by drat-trim, 714 SAT models accepted, gates merged in 65–248 of 400 runs per type and setting; 400 incremental sessions with 16,400 assumption queries on merged-away variables agree with brute force, failed sets included. Not established: exhaustive proof order on budget interruption, and incremental interaction with elimination and factoring.
+- **Side finding:** `--tick-limit 1000000` exits after 36M work ticks on the three largest instances, before congruence runs; the start-up passes overshoot a small tick limit by that much. Tick-budgeted races with small budgets are therefore less exact than assumed. Not fixed.
+- **Gate** on `dev-race`, 20 s (`runs/gate-2026-11-23-congruence2-dev-race.jsonl`). Three agents were measuring at the same time and the two copies of main differ on two instances near the limit, so by our own rule this run cannot promote a default:
+
+| Arm | Solved | SAT | UNSAT | PAR-2 UNSAT | Only arm / only incumbent | Time ratio SAT / UNSAT |
+|---|---:|---:|---:|---:|---:|---|
+| main `8deebdc`, two copies | 253 / 253 | 121 / 120 | 132 / 133 | 5.2 | 1 / 1 between them | — |
+| branch, flag off | 255 | 121 | 134 | 4.9 | 2 / 0 | 1.00 / 0.98 |
+| branch, `--congruence` | 257 | 121 | 136 | 4.1 | 4 / 0 | 1.00 / 0.94 |
+
+With the closure seeded by binary equivalences the earlier SAT-side cost is gone (ratio 1.00, no SAT instance gained or lost), the three hardware-model-checking targets and one more instance are gained, and nothing is lost. That is what a default looks like; it gets one more run on a quiet machine before the switch.
