@@ -54,6 +54,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         probe_int: 1,
         probe_min_effort: 100_000,
         substitute: true,
+        congruence: true,
         eliminate: true,
         eliminate_int: 1,
         eliminate_min_effort: 1_000_000,
@@ -67,6 +68,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("baseline", Config::baseline()),
         ("lucky", Config { lucky: true, ..Config::baseline() }),
         ("randec", Config { randec: true, ..Config::baseline() }),
+        ("congruence", Config { congruence: true, subsume: false, ..Config::baseline() }),
         ("all-passes", all_passes.clone()),
         ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
         (
@@ -374,6 +376,279 @@ fn restart_inprocessing_conflict_regression() {
         ..Config::baseline()
     };
     assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn congruent_and_gates_support_incremental_assumptions() {
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let x = Var::from_index(2).positive();
+    let y = Var::from_index(3).positive();
+    let z = Var::from_index(4).positive();
+    let u = Var::from_index(5).positive();
+    let v = Var::from_index(6).positive();
+    for (output, left, right) in [(x, a, b), (y, a, b), (u, x, z), (v, y, z)] {
+        for clause in [vec![!output, left], vec![!output, right], vec![output, !left, !right]] {
+            solver.add_clause(&clause);
+        }
+    }
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().congruence_merges >= 2);
+    assert_eq!(solver.solve_with_assumptions(&[u, !v]), Status::Unsat);
+    solver.add_clause(&[y]);
+    assert_eq!(solver.solve_with_assumptions(&[!a]), Status::Unsat);
+    assert_eq!(solver.solve_with_assumptions(&[a, b, z]), Status::Sat);
+    assert_eq!(solver.model_value(v), Some(true));
+}
+
+#[test]
+fn congruence_closes_unary_gate_cascade() {
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+    let lits: Vec<_> = (0..8).map(|i| Var::from_index(i).positive()).collect();
+    for (output, left, right) in [(2, 0, 1), (3, 0, 1), (4, 2, 3), (5, 2, 6), (7, 4, 6)] {
+        for clause in [[!lits[output], lits[left]], [!lits[output], lits[right]]] {
+            solver.add_clause(&clause);
+        }
+        solver.add_clause(&[lits[output], !lits[left], !lits[right]]);
+    }
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().substituted_vars >= 3);
+    assert_eq!(solver.solve_with_assumptions(&[lits[5], !lits[7]]), Status::Unsat);
+    assert_eq!(solver.solve_with_assumptions(&[!lits[5], lits[7]]), Status::Unsat);
+}
+
+#[test]
+fn congruence_seeds_and_reenters_binary_components() {
+    let mut cnf = Cnf::with_vars(8);
+    let [a, b, c, x, y, p, u, v] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| Var::from_index(i).positive());
+    cnf.add_clause(&[!a, b]);
+    cnf.add_clause(&[a, !b]);
+    cnf.add_clause(&[!x, p]);
+    cnf.add_clause(&[!p, y]);
+    for (output, left, right) in [(x, a, c), (y, b, c), (u, x, c), (v, p, c)] {
+        cnf.add_clause(&[!output, left]);
+        cnf.add_clause(&[!output, right]);
+        cnf.add_clause(&[output, !left, !right]);
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::baseline() };
+    let mut solver = Solver::new(config.clone());
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "binary-seeded closure");
+    assert!(solver.stats().congruence_merges >= 2);
+    check_query(&mut solver, &cnf, &[u, !v], false, "SCC closure equivalence");
+    let mut proof_cnf = cnf.clone();
+    cnf.add_clause(&[p]);
+    solver.add_clause(&[p]);
+    check_query(&mut solver, &cnf, &[!a], false, "SCC closure incremental");
+
+    proof_cnf.add_clause(&[u, v]);
+    proof_cnf.add_clause(&[!u, !v]);
+    assert_eq!(solve_and_certify(&proof_cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn congruence_opposite_outputs_have_valid_proof() {
+    let mut cnf = Cnf::with_vars(3);
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let output = Var::from_index(2).positive();
+    for gate in [output, !output] {
+        cnf.add_clause(&[!gate, a]);
+        cnf.add_clause(&[!gate, b]);
+        cnf.add_clause(&[gate, !a, !b]);
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::baseline() };
+    assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn opposite_xor_outputs_have_valid_proof() {
+    let mut cnf = Cnf::with_vars(3);
+    for signs in 0u32..8 {
+        let clause: Vec<_> = (0..3).map(|i| Var::from_index(i).lit(signs & (1 << i) != 0)).collect();
+        cnf.add_clause(&clause);
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::baseline() };
+    assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn xor_equal_inputs_derive_constant_after_substitution() {
+    let mut cnf = Cnf::with_vars(3);
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let output = Var::from_index(2).positive();
+    cnf.add_clause(&[!a, b]);
+    cnf.add_clause(&[a, !b]);
+    for signs in 0u32..8 {
+        if signs.count_ones() % 2 == 0 {
+            let lits = [a, b, output];
+            let clause: Vec<_> =
+                lits.iter().enumerate().map(|(i, &lit)| if signs & (1 << i) == 0 { lit } else { !lit }).collect();
+            cnf.add_clause(&clause);
+        }
+    }
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    assert_eq!(solver.solve(), Status::Sat);
+    assert_eq!(solver.model_value(output), Some(true));
+    check_query(&mut solver, &cnf, &[!output], false, "xor equal inputs");
+}
+
+#[test]
+fn xor_congruence_supports_incremental_assumptions() {
+    let mut cnf = Cnf::with_vars(5);
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let c = Var::from_index(2).positive();
+    let x = Var::from_index(3).positive();
+    let y = Var::from_index(4).positive();
+    for output in [x, y] {
+        for signs in 0u32..16 {
+            if signs.count_ones() % 2 == 0 {
+                let lits = [a, b, c, output];
+                let clause: Vec<_> =
+                    lits.iter().enumerate().map(|(i, &lit)| if signs & (1 << i) == 0 { lit } else { !lit }).collect();
+                cnf.add_clause(&clause);
+            }
+        }
+    }
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "xor initial");
+    assert!(solver.stats().congruence_xor_merges > 0);
+    check_query(&mut solver, &cnf, &[x, !y], false, "xor opposing assumptions");
+    cnf.add_clause(&[a]);
+    solver.add_clause(&[a]);
+    check_query(&mut solver, &cnf, &[x, !y], false, "xor incremental");
+}
+
+#[test]
+fn ite_equal_branches_reduce_to_buffer() {
+    let mut cnf = Cnf::with_vars(4);
+    let c = Var::from_index(0).positive();
+    let t = Var::from_index(1).positive();
+    let e = Var::from_index(2).positive();
+    let y = Var::from_index(3).positive();
+    for clause in [[!c, !t, y], [!c, t, !y], [c, !e, y], [c, e, !y]] {
+        cnf.add_clause(&clause);
+    }
+    cnf.add_clause(&[!t, e]);
+    cnf.add_clause(&[t, !e]);
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "ite equal branches");
+    check_query(&mut solver, &cnf, &[y, !t], false, "ite buffer");
+    check_query(&mut solver, &cnf, &[!y, t], false, "ite inverse buffer");
+}
+
+#[test]
+fn ite_congruence_supports_incremental_queries() {
+    let mut cnf = Cnf::with_vars(5);
+    let condition = Var::from_index(0).positive();
+    let then_lit = Var::from_index(1).positive();
+    let else_lit = Var::from_index(2).positive();
+    let x = Var::from_index(3).positive();
+    let y = Var::from_index(4).positive();
+    for (output, cond, then_lit, else_lit) in
+        [(x, condition, then_lit, else_lit), (!y, !condition, !else_lit, !then_lit)]
+    {
+        for clause in [
+            [!cond, !then_lit, output],
+            [!cond, then_lit, !output],
+            [cond, !else_lit, output],
+            [cond, else_lit, !output],
+        ] {
+            cnf.add_clause(&clause);
+        }
+    }
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "ite initial");
+    assert!(solver.stats().congruence_ite_merges > 0);
+    check_query(&mut solver, &cnf, &[x, !y], false, "ite opposing assumptions");
+    cnf.add_clause(&[condition]);
+    solver.add_clause(&[condition]);
+    check_query(&mut solver, &cnf, &[!x, then_lit], false, "ite incremental");
+}
+
+#[test]
+fn congruence_rewrites_degenerate_gates_with_proofs_and_incrementality() {
+    fn and(cnf: &mut Cnf, next: &mut u32, a: Lit, b: Lit) -> Lit {
+        let y = Var::from_index(*next).positive();
+        *next += 1;
+        for clause in [vec![!y, a], vec![!y, b], vec![y, !a, !b]] {
+            cnf.add_clause(&clause);
+        }
+        y
+    }
+    fn xor(cnf: &mut Cnf, next: &mut u32, a: Lit, b: Lit) -> Lit {
+        let y = Var::from_index(*next).positive();
+        *next += 1;
+        for clause in [[a, b, !y], [a, !b, y], [!a, b, y], [!a, !b, !y]] {
+            cnf.add_clause(&clause);
+        }
+        y
+    }
+    fn ite(cnf: &mut Cnf, next: &mut u32, c: Lit, t: Lit, e: Lit) -> Lit {
+        let y = Var::from_index(*next).positive();
+        *next += 1;
+        for clause in [[!c, !t, y], [!c, t, !y], [c, !e, y], [c, e, !y]] {
+            cnf.add_clause(&clause);
+        }
+        y
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::baseline() };
+    for mode in 0..10 {
+        let mut cnf = Cnf::new();
+        let [a, b, c, witness] = [0, 1, 2, 3].map(|i| Var::from_index(i).positive());
+        let mut next = 4;
+        let x = and(&mut cnf, &mut next, a, b);
+        let y = and(&mut cnf, &mut next, b, a);
+        let branch = if mode % 2 == 0 { y } else { !y };
+        let (actual, expected) = match mode {
+            0..=1 => (and(&mut cnf, &mut next, x, branch), (mode == 0).then_some(x)),
+            2..=3 => (xor(&mut cnf, &mut next, x, branch), None),
+            4..=5 => {
+                let actual = ite(&mut cnf, &mut next, c, x, branch);
+                let expected = if mode == 4 { x } else { !xor(&mut cnf, &mut next, c, x) };
+                (actual, Some(expected))
+            }
+            6..=7 => {
+                let actual = ite(&mut cnf, &mut next, x, branch, c);
+                let expected =
+                    if mode == 6 { !and(&mut cnf, &mut next, !x, !c) } else { and(&mut cnf, &mut next, !x, c) };
+                (actual, Some(expected))
+            }
+            _ => {
+                let actual = ite(&mut cnf, &mut next, x, c, branch);
+                let expected =
+                    if mode == 8 { and(&mut cnf, &mut next, x, c) } else { !and(&mut cnf, &mut next, x, !c) };
+                (actual, Some(expected))
+            }
+        };
+        let mut incremental = Solver::new(config.clone());
+        incremental.add_cnf(&cnf);
+        check_query(&mut incremental, &cnf, &[], false, "degenerate initial");
+        for assumption in [x, !x, y, !y] {
+            check_query(&mut incremental, &cnf, &[assumption], false, "degenerate assumption");
+        }
+        cnf.add_clause(&[c, witness]);
+        incremental.add_clause(&[c, witness]);
+        check_query(&mut incremental, &cnf, &[!c], false, "degenerate later clause");
+        if let Some(expected) = expected {
+            cnf.add_clause(&[actual, expected]);
+            cnf.add_clause(&[!actual, !expected]);
+        } else {
+            let forced = if mode == 3 { !actual } else { actual };
+            cnf.add_clause(&[forced, witness]);
+            cnf.add_clause(&[forced, !witness]);
+        }
+        let (status, stats) = solve_certified(&cnf, &config, Some(false));
+        assert_eq!(status, Status::Unsat, "mode {mode}");
+        assert!(stats.congruence_merges > 0, "mode {mode}");
+    }
 }
 
 #[test]

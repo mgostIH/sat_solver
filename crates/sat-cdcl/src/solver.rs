@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod congruence;
 mod eliminate;
 mod factor;
 mod kitten;
@@ -679,6 +680,15 @@ impl Solver {
         }
         if self.config.probe && self.stats.probe_rounds == 0 {
             self.probe();
+            if !self.ok {
+                return Some(Status::Unsat);
+            }
+        }
+        if self.work_limit_reached() {
+            return Some(Status::Unknown);
+        }
+        if self.config.congruence && self.stats.congruence_rounds == 0 {
+            self.congruence();
             if !self.ok {
                 return Some(Status::Unsat);
             }
