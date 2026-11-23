@@ -9,6 +9,37 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+/// A quotient remainder has at most four literals. Zero padding compares
+/// lexicographically like slices because literal code zero is the minimum;
+/// the length breaks ties when the remaining literals are also zero.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Remainder {
+    lits: [Lit; 4],
+    len: usize,
+}
+
+impl Remainder {
+    fn from_clause(clause: &[Lit], factor: Lit) -> Self {
+        let mut result = Self { lits: [Lit::from_code(0); 4], len: 0 };
+        for &lit in clause {
+            if lit != factor {
+                result.lits[result.len] = lit;
+                result.len += 1;
+            }
+        }
+        result.lits[..result.len].sort_unstable();
+        result
+    }
+
+    fn as_slice(&self) -> &[Lit] {
+        &self.lits[..self.len]
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
 struct FactorLimit {
     budget: u64,
     next_poll: u64,
@@ -40,13 +71,13 @@ impl FactorLimit {
     }
 }
 
-fn snapshot_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) -> u64 {
+fn snapshot_cost(factors: usize, quotient: &BTreeMap<Remainder, Vec<ClauseRef>>) -> u64 {
     quotient
         .iter()
         .fold(factors as u64, |cost, (remainder, row)| cost.saturating_add((remainder.len() + row.len() + 1) as u64))
 }
 
-fn commit_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) -> u64 {
+fn commit_cost(factors: usize, quotient: &BTreeMap<Remainder, Vec<ClauseRef>>) -> u64 {
     quotient.iter().fold((factors as u64).saturating_mul(4), |cost, (remainder, row)| {
         let clause = remainder.len() as u64 + 1;
         cost.saturating_add(clause.saturating_mul(row.len() as u64 + 1)).saturating_add(row.len() as u64 + 4)
@@ -189,7 +220,7 @@ impl Solver {
             // that point can still be committed.
             limit.budget = budget.min(allowance);
             let first_lit = Lit::from_code(first as u32);
-            let mut quotient = BTreeMap::<Vec<Lit>, Vec<ClauseRef>>::new();
+            let mut quotient = BTreeMap::<Remainder, Vec<ClauseRef>>::new();
             for &cref in &occurrences[first] {
                 ticks = ticks.saturating_add(1);
                 if limit.interrupted(ticks, false) {
@@ -198,8 +229,7 @@ impl Solver {
                 if self.db.is_deleted(cref) {
                     continue;
                 }
-                let mut remainder: Vec<_> = self.db.lits(cref).iter().copied().filter(|&l| l != first_lit).collect();
-                remainder.sort_unstable();
+                let remainder = Remainder::from_clause(self.db.lits(cref), first_lit);
                 quotient.entry(remainder).or_insert_with(|| vec![cref]);
             }
             let mut factors = vec![first_lit];
@@ -208,9 +238,11 @@ impl Solver {
             let mut reserved = 0u64;
             loop {
                 for remainder in quotient.keys() {
-                    let Some(&anchor) = remainder.iter().min_by_key(|l| occurrences[l.code()].len()) else { continue };
+                    let Some(&anchor) = remainder.as_slice().iter().min_by_key(|l| occurrences[l.code()].len()) else {
+                        continue;
+                    };
                     match_stamp += 1;
-                    for lit in remainder {
+                    for lit in remainder.as_slice() {
                         remainder_marks[lit.code()] = 1;
                     }
                     for &cref in &occurrences[anchor.code()] {
@@ -244,7 +276,7 @@ impl Solver {
                             }
                         }
                     }
-                    for lit in remainder {
+                    for lit in remainder.as_slice() {
                         remainder_marks[lit.code()] = 0;
                     }
                     if limit.interrupted(ticks, false) {
@@ -275,16 +307,8 @@ impl Solver {
                     if self.db.is_deleted(cref) || self.db.len(cref) > 5 {
                         continue;
                     }
-                    let mut remainder = [Lit::from_code(0); 5];
-                    let mut size = 0;
-                    for &lit in self.db.lits(cref) {
-                        if lit != next {
-                            remainder[size] = lit;
-                            size += 1;
-                        }
-                    }
-                    remainder[..size].sort_unstable();
-                    if let Some((remainder, mut row)) = quotient.remove_entry(&remainder[..size]) {
+                    let remainder = Remainder::from_clause(self.db.lits(cref), next);
+                    if let Some((remainder, mut row)) = quotient.remove_entry(&remainder) {
                         row.push(cref);
                         next_quotient.insert(remainder, row);
                         if next_quotient.len() == wanted {
@@ -360,7 +384,7 @@ impl Solver {
             for (remainder, row) in quotient {
                 let mut clause = Vec::with_capacity(remainder.len() + 1);
                 clause.push(!fresh);
-                clause.extend(remainder);
+                clause.extend_from_slice(remainder.as_slice());
                 if let Some(proof) = &mut self.proof {
                     proof.add(&clause);
                 }
@@ -426,6 +450,28 @@ mod tests {
     use sat_types::Var;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn remainder_order_matches_literal_slice_order() {
+        let a = Var::from_index(0).positive();
+        let b = Var::from_index(1).positive();
+        let c = Var::from_index(2).positive();
+        let factor = Var::from_index(3).positive();
+        let rows = [&[a][..], &[a, b], &[a, c], &[b], &[b, c]];
+        let keys: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut clause = row.to_vec();
+                clause.push(factor);
+                Remainder::from_clause(&clause, factor)
+            })
+            .collect();
+        for (i, left) in keys.iter().enumerate() {
+            for (j, right) in keys.iter().enumerate() {
+                assert_eq!(left.cmp(right), rows[i].cmp(rows[j]));
+            }
+        }
+    }
 
     fn clique(solver: &mut Solver, n: u32) {
         for a in 0..n {
@@ -507,8 +553,11 @@ mod tests {
     #[test]
     fn clique_growth_charges_snapshot_copies() {
         let mut quotient = BTreeMap::new();
-        quotient.insert(vec![Var::from_index(0).positive()], vec![ClauseRef::NONE; 3]);
-        quotient.insert(vec![Var::from_index(1).positive(), Var::from_index(2).positive()], vec![ClauseRef::NONE; 3]);
+        let a = Var::from_index(0).positive();
+        let b = Var::from_index(1).positive();
+        let c = Var::from_index(2).positive();
+        quotient.insert(Remainder::from_clause(&[a, b], b), vec![ClauseRef::NONE; 3]);
+        quotient.insert(Remainder::from_clause(&[b, c, a], a), vec![ClauseRef::NONE; 3]);
         assert_eq!(snapshot_cost(3, &quotient), 14);
         let mut solver = Solver::new(Config { factor: true, subsume: false, ..Config::baseline() });
         clique(&mut solver, 30);
