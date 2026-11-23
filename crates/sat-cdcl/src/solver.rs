@@ -898,7 +898,6 @@ impl Solver {
             'next_watch: while i < n {
                 let w = ws[i];
                 i += 1;
-                self.stats.work_extra = self.stats.work_extra.saturating_add(1);
                 let blocker_value = self.vals[w.blocker.code()];
                 if blocker_value > 0 {
                     ws[j] = w;
@@ -974,6 +973,9 @@ impl Solver {
                 }
                 self.assign(first, cref);
             }
+            // Each visited watch costs one unit, including the conflicting watch.
+            // No work-limit checks occur inside this loop.
+            self.stats.work_extra = self.stats.work_extra.saturating_add(i as u64);
             if conflict.is_some() {
                 ws.copy_within(i..n, j);
                 j += n - i;
@@ -2401,6 +2403,24 @@ mod tests {
         assert!(s.failed_needs_remap());
         assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unsat);
         assert_eq!(s.failed_assumptions(), lits(&[-1]));
+    }
+
+    #[test]
+    fn propagation_accounts_only_visited_watches_even_on_conflict() {
+        for initial in [0, u64::MAX - 1] {
+            let mut s = Solver::new(Config::baseline());
+            s.ensure_vars(4);
+            for clause in [&[1, 2][..], &[1, 3], &[1, 4]] {
+                let cref = s.db.alloc(&lits(clause), false, 0);
+                s.attach(cref);
+            }
+            s.assign(lits(&[-1])[0], ClauseRef::NONE);
+            s.assign(lits(&[2])[0], ClauseRef::NONE);
+            s.assign(lits(&[-3])[0], ClauseRef::NONE);
+            s.stats.work_extra = initial;
+            assert!(s.propagate().is_some());
+            assert_eq!(s.stats.work_extra, initial.saturating_add(2));
+        }
     }
 
     #[test]
