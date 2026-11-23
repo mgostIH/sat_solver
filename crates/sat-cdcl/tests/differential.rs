@@ -400,6 +400,99 @@ fn congruent_and_gates_support_incremental_assumptions() {
 }
 
 #[test]
+fn congruence_closes_unary_gate_cascade() {
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+    let lits: Vec<_> = (0..8).map(|i| Var::from_index(i).positive()).collect();
+    for (output, left, right) in [(2, 0, 1), (3, 0, 1), (4, 2, 3), (5, 2, 6), (7, 4, 6)] {
+        for clause in [[!lits[output], lits[left]], [!lits[output], lits[right]]] {
+            solver.add_clause(&clause);
+        }
+        solver.add_clause(&[lits[output], !lits[left], !lits[right]]);
+    }
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().substituted_vars >= 3);
+    assert_eq!(solver.solve_with_assumptions(&[lits[5], !lits[7]]), Status::Unsat);
+    assert_eq!(solver.solve_with_assumptions(&[!lits[5], lits[7]]), Status::Unsat);
+}
+
+#[test]
+fn congruence_opposite_outputs_have_valid_proof() {
+    let mut cnf = Cnf::with_vars(3);
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let output = Var::from_index(2).positive();
+    for gate in [output, !output] {
+        cnf.add_clause(&[!gate, a]);
+        cnf.add_clause(&[!gate, b]);
+        cnf.add_clause(&[gate, !a, !b]);
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::default() };
+    assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn opposite_xor_outputs_have_valid_proof() {
+    let mut cnf = Cnf::with_vars(3);
+    for signs in 0u32..8 {
+        let clause: Vec<_> = (0..3).map(|i| Var::from_index(i).lit(signs & (1 << i) != 0)).collect();
+        cnf.add_clause(&clause);
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::default() };
+    assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn xor_equal_inputs_derive_constant_after_substitution() {
+    let mut cnf = Cnf::with_vars(3);
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let output = Var::from_index(2).positive();
+    cnf.add_clause(&[!a, b]);
+    cnf.add_clause(&[a, !b]);
+    for signs in 0u32..8 {
+        if signs.count_ones() % 2 == 0 {
+            let lits = [a, b, output];
+            let clause: Vec<_> =
+                lits.iter().enumerate().map(|(i, &lit)| if signs & (1 << i) == 0 { lit } else { !lit }).collect();
+            cnf.add_clause(&clause);
+        }
+    }
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+    solver.add_cnf(&cnf);
+    assert_eq!(solver.solve(), Status::Sat);
+    assert_eq!(solver.model_value(output), Some(true));
+    check_query(&mut solver, &cnf, &[!output], false, "xor equal inputs");
+}
+
+#[test]
+fn xor_congruence_supports_incremental_assumptions() {
+    let mut cnf = Cnf::with_vars(5);
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let c = Var::from_index(2).positive();
+    let x = Var::from_index(3).positive();
+    let y = Var::from_index(4).positive();
+    for output in [x, y] {
+        for signs in 0u32..16 {
+            if signs.count_ones() % 2 == 0 {
+                let lits = [a, b, c, output];
+                let clause: Vec<_> =
+                    lits.iter().enumerate().map(|(i, &lit)| if signs & (1 << i) == 0 { lit } else { !lit }).collect();
+                cnf.add_clause(&clause);
+            }
+        }
+    }
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "xor initial");
+    assert!(solver.stats().congruence_xor_merges > 0);
+    check_query(&mut solver, &cnf, &[x, !y], false, "xor opposing assumptions");
+    cnf.add_clause(&[a]);
+    solver.add_clause(&[a]);
+    check_query(&mut solver, &cnf, &[x, !y], false, "xor incremental");
+}
+
+#[test]
 fn substitution_preserves_incremental_assumptions_and_models() {
     let mut solver = Solver::new(Config { substitute: true, subsume: false, ..Config::default() });
     let x = Var::from_index(0).positive();

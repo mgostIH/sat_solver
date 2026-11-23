@@ -12,50 +12,108 @@ fn pair(a: Lit, b: Lit) -> (Lit, Lit) {
     if a < b { (a, b) } else { (b, a) }
 }
 
+struct CongruenceBudget {
+    ticks: u64,
+    limit: u64,
+    next_poll: u64,
+    terminate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<Instant>,
+}
+
+impl CongruenceBudget {
+    fn charge(&mut self, amount: u64) -> bool {
+        self.ticks = self.ticks.saturating_add(amount).min(self.limit);
+        if self.ticks >= self.limit {
+            return false;
+        }
+        if self.ticks >= self.next_poll {
+            self.next_poll = self.ticks.saturating_add(1024);
+            if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl Solver {
     pub(super) fn congruence(&mut self) {
         debug_assert_eq!(self.decision_level(), 0);
         self.stats.congruence_rounds += 1;
         loop {
-            let mut work = 0u64;
+            let remaining = self.work_limit.map_or(u64::MAX, |limit| limit.saturating_sub(self.stats.work_ticks()));
+            let mut budget = CongruenceBudget {
+                ticks: 0,
+                limit: 20_000_000.min(remaining),
+                next_poll: 0,
+                terminate: self.terminate.clone(),
+                deadline: self.deadline,
+            };
             let mut binaries = HashSet::new();
+            // Each mask denotes the literal signs in one full-width XOR clause.
+            let mut xor_clauses = BTreeMap::<Vec<usize>, u32>::new();
             for cref in self.db.refs() {
-                work = work.saturating_add(self.db.len(cref) as u64 + 1);
-                if self.db.is_deleted(cref) || self.db.is_learnt(cref) || self.db.len(cref) != 2 {
+                if !budget.charge(1) {
+                    self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
+                    return;
+                }
+                if self.db.is_deleted(cref) || self.db.is_learnt(cref) {
                     continue;
                 }
-                let a = self.db.lit(cref, 0);
-                let b = self.db.lit(cref, 1);
-                if self.value(a) == 0 && self.value(b) == 0 {
-                    binaries.insert(pair(a, b));
+                let clause = self.db.lits(cref);
+                if clause.len() == 2 {
+                    let a = clause[0];
+                    let b = clause[1];
+                    if self.value(a) == 0 && self.value(b) == 0 {
+                        binaries.insert(pair(a, b));
+                    }
+                } else if (3..=5).contains(&clause.len()) && clause.iter().all(|&lit| self.value(lit) == 0) {
+                    if !budget.charge(clause.len() as u64) {
+                        self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
+                        return;
+                    }
+                    let mut lits = clause.to_vec();
+                    lits.sort_unstable_by_key(|lit| lit.var().index());
+                    if lits.windows(2).any(|w| w[0].var() == w[1].var()) {
+                        continue;
+                    }
+                    let mut mask = 0u32;
+                    let mut vars = Vec::with_capacity(lits.len());
+                    for (i, lit) in lits.iter().enumerate() {
+                        vars.push(lit.var().index());
+                        mask |= u32::from(lit.is_negative()) << i;
+                    }
+                    *xor_clauses.entry(vars).or_default() |= 1u32 << mask;
                 }
             }
             let mut gates = BTreeMap::<Vec<Lit>, Lit>::new();
             let mut merges = Vec::new();
-            for cref in self.db.refs() {
-                let clause = self.db.lits(cref);
-                work = work.saturating_add(clause.len() as u64 + 1);
-                if work >= 20_000_000
-                    || self.work_limit.is_some_and(|limit| self.stats.work_ticks().saturating_add(work) >= limit)
-                    || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                {
+            'scan: for cref in self.db.refs() {
+                if !budget.charge(1) {
                     break;
                 }
+                let clause = self.db.lits(cref);
                 if self.db.is_deleted(cref)
                     || self.db.is_learnt(cref)
-                    || clause.len() < 3
+                    || !(3..=65).contains(&clause.len())
                     || clause.iter().any(|&lit| self.value(lit) != 0)
                 {
                     continue;
                 }
                 for &output in clause {
-                    if clause
-                        .iter()
-                        .copied()
-                        .filter(|&lit| lit != output)
-                        .all(|lit| binaries.contains(&pair(!output, !lit)))
-                    {
+                    let mut found = true;
+                    for &lit in clause {
+                        if !budget.charge(1) {
+                            break 'scan;
+                        }
+                        if lit != output && !binaries.contains(&pair(!output, !lit)) {
+                            found = false;
+                            break;
+                        }
+                    }
+                    if found {
                         let mut inputs: Vec<_> =
                             clause.iter().copied().filter(|&lit| lit != output).map(|lit| !lit).collect();
                         inputs.sort_unstable();
@@ -70,11 +128,54 @@ impl Solver {
                     }
                 }
             }
-            self.stats.work_extra = self.stats.work_extra.saturating_add(work);
-            if merges.is_empty() || self.work_limit_reached() {
+            let mut xor_gates = BTreeMap::<Vec<usize>, Lit>::new();
+            let mut xor_merges = Vec::<(Lit, Lit, Vec<usize>)>::new();
+            'xor: for (vars, present) in xor_clauses {
+                let mut required = [0u32; 2];
+                for mask in 0..(1u32 << vars.len()) {
+                    if !budget.charge(1) {
+                        break 'xor;
+                    }
+                    required[(mask.count_ones() & 1) as usize] |= 1u32 << mask;
+                }
+                for (parity, &mask) in required.iter().enumerate() {
+                    if present & mask != mask {
+                        continue;
+                    }
+                    for (index, &output) in vars.iter().enumerate() {
+                        if !budget.charge(vars.len() as u64) {
+                            break 'xor;
+                        }
+                        let inputs: Vec<_> =
+                            vars.iter().copied().enumerate().filter_map(|(i, v)| (i != index).then_some(v)).collect();
+                        // Clauses with sign parity p exclude assignments of parity p.
+                        let output = Lit::from_code((2 * output + usize::from(parity == 0)) as u32);
+                        self.stats.congruence_xor_gates += 1;
+                        if let Some(&other) = xor_gates.get(&inputs) {
+                            if other != output {
+                                xor_merges.push((other, output, inputs));
+                            }
+                        } else {
+                            xor_gates.insert(inputs, output);
+                        }
+                    }
+                }
+            }
+            self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
+            if self.work_limit_reached()
+                || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 break;
             }
             for (a, b) in merges {
+                if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.work_limit_reached()
+                {
+                    return;
+                }
+                self.stats.work_extra = self.stats.work_extra.saturating_add(1);
                 for binary in [[!a, b], [a, !b]] {
                     if let Some(proof) = &mut self.proof {
                         proof.add(&binary);
@@ -86,11 +187,68 @@ impl Solver {
                 }
                 self.stats.congruence_merges += 1;
             }
+            for (a, b, inputs) in xor_merges {
+                if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.work_limit_reached()
+                {
+                    return;
+                }
+                self.stats.work_extra = self.stats.work_extra.saturating_add((1usize << inputs.len()) as u64);
+                for binary in [[!a, b], [a, !b]] {
+                    // Resolve over all but one XOR input, from the leaves up.
+                    let mut intermediates = Vec::new();
+                    if let Some(proof) = &mut self.proof {
+                        for width in (1..inputs.len()).rev() {
+                            for signs in 0..(1usize << width) {
+                                let mut lemma = Vec::with_capacity(width + 2);
+                                lemma.extend(binary);
+                                for (i, &var) in inputs[..width].iter().enumerate() {
+                                    lemma.push(Lit::from_code((2 * var + ((signs >> i) & 1)) as u32));
+                                }
+                                proof.add(&lemma);
+                                intermediates.push(lemma);
+                            }
+                        }
+                        proof.add(&binary);
+                    }
+                    self.add_internal_clause(&binary);
+                    if let Some(proof) = &mut self.proof {
+                        for lemma in intermediates {
+                            proof.delete(&lemma);
+                        }
+                    }
+                    if !self.ok {
+                        return;
+                    }
+                }
+                self.stats.congruence_xor_merges += 1;
+            }
             let previous = self.stats.substituted_vars;
             self.substitute();
             if !self.ok || self.stats.substituted_vars == previous {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use sat_types::Var;
+
+    #[test]
+    fn index_respects_remaining_work() {
+        let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+        for i in 1..200 {
+            solver.add_clause(&[Var::from_index(0).positive(), Var::from_index(i).positive()]);
+        }
+        let limit = solver.stats.work_ticks() + 40;
+        solver.set_tick_limit(Some(limit));
+        solver.congruence();
+        assert_eq!(solver.stats.work_ticks(), limit);
+        assert_eq!(solver.stats.congruence_merges, 0);
     }
 }
