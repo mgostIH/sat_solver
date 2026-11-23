@@ -5,50 +5,123 @@
 
 use super::{ClauseRef, Solver};
 use sat_types::Var;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 const LUCKY_WORK_LIMIT: u64 = 20_000_000;
 
+/// Independent speculative-work budget. The ordinary search counters are
+/// restored on failure and must not control search scheduling.
+pub(super) struct LuckyBudget {
+    remaining: u64,
+    next_poll: u64,
+    deadline: Option<Instant>,
+    terminate: Option<Arc<AtomicBool>>,
+}
+
+impl LuckyBudget {
+    pub(super) fn unlimited() -> Self {
+        Self { remaining: u64::MAX, next_poll: 0, deadline: None, terminate: None }
+    }
+
+    fn new(solver: &Solver, limit: u64) -> Self {
+        Self { remaining: limit, next_poll: limit, deadline: solver.deadline, terminate: solver.terminate.clone() }
+    }
+
+    fn alive(&self) -> bool {
+        !self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub(super) fn spend(&mut self, amount: u64) -> bool {
+        if amount > self.remaining {
+            return false;
+        }
+        self.remaining -= amount;
+        if self.remaining <= self.next_poll {
+            self.next_poll = self.remaining.saturating_sub(1024);
+            return self.alive();
+        }
+        true
+    }
+}
+
 impl Solver {
     pub(super) fn try_lucky(&mut self) -> bool {
+        self.try_lucky_with_limit(LUCKY_WORK_LIMIT)
+    }
+
+    fn try_lucky_with_limit(&mut self, limit: u64) -> bool {
         debug_assert_eq!(self.decision_level(), 0);
         debug_assert_eq!(self.qhead, self.trail.len());
+        let mut budget = LuckyBudget::new(self, limit);
 
         // A satisfied root clause need not contain a remaining literal of either sign.
         let mut pure_true = true;
         let mut pure_false = true;
-        let mut scan_work = 0u64;
-        for (index, cref) in self.db.refs().enumerate() {
+        for cref in self.db.refs() {
+            if !budget.spend(1) {
+                return false;
+            }
             if self.db.is_deleted(cref) {
                 continue;
             }
-            let clause = self.db.lits(cref);
-            scan_work = scan_work.saturating_add(clause.len() as u64 + 1);
-            if index.is_multiple_of(1024) && self.limit_reached(self.stats.conflicts, true) {
-                return false;
+            let mut satisfied = false;
+            let mut positive = false;
+            let mut negative = false;
+            for &lit in self.db.lits(cref) {
+                if !budget.spend(1) {
+                    return false;
+                }
+                match self.value(lit) {
+                    1 => {
+                        satisfied = true;
+                        break;
+                    }
+                    0 => {
+                        positive |= lit.is_positive();
+                        negative |= lit.is_negative();
+                    }
+                    _ => {}
+                }
             }
-            if scan_work >= LUCKY_WORK_LIMIT {
-                return false;
-            }
-            if clause.iter().any(|&lit| self.value(lit) > 0) {
-                continue;
-            }
-            pure_true &= clause.iter().any(|&lit| self.value(lit) == 0 && lit.is_positive());
-            pure_false &= clause.iter().any(|&lit| self.value(lit) == 0 && lit.is_negative());
-            if !pure_true && !pure_false {
-                break;
+            if !satisfied {
+                pure_true &= positive;
+                pure_false &= negative;
+                if !pure_true && !pure_false {
+                    break;
+                }
             }
         }
 
+        // Charge the snapshot in four-byte words before allocating it. The
+        // arena and watches dominate, including each watch vector's metadata.
+        let fixed_words = (self.db.arena_words() as u64)
+            .saturating_add((self.level.len() as u64).saturating_mul(2))
+            .saturating_add((self.watches.len() as u64).saturating_mul(6));
+        if !budget.spend(fixed_words) {
+            return false;
+        }
+        for watches in &self.watches {
+            if !budget.spend((watches.len() as u64).saturating_mul(2)) {
+                return false;
+            }
+        }
         let original_db = self.db.clone();
         let original_watches = self.watches.clone();
         let original_level = self.level.clone();
         let original_reason = self.reason.clone();
-        let original_stats = self.stats.clone();
+        if !budget.alive() {
+            return false;
+        }
+        let original_counters =
+            (self.stats.propagations, self.stats.ticks, self.stats.work_extra, self.stats.watch_replacement_probes);
         let root_len = self.trail.len();
         let original_qhead = self.qhead;
         let original_stamps = self.level_stamp.len();
-        let start_work = self.stats.work_ticks();
         let mut success = None;
+        let mut aborted = false;
 
         for (strategy, positive, backwards, enabled) in [
             (0, true, false, pure_true),
@@ -64,29 +137,33 @@ impl Solver {
             let mut complete = true;
             let n = self.level.len();
             for i in 0..n {
-                scan_work = scan_work.saturating_add(1);
-                let v = if backwards { n - i - 1 } else { i };
-                if i.is_multiple_of(64)
-                    && (self.limit_reached(self.stats.conflicts, true)
-                        || scan_work.saturating_add(self.stats.work_ticks().saturating_sub(start_work))
-                            >= LUCKY_WORK_LIMIT)
-                {
+                if !budget.spend(1) {
                     complete = false;
+                    aborted = true;
                     break;
                 }
+                let v = if backwards { n - i - 1 } else { i };
                 if self.vals[2 * v] != 0 || self.eliminated[v] || self.representatives[2 * v].var().index() != v {
                     continue;
                 }
                 self.new_decision_level();
                 self.assign(Var::from_index(v as u32).lit(positive), ClauseRef::NONE);
-                if self.propagate().is_some() {
+                if let Some(conflict) = self.propagate_inner::<true>(&mut budget) {
                     complete = false;
+                    aborted = conflict.is_none();
                     break;
                 }
             }
-            if complete {
+            if complete && budget.spend((n as u64).saturating_mul(3).saturating_add(1)) && budget.alive() {
                 self.save_model();
-                success = Some(strategy);
+                if budget.alive() {
+                    success = Some(strategy);
+                } else {
+                    self.model = None;
+                    aborted = true;
+                }
+            } else if complete {
+                aborted = true;
             }
             for &lit in &self.trail[root_len..] {
                 self.vals[lit.code()] = 0;
@@ -96,7 +173,7 @@ impl Solver {
             self.trail.truncate(root_len);
             self.trail_lim.clear();
             self.qhead = original_qhead;
-            if success.is_some() {
+            if success.is_some() || aborted {
                 break;
             }
         }
@@ -106,7 +183,12 @@ impl Solver {
         self.level = original_level;
         self.reason = original_reason;
         self.level_stamp.truncate(original_stamps);
-        self.stats = original_stats;
+        (self.stats.propagations, self.stats.ticks, self.stats.work_extra, self.stats.watch_replacement_probes) =
+            original_counters;
+        if !budget.alive() {
+            self.model = None;
+            return false;
+        }
         if let Some(strategy) = success {
             self.stats.lucky_success[strategy] += 1;
             true
@@ -155,6 +237,63 @@ mod tests {
         assert!(solver.trail.is_empty());
         assert!(solver.trail_lim.is_empty());
         assert_eq!(solver.qhead, 0);
+    }
+
+    #[test]
+    fn resumes_with_unpropagated_root_unit() {
+        let mut solver = Solver::new(Config { lucky: true, subsume: false, ..Config::baseline() });
+        let x = Var::from_index(0).positive();
+        let y = Var::from_index(1).positive();
+        for clause in [[x, y], [x, !y], [!x, y], [!x, !y]] {
+            solver.add_clause(&clause);
+        }
+        solver.set_conflict_limit(Some(1));
+        assert_eq!(solver.solve(), sat_types::Status::Unknown);
+        assert!(solver.qhead < solver.trail.len());
+        assert_eq!(solver.solve(), sat_types::Status::Unsat);
+    }
+
+    #[test]
+    fn lucky_budget_interrupts_inside_propagation_and_restores_state() {
+        let mut solver = Solver::new(Config { lucky: true, ..Config::baseline() });
+        let x = Var::from_index(0).positive();
+        let y = Var::from_index(1).positive();
+        let z = Var::from_index(2).positive();
+        for _ in 0..50 {
+            solver.add_clause(&[x, y, z]);
+        }
+        solver.add_clause(&[!x, !y, !z]);
+        let before_stats = solver.stats.to_string();
+        let before_clauses = solver.db.refs().map(|c| solver.db.lits(c).to_vec()).collect::<Vec<_>>();
+        assert!(!solver.try_lucky_with_limit(730));
+        assert!(solver.model.is_none());
+        assert_eq!(solver.stats.to_string(), before_stats);
+        assert_eq!(solver.db.refs().map(|c| solver.db.lits(c).to_vec()).collect::<Vec<_>>(), before_clauses);
+        assert!(solver.trail.is_empty());
+        assert_eq!(solver.qhead, 0);
+        solver.set_deadline(Some(Instant::now()));
+        assert!(!solver.try_lucky());
+        assert!(solver.model.is_none());
+        solver.set_deadline(None);
+        solver.new_decision_level();
+        solver.assign(!x, ClauseRef::NONE);
+        let mut budget = LuckyBudget::new(&solver, 5);
+        assert_eq!(solver.propagate_inner::<true>(&mut budget), Some(ClauseRef::NONE));
+        assert_eq!(budget.remaining, 0);
+    }
+
+    #[test]
+    fn threshold_sequence_waits_for_root_decision() {
+        let mut solver = Solver::new(Config { randec: true, focused_vmtf: true, ..Config::baseline() });
+        solver.ensure_vars(2);
+        solver.stats.conflicts = 500;
+        solver.new_decision_level();
+        solver.assign(Var::from_index(0).positive(), ClauseRef::NONE);
+        assert!(solver.pick_branch_lit().is_some());
+        assert_eq!(solver.stats.random_sequences, 0);
+        solver.cancel_until(0);
+        assert!(solver.pick_branch_lit().is_some());
+        assert_eq!(solver.stats.random_sequences, 1);
     }
 
     #[test]

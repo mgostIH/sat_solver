@@ -763,6 +763,8 @@ impl Solver {
         if self.config.lucky
             && assumptions.is_empty()
             && self.work_limit.is_none()
+            && self.qhead == self.trail.len()
+            && self.stats.eliminated_vars == self.stats.eliminate_restored
             && !self.limit_reached(self.stats.conflicts, true)
             && self.try_lucky()
         {
@@ -905,8 +907,17 @@ impl Solver {
     /// position is in `2..len`. Splitting off the first two leaves the scan
     /// positions within the remaining slice.
     fn propagate(&mut self) -> Option<ClauseRef> {
+        self.propagate_inner::<false>(&mut lucky::LuckyBudget::unlimited())
+    }
+
+    /// A limited invocation may leave temporary watches incomplete on budget
+    /// exhaustion. It is only used by lucky, which restores its snapshot.
+    fn propagate_inner<const LIMITED: bool>(&mut self, budget: &mut lucky::LuckyBudget) -> Option<ClauseRef> {
         let mut conflict = None;
         while self.qhead < self.trail.len() {
+            if LIMITED && !budget.spend(1) {
+                return Some(ClauseRef::NONE);
+            }
             let p = self.trail[self.qhead];
             self.qhead += 1;
             self.stats.propagations += 1;
@@ -916,6 +927,9 @@ impl Solver {
             let n = ws.len();
             let (mut i, mut j) = (0, 0);
             'next_watch: while i < n {
+                if LIMITED && !budget.spend(1) {
+                    return Some(ClauseRef::NONE);
+                }
                 let w = ws[i];
                 i += 1;
                 let blocker_value = self.vals[w.blocker.code()];
@@ -933,6 +947,9 @@ impl Solver {
                     }
                     self.assign(w.blocker, w.cref());
                     continue;
+                }
+                if LIMITED && !budget.spend(1) {
+                    return Some(ClauseRef::NONE);
                 }
                 let cref = w.cref();
                 self.stats.ticks += 1;
@@ -959,6 +976,9 @@ impl Solver {
                 let (before, after) = rest.split_at_mut(start - 2);
                 let rest_len = before.len() + after.len();
                 for (offset, slot) in after.iter_mut().enumerate() {
+                    if LIMITED && !budget.spend(1) {
+                        return Some(ClauseRef::NONE);
+                    }
                     let candidate = *slot;
                     if self.vals[candidate.code()] >= 0 {
                         *second = candidate;
@@ -968,18 +988,33 @@ impl Solver {
                             let next = if start + offset + 1 == rest_len + 2 { 2 } else { start + offset + 1 };
                             self.db.set_saved_position(cref, next);
                         }
+                        if LIMITED
+                            && self.watches[candidate.code()].len() == self.watches[candidate.code()].capacity()
+                            && !budget.spend(self.watches[candidate.code()].len() as u64)
+                        {
+                            return Some(ClauseRef::NONE);
+                        }
                         self.watches[candidate.code()].push(kept);
                         continue 'next_watch;
                     }
                 }
                 // Wrap only for saved-position scans. Each candidate is visited at most once.
                 for (offset, slot) in before.iter_mut().enumerate() {
+                    if LIMITED && !budget.spend(1) {
+                        return Some(ClauseRef::NONE);
+                    }
                     let candidate = *slot;
                     if self.vals[candidate.code()] >= 0 {
                         *second = candidate;
                         *slot = false_lit;
                         self.stats.watch_replacement_probes += (rest_len + offset + 3 - start) as u64;
                         self.db.set_saved_position(cref, offset + 3);
+                        if LIMITED
+                            && self.watches[candidate.code()].len() == self.watches[candidate.code()].capacity()
+                            && !budget.spend(self.watches[candidate.code()].len() as u64)
+                        {
+                            return Some(ClauseRef::NONE);
+                        }
                         self.watches[candidate.code()].push(kept);
                         continue 'next_watch;
                     }
@@ -997,6 +1032,9 @@ impl Solver {
             // No work-limit checks occur inside this loop.
             self.stats.work_extra = self.stats.work_extra.saturating_add(i as u64);
             if conflict.is_some() {
+                if LIMITED && !budget.spend((n - i) as u64) {
+                    return Some(ClauseRef::NONE);
+                }
                 ws.copy_within(i..n, j);
                 j += n - i;
             }
@@ -1655,7 +1693,7 @@ impl Solver {
     fn pick_branch_lit(&mut self) -> Option<Lit> {
         if self.config.randec
             && !self.stable
-            && (self.randec_remaining > 0 || (self.decision_level() <= 1 && self.stats.conflicts >= self.randec_next))
+            && (self.randec_remaining > 0 || (self.decision_level() == 0 && self.stats.conflicts >= self.randec_next))
         {
             let available = if self.config.focused_vmtf {
                 self.vmtf.pick(&self.vals, &self.eliminated, &self.representatives).is_some()
