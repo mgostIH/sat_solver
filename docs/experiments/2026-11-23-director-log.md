@@ -753,3 +753,17 @@ Five copies, one process at a time: fixed 14.7 to 17.8 s (mean 16.6), redrawn 11
 - A reviewer is attacking the ledger and estimator invariants before the merge.
 
 **Random-circuits.** Kissat with one feature off at a time on `303480ca`, copies 3 and 4, 23 switches (walk, modes, chrono, random decisions, elimination, vivification, sweeping, congruence, factoring, probing, substitution, reason bumping, target phases, phases, lucky, minimisation, shrinking, reluctant doubling, tiers, restart interval): **it solves with every one of them off**, in 115,000 to 330,000 conflicts at 45,000 to 99,000 conflicts per second. We reach 497,000 conflicts in 20 s without solving, at 25,000 per second. So it is two gaps in the core: more than 2.4 times the conflicts, and 2.4 times the time per conflict (95 propagations per conflict against 60; our reductions are half as frequent, 101,000 live learnt clauses at the end; kissat eliminates 997 variables, we 439). `CoreGap` started: separate the two, find the kissat parameter that makes kissat as slow as us, confirm by intervention.
+
+## 22:30 Congruence is the default (main `13487c0`)
+
+Checks before the merge, on branch `congdef` rebased on main: workspace tests, clippy and fmt pass (run under the lock); both recorded incremental application traces replayed through the IPASIR library built with the new default and verified independently: backbone 200 of 200 queries (156 models, 44 failed cores by checked kissat proofs), essentials 200 of 200 (86 and 114). `--no-congruence` restores the previous default; the differential suite keeps it as `default-without-congruence`. No separate reviewer for the flip itself: the pass and its proof fix were reviewed when they were merged, and the change is the default value, the CLI switch and one test configuration.
+
+The explorer review came back with six blockers (unlocked ledger, binary replaced mid-session, completed cells lost when a batch fails, duplicate instance identities, unvalidated cached copies, a tick budget that makes stopping depend on outcomes). All are being fixed on the branch before it is merged or used; the fixed-budget design becomes a number of units planned completely before the first run.
+
+## 22:40 Phase switches and the sweeping fix are in main as opt-in (`da6ac3d`)
+
+Reviewer on both diffs: no soundness or proof finding. Fixed before the merge: the walk started from decision phases wrote back phases of eliminated variables (now skipped); the phase redraw was charged but did not shorten the mini-solver's allowance (now deducted); the new differential configuration had no guard that it reaches the code (added: a unit test of the forced-phase sequence over 18 mode switches, and a test that the configuration reaches seven mode switches and improving walks on small formulas). Noted and left: the `restart_rephases` counter can attribute a rephase to the wrong mode.
+
+Integration (main + both branches): workspace tests, clippy, fmt pass; with no new switch the search is identical to the previous binary with `--congruence` (same decisions and propagations at 20,000 conflicts on the xor-chain copy). Two xor-chain proofs with redrawn phases verified by `sat-bench` (13.8 and 11.0 s solves). Binary of main: `/tmp/review-bins/main-da6ac3d`. Enabling `--sweep` now also shifts the generator stream that walks use, because the redraw draws from it.
+
+Nothing here changes a default. `--focused-phase-cycle` and `--sweep` are the first two arms for the explorer when its fixes are in.
