@@ -402,3 +402,23 @@ So on solved counts tenfold inprocessing is no better than running a second seed
 | best assignment of the CPU local search | 11 | 9 | 17 |
 
 One corruption seed per level (three at 10% on C: 17, 16, 16), so the levels are coarse, but the shape is clear on the unselected set: with 5% of the values wrong the solved count equals no hints (the median conflict count on commonly solved instances is 0.64 of the baseline), and with 20% wrong hints are as harmful as random ones. A local-search assignment is 26% away from kissat's model on C (44% on A; distance to one model overstates the distance to the nearest) and changes nothing. A hint generator would therefore have to place about 95% of the variables correctly to buy a modest reduction in conflicts and no additional solved instances; nothing we could run on a GPU is known to do that on these families. **Decision: no GPU hint generator.** The experiment paid for itself differently: it exposed that failed-literal probing overwrote the search's saved phases and that factoring variables started with phases contradicting their definitions (both fixed on the branch; the gate above showed no net effect on `dev-race`, to be re-read on renamed copies).
+
+## 19:40 The same comparison on renamed copies: the gates were biased, and kissat's lead is smaller than the set says
+
+One renamed and permuted copy of each `dev-race` instance (`sat-scramble seed=1`, polarities kept), 20 s, 16 jobs under the lock with three agents active; every native arm is the same binary (`chrono-merge-4243feb`, flags only). Raw: `runs/scr1-2026-11-23-dev-race.jsonl`. UNSAT answers unchecked.
+
+| Arm | Solved | SAT | UNSAT | PAR-2 SAT | PAR-2 UNSAT | Only arm / only main | Original order, earlier gates |
+|---|---:|---:|---:|---:|---:|---:|---|
+| main | 242 | 114 | 128 | 12.1 | 6.4 | — | 255 |
+| `--randec` | 246 | 117 | 129 | 11.5 | 6.1 | 14 / 10 | 251 against 255 |
+| `--chrono` (build before the inertness fix) | 240 | 110 | 130 | 13.0 | 6.0 | 12 / 14 | 240 against 253 |
+| `--chrono --randec` | 245 | 115 | 130 | 11.7 | 6.2 | 13 / 10 | 243 against 253 |
+| `--congruence` | 247 | 115 | 132 | 11.6 | 5.3 | 5 / 0 | 257 against 253 |
+| kissat | 265 | 129 | 136 | 8.6 | 4.4 | 29 / 6 | 291 |
+
+1. **Main holds 13 instances by variable order.** It solves 255 in the original order and 242 on the copy (22 only in the original, 9 only on the copy). Part of that is information in the order that encoders produce, which every solver exploits, and part is the selection described in the 19:15 entry.
+2. **Kissat loses twice as many: 291 to 265.** The set was built from instances kissat solves in 20 s in the original order, so its 291 contains its own lucky trajectories. On the copy the distance between kissat and main is 23 instances (15 SAT, 8 UNSAT), not 36. The scoreboard overstated the gap by a third.
+3. **The candidates were being judged against a selected incumbent.** Random sequences: 4 behind main in the original order, 4 ahead on the copy. Chronological backtracking with random sequences: 10 behind, 3 ahead. Neither difference is significant on one copy (the SAT side still moves by ten instances either way), but the consistent deficit of every candidate in today's gates is gone. Decisions that rested on that deficit (random sequences opt-in, both vivification versions, the probing phase fix) are reopened; a second copy with those arms is running.
+4. **Congruence is the one clean result:** 5 gained, none lost, UNSAT time 0.93, on a set where it was never tuned. It becomes a default once its proof defect is fixed and re-reviewed.
+
+For the protocol: a gate on the original order measures the change plus the loss of the incumbent's selected trajectories. From now on a default is promoted on renamed copies (at least two, generated after the code is frozen), and the original order is kept as a second, separately reported number.
