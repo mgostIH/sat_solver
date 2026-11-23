@@ -3,7 +3,7 @@
 
 use sat_cdcl::{Config, ModePolicy, ProofFormat, RestartPolicy, Solver, Stats, TargetPhases};
 use sat_testkit::oracle::{brute_force, brute_force_under};
-use sat_testkit::rup::check_drup;
+use sat_testkit::rup::{check_drat, check_drup};
 use sat_testkit::transform::scramble;
 use sat_testkit::{Rng, generate};
 use sat_types::{Cnf, Lit, Status, Var, check_model};
@@ -255,12 +255,14 @@ fn solve_certified(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> (S
             if expected_sat == Some(true) {
                 panic!("UNSAT claimed for SAT formula:\n{cnf:?}");
             }
-            // Factoring emits RAT extension clauses, which the RUP-only
-            // checker cannot certify. External DRAT tests cover those proofs.
-            if solver.stats().factor_variables == 0 {
+            // Factoring defines its fresh variables by RAT clauses; without it
+            // every lemma must be RUP.
+            let checked = if solver.stats().factor_variables == 0 {
                 check_drup(cnf, &buf.text())
-                    .unwrap_or_else(|e| panic!("bad proof ({e}) for\n{cnf:?}\nproof:\n{}", buf.text()));
-            }
+            } else {
+                check_drat(cnf, &buf.text())
+            };
+            checked.unwrap_or_else(|e| panic!("bad proof ({e}) for\n{cnf:?}\nproof:\n{}", buf.text()));
         }
         Status::Unknown => panic!("unknown without limits"),
     }
@@ -1057,6 +1059,7 @@ fn factor_overlapping_matrices_incremental_sessions() {
 #[test]
 fn factor_random_formulas_match_brute_force() {
     let mut rng = Rng::new(0xfac7);
+    let mut factored_refutations = 0;
     for case in 0..200 {
         let extra = generate::messy(&mut rng, 8, 1 + (case % 18), 4);
         let mut cnf = Cnf::with_vars(8);
@@ -1076,7 +1079,7 @@ fn factor_random_formulas_match_brute_force() {
             (false, false, false, true),
             (true, true, true, true),
         ] {
-            let mut solver = Solver::new(Config {
+            let config = Config {
                 factor: true,
                 eliminate,
                 probe,
@@ -1087,18 +1090,76 @@ fn factor_random_formulas_match_brute_force() {
                 kissat_restarts: eliminate && probe && substitute && sweep,
                 subsume: false,
                 ..Config::baseline()
-            });
-            solver.add_cnf(&cnf);
-            match solver.solve() {
-                Status::Sat => {
-                    assert!(expected, "case {case}");
-                    check_model(&cnf, &solver.model().unwrap()).unwrap();
-                }
-                Status::Unsat => assert!(!expected, "case {case}"),
-                Status::Unknown => panic!("unexpected interruption"),
+            };
+            // Checks the model, or the proof including factoring's RAT definitions.
+            let (status, stats) = solve_certified(&cnf, &config, Some(expected));
+            if status == Status::Unsat && stats.factor_variables > 0 {
+                factored_refutations += 1;
             }
         }
     }
+    assert!(factored_refutations > 0, "no refutation exercised factoring proofs");
+}
+
+/// Proof lane for factoring. The formula is unsatisfiable only through the
+/// factored grid, and excluding one side of the grid needs a case split, so the
+/// definitions of the fresh variable are not RUP: the independent checker has
+/// to accept them as RAT, and the refutation uses the clauses that mention it.
+#[test]
+fn factoring_refutations_have_checked_rat_proofs() {
+    let mut rng = Rng::new(0xfac8);
+    let mut factored_runs = 0;
+    let mut rat_runs = 0;
+    let mut runs = 0;
+    for case in 0..120 {
+        // (a0 & a1 & a2) | (b3 & b4 & b5) as a 3 x 3 grid. The a side is excluded
+        // by one clause, the b side only after resolving on x6 and x7.
+        let var = |index: u32| Var::from_index(index);
+        let mut cnf = Cnf::with_vars(9);
+        for a in 0..3 {
+            for b in 3..6 {
+                cnf.add_clause(&[var(a).positive(), var(b).positive()]);
+            }
+        }
+        cnf.add_clause(&[var(0).negative(), var(1).negative(), var(2).negative()]);
+        for (x6, x7) in [(true, true), (true, false), (false, true), (false, false)] {
+            cnf.add_clause(&[var(3).negative(), var(4).negative(), var(5).negative(), var(6).lit(x6), var(7).lit(x7)]);
+        }
+        for clause in generate::messy(&mut rng, 9, case % 6, 4).clauses() {
+            cnf.add_clause(clause);
+        }
+        for (eliminate, probe, substitute, sweep) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, true, false),
+            (false, false, false, true),
+            (true, true, true, true),
+        ] {
+            let config =
+                Config { factor: true, eliminate, probe, substitute, sweep, subsume: false, ..Config::baseline() };
+            let buf = SharedBuf::default();
+            let mut solver = Solver::new(config);
+            solver.set_proof(Box::new(buf.clone()), ProofFormat::Text);
+            solver.add_cnf(&cnf);
+            assert_eq!(solver.solve(), Status::Unsat, "case {case}");
+            solver.finish_proof().unwrap();
+            let proof = buf.text();
+            let checked =
+                check_drat(&cnf, &proof).unwrap_or_else(|e| panic!("bad proof ({e}) for\n{cnf:?}\nproof:\n{proof}"));
+            runs += 1;
+            factored_runs += usize::from(solver.stats().factor_variables > 0);
+            rat_runs += usize::from(checked.rat_lemmas > 0);
+            if case == 0 && !(eliminate || probe || substitute || sweep) {
+                // The plain fixture: factoring fires and its proof is not RUP-only.
+                assert!(solver.stats().factor_variables > 0);
+                assert!(checked.rat_lemmas > 0);
+                assert!(check_drup(&cnf, &proof).is_err());
+            }
+        }
+    }
+    // Deterministic generator: 140 of the 600 refutations contain RAT lemmas.
+    assert!(rat_runs >= 100, "RAT lemmas were needed in only {rat_runs} of {runs} refutations");
+    assert!(factored_runs >= rat_runs);
 }
 
 #[test]
