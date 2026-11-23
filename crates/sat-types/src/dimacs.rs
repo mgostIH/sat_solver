@@ -297,6 +297,11 @@ pub struct SolverOutput {
 /// Errors on contradictory output: several `s` lines, an unknown status,
 /// malformed or conflicting `v` literals, or `v` lines without SAT status.
 pub fn parse_solver_output(stdout: &str) -> Result<SolverOutput, String> {
+    parse_solver_output_bounded(stdout, u32::MAX)
+}
+
+/// Parses solver output while rejecting model variables outside the input formula.
+pub fn parse_solver_output_bounded(stdout: &str, num_vars: u32) -> Result<SolverOutput, String> {
     let mut status = None;
     let mut model: Option<Model> = None;
     let mut terminated = false;
@@ -330,6 +335,9 @@ pub fn parse_solver_output(stdout: &str) -> Result<SolverOutput, String> {
                         return Err("'v' literals after terminating 0".into());
                     }
                     let lit = Lit::from_dimacs(n).ok_or_else(|| format!("bad model literal {word:?}"))?;
+                    if lit.var().index() >= num_vars as usize {
+                        return Err(format!("model variable {} exceeds instance variable count {num_vars}", lit.var()));
+                    }
                     if !m.assign(lit) {
                         return Err(format!("model assigns both polarities of variable {}", lit.var()));
                     }
@@ -424,5 +432,6 @@ mod tests {
         assert!(parse_solver_output("s UNSATISFIABLE\nv 1 0\n").is_err());
         assert!(parse_solver_output("s SATISFIABLE\nv 1 2\n").is_err());
         assert_eq!(parse_solver_output("c x\ns UNKNOWN\n").unwrap().status, Some(Status::Unknown));
+        assert!(parse_solver_output_bounded("s SATISFIABLE\nv 2000000000 0\n", 2).is_err());
     }
 }

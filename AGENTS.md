@@ -35,12 +35,15 @@ scripts/gen-dev-suite.sh                  # regenerate benchmarks/generated/dev
 scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev   # competition sets, see benchmarks/README.md
 scripts/setup-worktree.sh [DIR]           # once per checkout/worktree: target/ on tmpfs, no sccache, shared .cache
 target/release/sat-gen php holes=9 > /tmp/x.cnf
-target/release/sat-solver /tmp/x.cnf /tmp/x.drat && tools/bin/drat-trim /tmp/x.cnf /tmp/x.drat
+target/release/sat-solver /tmp/x.cnf /tmp/x.drat; echo "exit $?"  # require UNSAT, exit 20
+target/release/sat-bench check-proof /tmp/x.cnf /tmp/x.drat
 target/release/sat-bench run --solver 'ours=target/release/sat-solver {input} {proof}' \
   --solver 'kissat=tools/bin/kissat -q {input} {proof}' --instances DIR --timeout 60 \
   --proof-check --out runs/NAME.jsonl --tag NAME
 target/release/sat-bench summarize runs/NAME.jsonl
 ```
+
+Raw drat-trim on the original input is not accepted as evidence: it can parse a different formula than the project parser.
 
 Python is allowed only where it is clearly the better tool, for example plotting or reproducing a paper's reference code. Always run it via `uv` (`uv run`, `uv add`), never a global pip.
 
@@ -106,7 +109,7 @@ The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buy
 - **Proof lane.** A change to an inference rule is tested with proofs on inputs built by hand for that rule's degenerate shapes (repeated, complementary, constant and aliased inputs; every size the rule supports), with the pass counters asserted so a skipped rule cannot pass. Random volume does not replace this: 486 checked proofs and 1,232 miters missed a two-pair XOR cancellation that a seven-variable formula exposes.
 - **Report family flips.** List every family whose solved count changes by three or more. Pooled statistics hide whole-family effects.
 - **Ablate from the full configuration.** Features interact. Screen a feature as leave-one-out from everything-on, as well as add-one to the default.
-- **Wall-clock runs take the machine lock:** `/usr/bin/flock /tmp/sat-machine.lock <command>` around every multi-job solver run, in chunks of at most about 20 minutes. Use the binary by its full path: the omp harness's built-in `flock` keeps the lock until the whole shell job ends, which starved a waiting run for 30 minutes on 2026-11-23. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
+- **Wall-clock runs take the machine lock:** `scripts/race.sh` and `scripts/ab.sh` acquire `/tmp/sat-machine.lock` themselves above four jobs; do not wrap those scripts in another lock. For other multi-job runs use `/usr/bin/flock /tmp/sat-machine.lock <command>`, in chunks of at most about 20 minutes. Run the incumbent arm twice in the same invocation; a status flip between the two copies invalidates the run. On an idle machine this solver had 0 flips in 292 instances.
 - **Do not review what is cheaper to run.** An experiment on dev data under one machine-hour needs a hypothesis and a stop criterion, not a design review.
 - **Prototype novel techniques on a strong host first** when that is cheaper: a CNF preprocessor in front of kissat, CaDiCaL's IPASIR-UP, or a patch to `tools/src/kissat`. Port what works.
 

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Status {
@@ -36,13 +36,13 @@ fn verdict(record: &Value) -> Result<Verdict, Box<dyn Error>> {
         Some("unsat_unchecked" | "unsat_proof_inconclusive") => Ok(Verdict::Unchecked),
         Some("timeout" | "unknown") => Ok(Verdict::TimeoutUnknown),
         Some("crash") => Ok(Verdict::Crash),
-        Some("sat_invalid_model" | "unsat_proof_failed" | "inconsistent") => Ok(Verdict::Wrong),
+        Some("sat_invalid_model" | "unsat_proof_failed" | "unsat_proof_missing" | "inconsistent") => Ok(Verdict::Wrong),
         other => Err(format!("unrecognized verdict: {other:?}").into()),
     }
 }
 
 struct Run {
-    hash: String,
+    cohort_key: Option<String>,
     status: Option<Status>,
     verdict: Verdict,
     wall: Option<f64>,
@@ -61,6 +61,8 @@ struct Instance {
 struct Summary {
     groups: BTreeMap<(String, String), Vec<Run>>,
     instances: BTreeMap<String, Instance>,
+    manifest: Option<BTreeMap<String, Status>>,
+    manifest_ids: BTreeMap<String, String>,
 }
 
 fn required_str<'a>(record: &'a Value, pointer: &str) -> Result<&'a str, Box<dyn Error>> {
@@ -73,8 +75,38 @@ impl Summary {
         let path = required_str(record, "/instance/path")?.to_owned();
         let solver = required_str(record, "/solver/name")?.to_owned();
         let tag = record.get("tag").and_then(Value::as_str).unwrap_or("").to_owned();
+        let cohort_key = if let Some(manifest) = &self.manifest {
+            let stem =
+                Path::new(&path).file_name().and_then(|s| s.to_str()).and_then(|s| s.split('.').next()).unwrap_or("");
+            let expected = if manifest.contains_key(&hash) { Some(&hash) } else { self.manifest_ids.get(stem) };
+            let key = match super::sha_file(Path::new(&path)) {
+                Ok(actual) => {
+                    if expected.is_some_and(|key| *key != actual) {
+                        return Err(format!("instance {path}: source digest differs from manifest").into());
+                    }
+                    manifest.contains_key(&actual).then_some(actual)
+                }
+                Err(_) => {
+                    if expected.is_some() {
+                        eprintln!("warning: {path}: source unreadable; matching archived record by identifier");
+                    }
+                    expected.cloned()
+                }
+            };
+            Some(key.ok_or_else(|| format!("instance {path} ({hash}) not found in manifest"))?)
+        } else {
+            None
+        };
         let status = Status::from_record(record);
-        let verdict = verdict(record)?;
+        let mut verdict = verdict(record)?;
+        if matches!(verdict, Verdict::Verified | Verdict::Unchecked)
+            && cohort_key
+                .as_ref()
+                .and_then(|key| self.manifest.as_ref()?.get(key))
+                .is_some_and(|expected| Some(*expected) != status)
+        {
+            verdict = Verdict::Wrong;
+        }
         let instance = self.instances.entry(hash.clone()).or_default();
         instance.paths.insert(path);
         if let Some(status) = status {
@@ -91,7 +123,7 @@ impl Summary {
         }
         instance.wrong |= verdict == Verdict::Wrong;
         self.groups.entry((solver, tag)).or_default().push(Run {
-            hash,
+            cohort_key,
             status,
             verdict,
             wall: record.get("wall_seconds").and_then(Value::as_f64),
@@ -107,11 +139,23 @@ impl Summary {
     fn par2(&self, runs: &[Run], category: Option<Status>, timeout: Option<f64>) -> Option<f64> {
         let mut sum = 0.0;
         let mut count = 0;
+        if category.is_some() {
+            let manifest = self.manifest.as_ref()?;
+            let mut counts = BTreeMap::new();
+            for run in runs {
+                let key = run.cohort_key.as_ref()?;
+                *counts.entry(key).or_insert(0usize) += 1;
+            }
+            if counts.len() != manifest.len()
+                || counts.values().any(|n| *n != counts.values().next().copied().unwrap_or(0))
+            {
+                return None;
+            }
+        }
         for run in runs {
             if let Some(category) = category {
-                let statuses = &self.instances.get(&run.hash)?.trusted_statuses;
-                // Conflicting trusted verdicts have no unambiguous category.
-                if statuses.len() != 1 || !statuses.contains(&category) {
+                let status = self.manifest.as_ref()?.get(run.cohort_key.as_ref()?)?;
+                if *status != category {
                     continue;
                 }
             }
@@ -134,7 +178,10 @@ impl Summary {
         for ((solver, tag), runs) in &self.groups {
             let count = |predicate: &dyn Fn(&Run) -> bool| runs.iter().filter(|run| predicate(run)).count();
             let solved = |run: &Run| matches!(run.verdict, Verdict::Verified | Verdict::Unchecked);
-            let format_par = |category| {
+            let format_par = |category: Option<Status>| {
+                if category.is_some() && self.manifest.is_none() {
+                    return "n/a (no manifest)".to_owned();
+                }
                 self.par2(runs, category, timeout).map_or_else(|| "n/a".to_owned(), |value| format!("{value:.2}"))
             };
             println!(
@@ -184,11 +231,39 @@ fn escape(text: &str) -> String {
 }
 
 /// Print a Markdown summary and return whether wrong results or disagreements occurred.
-pub fn summarize(files: &[PathBuf], timeout: Option<f64>) -> Result<bool, Box<dyn Error>> {
+pub fn summarize(files: &[PathBuf], timeout: Option<f64>, manifest: Option<&Path>) -> Result<bool, Box<dyn Error>> {
     if timeout.is_some_and(|value| !value.is_finite() || value <= 0.0) {
         return Err("timeout must be a positive finite number".into());
     }
     let mut summary = Summary::default();
+    if let Some(path) = manifest {
+        let text = std::fs::read_to_string(path)?;
+        let mut lines = text.lines();
+        let header: Vec<_> = lines.next().ok_or("empty manifest")?.split('\t').collect();
+        let column = |name| header.iter().position(|x| *x == name).ok_or_else(|| format!("missing {name} column"));
+        let (id, sha, result) = (column("hash")?, column("sha256")?, column("result")?);
+        let mut entries = BTreeMap::new();
+        for line in lines {
+            let fields: Vec<_> = line.split('\t').collect();
+            let key = fields.get(sha).ok_or("missing sha256")?.to_string();
+            let identifier = fields.get(id).ok_or("missing hash")?.to_string();
+            if identifier.is_empty() || summary.manifest_ids.insert(identifier, key.clone()).is_some() {
+                return Err("empty or duplicate manifest hash".into());
+            }
+            let status = match fields.get(result).map(|s| s.to_ascii_uppercase()).as_deref() {
+                Some("SAT") => Status::Sat,
+                Some("UNSAT") => Status::Unsat,
+                _ => return Err("invalid manifest result".into()),
+            };
+            if key.is_empty() || entries.insert(key, status).is_some() {
+                return Err("empty or duplicate manifest sha256".into());
+            }
+        }
+        if entries.is_empty() {
+            return Err("empty manifest cohort".into());
+        }
+        summary.manifest = Some(entries);
+    }
     for path in files {
         for (index, line) in BufReader::new(File::open(path)?).lines().enumerate() {
             let line = line?;
@@ -214,10 +289,50 @@ mod tests {
             "tag": "test", "claimed_status": status, "verdict": verdict,
             "wall_seconds": wall, "timeout_seconds": timeout})
     }
+    #[test]
+    fn manifest_conflict_and_archived_paths_fail_closed() {
+        let mut summary = Summary {
+            manifest: Some([("source-sha".into(), Status::Sat)].into()),
+            manifest_ids: [("gbd".into(), "source-sha".into())].into(),
+            ..Summary::default()
+        };
+        let mut row = record("plain-sha", "a", Some("UNSAT"), "unsat_unchecked", 1.0, 10.0);
+        row["instance"]["path"] = json!("/old/checkout/gbd.cnf.xz");
+        summary.add(&row).unwrap();
+        assert!(summary.has_issues());
+        assert_eq!(summary.par2(&summary.groups[&("a".into(), "test".into())], Some(Status::Sat), None), Some(20.0));
+        row["instance"]["path"] = json!("/old/checkout/unknown.cnf.xz");
+        assert!(summary.add(&row).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let changed = dir.path().join("gbd.cnf.xz");
+        std::fs::write(&changed, "different bytes").unwrap();
+        row["instance"]["path"] = json!(changed);
+        assert!(summary.add(&row).unwrap_err().to_string().contains("source digest differs"));
+        assert_eq!(verdict(&json!({"verdict":"unsat_proof_missing"})).unwrap(), Verdict::Wrong);
+    }
+
+    #[test]
+    fn manifest_denominator_does_not_depend_on_other_arms() {
+        let mut summary = Summary {
+            manifest: Some([("sat".into(), Status::Sat), ("unsat".into(), Status::Unsat)].into()),
+            ..Summary::default()
+        };
+        summary.add(&record("sat", "a", None, "timeout", 10.0, 10.0)).unwrap();
+        summary.add(&record("unsat", "a", Some("UNSAT"), "unsat_unchecked", 4.0, 10.0)).unwrap();
+        let key = ("a".into(), "test".into());
+        let before = summary.par2(&summary.groups[&key], Some(Status::Sat), None);
+        assert_eq!(before, Some(20.0));
+        summary.add(&record("sat", "b", Some("SAT"), "sat_verified", 1.0, 10.0)).unwrap();
+        summary.add(&record("unsat", "b", None, "timeout", 10.0, 10.0)).unwrap();
+        assert_eq!(summary.par2(&summary.groups[&key], Some(Status::Sat), None), before);
+    }
 
     #[test]
     fn aggregates_and_penalizes_by_instance_status() {
-        let mut summary = Summary::default();
+        let mut summary = Summary {
+            manifest: Some([("sat".into(), Status::Sat), ("unsat".into(), Status::Unsat)].into()),
+            ..Summary::default()
+        };
         for value in [
             record("sat", "a", Some("SAT"), "sat_verified", 2.0, 10.0),
             record("unsat", "a", Some("UNSAT"), "unsat_unchecked", 4.0, 10.0),
@@ -251,8 +366,19 @@ mod tests {
     }
 
     #[test]
-    fn par2_categories_use_trusted_verdicts_not_wrong_claims() {
-        let mut summary = Summary::default();
+    fn par2_categories_use_manifest_not_wrong_claims() {
+        let mut summary = Summary {
+            manifest: Some(
+                [
+                    ("sat".into(), Status::Sat),
+                    ("unsat_proof".into(), Status::Unsat),
+                    ("unsat_unchecked".into(), Status::Unsat),
+                    ("wrong_only".into(), Status::Sat),
+                ]
+                .into(),
+            ),
+            ..Summary::default()
+        };
         for value in [
             record("sat", "reference", Some("SAT"), "sat_verified", 1.0, 10.0),
             record("sat", "wrong", Some("UNSAT"), "unsat_proof_failed", 1.0, 10.0),
@@ -269,7 +395,7 @@ mod tests {
             summary.add(&value).unwrap();
         }
         let candidate = &summary.groups[&("candidate".into(), "test".into())];
-        assert_eq!(summary.par2(candidate, Some(Status::Sat), None), Some(20.0));
+        assert_eq!(summary.par2(candidate, Some(Status::Sat), None), Some(15.0));
         assert_eq!(summary.par2(candidate, Some(Status::Unsat), None), Some(20.0));
         assert_eq!(summary.par2(candidate, None, None), Some(17.5));
         assert!(summary.has_issues());

@@ -91,28 +91,21 @@ tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn 
   Races select candidates; they do not promote defaults. Promotion needs a
   separate fixed, uncapped wall-time confirmation with one prespecified
   analysis: `dev-confirm` at 100 s plus an easy/negative-control slice.
-- Confirmation analysis (since 2026-11-22, after the factoring confirmation
-  and its design review, `docs/experiments/2026-11-22-factor-heldout-confirmation.md`):
-  two primary endpoints over (instance, seed) blocks, **A** overall block
-  win (the race sign, solve flips included) and **B** coverage (+1 only the
-  candidate solves, −1 only the incumbent solves, else 0). Each gets a
-  one-sided family sign-flip randomization p-value: CR1-studentized mean,
-  99,999 draws that flip all of a family's scores together, a fixed recorded
-  RNG seed, p = (1 + #draws ≥ observed) / 100,000. Family-clustered normal z
-  is not valid here: sparse coverage flips made it reject 16.5% of the time
-  in a mean-zero example. Promote if min(p_A, p_B) ≤ 0.0114 (Holm's first
-  step at overall 0.0228, the level of the old z ≥ 2 rule) and every gate
-  holds: a complete run with no wrong answers, crashes or invalid models;
-  control solved count not lower; control matched-time ratio ≤ 1.05. Paired
-  PAR-2, SAT/UNSAT and per-family flips are reported without decision
-  weight. Before spending fresh instances, estimate the pass probability from
-  pilot data with a family-level simulation and size the cohort for 80%
-  power at the smallest useful effect.
-- Replay with `sat-bench confirm --incumbent base --candidate reasons
-  --set benchmarks/sets/dev-confirm.tsv --control benchmarks/sets/dev-control.tsv
-  runs/confirm-reasons.jsonl`. Replace the candidate and file for another run.
-  Incomplete records never qualify for promotion. The default randomization
-  uses seed 927225.
+- The current promotion policy is authoritative in [AGENTS.md, Promoting defaults](../AGENTS.md#promoting-defaults-since-the-2026-11-23-review).
+  `sat-bench confirm` is the older statistical confirmation analysis, not the
+  parity gate. It requires complete primary and control cohorts, fixed seeds
+  (`--repeat`) and worker count (`--jobs`), and matching uncapped budgets.
+  Controls can veto promotion but cannot provide primary evidence.
+  Supply `--plan plan.json`, prepared before reading results. The JSON has
+  `set` and `control` file paths, `timeout` (seconds), `jobs`, `seeds` (the
+  consecutive repeat indices starting at zero), and `incumbent` and `candidate`
+  objects, each with `name`, exact `command`, and executable `sha256`. The
+  corresponding command-line arguments must match the plan; its SHA-256 is
+  printed with the decision.
+- Use `sat-bench summarize --manifest benchmarks/sets/dev-race.tsv FILE.jsonl`
+  for status-specific PAR-2. Without a manifest those columns are unavailable.
+  The recorded `max_rss_kb_including_pre_exec_harness` includes the forked
+  harness image before exec and is not suitable for solver memory comparisons.
 - The race observes blocks in their fixed random order, never in completion
   order (fast blocks finish first and would bias decisions toward easy
   instances), and applies the stopping rule only after each complete wave of

@@ -412,7 +412,8 @@ fn truncate_ticks(record: &Value, limit: f64) -> Result<(Value, f64)> {
     }
     let elapsed = record["work_ticks"].as_u64().ok_or("missing work_ticks")? as f64;
     let spent = elapsed.min(limit);
-    if elapsed > limit {
+    let recorded_limit = record["tick_limit"].as_u64().ok_or("missing tick_limit")? as f64;
+    if elapsed > limit && limit < recorded_limit {
         result["verdict"] = json!("unknown");
         result["work_ticks"] = json!(spent as u64);
     }
@@ -462,15 +463,16 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
         if stats.values().all(|s| s.decision.is_some()) {
             break;
         }
-        let Some(original_inc) = block.records.get(&args.incumbent) else {
-            continue;
-        };
+        let original_inc = block.records.get(&args.incumbent).ok_or("replay block missing incumbent")?;
         let full_limit = args.tick_limit.map_or(args.timeout, |n| n as f64);
         let (mut inc, _) = if args.tick_limit.is_some() {
             truncate_ticks(original_inc, full_limit)?
         } else {
             truncate(original_inc, full_limit)?
         };
+        if args.tick_limit.is_some() && original_inc["tick_limit"].as_u64().is_some_and(|n| n as f64 != full_limit) {
+            inc["race_extrapolated"] = json!(true);
+        }
         inc["race"] = json!({"block":index,"capped":false,"role":"incumbent","cached":false});
         let limit = capped_limit(args, &inc)?;
         let mut wrote_inc = false;
@@ -478,11 +480,12 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
             if stat.decision.is_some() {
                 continue;
             }
-            let Some(original) = block.records.get(name) else {
-                continue;
-            };
+            let original = block.records.get(name).ok_or("replay block missing challenger")?;
             let (mut arm, spent) =
                 if args.tick_limit.is_some() { truncate_ticks(original, limit)? } else { truncate(original, limit)? };
+            if args.tick_limit.is_some() && original["tick_limit"].as_u64().is_some_and(|n| n as f64 != limit) {
+                arm["race_extrapolated"] = json!(true);
+            }
             let capped = limit < full_limit
                 && if args.tick_limit.is_some() {
                     arm["verdict"] == "unknown" && spent >= limit
@@ -760,6 +763,31 @@ pub fn race(args: RaceArgs) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn tick_replay_preserves_verdict_at_recorded_limit() {
+        let record = json!({"verdict":"unsat_unchecked","work_ticks":7,"tick_limit":1});
+        assert_eq!(truncate_ticks(&record, 1.0).unwrap().0["verdict"], "unsat_unchecked");
+        let record = json!({"verdict":"unsat_unchecked","work_ticks":7,"tick_limit":10});
+        assert_eq!(truncate_ticks(&record, 1.0).unwrap().0["verdict"], "unknown");
+    }
+    #[test]
+    fn replay_rejects_missing_pairs() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (instance, name) in [("x", "base"), ("x", "new"), ("y", "base")] {
+            writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":instance},"repeat":0,"verdict":"sat_verified","wall_seconds":1,"timeout_seconds":20})).unwrap();
+        }
+        let args = RaceArgs::try_parse_from([
+            "race",
+            "--incumbent",
+            "base",
+            "--replay",
+            file.path().to_str().unwrap(),
+            "--timeout",
+            "20",
+        ])
+        .unwrap();
+        assert!(simulate_replay(&args, &HashMap::new()).is_err());
+    }
+    #[test]
     fn family_set_matches_compressed_instance_name() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         writeln!(file, "hash\tsha256\tfamily\nabc\tcompressed-sha\tfamily-one").unwrap();
@@ -828,6 +856,64 @@ mod tests {
         .unwrap();
         let stats = simulate_replay(&args, &HashMap::new()).unwrap();
         assert_eq!(stats["fast"].decision, Some("better"));
+    }
+    #[test]
+    fn tick_extrapolation_marks_both_roles() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let output = tempfile::NamedTempFile::new().unwrap();
+        for name in ["base", "other"] {
+            writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":"x"},"repeat":0,"verdict":"sat_verified","wall_seconds":1.0,"work_ticks":5,"tick_limit":1000,"timeout_seconds":20.0})).unwrap();
+        }
+        let args = RaceArgs::try_parse_from([
+            "race",
+            "--incumbent",
+            "base",
+            "--replay",
+            file.path().to_str().unwrap(),
+            "--tick-limit",
+            "100",
+            "--out",
+            output.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        simulate_replay(&args, &HashMap::new()).unwrap();
+        let text = fs::read_to_string(output.path()).unwrap();
+        let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record["race_extrapolated"] == true));
+    }
+    #[test]
+    fn replay_accepts_records_after_one_arm_stops() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let output = tempfile::NamedTempFile::new().unwrap();
+        for i in 0..10 {
+            for (name, time) in [("base", 10.0), ("fast", 2.0), ("same", 10.0)] {
+                writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":format!("{i:064x}")},"repeat":0,"verdict":"sat_verified","wall_seconds":time,"timeout_seconds":20.0})).unwrap();
+            }
+        }
+        let make_args = |input: &Path, out: Option<&Path>| {
+            let mut args = vec![
+                "race",
+                "--incumbent",
+                "base",
+                "--replay",
+                input.to_str().unwrap(),
+                "--min-families",
+                "3",
+                "--min-nonties",
+                "3",
+                "--wave",
+                "1",
+            ];
+            if let Some(out) = out {
+                args.extend(["--out", out.to_str().unwrap()]);
+            }
+            RaceArgs::try_parse_from(args).unwrap()
+        };
+        simulate_replay(&make_args(file.path(), Some(output.path())), &HashMap::new()).unwrap();
+        let replay = simulate_replay(&make_args(output.path(), None), &HashMap::new()).unwrap();
+        assert_eq!(replay["fast"].decision, Some("better"));
+        assert_eq!(replay["same"].blocks, 10);
     }
     #[test]
     fn synthetic_replay_stops_on_clear_winner() {

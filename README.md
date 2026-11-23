@@ -14,8 +14,10 @@ cargo test --workspace
 
 target/release/sat-gen php holes=9 > /tmp/php9.cnf
 target/release/sat-solver /tmp/php9.cnf /tmp/php9.drat; echo "exit $?"   # s UNSATISFIABLE, exit 20
-tools/bin/drat-trim /tmp/php9.cnf /tmp/php9.drat                         # s VERIFIED
+target/release/sat-bench check-proof /tmp/php9.cnf /tmp/php9.drat       # verified
 ```
+
+Raw drat-trim on the original input is not accepted as evidence: it can parse a different formula than the project parser.
 
 `sat-solver --help` lists the options: restart policy, limits, proof format, `-n` (no model) and `-q` (no statistics).
 
