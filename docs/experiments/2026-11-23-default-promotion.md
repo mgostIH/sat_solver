@@ -54,8 +54,8 @@ target/release/sat-bench run --solver 'incumbent=â€¦' --solver 'incumbent-dup=â€
 
 ### Proofs
 
-Every UNSAT instance `next` solves in under 3 s on `dev-race` (107 of its 134), rerun with DRAT output and checked by drat-trim: see "Decision" for the count. The differential suite (125 tests) includes the new default with assumptions and incremental sessions.
 Every UNSAT instance `next` solves in under 3 s on `dev-race` (107 of its 134) was rerun with DRAT output and checked by drat-trim (`runs/gate-2026-11-23-proofs.jsonl`, 300 s checker limit): **105 `unsat_proof_verified`, 2 `unsat_proof_inconclusive`, 0 failed.** The two inconclusive ones are the larger reg-n instances (`1ea68d00`, `4ffb80a0`), whose proofs drat-trim does not finish in 300 s (a reviewer saw the same at 600 s); the two smaller reg-n proofs verify. The differential suite (125 tests) includes the new default with assumptions and incremental sessions.
+
 ## Decision
 
 Promoted, with two deviations from the gate as written, both recorded here instead of being argued away:
