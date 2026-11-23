@@ -680,3 +680,29 @@ The user's point: choosing informative instances by hand is a patch; the framewo
 - **Validation required before I rely on it:** a simulation with known true effects (false-positive and detection rates against the fixed two-copy design), and a real session with four arms whose answers we know from today, including an exact duplicate that must show zero differences.
 
 `sat-bench race` already had half of this (paired sequential test, tick budgets, incumbent cache) for one challenger, and I mostly used fixed `run` designs today instead. That was the avoidable part of the cost.
+
+## 22:10 Sweeping: the xor-chain loss is a budget and throughput gap (`SweepGap`, note merged)
+
+- `--sweep --sweep-min-effort 10000000` (ten times the default floor) solves xor-chain `37382b66` on **5 of 5 renamed copies within 20 s, all five proofs verified**, with 4,800 to 5,200 equivalences, the number kissat reaches. So nothing is missing in what our sweeping can derive.
+- Why kissat gets there at its normal budget: in the first round, at the same nominal budget, kissat builds 266 to 296 environments with about 3,000 mini-solver calls; we build 32 to 89 with 1,200 to 2,500 calls. We spend about four times as many calls per environment. Which part of kissat's procedure saves the calls (using each model to split all candidate classes at once, flipping literals in a model, candidate order) was not isolated.
+- The larger floor is not a default candidate: at 5,000 conflicts it adds 20 to 550% work on families where sweeping finds nothing (hamiltonian 16.7 → 54.1 M ticks, clustered-random 9.8 → 63.4 M).
+- Next step on this line, when taken up: make one mini-solver model do more work (refine every class against each model, then flip), measured as environments and equivalences per tick on these five copies, before touching budgets. This is solver-core work for the director, not started tonight.
+
+## 21:50 by the clock (the headings "21:15" to "22:10" above were ahead of it): congruence gate 2 fails its family line; stays opt-in by the rule; the rule itself is the problem
+
+`runs/gate2-congruence-default-race-scr{5,6}.jsonl`, 13 jobs, twin arms differ in one status on copy 5 (19.84 / 20.0 s) and none on copy 6, twin time ratios 0.99 to 1.01.
+
+| Criterion (`dev-race`) | Result | Met |
+|---|---|---|
+| pooled count not lower | 504 against 500 (copy 5: 249 / 247, copy 6: 255 / 253) | yes |
+| same sign on both copies | +2 and +2 (gained / lost 4 / 2 and 5 / 3) | yes |
+| time ratio at most 1.10 | SAT 0.998, UNSAT 0.914 | yes |
+| no family nets worse than −1 | **multiplier-circuits −3**; hardware-model-checking +6, unlabelled +2 | **no** |
+
+The `dev-confirm` half was stopped when this line failed, since the entry of "21:15" says a failed line ends it. Congruence stays opt-in.
+
+**What the six copies say together** (two screens, two gates): 32 instances gained, 10 lost (sign test p below 0.001); UNSAT +25, SAT −3; UNSAT time 0.90 to 0.93, SAT time 0.96 to 1.03; hardware-model-checking +18, unlabelled +6, multiplier-circuits −2, termination-analysis −2. The multiplier-circuits line is three instances that flip in both directions across copies (`ce4345ce`: solved only with the option on copies 2 and 3, only without it on copies 5 and 6).
+
+**The defect is in my gate design, not obviously in congruence.** A change to the search flips about 20 instances per copy at random. A line that forbids any family from netting below −1 over two copies will then fail by chance in a sizeable share of runs for a change with no harm at all, and so will "not worse" on a time. I wrote two gates today and each failed on a line of that kind while every pooled line passed. Per-family lines should be reported and investigated, and should decide only when the family effect is itself outside noise.
+
+I am not overriding my own rule after seeing the data. The decision goes to the user with both readings: by the rule as written, no; by the pooled evidence over six copies, yes.
