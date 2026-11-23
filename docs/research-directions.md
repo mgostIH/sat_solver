@@ -1,6 +1,30 @@
-# Research directions (v0, 2026-11-22)
+# Research directions (v1, 2026-11-23)
 
-These are opinions informed by the literature archive (`docs/literature/README.md`) and the first baseline runs (`docs/experiments/`). They are a starting agenda, not a plan of record. Revise them as results arrive, and keep the reasons for discarding a direction.
+These are opinions informed by the literature archive (`docs/literature/README.md`) and the experiments in `docs/experiments/`. They are an agenda, not a plan of record. Revise them as results arrive, and keep the reasons for discarding a direction. Sections 1–7 are the 2026-11-22 text; the status and course below replace its section 0 and section 8 where they differ.
+
+## Status and course, 2026-11-23
+
+Sources: [project review](experiments/2026-11-23-project-review.md), [director log](experiments/2026-11-23-director-log.md), [default promotion](experiments/2026-11-23-default-promotion.md).
+
+**Where the host stands.** On `dev-race` (292 instances selected as kissat ≤ 20 s; 20 s, one seed) the default solves 252: kissat 291 by construction, CaDiCaL 3.1.0 242, kissat without inprocessing 230, our default of 2026-11-22 219. Against kissat the remaining 39 are 31 SAT and 8 UNSAT. On commonly solved instances we are about 1.2× slower than kissat and 1.2–1.5× slower than CaDiCaL. The summary item "make the CPU solver a credible host" is met for coverage; the open host items are speed and SAT.
+
+**What changed in how we work** (rules in `AGENTS.md`, "Promoting defaults"):
+
+- Techniques kissat or CaDiCaL ship are promoted by mechanism parity plus non-inferiority, not by a superiority test. Every large step on 2026-11-23 came from comparing counters with the reference on named instances: factoring's budget (reg-n), factoring after substitution with duplicate binaries removed (puzzle), per-root-unit arena scans, dead entries in the VMTF queue.
+- The benchmark for anything the references lack is `dev-hard`: the 294 dev instances kissat does not solve in 60 s. Such techniques are first tried on kissat or CaDiCaL themselves.
+
+**Course.**
+
+1. *Host, bounded.* Finish what is diagnosed, then stop adding passes:
+   - per-pass cost against kissat's own profile (factoring, subsumption and elimination are the largest non-propagation costs on the worst instances);
+   - XOR and ITE gates in congruence closure with proof chains (AND gates exist on branch `equiv`); this is the technique bit-blasted formulas need most;
+   - SAT instances: 31 of the 39 losses; no mechanism identified yet, initial phase `true` was tested and rejected;
+   - chronological backtracking (one miter instance: 2.2× in kissat when switched off);
+   - one framework for passes (occurrence lists, renaming, scheduling, proof emission) before any further pass.
+2. *Stronger reasoning on `dev-hard`.* First screen: symmetry breaking (satsuma) in front of kissat solves coloring-clique 5/5 where kissat solves 0/5, and no other family; the matching and counting families (rooks, perfect-matching, interval-matching, tournament, sgen) are solved by no arm at 120 s. A second screen with pseudo-Boolean, parity and PR tools decides which engine to build with proofs.
+3. *Incremental and concolic.* IPASIR C ABI, a query-trace corpus, CaDiCaL as baseline. Not started.
+4. *GPU.* One throughput test of exact batched propagation on the RX 9070 XT decides whether any GPU candidate filter is worth building. The final solver uses one GPU. Not started.
+5. *Threads.* Single-thread results are the experimental measure; a portfolio is worth showing to scale, later.
 
 ## Summary
 
