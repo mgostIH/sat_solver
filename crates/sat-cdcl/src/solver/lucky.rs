@@ -18,20 +18,28 @@ pub(super) struct LuckyBudget {
     next_poll: u64,
     deadline: Option<Instant>,
     terminate: Option<Arc<AtomicBool>>,
+    callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl LuckyBudget {
     pub(super) fn unlimited() -> Self {
-        Self { remaining: u64::MAX, next_poll: 0, deadline: None, terminate: None }
+        Self { remaining: u64::MAX, next_poll: 0, deadline: None, terminate: None, callback: None }
     }
 
     fn new(solver: &Solver, limit: u64) -> Self {
-        Self { remaining: limit, next_poll: limit, deadline: solver.deadline, terminate: solver.terminate.clone() }
+        Self {
+            remaining: limit,
+            next_poll: limit,
+            deadline: solver.deadline,
+            terminate: solver.terminate.clone(),
+            callback: solver.terminate_callback.clone(),
+        }
     }
 
     fn alive(&self) -> bool {
         !self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             && !self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            && !self.callback.as_ref().is_some_and(|callback| callback())
     }
 
     pub(super) fn spend(&mut self, amount: u64) -> bool {

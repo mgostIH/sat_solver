@@ -33,9 +33,7 @@ impl Context {
 
     fn lookup(&self, literal: Lit) -> Option<Lit> {
         let external = literal.var().index() as u32 + 1;
-        self.variables
-            .get(&external)
-            .map(|&dense| Lit::from_code(2 * dense + u32::from(literal.is_negative())))
+        self.variables.get(&external).map(|&dense| Lit::from_code(2 * dense + u32::from(literal.is_negative())))
     }
 }
 
@@ -187,10 +185,13 @@ pub unsafe extern "C" fn ipasir_set_learn(
     ctx.solver.set_learn_callback(callback.map(|callback| {
         let export = move |clause: &[Lit]| {
             let external = external_variables.read().unwrap();
-            let mut clause: Vec<c_int> = clause.iter().map(|lit| {
-                let number = external[lit.var().index()] as i32;
-                if lit.is_negative() { -number } else { number }
-            }).collect();
+            let mut clause: Vec<c_int> = clause
+                .iter()
+                .map(|lit| {
+                    let number = external[lit.var().index()] as i32;
+                    if lit.is_negative() { -number } else { number }
+                })
+                .collect();
             clause.push(0);
             // SAFETY: the callback and state are valid; the terminated buffer lives through the call.
             unsafe { callback(state as *mut c_void, clause.as_mut_ptr()) };

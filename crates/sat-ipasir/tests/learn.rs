@@ -57,11 +57,14 @@ fn exported_clauses_are_unconditional_consequences() {
         count += exported.len();
         for clause in exported {
             sparse_exports += usize::from(clause.iter().any(|lit| lit.var().to_dimacs() == i32::MAX));
-            let negated: Vec<_> = clause.into_iter().map(|lit| {
-                let external = lit.to_dimacs();
-                let dense = if external.unsigned_abs() == i32::MAX as u32 { external.signum() } else { external };
-                !Lit::from_dimacs(dense).unwrap()
-            }).collect();
+            let negated: Vec<_> = clause
+                .into_iter()
+                .map(|lit| {
+                    let external = lit.to_dimacs();
+                    let dense = if external.unsigned_abs() == i32::MAX as u32 { external.signum() } else { external };
+                    !Lit::from_dimacs(dense).unwrap()
+                })
+                .collect();
             assert!(brute_force_under(&cnf, &negated).is_none());
         }
     }

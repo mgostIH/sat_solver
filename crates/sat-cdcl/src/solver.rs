@@ -817,6 +817,9 @@ impl Solver {
             }
             return Status::Sat;
         }
+        if self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed)) {
+            return Status::Unknown;
+        }
         if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
             self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
             self.assumptions.clear();
@@ -2380,6 +2383,19 @@ mod tests {
 
     fn lits(ns: &[i32]) -> Vec<Lit> {
         ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn one_shot_termination_in_subsumption_is_latched() {
+        use std::sync::atomic::AtomicUsize;
+        let mut solver = Solver::new(Config { subsume: true, lucky: false, ..Config::baseline() });
+        solver.add_clause(&lits(&[1, 2]));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        solver.set_terminate_callback(Some(Arc::new(move || counter.fetch_add(1, Ordering::Relaxed) == 1)));
+        assert_eq!(solver.solve(), Status::Unknown);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(solver.solve(), Status::Sat);
     }
 
     #[test]
