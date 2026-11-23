@@ -683,6 +683,76 @@ fn factor_incremental_user_variables_and_assumptions() {
 }
 
 #[test]
+fn factor_after_substitution_deduplicates_incrementally() {
+    let mut cnf = Cnf::with_vars(6);
+    let x = Var::from_index(0);
+    let y = Var::from_index(1);
+    let z = Var::from_index(2);
+    cnf.add_clause(&[x.negative(), y.positive()]);
+    cnf.add_clause(&[x.positive(), y.negative()]);
+    for index in 3..6 {
+        let other = Var::from_index(index).positive();
+        for factor in [x, y, z] {
+            cnf.add_clause(&[factor.positive(), other]);
+        }
+    }
+    let mut solver =
+        Solver::new(Config { factor: true, probe: true, substitute: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    assert_eq!(solver.preprocess(), None);
+    assert_eq!(solver.stats().substituted_vars, 1);
+    assert!(solver.stats().factor_variables > 0);
+    assert!(solver.stats().factor_clauses_removed >= 4);
+    check_query(&mut solver, &cnf, &[], false, "substitute before factor");
+    let new = solver.new_var();
+    for clause in [[new.positive(), x.negative()], [new.negative(), z.negative()]] {
+        cnf.add_clause(&clause);
+        solver.add_clause(&clause);
+    }
+    for a in [x.positive(), x.negative()] {
+        for b in [new.positive(), new.negative()] {
+            check_query(&mut solver, &cnf, &[a, b], false, "substitute factor incremental");
+        }
+    }
+}
+
+#[test]
+fn factor_overlapping_matrices_incremental_sessions() {
+    let mut cnf = Cnf::with_vars(9);
+    for a in 0..3 {
+        for b in 3..6 {
+            cnf.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
+        }
+    }
+    // Duplicate matching rows in opposite input order must not count twice.
+    cnf.add_clause(&[Var::from_index(3).positive(), Var::from_index(0).positive()]);
+    for a in 3..6 {
+        for b in 6..9 {
+            cnf.add_clause(&[Var::from_index(a).negative(), Var::from_index(b).negative()]);
+        }
+    }
+    for (eliminate, sweep) in [(false, false), (true, true)] {
+        let mut solver = Solver::new(Config { factor: true, eliminate, sweep, subsume: false, ..Config::baseline() });
+        solver.add_cnf(&cnf);
+        let mut incremental = cnf.clone();
+        check_query(&mut solver, &incremental, &[], false, "overlapping matrices");
+        assert!(solver.stats().factor_variables >= 2);
+        let new = solver.new_var();
+        let clauses =
+            [[new.positive(), Var::from_index(3).negative()], [new.negative(), Var::from_index(6).positive()]];
+        for clause in clauses {
+            incremental.add_clause(&clause);
+            solver.add_clause(&clause);
+        }
+        for a in [new.positive(), new.negative()] {
+            for b in [Var::from_index(3).positive(), Var::from_index(3).negative()] {
+                check_query(&mut solver, &incremental, &[a, b], false, "overlapping matrices incremental");
+            }
+        }
+    }
+}
+
+#[test]
 fn factor_random_formulas_match_brute_force() {
     let mut rng = Rng::new(0xfac7);
     for case in 0..200 {

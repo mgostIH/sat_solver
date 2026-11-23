@@ -83,7 +83,7 @@ struct Args {
     #[arg(long, value_enum)]
     restart: Option<Restart>,
     /// Use Kissat's focused restart trigger and decision-trail reuse (default).
-    #[arg(long, conflicts_with = "no_kissat_restarts")]
+    #[arg(long, conflicts_with_all = ["no_kissat_restarts", "restart"])]
     kissat_restarts: bool,
     /// Disable Kissat's focused restarts; `--restart` (default glucose) applies instead.
     #[arg(long)]
