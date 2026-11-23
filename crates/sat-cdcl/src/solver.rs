@@ -224,6 +224,8 @@ pub struct Solver {
     vivify_clause: Vec<Lit>,
     reduce_interval: u64,
     simplified_trail_len: usize,
+    /// Search ticks before the search loop may scan the arena for root-satisfied clauses again.
+    next_simplify_ticks: u64,
     subsume_dirty: bool,
     subsume_trail_len: usize,
     last_subsume_ticks: u64,
@@ -357,6 +359,7 @@ impl Solver {
             next_reduce,
             reduce_interval: next_reduce,
             simplified_trail_len: 0,
+            next_simplify_ticks: 0,
             subsume_dirty: false,
             subsume_trail_len: 0,
             last_subsume_ticks: 0,
@@ -1538,7 +1541,10 @@ impl Solver {
                 }
                 return Episode::Restart;
             }
-            if self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len {
+            // A scan costs the whole arena, so a formula that keeps learning units would pay
+            // it once per unit. Satisfied clauses only cost watch visits until the next scan.
+            let root_units_pending = self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len;
+            if root_units_pending && self.stats.ticks >= self.next_simplify_ticks {
                 self.simplify();
             }
             if self.stats.conflicts >= self.next_reduce {
@@ -2104,6 +2110,8 @@ impl Solver {
         self.remove_deleted_watches();
         self.maybe_collect_garbage();
         self.simplified_trail_len = self.trail.len();
+        // At most one scan per arena-size worth of propagation work.
+        self.next_simplify_ticks = self.stats.ticks.saturating_add(self.db.arena_words() as u64);
     }
 
     fn delete_clause(&mut self, cref: ClauseRef) {
