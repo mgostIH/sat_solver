@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// Iterative Tarjan SCC decomposition. Stack frames hold a vertex and its next edge.
-fn components(graph: &[Vec<usize>], interrupted: &mut impl FnMut() -> bool) -> Option<Vec<usize>> {
+pub(super) fn components(graph: &[Vec<usize>], interrupted: &mut impl FnMut() -> bool) -> Option<Vec<usize>> {
     let n = graph.len();
     let mut index = vec![usize::MAX; n];
     let mut low = vec![0; n];

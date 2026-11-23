@@ -417,6 +417,35 @@ fn congruence_closes_unary_gate_cascade() {
 }
 
 #[test]
+fn congruence_seeds_and_reenters_binary_components() {
+    let mut cnf = Cnf::with_vars(8);
+    let [a, b, c, x, y, p, u, v] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| Var::from_index(i).positive());
+    cnf.add_clause(&[!a, b]);
+    cnf.add_clause(&[a, !b]);
+    cnf.add_clause(&[!x, p]);
+    cnf.add_clause(&[!p, y]);
+    for (output, left, right) in [(x, a, c), (y, b, c), (u, x, c), (v, p, c)] {
+        cnf.add_clause(&[!output, left]);
+        cnf.add_clause(&[!output, right]);
+        cnf.add_clause(&[output, !left, !right]);
+    }
+    let config = Config { congruence: true, subsume: false, ..Config::baseline() };
+    let mut solver = Solver::new(config.clone());
+    solver.add_cnf(&cnf);
+    check_query(&mut solver, &cnf, &[], false, "binary-seeded closure");
+    assert!(solver.stats().congruence_merges >= 2);
+    check_query(&mut solver, &cnf, &[u, !v], false, "SCC closure equivalence");
+    let mut proof_cnf = cnf.clone();
+    cnf.add_clause(&[p]);
+    solver.add_clause(&[p]);
+    check_query(&mut solver, &cnf, &[!a], false, "SCC closure incremental");
+
+    proof_cnf.add_clause(&[u, v]);
+    proof_cnf.add_clause(&[!u, !v]);
+    assert_eq!(solve_and_certify(&proof_cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
 fn congruence_opposite_outputs_have_valid_proof() {
     let mut cnf = Cnf::with_vars(3);
     let a = Var::from_index(0).positive();
