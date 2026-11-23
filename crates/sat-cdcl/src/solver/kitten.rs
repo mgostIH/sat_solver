@@ -15,6 +15,8 @@ pub(super) struct Kitten {
     trail: Vec<Lit>,
     limits: Vec<usize>,
     head: usize,
+    /// Decision phase per variable; see `randomize_phases`.
+    phases: Vec<bool>,
     pub ticks: u64,
     pub lemmas: Vec<Vec<Lit>>,
     inconsistent: bool,
@@ -34,6 +36,7 @@ impl Kitten {
             trail: Vec::new(),
             limits: Vec::new(),
             head: 0,
+            phases: vec![true; vars],
             ticks: vars as u64,
             lemmas: Vec::new(),
             inconsistent: false,
@@ -249,11 +252,32 @@ impl Kitten {
                 let v = self.unassigned;
                 self.ticks = self.ticks.saturating_add(1);
                 self.limits.push(self.trail.len());
-                self.assign(Lit::from_code((2 * v) as u32), None);
+                self.assign(Lit::from_code((2 * v + usize::from(!self.phases[v])) as u32), None);
             } else {
                 return Status::Sat;
             }
         }
+    }
+
+    /// Draws new decision phases from `seed` (Kissat's `kitten_randomize_phases`). With fixed
+    /// phases successive models of one environment are nearly identical and each refutes few
+    /// candidates; independent models refute about half of the remaining ones.
+    pub fn randomize_phases(&mut self, seed: u64) {
+        let mut state = seed;
+        let mut bits = 0;
+        for (v, phase) in self.phases.iter_mut().enumerate() {
+            if v % 64 == 0 {
+                // SplitMix64.
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                bits = z ^ (z >> 31);
+            }
+            *phase = bits & 1 != 0;
+            bits >>= 1;
+        }
+        self.ticks = self.ticks.saturating_add(self.phases.len() as u64 / 64 + 1);
     }
 
     pub fn model(&self) -> Vec<bool> {
@@ -296,6 +320,10 @@ mod tests {
                         assumptions.iter().all(|&l| valid(mask, l))
                             && clauses.iter().all(|c| c.iter().any(|&l| valid(mask, l)))
                     });
+                    // Redrawn phases must change neither the answer nor the validity of models.
+                    if (code + second) % 2 == 1 {
+                        kitten.randomize_phases(rng ^ (code * 31 + second) as u64);
+                    }
                     let result = kitten.solve(&assumptions, 1_000_000, 1_000_000, |_| false);
                     assert_eq!(result == Status::Sat, expected, "clauses={clauses:?}, assumption={assumptions:?}");
                     if result == Status::Sat {
@@ -305,5 +333,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn redrawn_phases_give_different_models() {
+        // Six unconstrained variables: with fixed phases every model is all-true; redrawn
+        // phases must reach other models, which is what lets one model refute many candidates.
+        let mut kitten = Kitten::new(6, &[]);
+        assert_eq!(kitten.solve(&[], 1000, 1000, |_| false), Status::Sat);
+        assert_eq!(kitten.model(), vec![true; 6]);
+        let mut distinct = std::collections::HashSet::new();
+        for seed in 0..16 {
+            kitten.randomize_phases(seed);
+            assert_eq!(kitten.solve(&[], 1000, 1000, |_| false), Status::Sat);
+            distinct.insert(kitten.model());
+        }
+        assert!(distinct.len() >= 8, "{distinct:?}");
     }
 }

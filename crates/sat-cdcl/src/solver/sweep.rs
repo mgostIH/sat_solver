@@ -179,6 +179,9 @@ impl Environment {
     fn query(&self, parent: &mut Solver, mini: &mut Kitten, assumptions: &[Lit], remaining: u64) -> Answer {
         let mut charged = mini.ticks;
         let before = mini.ticks;
+        if parent.config.sweep_random_phases {
+            mini.randomize_phases(parent.next_random());
+        }
         let conflict_limit = parent.config.sweep_query_conflicts;
         let status = mini.solve(assumptions, remaining, conflict_limit, |ticks| {
             let work = ticks.saturating_sub(charged);
