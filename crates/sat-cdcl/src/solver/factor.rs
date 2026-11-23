@@ -55,7 +55,7 @@ fn commit_cost(factors: usize, quotient: &BTreeMap<Vec<Lit>, Vec<ClauseRef>>) ->
 
 impl Solver {
     pub(super) fn factor(&mut self) {
-        self.factor_with_budget(100_000_000);
+        self.factor_with_budget(5_000_000_000);
     }
 
     fn factor_with_budget(&mut self, pass_budget: u64) {
@@ -113,7 +113,14 @@ impl Solver {
         }
         let mut touched = vec![false; initial_lits];
         let mut changed = Vec::new();
+        let mut remainder_marks = vec![0u8; initial_lits];
         let mut factor_marks = vec![false; initial_lits];
+        // Count matches without allocating a tree entry for every matching row.
+        // Only the selected factor needs its clause references recovered.
+        let mut match_counts = vec![0usize; initial_lits];
+        let mut matched_lits = Vec::new();
+        let mut match_seen = vec![0u64; initial_lits];
+        let mut match_stamp = 0u64;
         'candidates: while let Some((_, std::cmp::Reverse(first), version)) = order.pop() {
             if versions[first] != version {
                 continue;
@@ -140,9 +147,12 @@ impl Solver {
             let mut best = None;
             let mut reserved = 0u64;
             loop {
-                let mut matches = BTreeMap::<Lit, BTreeMap<Vec<Lit>, ClauseRef>>::new();
                 for remainder in quotient.keys() {
                     let Some(&anchor) = remainder.iter().min_by_key(|l| occurrences[l.code()].len()) else { continue };
+                    match_stamp += 1;
+                    for lit in remainder {
+                        remainder_marks[lit.code()] = 1;
+                    }
                     for &cref in &occurrences[anchor.code()] {
                         ticks = ticks.saturating_add(self.db.len(cref) as u64 + 1).min(limit.budget);
                         if limit.interrupted(ticks, false) {
@@ -154,7 +164,7 @@ impl Solver {
                         let mut extra = None;
                         let mut valid = true;
                         for &lit in self.db.lits(cref) {
-                            if remainder.binary_search(&lit).is_err() && extra.replace(lit).is_some() {
+                            if remainder_marks[lit.code()] == 0 && extra.replace(lit).is_some() {
                                 valid = false;
                                 break;
                             }
@@ -164,28 +174,61 @@ impl Solver {
                             && lit.code() < initial_lits
                             && !factor_marks[lit.code()]
                         {
-                            matches.entry(lit).or_default().entry(remainder.clone()).or_insert(cref);
+                            let index = lit.code();
+                            if match_seen[index] != match_stamp {
+                                match_seen[index] = match_stamp;
+                                if match_counts[index] == 0 {
+                                    matched_lits.push(index);
+                                }
+                                match_counts[index] += 1;
+                            }
                         }
+                    }
+                    for lit in remainder {
+                        remainder_marks[lit.code()] = 0;
                     }
                     if limit.interrupted(ticks, false) {
                         break;
                     }
                 }
+                let next = matched_lits
+                    .iter()
+                    .copied()
+                    .filter(|&lit| match_counts[lit] >= 2)
+                    .max_by_key(|&lit| (match_counts[lit], occurrences[lit].len(), std::cmp::Reverse(lit)));
+                for lit in matched_lits.drain(..) {
+                    match_counts[lit] = 0;
+                }
                 if limit.interrupted(ticks, false) {
                     break;
                 }
-                let Some((next, matching)) = matches
-                    .into_iter()
-                    .filter(|(_, m)| m.len() >= 2)
-                    .max_by_key(|(lit, m)| (m.len(), occurrences[lit.code()].len(), std::cmp::Reverse(lit.code())))
-                else {
-                    break;
-                };
+                let Some(next) = next else { break };
+                let next = Lit::from_code(next as u32);
                 let mut next_quotient = BTreeMap::new();
-                for (remainder, cref) in matching {
-                    let mut row = quotient.remove(&remainder).expect("matched remainder");
-                    row.push(cref);
-                    next_quotient.insert(remainder, row);
+                for &cref in &occurrences[next.code()] {
+                    ticks = ticks.saturating_add(self.db.len(cref) as u64 + 1).min(limit.budget);
+                    if limit.interrupted(ticks, false) {
+                        break;
+                    }
+                    if self.db.is_deleted(cref) || self.db.len(cref) > 5 {
+                        continue;
+                    }
+                    let mut remainder = [Lit::from_code(0); 5];
+                    let mut size = 0;
+                    for &lit in self.db.lits(cref) {
+                        if lit != next {
+                            remainder[size] = lit;
+                            size += 1;
+                        }
+                    }
+                    remainder[..size].sort_unstable();
+                    if let Some((remainder, mut row)) = quotient.remove_entry(&remainder[..size]) {
+                        row.push(cref);
+                        next_quotient.insert(remainder, row);
+                    }
+                }
+                if limit.interrupted(ticks, false) {
+                    break;
                 }
                 factors.push(next);
                 factor_marks[next.code()] = true;
@@ -225,6 +268,7 @@ impl Solver {
             let fresh = sat_types::Var::from_index(self.internal_num_vars()).positive();
             self.ensure_internal_vars(self.internal_num_vars() + 1);
             occurrences.resize_with(self.vals.len(), Vec::new);
+            remainder_marks.resize(self.vals.len(), 0);
             let mut added_literals = 0u64;
             // The first literal is the RAT pivot and must stay first in the proof.
             for &factor in &factors {
@@ -287,6 +331,11 @@ impl Solver {
                 self.delete_clause(cref);
             }
             for lit in changed.drain(..) {
+                let cleanup_cost = occurrences[lit].len() as u64;
+                if cleanup_cost <= budget.saturating_sub(ticks) {
+                    ticks += cleanup_cost;
+                    occurrences[lit].retain(|&cref| !self.db.is_deleted(cref));
+                }
                 touched[lit] = false;
                 versions[lit] += 1;
                 if counts[lit] >= 2 {

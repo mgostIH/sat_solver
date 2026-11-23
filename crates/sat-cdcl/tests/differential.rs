@@ -689,6 +689,8 @@ fn factor_overlapping_matrices_incremental_sessions() {
             cnf.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
         }
     }
+    // Duplicate matching rows in opposite input order must not count twice.
+    cnf.add_clause(&[Var::from_index(3).positive(), Var::from_index(0).positive()]);
     for a in 3..6 {
         for b in 6..9 {
             cnf.add_clause(&[Var::from_index(a).negative(), Var::from_index(b).negative()]);
