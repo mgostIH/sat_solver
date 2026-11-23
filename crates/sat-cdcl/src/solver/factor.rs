@@ -5,7 +5,7 @@
 //! and installs divider and quotient clauses before removing the matrix.
 
 use super::{ClauseRef, Lit, Solver};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -101,10 +101,23 @@ impl Solver {
                 occurrences[lit.code()].push(cref);
             }
         }
-        let mut order: Vec<_> = (0..initial_lits).filter(|&l| occurrences[l].len() >= 2).collect();
-        order.sort_unstable_by_key(|&l| (std::cmp::Reverse(occurrences[l].len()), l));
+        // Keep live occurrence counts separate from the lazy occurrence lists.
+        // Reinsert changed literals, including previously processed candidates.
+        let mut counts: Vec<_> = occurrences.iter().map(Vec::len).collect();
+        let mut versions = vec![0u64; initial_lits];
+        let mut order = BinaryHeap::new();
+        for (lit, &count) in counts.iter().enumerate() {
+            if count >= 2 {
+                order.push((count, std::cmp::Reverse(lit), 0u64));
+            }
+        }
+        let mut touched = vec![false; initial_lits];
+        let mut changed = Vec::new();
         let mut factor_marks = vec![false; initial_lits];
-        'candidates: for first in order {
+        'candidates: while let Some((_, std::cmp::Reverse(first), version)) = order.pop() {
+            if versions[first] != version {
+                continue;
+            }
             if limit.interrupted(ticks, false) {
                 break;
             }
@@ -223,6 +236,13 @@ impl Solver {
                 self.attach(cref);
                 for lit in clause {
                     occurrences[lit.code()].push(cref);
+                    if lit.code() < initial_lits {
+                        counts[lit.code()] += 1;
+                        if !touched[lit.code()] {
+                            touched[lit.code()] = true;
+                            changed.push(lit.code());
+                        }
+                    }
                 }
                 added_literals += 2;
             }
@@ -239,6 +259,13 @@ impl Solver {
                 self.attach(cref);
                 for &lit in &clause {
                     occurrences[lit.code()].push(cref);
+                    if lit.code() < initial_lits {
+                        counts[lit.code()] += 1;
+                        if !touched[lit.code()] {
+                            touched[lit.code()] = true;
+                            changed.push(lit.code());
+                        }
+                    }
                 }
                 added_literals += clause.len() as u64;
                 removed.extend(row.into_iter().map(ClauseRef::raw));
@@ -248,7 +275,23 @@ impl Solver {
             for raw in removed {
                 let cref = ClauseRef::from_raw(raw);
                 removed_literals += self.db.len(cref) as u64;
+                for &lit in self.db.lits(cref) {
+                    if lit.code() < initial_lits {
+                        counts[lit.code()] -= 1;
+                        if !touched[lit.code()] {
+                            touched[lit.code()] = true;
+                            changed.push(lit.code());
+                        }
+                    }
+                }
                 self.delete_clause(cref);
+            }
+            for lit in changed.drain(..) {
+                touched[lit] = false;
+                versions[lit] += 1;
+                if counts[lit] >= 2 {
+                    order.push((counts[lit], std::cmp::Reverse(lit), versions[lit]));
+                }
             }
             self.stats.factor_variables += 1;
             self.stats.factor_clauses_removed += removed_count - factors.len() as u64 - quotient_count;

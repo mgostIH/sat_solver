@@ -682,6 +682,40 @@ fn factor_incremental_user_variables_and_assumptions() {
 }
 
 #[test]
+fn factor_overlapping_matrices_incremental_sessions() {
+    let mut cnf = Cnf::with_vars(9);
+    for a in 0..3 {
+        for b in 3..6 {
+            cnf.add_clause(&[Var::from_index(a).positive(), Var::from_index(b).positive()]);
+        }
+    }
+    for a in 3..6 {
+        for b in 6..9 {
+            cnf.add_clause(&[Var::from_index(a).negative(), Var::from_index(b).negative()]);
+        }
+    }
+    for (eliminate, sweep) in [(false, false), (true, true)] {
+        let mut solver = Solver::new(Config { factor: true, eliminate, sweep, subsume: false, ..Config::default() });
+        solver.add_cnf(&cnf);
+        let mut incremental = cnf.clone();
+        check_query(&mut solver, &incremental, &[], false, "overlapping matrices");
+        assert!(solver.stats().factor_variables >= 2);
+        let new = solver.new_var();
+        let clauses =
+            [[new.positive(), Var::from_index(3).negative()], [new.negative(), Var::from_index(6).positive()]];
+        for clause in clauses {
+            incremental.add_clause(&clause);
+            solver.add_clause(&clause);
+        }
+        for a in [new.positive(), new.negative()] {
+            for b in [Var::from_index(3).positive(), Var::from_index(3).negative()] {
+                check_query(&mut solver, &incremental, &[a, b], false, "overlapping matrices incremental");
+            }
+        }
+    }
+}
+
+#[test]
 fn factor_random_formulas_match_brute_force() {
     let mut rng = Rng::new(0xfac7);
     for case in 0..200 {
