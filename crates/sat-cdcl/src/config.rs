@@ -47,6 +47,8 @@ pub struct Config {
     pub probe_effort_permille: u64,
     /// Enable equivalent-literal substitution.
     pub substitute: bool,
+    /// Enable proof-producing congruence closure over extracted gates.
+    pub congruence: bool,
     /// Enable proof-producing semantic SAT sweeping.
     pub sweep: bool,
     /// Record per-round sweeping progress in solver statistics.
@@ -184,6 +186,7 @@ impl Default for Config {
             probe_min_effort: 1000,
             probe_effort_permille: 100,
             substitute: false,
+            congruence: false,
             sweep: false,
             sweep_trace: false,
             sweep_int: 100,

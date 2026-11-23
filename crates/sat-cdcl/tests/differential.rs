@@ -54,6 +54,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         probe_int: 1,
         probe_min_effort: 100_000,
         substitute: true,
+        congruence: true,
         eliminate: true,
         eliminate_int: 1,
         eliminate_min_effort: 1_000_000,
@@ -64,6 +65,7 @@ fn configs() -> Vec<(&'static str, Config)> {
     };
     vec![
         ("default", Config::default()),
+        ("congruence", Config { congruence: true, subsume: false, ..Config::default() }),
         ("all-passes", all_passes.clone()),
         ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
         (
@@ -371,6 +373,30 @@ fn restart_inprocessing_conflict_regression() {
         ..Config::default()
     };
     assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+#[test]
+fn congruent_and_gates_support_incremental_assumptions() {
+    let mut solver = Solver::new(Config { congruence: true, subsume: false, ..Config::default() });
+    let a = Var::from_index(0).positive();
+    let b = Var::from_index(1).positive();
+    let x = Var::from_index(2).positive();
+    let y = Var::from_index(3).positive();
+    let z = Var::from_index(4).positive();
+    let u = Var::from_index(5).positive();
+    let v = Var::from_index(6).positive();
+    for (output, left, right) in [(x, a, b), (y, a, b), (u, x, z), (v, y, z)] {
+        for clause in [vec![!output, left], vec![!output, right], vec![output, !left, !right]] {
+            solver.add_clause(&clause);
+        }
+    }
+    assert_eq!(solver.solve(), Status::Sat);
+    assert!(solver.stats().congruence_merges >= 2);
+    assert_eq!(solver.solve_with_assumptions(&[u, !v]), Status::Unsat);
+    solver.add_clause(&[y]);
+    assert_eq!(solver.solve_with_assumptions(&[!a]), Status::Unsat);
+    assert_eq!(solver.solve_with_assumptions(&[a, b, z]), Status::Sat);
+    assert_eq!(solver.model_value(v), Some(true));
 }
 
 #[test]

@@ -143,6 +143,9 @@ struct Args {
     /// Enable experimental equivalent-literal substitution.
     #[arg(long)]
     substitute: bool,
+    /// Enable experimental gate congruence closure.
+    #[arg(long)]
+    congruence: bool,
     /// Enable experimental semantic SAT sweeping.
     #[arg(long)]
     sweep: bool,
@@ -256,6 +259,7 @@ fn config(args: &Args) -> Config {
         probe_min_effort: args.probe_min_effort,
         probe_effort_permille: args.probe_effort_permille,
         substitute: args.substitute,
+        congruence: args.congruence,
         sweep: args.sweep,
         sweep_trace: args.sweep_trace,
         sweep_int: args.sweep_int,
