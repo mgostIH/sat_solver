@@ -1,0 +1,21 @@
+--- a/src/solver.cpp
++++ b/src/solver.cpp
+@@ -2102,6 +2102,18 @@
+     return internal->stats.conflicts;
+   if (!strcmp (opt, "decisions"))
+     return internal->stats.decisions;
++  if (!strcmp (opt, "restarts"))
++    return internal->stats.restart;
++  if (!strcmp (opt, "reductions"))
++    return internal->stats.reductions;
++  if (!strcmp (opt, "vivifications"))
++    return internal->stats.vivifications;
++  if (!strcmp (opt, "eliminations"))
++    return internal->stats.eliminations;
++  if (!strcmp (opt, "probingrounds"))
++    return internal->stats.probingrounds;
++  if (!strcmp (opt, "stable_phases_total"))
++    return internal->stats.stable_phases_total;
+   if (!strcmp (opt, "ticks"))
+     return internal->stats.ticks_search_unstable +
+            internal->stats.ticks_search_stable;

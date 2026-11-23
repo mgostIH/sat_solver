@@ -1,0 +1,140 @@
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -798,6 +798,13 @@
+ 
+     /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
+     pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
++        if self.stats.solves > 0 && std::env::var_os("RESET_PHASES").is_some() {
++            self.phase.fill(self.config.initial_phase);
++            self.target.fill(None);
++            self.best.fill(None);
++            self.target_assigned = 0;
++            self.best_assigned = 0;
++        }
+         if let Some(latch) = &self.callback_latch {
+             latch.store(false, Ordering::Relaxed);
+         }
+@@ -1688,10 +1695,14 @@
+             // it once per unit. Satisfied clauses only cost watch visits until the next scan.
+             let root_units_pending = self.decision_level() == 0 && self.trail.len() > self.simplified_trail_len;
+             if root_units_pending && self.stats.ticks >= self.next_simplify_ticks {
++                let t = Instant::now();
+                 self.simplify();
++                eprintln!("PASS {} simplify {}", self.stats.solves, t.elapsed().as_nanos());
+             }
+             if self.stats.conflicts >= self.next_reduce {
++                let t = Instant::now();
+                 self.reduce_db();
++                eprintln!("PASS {} reduce {}", self.stats.solves, t.elapsed().as_nanos());
+             }
+             // Limits are also polled before every decision so conflict-free stretches
+             // (e.g. huge easy formulas) stay interruptible; the clock is read every 64th time.
+@@ -1898,19 +1909,25 @@
+     /// Runs at decision level 0 after every restart.
+     fn on_restart(&mut self) {
+         if self.mode_switch_due() {
++            let t = Instant::now();
+             self.switch_mode();
++            eprintln!("PASS {} mode {}", self.stats.solves, t.elapsed().as_nanos());
+             if !self.ok {
+                 return;
+             }
+         }
+         if self.rephase_due() {
++            let t = Instant::now();
+             self.rephase();
++            eprintln!("PASS {} rephase {}", self.stats.solves, t.elapsed().as_nanos());
+             if !self.ok || self.work_limit_reached() {
+                 return;
+             }
+         }
+         if self.config.subsume && self.config.inprocess_int > 0 && self.stats.conflicts >= self.next_inprocess {
++            let t = Instant::now();
+             self.try_simplify_round();
++            eprintln!("PASS {} subsume {}", self.stats.solves, t.elapsed().as_nanos());
+             if !self.ok {
+                 return;
+             }
+@@ -1922,7 +1939,9 @@
+             }
+         }
+         if self.vivify_due() {
++            let t = Instant::now();
+             self.vivify();
++            eprintln!("PASS {} vivify {}", self.stats.solves, t.elapsed().as_nanos());
+             if !self.ok || self.work_limit_reached() {
+                 return;
+             }
+@@ -1932,7 +1951,9 @@
+             && self.config.inprocess_int > 0
+             && self.stats.conflicts >= self.next_substitute
+         {
++            let t = Instant::now();
+             self.substitute();
++            eprintln!("PASS {} substitute {}", self.stats.solves, t.elapsed().as_nanos());
+             if !self.ok {
+                 return;
+             }
+@@ -1948,7 +1969,9 @@
+             && self.config.eliminate_int > 0
+             && self.stats.conflicts >= self.next_eliminate
+         {
++            let t = Instant::now();
+             self.eliminate();
++            eprintln!("PASS {} eliminate {}", self.stats.solves, t.elapsed().as_nanos());
+             let interval = self.config.eliminate_int.saturating_mul(self.stats.eliminate_rounds.saturating_add(1));
+             self.next_eliminate = self.stats.conflicts.saturating_add(interval);
+         }
+@@ -1956,7 +1979,9 @@
+             return;
+         }
+         if self.ok && self.probe_due() {
++            let t = Instant::now();
+             self.probe();
++            eprintln!("PASS {} probe {}", self.stats.solves, t.elapsed().as_nanos());
+         }
+         if self.work_limit_reached() {
+             return;
+--- a/crates/sat-ipasir/src/lib.rs
++++ b/crates/sat-ipasir/src/lib.rs
+@@ -4,7 +4,7 @@
+ //! access it concurrently or reenter it from a callback. Null handles and invalid
+ //! literal values are ignored. Other violations of the IPASIR contract are not
+ //! supported.
+-use sat_cdcl::{Config, Solver};
++use sat_cdcl::{Config, ModePolicy, Solver};
+ use sat_types::{Lit, Status};
+ use std::collections::HashMap;
+ use std::ffi::{c_char, c_int, c_void};
+@@ -50,8 +50,21 @@
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn ipasir_init() -> *mut c_void {
++    let mut config = Config::default();
++    if std::env::var_os("NO_SCHEDULED_INPROCESS").is_some() {
++        config.inprocess_int = 0;
++        config.probe_int = 0;
++        config.eliminate_int = 0;
++        config.vivify_int = 0;
++    }
++    if std::env::var_os("FIXED_FOCUSED").is_some() {
++        config.mode = ModePolicy::Focused;
++    }
++    if std::env::var_os("NO_REDUCE").is_some() {
++        config.reduce_first = u64::MAX;
++    }
+     Box::into_raw(Box::new(Context {
+-        solver: Solver::new(Config::default()),
++        solver: Solver::new(config),
+         clause: Vec::new(),
+         assumptions: Vec::new(),
+         status: None,
+@@ -112,6 +125,8 @@
+         return 0;
+     }
+     let status = ctx.solver.solve_with_assumptions(&ctx.assumptions);
++    let s = ctx.solver.stats();
++    eprintln!("COUNTERS {} {} {} {} {}", s.solves, s.conflicts, s.decisions, s.propagations, s.restarts);
+     ctx.assumptions.clear();
+     ctx.status = Some(status);
+     match status {

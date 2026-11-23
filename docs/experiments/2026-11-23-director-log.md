@@ -767,3 +767,63 @@ Reviewer on both diffs: no soundness or proof finding. Fixed before the merge: t
 Integration (main + both branches): workspace tests, clippy, fmt pass; with no new switch the search is identical to the previous binary with `--congruence` (same decisions and propagations at 20,000 conflicts on the xor-chain copy). Two xor-chain proofs with redrawn phases verified by `sat-bench` (13.8 and 11.0 s solves). Binary of main: `/tmp/review-bins/main-da6ac3d`. Enabling `--sweep` now also shifts the generator stream that walks use, because the redraw draws from it.
 
 Nothing here changes a default. `--focused-phase-cycle` and `--sweep` are the first two arms for the explorer when its fixes are in.
+
+## 22:45 Close of day
+
+### Last three results
+
+**Incremental tail latency (`IncrLatency`, note and per-query tables imported; no solver change).** Per-query counters against CaDiCaL on both traces, three alternating repetitions:
+
+- Work at the entry of a call (preprocessing, bookkeeping) is 0.01 to 0.04% of the tail. Per-call overhead is not the problem.
+- Backbone trace: 91 to 92% of our excess latency is on queries where we need more than 1.2 times CaDiCaL's conflicts. A scratch change that resets saved, target and best phases between calls brings p95 from about 14 ms to **3.1 to 3.2 ms against CaDiCaL's 2.7 to 2.8 ms**, statuses identical. So on that trace the tail comes from phases carried over from the previous query.
+- Essentials trace: 74 to 83% of the excess is on queries with similar or fewer conflicts than CaDiCaL, so there it is time per conflict in long refutations, and the one replay with the phase reset had a higher maximum. Not promoted; the reset needs both traces with repetitions and the verification pass.
+
+**Random-circuits core gap (`CoreGap`, note imported; scratch code not committed).** Still open. Established:
+
+- we need more than five times kissat's conflicts on four of five copies (unsolved at 1.1 to 1.2 million; kissat 195,000 to 231,000), and no single switch on our side changes that;
+- kissat replaces most early conflicts by on-the-fly strengthening (224 to 402 learnt clauses in its first 10,000 conflicts), but with that and chronological backtracking both off it still solves all five copies in 124,000 to 222,000 conflicts with first-window statistics close to ours. Neither explains the gap; nor do slow reductions, glue before minimisation, minimisation order or initial scores (each tested by intervention);
+- time per conflict: a scratch version of kissat's reduction rules (tier 1 kept only while used, tier 2 only if used very recently, removed fraction growing from 50 toward 90%, interval growing with the square root) halves the live learnt clauses (25,000 to 36,000 against 54,000 to 61,000 at 200,000 conflicts) and raises conflicts per second on five of five paired runs by 3 to 21%. Four rules changed together; not yet a candidate.
+
+**Explorer (`Explore` at `a1e4633`, not merged).** Second review: the fixed-budget design is now sound (plan frozen before any run; no stopping on outcomes), duplicates are rejected, invalid cells are kept and reported. Still open and blocking the merge: planned-but-unrun cells are counted as incumbent failures in the instance weights; the simulation test exercises the old incremental loop, not the frozen plan; the cohort digest uses manifest names instead of content hashes; the ledger lock is per path name; a cached copy is validated by shape, not identity. No real session has been run with the final version. It stays on its branch.
+
+### State of main (`c0145ba` plus this commit)
+
+- Default configuration now includes congruence closure. 96 unit and 33 differential tests, clippy, fmt pass.
+- New opt-in switches: `--focused-phase-cycle`, `--rephase-stable-only`, `--walk-from-decision-phases`; `--sweep` redraws mini-solver phases per query.
+- Tooling: IPASIR trace shim, replay and verifier; `sat-bench check-proof`; `sat-scramble`.
+- Binary of main's solver: `/tmp/review-bins/main-da6ac3d` (tmpfs, gone after a reboot; rebuild with `cargo build --release`).
+
+### What the day established
+
+| Question | Answer | Evidence class |
+|---|---|---|
+| Is congruence closure worth having by default? | yes: 32 gained, 10 lost over six renamed copies, UNSAT 7 to 10% faster | six copies, 20 s, plus proofs and incremental verification |
+| Chronological backtracking | no measured gain, 1 to 7% cost; branch kept, not merged | four arms on two copies |
+| Packed per-variable data | slower by 1.8% | identical search, cycles, 8 instances |
+| Irredundant vivification | no robust gain; earlier claims came from the original variable order | 20 fresh copies |
+| Warm-up, GPU phase hints, 10× inprocessing effort | no prize in kissat or in the oracle test | ablation of kissat, oracle hints |
+| Our local search against kissat's | equal where kissat's walk is decisive | ablation on two copies in both solvers |
+| Multiplier-circuits loss | kissat's constant-phase focused intervals; our switch solves the named instances in under 2 s | named instances on four copies; screen +5 on two copies and SAT time 0.876 |
+| xor-chain loss | sweeping; ours had a mini-solver with fixed decision phases (fixed), and is off by default because of its cost | five copies, two proofs verified |
+| Random-circuits loss | core search; cause not found | five copies, many interventions |
+| Incremental use | median query on par with CaDiCaL, tail two to five times worse; on one trace the cause is carried-over phases | two application traces, verified samples |
+
+### Method changes made today
+
+1. Renamed copies are the unit of repetition; one variable order is one draw (the same binary: 242 to 255 of 292).
+2. A premise is checked on five copies of the named instances before any diagnosis or build.
+3. A null change to the search flips about 20 instances per copy; two copies only detect additions that lose almost nothing. Search changes need four or more copies.
+4. Gate lines need tolerances and twin arms; per-family lines are reported, not vetoes.
+5. One unlocked solver process per agent; 13 jobs inside the machine lock.
+6. Mechanism first: every result above that held up started from switching a feature off in kissat or reading its code against ours; the three that did not hold up started from a count on one variable order.
+
+### Next, in order
+
+1. **Explorer:** fix the five open review items, run one real session (arms `--focused-phase-cycle`, `--sweep`, `--no-congruence` as a reverse check, a duplicate), then merge. Until then use `sat-bench race` (sequential paired test with tick budgets) instead of fixed `run` designs.
+2. **`--focused-phase-cycle`:** four or more copies through the explorer, then a gate if it holds. Best SAT-side candidate.
+3. **Reduction policy after kissat** as an opt-in switch, one rule at a time, measured as cycles at identical conflict counts where possible and through the explorer otherwise. It is the only general speed lead of the day.
+4. **Incremental phases between calls:** the reset on both traces with repetitions and verification; then decide between reset, CaDiCaL's rule, or keeping phases only for unchanged assumptions.
+5. **Sweeping as a default candidate:** cost on low-yield families with the phase fix, then a give-up rule; target is the xor-chain copies inside 20 s without the 6 to 9% elsewhere.
+6. **Random-circuits:** continue from `2026-11-23-CoreGap.md` (same-definition counters for bumped variable sets and queue order against kissat with OTFS and chrono off).
+7. Congruence back-off when a round extracts gates and merges none (multiplier circuits: 28,800 gates, no merge).
+8. Still open from the external review: a concolic workload from the user's own engine through the trace shim; an idle one-job headline comparison against both references; `--tick-limit` overshoot by start-up passes; `--randec` retry loop without tick charge; `docs/research-directions.md` and `benchmarks/README.md` still describe the old gate.

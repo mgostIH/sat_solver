@@ -1,0 +1,209 @@
+# seed 1 solver o
+COREGAP 10000 level 305.715 jump 22.967 trail 0.205 raw 6.069 final 5.386 glue 5.230 dec 24.886 propdec 1.367 live 2218
+COREGAP 20000 level 153.578 jump 12.836 trail 0.174 raw 6.565 final 5.856 glue 5.396 dec 13.550 propdec 2.368 live 5648
+COREGAP 30000 level 125.915 jump 10.330 trail 0.189 raw 7.369 final 6.604 glue 5.689 dec 11.191 propdec 3.315 live 7782
+COREGAP 40000 level 110.584 jump 13.768 trail 0.198 raw 7.200 final 6.476 glue 5.556 dec 17.346 propdec 3.611 live 10234
+COREGAP 50000 level 194.073 jump 12.215 trail 0.333 raw 13.239 final 11.775 glue 8.554 dec 12.271 propdec 4.726 live 13451
+COREGAP 60000 level 145.771 jump 8.702 trail 0.328 raw 13.404 final 11.720 glue 8.544 dec 11.332 propdec 6.063 live 18692
+COREGAP 70000 level 76.340 jump 7.966 trail 0.230 raw 10.212 final 9.322 glue 6.859 dec 17.568 propdec 7.615 live 19788
+COREGAP 80000 level 124.149 jump 5.455 trail 0.313 raw 24.273 final 20.628 glue 12.863 dec 7.207 propdec 12.189 live 25144
+COREGAP 90000 level 113.536 jump 3.868 trail 0.364 raw 34.280 final 27.753 glue 15.110 dec 3.888 propdec 22.154 live 26862
+COREGAP 100000 level 90.503 jump 2.526 trail 0.276 raw 27.637 final 23.501 glue 11.093 dec 2.555 propdec 25.937 live 31124
+COREGAP 110000 level 92.107 jump 5.638 trail 0.307 raw 20.874 final 18.052 glue 11.354 dec 10.333 propdec 11.615 live 34596
+COREGAP 120000 level 68.341 jump 6.071 trail 0.295 raw 15.309 final 13.798 glue 8.293 dec 14.982 propdec 11.425 live 36235
+COREGAP 130000 level 65.319 jump 4.851 trail 0.300 raw 16.048 final 14.453 glue 8.251 dec 13.036 propdec 12.441 live 38974
+COREGAP 140000 level 72.127 jump 4.326 trail 0.416 raw 23.384 final 20.042 glue 9.639 dec 6.910 propdec 18.145 live 42211
+COREGAP 150000 level 90.459 jump 2.613 trail 0.447 raw 30.240 final 25.076 glue 10.613 dec 2.656 propdec 34.301 live 43025
+COREGAP 160000 level 53.351 jump 1.830 trail 0.315 raw 40.886 final 31.144 glue 16.626 dec 1.851 propdec 64.331 live 47044
+COREGAP 170000 level 37.277 jump 1.299 trail 0.192 raw 37.244 final 28.403 glue 17.311 dec 1.300 propdec 79.003 live 49384
+COREGAP 180000 level 76.135 jump 1.962 trail 0.363 raw 35.039 final 29.026 glue 15.034 dec 1.976 propdec 45.183 live 50720
+COREGAP 190000 level 48.755 jump 1.347 trail 0.213 raw 33.615 final 27.972 glue 14.624 dec 1.361 propdec 68.994 live 60348
+COREGAP 200000 level 77.134 jump 3.598 trail 0.404 raw 30.556 final 23.598 glue 10.488 dec 3.610 propdec 28.836 live 60626
+# seed 1 solver k
+COREGAP 10000 level 578.716 jump 1.798 trail 0.288 raw 6.000 final 5.442 glue 4.353 dec 12.668 propdec 1.184 live 85 learns 224
+COREGAP 20000 level 430.188 jump 2.211 trail 0.267 raw 5.669 final 4.957 glue 3.737 dec 6.610 propdec 1.407 live 393 learns 695
+COREGAP 30000 level 330.222 jump 2.663 trail 0.247 raw 5.875 final 5.198 glue 3.984 dec 8.292 propdec 1.620 live 409 learns 729
+COREGAP 40001 level 258.766 jump 3.055 trail 0.256 raw 6.310 final 5.727 glue 4.260 dec 7.206 propdec 1.902 live 1108 learns 1129
+COREGAP 50000 level 201.997 jump 3.158 trail 0.227 raw 7.346 final 6.747 glue 4.865 dec 7.178 propdec 2.285 live 1573 learns 1564
+COREGAP 60003 level 166.354 jump 2.977 trail 0.290 raw 10.312 final 8.938 glue 5.697 dec 3.769 propdec 4.503 live 2168 learns 2790
+COREGAP 70000 level 90.010 jump 3.849 trail 0.192 raw 9.035 final 7.452 glue 4.728 dec 7.763 propdec 4.256 live 3779 learns 3248
+COREGAP 80001 level 118.626 jump 3.598 trail 0.325 raw 15.790 final 13.977 glue 8.230 dec 4.798 propdec 6.287 live 5342 learns 3564
+COREGAP 90000 level 59.181 jump 2.364 trail 0.229 raw 15.358 final 12.536 glue 7.087 dec 4.763 propdec 8.792 live 6763 learns 5404
+COREGAP 100000 level 28.685 jump 2.318 trail 0.163 raw 15.702 final 12.558 glue 6.261 dec 6.647 propdec 10.573 live 8646 learns 7017
+COREGAP 110000 level 18.696 jump 1.215 trail 0.204 raw 27.901 final 19.281 glue 8.692 dec 1.222 propdec 46.785 live 8361 learns 9468
+COREGAP 120000 level 18.315 jump 1.648 trail 0.158 raw 21.595 final 16.051 glue 7.223 dec 4.279 propdec 15.877 live 11086 learns 9610
+COREGAP 130000 level 21.862 jump 1.773 trail 0.192 raw 21.406 final 16.184 glue 7.389 dec 5.130 propdec 14.128 live 16614 learns 9425
+COREGAP 140000 level 34.658 jump 1.862 trail 0.352 raw 27.761 final 22.923 glue 8.044 dec 1.958 propdec 31.104 live 13812 learns 8008
+COREGAP 150000 level 25.646 jump 1.169 trail 0.258 raw 40.805 final 29.381 glue 14.951 dec 1.172 propdec 122.492 live 11860 learns 9634
+COREGAP 160000 level 19.425 jump 1.377 trail 0.291 raw 27.716 final 21.045 glue 7.562 dec 1.503 propdec 49.210 live 15985 learns 9652
+COREGAP 170000 level 21.793 jump 1.654 trail 0.252 raw 22.401 final 17.581 glue 5.555 dec 2.306 propdec 30.560 live 17672 learns 9373
+COREGAP 180000 level 25.819 jump 1.518 trail 0.288 raw 36.261 final 27.097 glue 11.107 dec 2.269 propdec 58.071 live 15560 learns 9746
+COREGAP 190000 level 21.006 jump 1.357 trail 0.262 raw 36.996 final 26.029 glue 10.393 dec 2.186 propdec 56.336 live 17949 learns 9873
+COREGAP 200000 level 24.432 jump 1.689 trail 0.369 raw 25.113 final 20.254 glue 7.303 dec 4.695 propdec 23.205 live 17907 learns 9727
+# seed 2 solver o
+COREGAP 10000 level 294.930 jump 24.296 trail 0.217 raw 6.023 final 5.279 glue 5.088 dec 27.004 propdec 1.369 live 2158
+COREGAP 20000 level 153.867 jump 10.572 trail 0.200 raw 6.532 final 5.771 glue 5.200 dec 12.088 propdec 2.529 live 5618
+COREGAP 30000 level 62.601 jump 6.140 trail 0.176 raw 9.858 final 8.099 glue 6.154 dec 7.277 propdec 5.960 live 8580
+COREGAP 40000 level 121.826 jump 8.664 trail 0.250 raw 10.245 final 8.015 glue 6.079 dec 9.527 propdec 5.620 live 11248
+COREGAP 50000 level 175.874 jump 6.904 trail 0.342 raw 14.475 final 11.533 glue 8.137 dec 6.981 propdec 7.537 live 14738
+COREGAP 60000 level 76.262 jump 6.474 trail 0.244 raw 9.869 final 7.774 glue 5.949 dec 8.142 propdec 7.267 live 18378
+COREGAP 70000 level 76.380 jump 9.084 trail 0.248 raw 9.008 final 7.283 glue 5.661 dec 10.780 propdec 5.950 live 15842
+COREGAP 80000 level 68.528 jump 9.417 trail 0.309 raw 9.343 final 7.910 glue 5.691 dec 11.555 propdec 6.291 live 18438
+COREGAP 90000 level 89.974 jump 4.749 trail 0.422 raw 21.253 final 16.641 glue 9.755 dec 5.288 propdec 16.361 live 21280
+COREGAP 100000 level 110.481 jump 5.732 trail 0.480 raw 20.927 final 15.858 glue 9.712 dec 5.788 propdec 14.671 live 25659
+COREGAP 110000 level 112.413 jump 3.736 trail 0.561 raw 25.061 final 19.755 glue 11.178 dec 3.756 propdec 19.716 live 30190
+COREGAP 120000 level 45.229 jump 2.625 trail 0.380 raw 31.805 final 21.039 glue 12.659 dec 2.647 propdec 36.119 live 34458
+COREGAP 130000 level 43.473 jump 3.326 trail 0.312 raw 16.878 final 13.426 glue 8.341 dec 7.936 propdec 14.522 live 38319
+COREGAP 140000 level 25.069 jump 1.997 trail 0.275 raw 20.839 final 15.964 glue 9.524 dec 6.715 propdec 21.524 live 41070
+COREGAP 150000 level 37.928 jump 2.965 trail 0.310 raw 18.999 final 14.639 glue 8.890 dec 6.454 propdec 18.369 live 37703
+COREGAP 160000 level 60.546 jump 2.746 trail 0.416 raw 25.749 final 19.512 glue 10.643 dec 3.502 propdec 32.183 live 40909
+COREGAP 170000 level 95.885 jump 1.895 trail 0.508 raw 29.936 final 24.051 glue 13.071 dec 1.952 propdec 40.646 live 44624
+COREGAP 180000 level 46.777 jump 1.807 trail 0.352 raw 32.443 final 22.919 glue 14.577 dec 1.841 propdec 56.261 live 46563
+COREGAP 190000 level 45.856 jump 1.602 trail 0.387 raw 33.632 final 22.697 glue 13.347 dec 1.613 propdec 74.362 live 55577
+COREGAP 200000 level 67.298 jump 1.945 trail 0.535 raw 33.381 final 24.888 glue 12.140 dec 1.960 propdec 52.801 live 56965
+# seed 2 solver k
+COREGAP 10001 level 489.182 jump 1.684 trail 0.242 raw 6.027 final 5.376 glue 4.259 dec 8.678 propdec 1.184 live 112 learns 263
+COREGAP 20000 level 553.035 jump 2.368 trail 0.340 raw 6.033 final 5.352 glue 4.123 dec 7.911 propdec 1.313 live 335 learns 628
+COREGAP 30000 level 357.555 jump 2.553 trail 0.262 raw 6.337 final 5.804 glue 4.514 dec 6.405 propdec 1.639 live 483 learns 786
+COREGAP 40000 level 148.441 jump 3.460 trail 0.183 raw 9.314 final 8.387 glue 5.819 dec 6.098 propdec 2.813 live 1937 learns 1940
+COREGAP 50000 level 58.817 jump 2.722 trail 0.130 raw 11.528 final 10.213 glue 5.921 dec 5.650 propdec 4.318 live 3453 learns 3741
+COREGAP 60000 level 48.326 jump 2.175 trail 0.153 raw 16.994 final 13.206 glue 6.879 dec 4.067 propdec 9.744 live 4074 learns 6206
+COREGAP 70002 level 142.319 jump 3.248 trail 0.361 raw 10.104 final 8.777 glue 5.339 dec 4.466 propdec 3.685 live 4006 learns 2435
+COREGAP 80000 level 85.158 jump 2.219 trail 0.334 raw 21.227 final 17.423 glue 9.679 dec 2.613 propdec 12.779 live 6596 learns 5307
+COREGAP 90000 level 42.988 jump 2.662 trail 0.219 raw 15.343 final 12.831 glue 6.237 dec 5.122 propdec 9.243 live 7192 learns 5900
+COREGAP 100000 level 30.901 jump 1.907 trail 0.210 raw 25.958 final 20.023 glue 9.466 dec 4.319 propdec 18.826 live 10253 learns 7826
+COREGAP 110001 level 23.001 jump 1.570 trail 0.190 raw 30.510 final 22.766 glue 10.282 dec 3.124 propdec 26.507 live 7624 learns 9427
+COREGAP 120000 level 29.070 jump 1.894 trail 0.271 raw 20.869 final 16.356 glue 6.680 dec 3.914 propdec 14.488 live 9552 learns 8820
+COREGAP 130000 level 37.703 jump 1.821 trail 0.294 raw 40.336 final 28.860 glue 12.843 dec 2.040 propdec 43.212 live 14780 learns 8168
+COREGAP 140000 level 22.212 jump 1.540 trail 0.263 raw 25.064 final 19.122 glue 7.374 dec 2.045 propdec 30.693 live 11878 learns 9174
+COREGAP 150000 level 24.802 jump 1.646 trail 0.348 raw 21.539 final 17.548 glue 5.206 dec 2.029 propdec 22.098 live 14009 learns 8969
+COREGAP 160000 level 21.346 jump 1.323 trail 0.230 raw 34.193 final 24.098 glue 11.576 dec 1.578 propdec 58.442 live 19047 learns 9792
+COREGAP 170000 level 24.216 jump 1.443 trail 0.221 raw 35.526 final 24.840 glue 12.675 dec 2.729 propdec 37.882 live 13690 learns 9816
+COREGAP 180000 level 20.552 jump 1.659 trail 0.252 raw 23.077 final 17.643 glue 7.262 dec 4.364 propdec 16.934 live 15885 learns 9761
+COREGAP 190000 level 21.954 jump 1.616 trail 0.227 raw 25.599 final 18.305 glue 8.242 dec 4.463 propdec 18.595 live 20427 learns 9822
+COREGAP 200000 level 26.196 jump 1.431 trail 0.248 raw 33.783 final 24.601 glue 11.808 dec 2.558 propdec 39.489 live 18967 learns 9848
+# seed 3 solver o
+COREGAP 10000 level 324.541 jump 27.051 trail 0.232 raw 6.050 final 5.313 glue 5.110 dec 30.239 propdec 1.374 live 2183
+COREGAP 20000 level 230.871 jump 12.862 trail 0.239 raw 6.284 final 5.530 glue 5.218 dec 13.877 propdec 2.253 live 5133
+COREGAP 30000 level 155.665 jump 11.568 trail 0.224 raw 7.296 final 6.555 glue 5.727 dec 12.730 propdec 2.782 live 6702
+COREGAP 40000 level 104.973 jump 7.216 trail 0.208 raw 9.410 final 8.070 glue 6.298 dec 10.099 propdec 5.841 live 10025
+COREGAP 50000 level 153.189 jump 8.322 trail 0.285 raw 11.415 final 8.855 glue 6.399 dec 8.372 propdec 5.821 live 10822
+COREGAP 60000 level 125.364 jump 9.149 trail 0.266 raw 9.203 final 7.717 glue 6.193 dec 9.555 propdec 4.607 live 14732
+COREGAP 70000 level 106.776 jump 10.278 trail 0.288 raw 7.262 final 6.307 glue 5.449 dec 12.853 propdec 4.525 live 15365
+COREGAP 80000 level 108.539 jump 13.743 trail 0.337 raw 8.135 final 7.192 glue 5.846 dec 19.390 propdec 5.455 live 18903
+COREGAP 90000 level 114.409 jump 10.295 trail 0.394 raw 11.381 final 9.864 glue 7.138 dec 16.439 propdec 7.177 live 20206
+COREGAP 100000 level 116.024 jump 5.418 trail 0.456 raw 20.567 final 17.370 glue 10.976 dec 5.467 propdec 14.190 live 25827
+COREGAP 110000 level 94.226 jump 3.082 trail 0.488 raw 28.129 final 22.971 glue 12.970 dec 3.100 propdec 24.360 live 31009
+COREGAP 120000 level 94.195 jump 2.403 trail 0.503 raw 27.813 final 22.243 glue 11.957 dec 2.432 propdec 35.894 live 35140
+COREGAP 130000 level 51.563 jump 3.018 trail 0.321 raw 16.726 final 13.669 glue 8.591 dec 9.144 propdec 13.380 live 39539
+COREGAP 140000 level 38.184 jump 2.762 trail 0.292 raw 17.329 final 14.569 glue 8.923 dec 12.118 propdec 13.831 live 41515
+COREGAP 150000 level 39.118 jump 2.388 trail 0.301 raw 19.071 final 16.128 glue 9.532 dec 10.859 propdec 14.266 live 38109
+COREGAP 160000 level 94.123 jump 2.222 trail 0.493 raw 28.068 final 23.432 glue 12.223 dec 2.292 propdec 39.989 live 41827
+COREGAP 170000 level 73.709 jump 1.867 trail 0.417 raw 44.176 final 35.374 glue 24.629 dec 1.892 propdec 52.669 live 44896
+COREGAP 180000 level 74.748 jump 1.567 trail 0.439 raw 41.432 final 32.624 glue 20.782 dec 1.587 propdec 63.583 live 46597
+COREGAP 190000 level 58.438 jump 1.357 trail 0.492 raw 33.989 final 27.350 glue 14.069 dec 1.368 propdec 67.956 live 56110
+COREGAP 200000 level 54.242 jump 1.546 trail 0.454 raw 33.035 final 25.532 glue 13.152 dec 1.558 propdec 61.399 live 56435
+# seed 3 solver k
+COREGAP 10002 level 559.778 jump 1.640 trail 0.282 raw 5.744 final 5.172 glue 3.899 dec 9.163 propdec 1.216 live 134 learns 308
+COREGAP 20000 level 605.893 jump 2.369 trail 0.378 raw 6.225 final 5.663 glue 4.480 dec 7.316 propdec 1.329 live 282 learns 519
+COREGAP 30001 level 311.873 jump 2.520 trail 0.252 raw 6.763 final 6.117 glue 4.172 dec 6.014 propdec 1.848 live 560 learns 1057
+COREGAP 40001 level 185.484 jump 2.291 trail 0.218 raw 7.732 final 6.681 glue 4.178 dec 4.097 propdec 2.487 live 1448 learns 1420
+COREGAP 50000 level 216.097 jump 2.667 trail 0.249 raw 11.724 final 9.290 glue 5.447 dec 4.964 propdec 3.754 live 1974 learns 2563
+COREGAP 60001 level 127.433 jump 2.793 trail 0.221 raw 11.723 final 9.236 glue 6.022 dec 5.900 propdec 3.711 live 1279 learns 2822
+COREGAP 70002 level 91.097 jump 2.609 trail 0.230 raw 12.457 final 10.709 glue 6.042 dec 4.528 propdec 6.043 live 3726 learns 3639
+COREGAP 80000 level 186.538 jump 2.545 trail 0.360 raw 19.839 final 16.304 glue 9.594 dec 4.853 propdec 10.228 live 6619 learns 5284
+COREGAP 90000 level 24.570 jump 2.025 trail 0.129 raw 17.724 final 13.395 glue 7.092 dec 6.077 propdec 11.652 live 8193 learns 7835
+COREGAP 100000 level 143.373 jump 2.387 trail 0.455 raw 20.697 final 16.240 glue 8.403 dec 3.019 propdec 10.283 live 8844 learns 5002
+COREGAP 110000 level 55.145 jump 1.586 trail 0.403 raw 24.533 final 18.819 glue 9.176 dec 1.621 propdec 31.756 live 7747 learns 8617
+COREGAP 120000 level 37.518 jump 1.614 trail 0.267 raw 25.013 final 20.080 glue 8.977 dec 1.627 propdec 28.354 live 8925 learns 7594
+COREGAP 130000 level 22.174 jump 1.773 trail 0.198 raw 21.985 final 17.045 glue 7.442 dec 3.873 propdec 16.369 live 14114 learns 9070
+COREGAP 140000 level 18.943 jump 1.576 trail 0.193 raw 24.350 final 17.606 glue 7.316 dec 3.219 propdec 20.710 live 14734 learns 9430
+COREGAP 150000 level 28.070 jump 1.386 trail 0.285 raw 41.113 final 29.648 glue 13.168 dec 1.783 propdec 71.987 live 14374 learns 9254
+COREGAP 160000 level 21.137 jump 1.473 trail 0.359 raw 23.323 final 18.911 glue 4.997 dec 1.599 propdec 28.552 live 19262 learns 9127
+COREGAP 170000 level 20.420 jump 1.551 trail 0.249 raw 25.179 final 19.176 glue 6.244 dec 2.223 propdec 27.667 live 17079 learns 9658
+COREGAP 180000 level 30.995 jump 1.198 trail 0.258 raw 36.310 final 28.553 glue 14.656 dec 1.204 propdec 92.154 live 14783 learns 9826
+COREGAP 190000 level 27.077 jump 1.465 trail 0.254 raw 33.159 final 25.601 glue 11.975 dec 2.613 propdec 44.054 live 17626 learns 9826
+COREGAP 200000 level 23.131 jump 1.756 trail 0.262 raw 24.687 final 18.774 glue 7.629 dec 5.154 propdec 21.335 live 18066 learns 9737
+# seed 4 solver o
+COREGAP 10000 level 373.568 jump 26.322 trail 0.240 raw 6.042 final 5.361 glue 5.226 dec 28.442 propdec 1.337 live 2040
+COREGAP 20000 level 187.864 jump 11.430 trail 0.204 raw 6.746 final 5.997 glue 5.464 dec 12.938 propdec 2.492 live 5507
+COREGAP 30000 level 90.052 jump 8.644 trail 0.166 raw 8.736 final 7.905 glue 6.415 dec 11.713 propdec 4.486 live 8883
+COREGAP 40000 level 81.851 jump 6.895 trail 0.213 raw 14.410 final 12.485 glue 8.279 dec 7.784 propdec 7.072 live 13055
+COREGAP 50000 level 53.711 jump 4.609 trail 0.178 raw 17.835 final 15.022 glue 9.753 dec 6.796 propdec 10.218 live 16143
+COREGAP 60000 level 25.631 jump 1.508 trail 0.126 raw 22.674 final 18.432 glue 11.548 dec 4.451 propdec 19.410 live 21900
+COREGAP 70000 level 44.781 jump 3.744 trail 0.196 raw 23.404 final 17.896 glue 10.879 dec 3.770 propdec 17.177 live 22951
+COREGAP 80000 level 53.643 jump 3.764 trail 0.227 raw 20.888 final 15.667 glue 9.031 dec 3.782 propdec 17.445 live 27234
+COREGAP 90000 level 44.371 jump 1.931 trail 0.202 raw 21.693 final 14.862 glue 7.473 dec 2.604 propdec 29.773 live 27824
+COREGAP 100000 level 62.533 jump 4.278 trail 0.283 raw 14.933 final 11.914 glue 6.434 dec 5.171 propdec 12.250 live 31435
+COREGAP 110000 level 63.971 jump 5.187 trail 0.302 raw 16.689 final 13.682 glue 6.727 dec 6.788 propdec 11.576 live 34897
+COREGAP 120000 level 34.186 jump 3.384 trail 0.277 raw 19.856 final 15.168 glue 7.580 dec 5.723 propdec 18.239 live 37420
+COREGAP 130000 level 39.172 jump 3.951 trail 0.263 raw 22.558 final 15.895 glue 8.659 dec 7.316 propdec 17.397 live 41238
+COREGAP 140000 level 42.694 jump 2.718 trail 0.312 raw 31.453 final 22.373 glue 11.934 dec 3.576 propdec 31.885 live 40338
+COREGAP 150000 level 37.525 jump 1.669 trail 0.289 raw 38.577 final 26.036 glue 14.222 dec 1.682 propdec 65.736 live 39740
+COREGAP 160000 level 28.627 jump 1.380 trail 0.269 raw 37.056 final 25.012 glue 13.622 dec 1.391 propdec 99.620 live 39639
+COREGAP 170000 level 46.755 jump 2.066 trail 0.308 raw 38.011 final 28.967 glue 16.858 dec 2.087 propdec 46.680 live 41902
+COREGAP 180000 level 32.655 jump 1.531 trail 0.301 raw 38.863 final 27.910 glue 12.765 dec 1.536 propdec 71.245 live 43590
+COREGAP 190000 level 48.047 jump 1.869 trail 0.328 raw 36.253 final 26.250 glue 12.409 dec 1.876 propdec 61.861 live 52843
+COREGAP 200000 level 35.713 jump 3.043 trail 0.383 raw 28.566 final 20.816 glue 9.393 dec 3.051 propdec 23.094 live 53902
+# seed 4 solver k
+COREGAP 10000 level 478.651 jump 1.767 trail 0.251 raw 6.053 final 5.432 glue 4.346 dec 10.027 propdec 1.189 live 104 learns 266
+COREGAP 20000 level 439.843 jump 2.673 trail 0.275 raw 5.907 final 5.338 glue 4.203 dec 7.060 propdec 1.421 live 288 learns 453
+COREGAP 30000 level 264.058 jump 2.400 trail 0.204 raw 6.057 final 5.414 glue 4.012 dec 4.130 propdec 1.944 live 596 learns 931
+COREGAP 40000 level 206.763 jump 2.667 trail 0.202 raw 7.235 final 6.462 glue 4.319 dec 4.978 propdec 3.169 live 2295 learns 2197
+COREGAP 50002 level 206.630 jump 2.613 trail 0.289 raw 8.867 final 7.907 glue 4.734 dec 5.097 propdec 3.493 live 2285 learns 2225
+COREGAP 60001 level 200.452 jump 3.198 trail 0.318 raw 15.432 final 10.622 glue 5.891 dec 4.673 propdec 5.146 live 1067 learns 3758
+COREGAP 70000 level 122.504 jump 3.413 trail 0.260 raw 10.533 final 9.000 glue 5.415 dec 4.817 propdec 3.198 live 2642 learns 2241
+COREGAP 80000 level 152.375 jump 3.825 trail 0.343 raw 9.452 final 8.356 glue 5.382 dec 4.388 propdec 4.088 live 3691 learns 2407
+COREGAP 90002 level 57.277 jump 3.098 trail 0.171 raw 12.622 final 10.404 glue 6.018 dec 6.883 propdec 6.724 live 5631 learns 5016
+COREGAP 100000 level 91.952 jump 2.755 trail 0.361 raw 17.054 final 13.896 glue 6.879 dec 3.592 propdec 8.529 live 7296 learns 4465
+COREGAP 110000 level 37.527 jump 1.793 trail 0.276 raw 21.871 final 17.100 glue 7.642 dec 2.896 propdec 17.563 live 9122 learns 7595
+COREGAP 120000 level 19.931 jump 1.800 trail 0.165 raw 20.550 final 15.158 glue 7.145 dec 5.198 propdec 13.721 live 10619 learns 9026
+COREGAP 130000 level 21.600 jump 1.459 trail 0.184 raw 27.420 final 18.909 glue 9.290 dec 2.959 propdec 22.597 live 15989 learns 9232
+COREGAP 140000 level 16.201 jump 1.138 trail 0.174 raw 28.251 final 19.190 glue 8.584 dec 1.143 propdec 57.595 live 12693 learns 9755
+COREGAP 150000 level 12.983 jump 1.194 trail 0.171 raw 27.007 final 17.441 glue 7.316 dec 1.264 propdec 50.608 live 12607 learns 9830
+COREGAP 160000 level 17.185 jump 1.482 trail 0.265 raw 23.674 final 17.310 glue 5.499 dec 1.875 propdec 27.663 live 17524 learns 9235
+COREGAP 170000 level 24.890 jump 1.587 trail 0.325 raw 21.402 final 16.770 glue 5.332 dec 1.806 propdec 25.645 live 15318 learns 9301
+COREGAP 180000 level 44.587 jump 1.461 trail 0.416 raw 36.598 final 27.526 glue 13.358 dec 1.486 propdec 76.877 live 14597 learns 9696
+COREGAP 190000 level 20.213 jump 1.558 trail 0.238 raw 30.263 final 21.534 glue 9.117 dec 3.665 propdec 29.120 live 17909 learns 9819
+# seed 5 solver o
+COREGAP 10000 level 339.468 jump 26.518 trail 0.225 raw 6.054 final 5.382 glue 5.237 dec 28.120 propdec 1.357 live 2140
+COREGAP 20000 level 107.136 jump 10.071 trail 0.149 raw 6.454 final 5.684 glue 5.247 dec 10.407 propdec 2.535 live 5570
+COREGAP 30000 level 171.028 jump 10.949 trail 0.241 raw 7.395 final 6.470 glue 5.616 dec 11.580 propdec 3.024 live 7780
+COREGAP 40000 level 97.388 jump 10.039 trail 0.204 raw 7.068 final 6.189 glue 5.234 dec 11.965 propdec 3.480 live 9900
+COREGAP 50000 level 178.030 jump 9.169 trail 0.349 raw 11.326 final 9.721 glue 6.968 dec 9.489 propdec 5.090 live 12400
+COREGAP 60000 level 130.394 jump 7.036 trail 0.326 raw 14.103 final 11.471 glue 7.551 dec 7.335 propdec 7.010 live 17687
+COREGAP 70000 level 101.383 jump 9.822 trail 0.274 raw 9.079 final 8.090 glue 6.132 dec 15.636 propdec 5.754 live 17523
+COREGAP 80000 level 135.392 jump 12.662 trail 0.383 raw 9.173 final 7.928 glue 6.048 dec 18.121 propdec 5.987 live 20062
+COREGAP 90000 level 97.342 jump 6.622 trail 0.409 raw 20.699 final 17.267 glue 10.367 dec 7.168 propdec 9.939 live 22486
+COREGAP 100000 level 78.636 jump 5.955 trail 0.501 raw 15.248 final 12.831 glue 8.341 dec 5.971 propdec 12.240 live 25923
+COREGAP 110000 level 89.567 jump 3.835 trail 0.490 raw 25.308 final 20.892 glue 11.553 dec 3.908 propdec 21.528 live 31274
+COREGAP 120000 level 87.211 jump 2.623 trail 0.487 raw 33.269 final 25.871 glue 15.968 dec 2.890 propdec 33.889 live 36175
+COREGAP 130000 level 34.307 jump 3.695 trail 0.290 raw 14.502 final 12.266 glue 7.671 dec 10.291 propdec 13.588 live 40216
+COREGAP 140000 level 35.157 jump 3.425 trail 0.313 raw 18.543 final 15.075 glue 9.175 dec 11.087 propdec 16.840 live 41849
+COREGAP 150000 level 37.972 jump 3.084 trail 0.333 raw 20.568 final 16.718 glue 9.696 dec 8.915 propdec 17.615 live 38818
+COREGAP 160000 level 73.659 jump 1.823 trail 0.502 raw 39.704 final 30.627 glue 17.066 dec 1.864 propdec 68.947 live 43075
+COREGAP 170000 level 76.061 jump 1.354 trail 0.536 raw 47.626 final 35.192 glue 19.902 dec 1.360 propdec 88.340 live 45584
+COREGAP 180000 level 65.939 jump 1.345 trail 0.518 raw 35.462 final 23.888 glue 11.131 dec 1.353 propdec 86.904 live 47023
+COREGAP 190000 level 63.282 jump 1.302 trail 0.458 raw 31.156 final 24.543 glue 10.655 dec 1.314 propdec 79.132 live 56305
+COREGAP 200000 level 60.100 jump 1.217 trail 0.464 raw 42.472 final 31.787 glue 16.227 dec 1.224 propdec 93.478 live 58322
+# seed 5 solver k
+COREGAP 10002 level 450.989 jump 1.948 trail 0.230 raw 7.050 final 6.331 glue 4.915 dec 7.852 propdec 1.278 live 211 learns 402
+COREGAP 20000 level 326.577 jump 2.193 trail 0.229 raw 10.862 final 9.464 glue 6.245 dec 6.572 propdec 1.788 live 761 learns 1413
+COREGAP 30002 level 359.028 jump 2.725 trail 0.305 raw 8.035 final 6.875 glue 4.186 dec 7.469 propdec 1.681 live 548 learns 1125
+COREGAP 40000 level 289.606 jump 3.172 trail 0.315 raw 6.606 final 6.054 glue 4.632 dec 4.308 propdec 2.179 live 1138 learns 1121
+COREGAP 50002 level 213.004 jump 2.602 trail 0.231 raw 8.305 final 6.529 glue 4.133 dec 7.763 propdec 2.158 live 1417 learns 1499
+COREGAP 60001 level 236.030 jump 2.978 trail 0.350 raw 11.791 final 9.784 glue 6.592 dec 4.102 propdec 3.863 live 1477 learns 2565
+COREGAP 70001 level 118.947 jump 3.740 trail 0.215 raw 6.778 final 6.021 glue 4.187 dec 7.168 propdec 2.837 live 2678 learns 2233
+COREGAP 80000 level 154.228 jump 3.677 trail 0.326 raw 12.475 final 11.198 glue 7.670 dec 4.448 propdec 5.605 live 4495 learns 3142
+COREGAP 90000 level 70.190 jump 3.909 trail 0.206 raw 9.499 final 8.585 glue 5.499 dec 9.834 propdec 5.260 live 5753 learns 4307
+COREGAP 100000 level 60.878 jump 3.208 trail 0.234 raw 14.207 final 12.753 glue 7.130 dec 8.406 propdec 6.679 live 8198 learns 4993
+COREGAP 110000 level 42.047 jump 1.579 trail 0.331 raw 22.981 final 18.680 glue 7.562 dec 1.601 propdec 26.639 live 8759 learns 7842
+COREGAP 120000 level 23.122 jump 1.745 trail 0.190 raw 23.260 final 18.929 glue 7.600 dec 4.486 propdec 15.326 live 11287 learns 9248
+COREGAP 130000 level 20.010 jump 1.812 trail 0.148 raw 20.368 final 15.485 glue 7.560 dec 5.365 propdec 13.729 live 16260 learns 9559
+COREGAP 140000 level 26.615 jump 1.279 trail 0.257 raw 41.880 final 30.338 glue 13.422 dec 1.886 propdec 67.889 live 12933 learns 9724
+COREGAP 150000 level 22.392 jump 1.413 trail 0.229 raw 34.727 final 25.566 glue 10.684 dec 1.554 propdec 67.234 live 11636 learns 9572
+COREGAP 160000 level 26.215 jump 1.796 trail 0.289 raw 19.959 final 16.105 glue 5.456 dec 2.350 propdec 21.814 live 17086 learns 8886
+COREGAP 170000 level 20.285 jump 1.423 trail 0.256 raw 26.170 final 20.128 glue 7.271 dec 1.884 propdec 34.649 live 17879 learns 9719
+COREGAP 180000 level 26.165 jump 1.221 trail 0.269 raw 41.549 final 30.767 glue 13.910 dec 1.354 propdec 101.771 live 13114 learns 9928
+COREGAP 190000 level 21.241 jump 1.607 trail 0.272 raw 22.690 final 17.780 glue 7.108 dec 4.059 propdec 16.958 live 17253 learns 9833
+COREGAP 200000 level 22.859 jump 1.733 trail 0.237 raw 24.885 final 19.222 glue 8.034 dec 4.862 propdec 21.817 live 17932 learns 9753

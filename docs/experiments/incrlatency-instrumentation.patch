@@ -1,0 +1,59 @@
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -798,6 +798,7 @@
+ 
+     /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
+     pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
++        let measure_start = Instant::now();
+         if let Some(latch) = &self.callback_latch {
+             latch.store(false, Ordering::Relaxed);
+         }
+@@ -814,6 +815,7 @@
+         let internal_assumptions: Vec<_> = assumptions.iter().map(|&lit| self.internal_lit(lit)).collect();
+         // Eliminated variables in the assumptions come back before any search.
+         self.restore_literals(&internal_assumptions);
++        let measure_restore = measure_start.elapsed();
+         if self.config.lucky
+             && assumptions.is_empty()
+             && self.work_limit.is_none()
+@@ -830,7 +832,9 @@
+         if self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed)) {
+             return Status::Unknown;
+         }
+-        if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
++        let pre_status = self.preprocess_with_assumptions(&internal_assumptions);
++        let measure_pre = measure_start.elapsed();
++        if let Some(status) = pre_status {
+             self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
+             self.assumptions.clear();
+             return status;
+@@ -842,6 +846,7 @@
+                 Episode::Done(status) => break status,
+             }
+         };
++        let measure_search = measure_start.elapsed();
+         self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
+         self.cancel_until(0);
+         if status == Status::Unsat && !self.failed.is_empty() && self.failed_needs_remap() {
+@@ -857,6 +862,7 @@
+         if let Some(p) = &mut self.proof {
+             p.flush();
+         }
++        eprintln!("ATTR {} {} {} {}", self.stats.solves, measure_restore.as_nanos(), measure_pre.as_nanos(), measure_search.as_nanos());
+         status
+     }
+ 
+--- a/crates/sat-ipasir/src/lib.rs
++++ b/crates/sat-ipasir/src/lib.rs
+@@ -112,6 +112,11 @@
+         return 0;
+     }
+     let status = ctx.solver.solve_with_assumptions(&ctx.assumptions);
++    let s = ctx.solver.stats();
++    eprintln!("COUNTERS {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
++        s.solves, s.conflicts, s.decisions, s.propagations, s.restarts, s.probe_rounds,
++        s.vivify_rounds, s.subsume_rounds, s.eliminate_rounds, s.factor_ticks, s.eliminate_restored,
++        s.garbage_collections, s.reductions, s.mode_switches, s.vivify_ticks, s.probe_ticks, s.subsume_ticks);
+     ctx.assumptions.clear();
+     ctx.status = Some(status);
+     match status {
