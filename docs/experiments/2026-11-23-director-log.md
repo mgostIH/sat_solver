@@ -218,3 +218,26 @@ Lucky passes and will be merged after its review. Random sequences reshuffle SAT
 **IPASIR (`ipasir`, `df5d74b`): review says merge after four fixes.** A termination request seen inside a pass is not latched for the rest of the solve; the `.icnf` replay parser splits on lines instead of zero terminators; assumptions survive a solve that returned early on an unfinished clause; a sparse variable number allocates all smaller ones. What passed: 4,440 statuses in randomised C-ABI sessions against fresh kissat solves, 886 failed-assumption sets, 3,514 exported learnt clauses implied by the user's formula, 2,000 replayed queries agreeing with CaDiCaL, identical search counters with hooks unset. Fixes are queued for the next free subagent slot. A side finding: variable elimination deduplicates resolvents with SipHash, 1.5–4.8% of instructions in short runs.
 
 **Hard-frontier tooling, stage 2: review says do not merge yet.** The PReLearn wrapper passes a spurious empty clause to kissat on a trivial satisfiable formula (false UNSAT), and the standalone OPB translator reads past the DIMACS end marker. The reviewer found no spurious empty clause in the three perfect-matching PR runs, and recounted every table cell of the note from the raw records. Consequence for the screen-2 table above: the PR column is weaker evidence than the cutting-planes column until the PR refutations are checked with dpr-trim. Fixes queued.
+
+## 18:00 Lucky phases merged; where the random-circuits and congruence costs come from
+
+**Merged `satgap@ff9a056`** (merge `148af83`): lucky phases on by default, `--randec` opt-in. The review of `bd29602` found three defects: lucky ran before pending root assignments were propagated (debug assertion on an incremental resume after a conflict-limited solve), its work limit was not enforced inside propagation or before the state copy, and a random sequence could start one level too deep. All three were fixed with regression tests, and the reviewer re-checked the fix: the reproducers pass, an expired deadline or termination request discards a tentative model, and a failed attempt leaves every shared counter identical to `--no-lucky` on four instances. After the merge 139 tests pass and all 67 SAT instances that the gated binary solved in under 1 s are still solved, including the three gains. Main solves 255 of 292 on `dev-race` by the gate above (the gate ran `bd29602`; the fix only restricts when lucky runs).
+
+**Random-circuits (5 SAT instances kissat solves and we do not): the missing mechanism is vivification of irredundant clauses** (`SatGap`). Ablation in kissat on `adf6dacd`: with only irredundant vivification it solves in 268k conflicts; with it disabled it times out at 749k. Transfer: kissat's formula after 100k and 200k conflicts has 62.6k and 33.8k clauses instead of 192k, and our solver solves those in 4.0 s and 2.2 s, with models that satisfy the original. The reverse transfer fails: plain focused kissat times out on our preprocessed formula. So the formula, not the search, is what differs. Implementation is in progress.
+
+**Start-up subsumption on dense formulas** (`SatGap`): on subsumptiontest `0c9da400` the first round visits 146.8M occurrence-list entries and 5,487 pass the signature test, but the clause header was loaded before the signature was compared. Comparing the cached signature first gives 2.79 s → 0.28 s with identical subsumed, strengthened and tick counts. Not yet committed.
+
+**Why congruence costs conflicts** (`Closure`), measured on two UNSAT instances whose search is deterministic for us (crypto-cbmc `bd4d39`: 25,120 conflicts without, 65,700 with; `5ba5f8`: 318,985 and 401,379):
+
+| Variant | `bd4d39` | `5ba5f8` |
+|---|---:|---:|
+| no congruence | 25,120 | 318,985 |
+| congruence as merged on the branch | 65,700 | 401,379 |
+| + forced subsumption after the rewrite | 65,700 | 324,722 |
+| + representatives moved to the queue position of the merged variables | 36,798 | 338,810 |
+| representative = largest index | 40,359 | 369,237 |
+| factor + eliminate before congruence | 20,569 | 315,631 |
+
+The last row beats the baseline on both but leaves all four congruence showcase instances unsolved in 30 s, because elimination destroys the gates first. Kissat with congruence is faster on `bd4d39` on three seeds, so the cost is ours, and queue position explains most but not all of it. On a third instance (parity-games `9962b2bc`, SAT) a build that derives and logs the 147 merges without applying them reproduces the no-congruence search exactly (22,564 conflicts; 78,596–259,861 with the rewrite), so the cost comes from the rewrite and not from the derivation. Study continues.
+
+**A measurement flaw found on the way:** on these instances our `--seed` gives the same conflict count for all five seeds; it only matters once a randomised component (walk, random sequences) runs. Seed repetitions therefore under-sample our solver's variation, and the "20 of 155" figure of the 16:45 entry contains fewer independent runs than it appears to. Perturb by scrambling the formula in the next study.
