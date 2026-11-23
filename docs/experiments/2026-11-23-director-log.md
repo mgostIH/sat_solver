@@ -284,3 +284,28 @@ Gate for the two `satgap` commits on `dev-race`, 20 s, incumbent = main `148af83
 | + `--vivify-irredundant` (`0fa77d2`) | 254 | 120 | 134 | 10.4 | 4.5 | 7 / 8 | 1.07 / 0.96 |
 
 Irredundant vivification as first written is not a default: it reshuffles SAT instances and gains nothing net, although it takes the five random-circuits targets from 4 to 10 solved of 15 runs. `SatGap` measured why it is weaker than kissat's on `adf6dacd`: after 100k and 200k conflicts we still have 182k clauses where kissat has 62.6k and 33.8k. In kissat 113,690 and 137,252 vivified clauses were *deleted* because a reason clause met during the propagation subsumes them, 109,665 and 128,437 were shortened, and only 2,649 and 8,091 were removed as asymmetric tautologies. Scratch builds of kissat: without the ordering of literals and candidates that lets consecutive clauses reuse the trail it keeps 137k and 86k clauses; without asymmetric deletion or without conflict analysis the counts barely change. So the two mechanisms to build are subsumption by the reason clause and ordering with trail reuse. In progress, together with the review's finding that candidate collection is not charged to the budget.
+
+## 18:20 Would more inference help if it were free? (GPU question) And: scrambles as the noise yardstick
+
+**Question.** A GPU cannot run the search loop; the plausible role is to supply inprocessing inference (vivification, probing, sweeping candidates) at a rate the CPU cannot afford. Before building anything: does kissat need fewer conflicts when given ten times its inprocessing effort? If not, cheaper inference of these kinds has no prize beyond the time kissat already spends on it.
+
+Method: `/tmp/effort_prize.py` (throwaway runner: kissat 4.0.4, `--time=60`, conflicts and process time parsed from its statistics), all 292 `dev-race` instances, 12 jobs under the machine lock. Arms: default; `--vivifyeffort=1000` (10×); and all of `--vivifyeffort=1000 --sweepeffort=1000 --backboneeffort=200 --transitiveeffort=200 --substituteeffort=100 --forwardeffort=1000`. Raw: `runs/effort-prize-2026-11-23-dev-race.jsonl`. Conflict counts do not depend on machine load; the process times were taken with two agents active.
+
+| Arm | Solved in 60 s | Process time, all instances | Conflicts to answer vs default: median | geometric mean, SAT | geometric mean, UNSAT | instances below 0.5× / above 2× |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 292 | 0.23 h | — | — | — | — |
+| vivification 10× | 288 | 0.43 h | 1.00 | 1.22 | 1.04 | 18 / 33 |
+| all inprocessing 10× | 287 | 0.52 h | 1.00 | 1.09 | 0.98 | 27 / 33 |
+
+(Ratios over the 201–202 instances both arms solve with at least 1,000 conflicts in the default arm.)
+
+Ten times the inference does not reduce the search on this set: the median instance needs the same number of conflicts, UNSAT instances are within 4%, and SAT instances scatter in both directions. Limits: the set consists of instances default kissat solves within 20 s, so it cannot show instances that only more inference would solve; a 37-instance sample of `dev-hard` (kissat's 60 s timeouts) at 120 s is running for that. Until that says otherwise, the GPU case rests on (a) making the existing inprocessing share cheaper, bounded by the 7–48% kissat spends there, and (b) batch workloads from incremental use (sibling queries, cached models), which this experiment does not address.
+
+**Scrambles.** `Closure` closed the congruence question with ten renamed and permuted copies per instance instead of seeds (which do not perturb our solver in short runs):
+
+| Instance | Conflicts without congruence: median (range) | With congruence, closure seeded by binary equivalences |
+|---|---|---|
+| crypto-cbmc `bd4d39` | 26,114 (24,533–35,448) | 25,418 (17,987–35,630) |
+| `5ba5f8` | 342,886 (312,915–398,227) | 355,059 (281,938–367,715) |
+
+Two things follow. The fix was the missing merges (ours 1,152 gate merges where kissat has 6,270 on `bd4d39`, because the 560 binary equivalences were found after closure instead of seeding it); with them the counts match kissat's exactly and the cost disappears into the noise. And the noise is large: the same formula under renaming ranges over ±20% in conflicts, so the single-trajectory comparisons earlier in this log (65,700 against 25,120 was real, 35,488 against 25,120 was not) need this yardstick. The UNSAT outcomes of the scramble runs were not proof-checked.

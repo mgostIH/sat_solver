@@ -118,7 +118,7 @@ The reasons are in `docs/experiments/2026-11-23-project-review.md`. CPU time buy
 ## Working alongside other agents
 
 - Use one git worktree per feature (`git worktree add ../sat_solver-<feature> -b <feature>`, then `scripts/setup-worktree.sh ../sat_solver-<feature>`) so concurrent agents do not edit the same checkout. Remove the worktree once it is merged. Commit small and coherent changes, and do not reformat or "fix" code outside your task.
-- One directing agent owns the plan and the merges to main. It runs at most two task subagents at a time.
+- One directing agent owns the plan and the merges to main. It runs at most three task subagents at a time (raised from two by the user on 2026-11-23; reviewers do not count).
 - Every code change gets a reviewer agent before it is committed to main, and so does any complex approach before it is built. For changes to proof logging, clause deletion, inprocessing or incrementality the review is adversarial: give the reviewer the invariants to attack.
 - The director appends what it did, and why, to a dated progress log in `docs/experiments/`.
 - Research branches start with a short plan in `docs/experiments/`: hypothesis, baseline, budget, correctness argument, stop criterion.
