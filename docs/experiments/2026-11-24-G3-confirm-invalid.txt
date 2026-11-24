@@ -1,0 +1,9 @@
+incumbent base: /tmp/sat-hour-c87b8cb/solver {input} (sha256 de55954cf024)
+
+== base-twin: /tmp/sat-hour-c87b8cb/solver {input} (sha256 de55954cf024)
+  dev-confirm /tmp/sat-bench-scr/confirm-s1004: base 53, base-twin 52, +0 -1, net -1
+  dev-confirm pooled: net -1 (+0 -1), sign test p = 1.000, worse one-sided p = 0.500
+  dev-confirm SAT: wall_seconds geo ratio on 20 commonly solved 1.007; PAR-2 ratio 1.141
+  dev-confirm UNSAT: wall_seconds geo ratio on 32 commonly solved 1.022; PAR-2 ratio 1.018
+  dev-confirm families moving by 3 or more: none
+RUN INVALID: twin tolerance exceeded (at most two late differences per copy): dev-confirm /tmp/sat-bench-scr/confirm-s1004: 1 solved-status differences, 0 within 2 s of the limit

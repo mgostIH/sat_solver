@@ -1,0 +1,39 @@
+s1008 1460 solver-worker min 125.0 completion span min 9.814
+s1009 1460 solver-worker min 119.94 completion span min 9.418
+s1010 1460 solver-worker min 122.69 completion span min 9.634
+s1011 1460 solver-worker min 124.09 completion span min 9.727
+
+ fpc net/copy {'s1008': 2, 's1009': 1, 's1010': 0, 's1011': 0} family changes [('crafted-cec', {'s1008': 1, 's1009': 2, 's1010': 2, 's1011': 1}), ('multiplier-circuits', {'s1008': 0, 's1009': 1, 's1010': 2, 's1011': 1}), ('brent-equations', {'s1008': 2, 's1009': -1, 's1010': 1, 's1011': 1}), ('battleship', {'s1008': 0, 's1009': 0, 's1010': -2, 's1011': -1}), ('equivalence-chain-principle', {'s1008': -1, 's1009': 0, 's1010': -1, 's1011': -1})]
+SAT n 596 solved 473 par2 10.949 geo 1.04264
+UNSAT n 572 solved 536 par2 4.3959 geo 0.97508
+all n 1168 solved 1009 par2 7.7398 geo 1.00479
+lost UNSAT (uncertified timing lane) [('s1008', '2e587b60ddaab9f66380b045119e5086', 'xor-chain', 9.92), ('s1008', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 17.321), ('s1010', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 19.218), ('s1010', 'bc71c439e136607aadbbac91cc34d378', 'cellular-automata', 5.433), ('s1011', '199eaa204dc8609b2537f0966566c3e1', 'xor-chain', 9.384), ('s1011', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 18.173)]
+fast proof target count 429
+
+ sweep net/copy {'s1008': -1, 's1009': 6, 's1010': 2, 's1011': -3} family changes [('multiplier-circuits', {'s1008': 2, 's1009': 3, 's1010': 2, 's1011': 1}), ('xor-chain', {'s1008': 0, 's1009': 1, 's1010': 2, 's1011': 0})]
+SAT n 596 solved 469 par2 11.0343 geo 1.02131
+UNSAT n 572 solved 541 par2 4.2869 geo 0.99459
+all n 1168 solved 1010 par2 7.7299 geo 1.00651
+lost UNSAT (uncertified timing lane) [('s1008', '2e587b60ddaab9f66380b045119e5086', 'xor-chain', 9.92), ('s1008', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 17.321), ('s1009', 'bc71c439e136607aadbbac91cc34d378', 'cellular-automata', 1.637), ('s1010', '5ba5f821d8f8891b41a822c9e374dc45', 'termination-analysis', 17.907), ('s1010', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 19.218), ('s1010', 'bc71c439e136607aadbbac91cc34d378', 'cellular-automata', 5.433), ('s1011', '199eaa204dc8609b2537f0966566c3e1', 'xor-chain', 9.384), ('s1011', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 18.173)]
+fast proof target count 420
+
+ fpc-sweep net/copy {'s1008': 10, 's1009': 1, 's1010': -1, 's1011': 0} family changes [('multiplier-circuits', {'s1008': 2, 's1009': 3, 's1010': 2, 's1011': 1}), ('xor-chain', {'s1008': 1, 's1009': 1, 's1010': 1, 's1011': 0}), ('hamiltonian', {'s1008': 0, 's1009': -2, 's1010': -2, 's1011': 0}), ('equivalence-chain-principle', {'s1008': -1, 's1009': 0, 's1010': -1, 's1011': -1})]
+SAT n 596 solved 475 par2 10.8113 geo 1.03683
+UNSAT n 572 solved 541 par2 4.2717 geo 1.00235
+all n 1168 solved 1016 par2 7.6087 geo 1.01772
+lost UNSAT (uncertified timing lane) [('s1008', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 17.321), ('s1009', '75cc1f02ed4b8c06553ef579b163e1be', 'set-covering', 17.086), ('s1009', 'bc71c439e136607aadbbac91cc34d378', 'cellular-automata', 1.637), ('s1010', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 19.218), ('s1010', 'bc71c439e136607aadbbac91cc34d378', 'cellular-automata', 5.433), ('s1011', '199eaa204dc8609b2537f0966566c3e1', 'xor-chain', 9.384), ('s1011', '9cd3acdb765c15163bc239ae3a57f880', 'equivalence-chain-principle', 18.173)]
+fast proof target count 428
+
+ base net/copy {'s1008': 0, 's1009': 0, 's1010': 0, 's1011': 0} family changes []
+SAT n 596 solved 464 par2 11.3702 geo 1.0
+UNSAT n 572 solved 542 par2 4.2507 geo 1.0
+all n 1168 solved 1006 par2 7.8836 geo 1.0
+lost UNSAT (uncertified timing lane) []
+fast proof target count 421
+
+ base-twin net/copy {'s1008': -1, 's1009': 0, 's1010': 0, 's1011': -1} family changes []
+SAT n 596 solved 462 par2 11.4162 geo 0.98778
+UNSAT n 572 solved 542 par2 4.2456 geo 1.00045
+all n 1168 solved 1004 par2 7.9046 geo 0.9946
+lost UNSAT (uncertified timing lane) []
+fast proof target count 422

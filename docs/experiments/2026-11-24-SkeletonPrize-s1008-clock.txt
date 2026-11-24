@@ -1,0 +1,5 @@
+compile_start=2026-11-24T19:33:20+01:00
+screen_start=2026-11-24T19:33:20+01:00
+sanity: 5 fixtures passed independent truth-table oracle (both orders)
+elapsed_seconds=4.68 user_seconds=4.24 sys_seconds=0.42 peak_rss_kib=122424 exit_status=0
+screen_end=2026-11-24T19:33:25+01:00
