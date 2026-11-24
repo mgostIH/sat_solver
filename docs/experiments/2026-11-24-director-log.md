@@ -429,3 +429,21 @@ Proof lane for `6f4e236` with `--sweep`: 12 small UNSAT instances verified, then
 Merged as `e9f3954`; main's crates are identical to the branch head. `--sweep` stays off by default; S8b decides whether it goes to a default gate.
 
 ConcolicTrace (spawned 17:15, 2 h minimum) builds the first incremental traces from a real concolic or symbolic-execution workload (research-directions item 2), without root.
+
+## 17:40 S8b: no arm reaches +6; the reviewed sweepenv lost most of S7's gain. S9 asks which fix cost it
+
+Ticks 5.3e9, copies 11 to 14, base B2, binary `sweepenv-6f4e236` (`runs/screen-S8-2026-11-24-s1*.jsonl`):
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−) | SAT / UNSAT tick geo | SAT / UNSAT PAR-2 |
+|---|---|---|---|---|---|---|---|
+| `--sweep` (floor 1M) | −3 | +1 | +5 | −1 | +2 (35/33) | 1.140 / 1.091 | 1.006 / 0.959 |
+| floor 0 | +4 | 0 | +3 | −3 | +4 (35/31) | 1.027 / 0.999 | 0.978 / 0.943 |
+| floor 100k | +2 | 0 | +6 | −4 | +4 (39/35) | 0.984 / 1.035 | 0.968 / 0.979 |
+
+By the 16:51 rule: no arm has net ≥ +6, so no default gate. Sweeping stays opt-in with the merged policy. Removing the floor does what the mechanism said: the tick-time line drops to 1.03 / 1.00.
+
+The pre-review `sweepenv` (`b83899e`) made +21 on the same copies and budget (S7); the reviewed one makes +2. Two review fixes change behaviour on ordinary instances: empty rounds now bump the sweep delay (kissat parity), and per-environment extraction is charged to the round budget (my choice; kissat charges only kitten ticks, sweep.c:53–67). S9 (queued now, `runs/screen-S9-2026-11-24-s1*.jsonl`) runs two scratch variants of main `8b00cdd` on branch `sweepablate`:
+- V1 `ff68449` (sha256 001255d2…): empty rounds halve the delay again;
+- V2 `33b48a8` (sha256 b50f5f64…): extraction is bounded by the remaining allowance but not charged.
+
+Rule fixed now: a variant that recovers ≥ +10 pooled against base names the cost. The shippable fix is then designed around that mechanism and screened again; neither scratch variant is merged as it stands, because V2 reopens the reviewer's worst case.
