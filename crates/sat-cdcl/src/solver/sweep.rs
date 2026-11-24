@@ -104,7 +104,7 @@ impl SweepIndex {
         }
         Self {
             clauses: Vec::new(),
-            occurs: vec![Vec::new(); vars],
+            occurs: vec![Vec::new(); 2 * vars],
             connected: vec![Vec::new(); vars],
             ids: Vec::new(),
             members,
@@ -131,9 +131,15 @@ impl SweepIndex {
             let v = lit.var().index();
             self.connected[v].push(cref);
             if eligible {
-                self.occurs[v].push(id);
+                self.occurs[lit.code()].push(id);
             }
         }
+    }
+
+    fn candidate_occurrences(&self, v: usize, limit: usize) -> usize {
+        let pos = self.occurs[2 * v].len();
+        let neg = self.occurs[2 * v + 1].len();
+        if pos == 0 || neg == 0 || pos > limit || neg > limit { 0 } else { pos + neg }
     }
 
     fn remove(&mut self, cref: ClauseRef, size: usize) {
@@ -380,10 +386,9 @@ impl Solver {
             if level >= depth_limit {
                 continue;
             }
-            for &id in &occurs[global] {
-                if local_clauses.len() >= clause_limit {
-                    break 'expand;
-                }
+            // Like Kissat, allow a whole variable's visits to run past the
+            // clause limit. Put both signs in the environment, in sign order.
+            for &id in occurs[2 * global].iter().chain(&occurs[2 * global + 1]) {
                 self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
                 if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
                     break 'expand;
@@ -397,7 +402,6 @@ impl Solver {
                 scratch.seen[id] = scratch.epoch;
                 let clause = &clauses[id];
                 let mut active_len = 0usize;
-                let mut new = 0usize;
                 let mut skip = false;
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
@@ -411,13 +415,6 @@ impl Solver {
                     }
                     if value == 0 {
                         active_len += 1;
-                        if scratch.ids[lit.var().index()] == usize::MAX {
-                            new += 1;
-                            if vars.len().saturating_add(new) > var_limit {
-                                skip = true;
-                                break;
-                            }
-                        }
                     }
                 }
                 if skip {
@@ -441,6 +438,11 @@ impl Solver {
                     local.push(Lit::from_code((2 * scratch.ids[v] + usize::from(lit.is_negative())) as u32));
                 }
                 local_clauses.push(local);
+                // A clause is copied whole even if its last new variables
+                // push the environment over the variable threshold.
+                if vars.len() >= var_limit {
+                    break 'expand;
+                }
             }
         }
         for lit in &vars {
@@ -756,22 +758,24 @@ impl Solver {
             self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
         }
         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.internal_num_vars() as u64);
+        let vars = self.internal_num_vars() as usize;
+        let occurrence_limit = self.config.sweep_clauses.saturating_mul(1usize << self.sweep_completed.min(5)).min(32768);
         if self.sweep_pending.is_empty() {
-            let mut candidates: Vec<_> = (0..index.occurs.len())
+            let mut candidates: Vec<_> = (0..vars)
                 .filter(|&v| {
-                    !index.occurs[v].is_empty()
+                    index.candidate_occurrences(v, occurrence_limit) != 0
                         && self.vals[2 * v] == 0
                         && self.representatives[2 * v].var().index() == v
                 })
                 .collect();
-            candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
+            candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.candidate_occurrences(v, occurrence_limit), v)));
             for candidate in candidates {
                 self.sweep_pending.schedule(candidate);
             }
         }
         let candidates = self.sweep_pending.len();
         if candidates != 0 {
-            let mut scratch = SweepScratch::new(index.occurs.len(), index.clauses.len());
+            let mut scratch = SweepScratch::new(vars, index.clauses.len());
             while !self.sweep_pending.is_empty()
                 && self.sweep_remaining(start, budget) > 0
                 && !self.sweep_stopped()
@@ -779,7 +783,9 @@ impl Solver {
             {
                 let v = self.sweep_pending.pop().unwrap();
                 visited += 1;
-                if self.vals[2 * v] != 0 || self.representatives[2 * v].var().index() != v || index.occurs[v].is_empty()
+                if self.vals[2 * v] != 0
+                    || self.representatives[2 * v].var().index() != v
+                    || index.candidate_occurrences(v, occurrence_limit) == 0
                 {
                     skipped_assigned += 1;
                     continue;
@@ -800,9 +806,10 @@ impl Solver {
                     break;
                 }
             }
-            if self.sweep_pending.is_empty() {
-                self.sweep_completed = self.sweep_completed.saturating_add(1);
-            }
+        }
+        if self.sweep_pending.is_empty() {
+            // An empty eligible queue still completes a growth cycle.
+            self.sweep_completed = self.sweep_completed.saturating_add(1);
         }
         drop(index);
         self.learnts.retain(|&cref| !self.db.is_deleted(cref));
