@@ -2604,18 +2604,39 @@ mod tests {
     #[test]
     fn kissat_counter_is_set_by_learning_and_ages_while_a_reason() {
         let mut s = Solver::new(Config { reduce_kissat_used: true, ..Config::baseline() });
-        s.ensure_vars(3);
+        s.ensure_vars(7);
         s.new_decision_level();
-        s.assign(lits(&[-1])[0], ClauseRef::NONE);
-        s.assign(lits(&[-2])[0], ClauseRef::NONE);
-        s.learnt = lits(&[3, 1, 2]);
-        s.learn(2);
-        let learnt = *s.learnts.last().unwrap();
-        assert_eq!(s.db.used(learnt), MAX_USED);
-        // The clause is now the reason of 3: it survives reductions while locked but still ages.
+        for lit in lits(&[-1, -2, -3]) {
+            s.assign(lit, ClauseRef::NONE);
+        }
+        // A tier-3 learnt clause, worse ranked than the other candidate below.
+        s.learnt = lits(&[4, 1, 2, 3]);
+        s.learn(9);
+        let reason = *s.learnts.last().unwrap();
+        assert_eq!(s.db.used(reason), MAX_USED);
+        let other = s.db.alloc(&lits(&[5, 6, 7]), true, 7);
+        s.attach(other);
+        s.learnts.push(other);
+        // With two candidates one is deleted, and it would be the reason if it were not locked.
         s.reduce_db();
-        assert!(!s.db.is_deleted(learnt));
-        assert_eq!(s.db.used(learnt), MAX_USED - 1);
+        assert!(!s.db.is_deleted(reason));
+        assert_eq!(s.db.used(reason), MAX_USED - 1);
+    }
+
+    #[test]
+    fn kissat_fraction_truncates_like_kissat() {
+        // Reduction 91 removes 90 - 40 / log10(100) = 70 percent; kissat computes
+        // 90 * (70 / 100) = 62.99... and truncates to 62.
+        let mut s = Solver::new(Config { reduce_fraction_growth: true, ..Config::baseline() });
+        s.ensure_vars(92);
+        for i in 0..90 {
+            let cref = s.db.alloc(&lits(&[1, 2, 3 + i]), true, 7);
+            s.attach(cref);
+            s.learnts.push(cref);
+        }
+        s.stats.reductions = 90;
+        s.reduce_db();
+        assert_eq!(s.learnts.len(), 90 - 62);
     }
 
     /// Runs `rounds` reductions over `n` learnt clauses of one LBD, all just used, and
