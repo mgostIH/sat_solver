@@ -447,3 +447,14 @@ The pre-review `sweepenv` (`b83899e`) made +21 on the same copies and budget (S7
 - V2 `33b48a8` (sha256 b50f5f64…): extraction is bounded by the remaining allowance but not charged.
 
 Rule fixed now: a variant that recovers ≥ +10 pooled against base names the cost. The shippable fix is then designed around that mechanism and screened again; neither scratch variant is merged as it stands, because V2 reopens the reviewer's worst case.
+
+## 17:42 ConcolicTrace merged: first symbolic-execution incremental traces
+
+Two incremental SMT-LIB sessions from a symbolic unit-test generator (VectorCAST/ATG, SMT-LIB 2025 incremental release, QF_ABVFP; CC BY 4.0), bit-blasted by Bitwuzla 0.11.0. The SAT stream is captured from CaDiCaL's native API log and converted to `.icnf`; push/pop map to selector literals that are assumed at each solve and fixed as units at pop. `scripts/capture-vectorcast-traces.sh` regenerates both byte-for-byte without root.
+
+| Trace | Calls (SAT/UNSAT) | variables, last | clauses, last | assumptions/call mean (max) | sum of solves, ours / CaDiCaL | p95 µs, ours / CaDiCaL |
+|---|---|---|---|---|---|---|
+| robotics | 105 / 0 | 1,642 | 4,590 | 27 (110) | 1.6–1.9 / 3.3–3.4 ms | 24–33 / 35–53 |
+| automotive | 168 / 5 | 14,613 | 66,135 | 52 (134) | 27.1–27.5 / 30.8–32.4 ms | 401–408 / 366–448 |
+
+All 273 models were checked, and all five UNSAT cores were verified with kissat proofs. These are microsecond queries: they measure per-call overhead, not search. Two short, mostly satisfiable streams rank no solver. They are regression workloads for incremental use and the first real-shaped latency baseline. Next on this line: larger sessions (other markets, or KLEE logs turned into a session) once incremental work is the focus.
