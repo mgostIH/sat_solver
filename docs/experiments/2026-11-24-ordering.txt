@@ -1,0 +1,10 @@
+runs/gate-G2-race-s1004.jsonl 617.17 628.64 -- --
+runs/gate-G2-race-s1005.jsonl 627.55 638.9 627.59 11.31
+runs/gate-G2-race-s1006.jsonl 583.5 594.82 583.65 11.17
+runs/gate-G2-race-s1007.jsonl 595.21 606.08 598.52 7.56
+runs/gate-G3-race-s1008.jsonl 576.92 588.73 576.94 11.79
+runs/gate-G3-race-s1009.jsonl 553.59 564.97 553.62 11.35
+runs/gate-G3-race-s1010.jsonl 566.28 577.86 567.91 9.95
+runs/gate-G3-race-s1011.jsonl 572.73 583.66 576.3 7.36
+runs/gate-G2-confirm-s1002.jsonl 1609.8 1640.98 -- --
+runs/gate-G2-confirm-s1003.jsonl 1499.52 1519.16 1539.87 -20.71
