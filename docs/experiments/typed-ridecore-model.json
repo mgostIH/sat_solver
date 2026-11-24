@@ -1,0 +1,1 @@
+{"status": "source_sat_verified", "source_sha256": "1dbbc193c663b0aa332dd83daec77db816e5dda3912669d7d02611c364c32968", "model_sha256": "28503d0212d726b66b2b5b537f68f9a7daf53a14183a6c3dda2654e277e279b9", "assertions": 118686, "values": 118700, "model_s": 4.2968620259998715, "total_s": 20.680512790997454, "z3": "4.16.0"}

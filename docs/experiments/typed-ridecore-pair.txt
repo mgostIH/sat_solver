@@ -1,0 +1,24 @@
+0 0
+12.99 elapsed 12.75 user 0.20 system 720240 rss
+sat
+(
+  (define-fun autoclk2fflogic.cc_c_222_c_execute288003__AT0 () (_ BitVec 1
+28503d0212d726b66b2b5b537f68f9a7daf53a14183a6c3dda2654e277e279b9  /dev/shm/typed-study/shared/ridecore-race/0.stdout
+parser::smt2::time_parse: 12976ms
+solver::array::num_checks: 64
+solver::array::time_check: 50ms
+solver::bv::bitblast::sat::time_solve: 47ms
+solver::engine::lemmas::array: 138
+1 0
+13.33 elapsed 13.07 user 0.22 system 720984 rss
+sat
+(
+  (define-fun autoclk2fflogic.cc_c_222_c_execute288003__AT0 () (_ BitVec 1
+28503d0212d726b66b2b5b537f68f9a7daf53a14183a6c3dda2654e277e279b9  /dev/shm/typed-study/shared/ridecore-race/1.stdout
+typed-memory begin
+typed-memory reads=2 implications=2
+parser::smt2::time_parse: 13318ms
+solver::array::num_checks: 64
+solver::array::time_check: 51ms
+solver::bv::bitblast::sat::time_solve: 47ms
+solver::engine::lemmas::array: 138

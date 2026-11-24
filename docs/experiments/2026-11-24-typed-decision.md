@@ -22,3 +22,108 @@ The KLEE `csplit` discovery inputs contain eight symbolic reads of a 2,048-cell,
 For each original root equality `select(A,k)=v` (either orientation), group by resolved base array, sort unsigned fixed indices (width ≤64), and identify disjoint consecutive equal-value segments, no holes or wrap. For a direct symbolic read `select(A,i)` add the redundant consequence `lo ≤ᵤ i ∧ i ≤ᵤ hi ⇒ select(A,i)=v`. Keep the original assertions, indices, arrays, and models unchanged. Never assume a default value outside an observed segment; never collect facts under an implication, over a stored/aliased array, or from different scopes. First root batch only. Minimum 8 cells, at most 8 longest segments per array (tie: lower address), ≤4,096 implications per query; caps control overhead and do not affect soundness. No proof/core/interpolation/export request uses this experimental inference. Hypothesis: fewer pointwise array refinements, with less total wall time, not necessarily fewer Boolean conflicts. Native original and its twin are practical baselines, the experimental binary with only its switch off is the causal control. Different program names from one suite do not count as different generators.
 
 Final comparison freeze (21:43, before transfer): native `e9eff4f5…`, range build `babfa873…` (adds completion counters, no inference changes from discovery pilot `d02d8ce8…`). Use launch through process exit, including model, statistics I/O and shutdown: a conservative measurable endpoint, not the instant the solver first knows the answer. Transfer additionally includes Z3 4.16.0 and cvc5 1.4.2 as external references, not new treatments. No single strong native engine is the entire field. The harness audits the one-shot command contract before timing; charge its measured cost to the range arm separately for an untrusted file caller, not to a typed caller guaranteeing the contract. For the robustness test take the first discovery row from each of `factor` and `csplit`, five post-freeze symbol/declaration/assertion permutations (2411–2415). Originals and copies are not independent. For timing-sensitive claims run representative originals again sequentially under the lock. The KLEE optimizations of [Perry et al., ISSTA 2017](https://srg.doc.ic.ac.uk/projects/klee-array/) already use ranges within a symbolic executor; this tests recovering sufficient facts from ordinary SMT assertions and adding implications to a strong generic solver, not novelty of the range idea.
+
+Supplemental applicability check (21:58, after primary timings; does not change the gate): run **the frozen native detector** in preprocessing-only mode on all 692 files admitted by the published non-KLEE QF_ABV source filters, without the lexical prefilter. Count complete zero-/positive-emission scans separately from timeouts, missing markers and parse errors. External 5 s cap, stop after the first completion marker. Do not compare solve speeds or label any verdict based on this scan. This addresses whether the zero in the independently implemented source-syntax census is a parser artifact; it does not test *other* memory encodings or rules.
+
+Independent source follow-up (22:00, after passive discovery, **before solving this input**): 691 completed zero-emission scans, one 5 s censor. A separate 45 s preprocessing-only run on the censored RIDECORE file (1,169,487,267 bytes, SHA `1dbbc193…`) completed in 12.39 s with two reads/two implications. Never backfill this into the 5 s screen or pretend the original primary transfer succeeded. On the exact archived formula, run the same frozen native binary off/on, model requested, 60 s per arm end-to-end, one worker. Compare array checks/lemmas and actual search, not the existence of two additions. If status differs or the speedup is large, repeat controls with reversed order and independently validate the original result. Any unverified SMT answer is telemetry only. Stop at this one independent positive; no expansion of the rule based on that file.
+
+## Result: a large reduction in search on a small class of queries
+
+The information worth preserving here was **which addresses have the same known value**, not parity. Knowing that the 2,048 addresses in `[0,2047]` each contain zero means a read at an address in that interval returns zero. It does *not* imply a value for address 2048, for a different memory object, or after an intervening write. One unsigned bounds test communicates this fact to the Boolean solver for an entire interval. Ordinary array reasoning instead discovered many equal-index/equal-value consequences after seeing individual candidate models. No clauses or facts were removed. The additions did not depend on a program name, a benchmark answer, or whether the query was SAT or UNSAT.
+
+**Mechanism, not clock speed.** Separate passive counter build of exactly the same implementation, same inputs and options on/off. Counts are cumulative deltas over all backend `solve()` calls up to the completed query, not a comparison at arbitrarily different search horizons. Array lemma counts are *new theory refinements*, exclusive of our injected input implications.
+
+| Query | Added implications | Native SAT calls, off → on | Boolean decisions, off → on | Boolean conflicts, off → on | Native array lemmas, off → on |
+|---|---:|---:|---:|---:|---:|
+| KLEE `csplit` 000046, discovery | 8 | 1,089 → 1 | 126,683 → 0 | 508 → 0 | 2,053 → 0 |
+| KLEE `factor` 000331, discovery | 29 | 249 → 128 | 917,391 → 13,710 | 1,107 → 37 | 1,356 → 465 |
+| KLEE `[` 032, previously unseen program | 12 | 257 → 119 | 4,452 → 2,351 | 508 → 192 | 813 → 346 |
+
+The discovery order check (five permutations per premise, renaming symbols, shuffling declarations and assertions) reproduced the same array-lemma counts on every copy, not five new programs. At ten workers, `csplit` speedup over unmodified native was 52.8–75.0× and `factor` 3.0–3.4×. Do not use the high end of the parallel screen as a single-worker claim.
+
+**What existing solvers already do.** Separate serial run under the machine lock, Ryzen 9 9950X, one solver process, no GPU, warm files, fresh CLI per cell, five-second limit. Includes parsing, in-engine work, model and process exit, excludes independent verification. Times in milliseconds. A timeout is not a five-second solution.
+
+| Original query | Native Bitwuzla | Native twin | Same range build, off | Range on | Z3 4.16.0 | cvc5 1.4.2 |
+|---|---:|---:|---:|---:|---:|---:|
+| `csplit` 000046 | 961.7 | 967.3 | 946.8 | 20.8 | 72.4 | timeout |
+| `factor` 000331 | 272.3 | 272.5 | 271.1 | 107.4 | **48.0** | 133.9 |
+
+The first raw latency improvement is **46.2× over unmodified Bitwuzla, 3.48× over Z3**, not 46× over the best other solver. On the second query Z3 beats the treatment. The untouched compiler/hardware proof panel and the [three CBMC GCD queries](typed-program-baseline.md) are different problems. GCD uses signed remainders and 96–99% of the external time is Boolean solving; the thirteen [discovery proof obligations](typed-proof-results.md) contain no explicit XOR and only one clears 100 ms. Neither warrants an XOR sidecar based on this census. Absence of an explicit XOR token does not prove absence of hidden algebra.
+
+### Blind transfer and coverage
+
+All 22 frozen inputs remain in the denominator. Native and its twin, same-build off and range on all returned the *same 18 timely answers* and timed out on the same four. The only transfer program that triggered was GNU `[`/`test`: 56 implications in six queries; raw total 0.723 s versus 0.956 / 0.977 s for the native twins. KLEE `expr` triggered zero times. The seven CBMC rows and eight RISC-V/equivalence proof rows triggered zero times. Across all 22, raw PAR-2 is 2.1893 s on vs 2.2062 / 2.2128 s native, a **0.8–1.1%** reduction; including the untrusted-file scope audit in the treatment gives 2.2420 s. A native twin happens to be faster or slower on a no-op query; that is not a mechanism win. The candidate gained **zero** new solves. No transfer block halved the preregistered evidence-charged score, let alone two independent generators. The general promotion criterion fails.
+
+An independent check guards against an overly narrow input recognizer. In the [692-file source-syntax census](typed-program-exposure.md) over 11 other non-KLEE program/proof families there were zero lexical/structural matches. Running the *actual frozen native detector* on all 692 took 7.02 s elapsed, 13 workers: 691 completed with zero emissions, one timeout. A longer check of the timed-out 1.17 GB [RIDECORE artifact](https://explore.smt-lib.org/benchmark/162885.html) **did** find two implications; the proxy missed them. They did not pay: same-binary off/on wall **12.99 / 13.33 s**, 64 array checks and 138 array lemmas in both; SAT backend 47 ms in both. Byte-identical witnesses, SHA `28503d02…`; separate Z3 evaluation checked 118,686 original assertions under all 118,700 supplied values in 20.86 s external wall. This establishes SAT for that bounded SMT model, not correctness of a fabricated or deployed chip. Applicability 1/692 after the longer follow-up, observed benefit 0/1; not evidence that all compiler memory representations are unrecoverable.
+
+### Does the information still matter in ordinary CNF?
+
+**Yes on `csplit`, but not because a blank SAT engine must learn arrays.** The [eager clausal control](typed-clausal.md) already includes every required finite-read consistency constraint. Once exact range information is encoded alongside it, both arms contain identical ordered clauses and differ only in the final selector unit. A third arm measures the cost of carrying the dormant extra clauses. The current Rust `sat-solver` release binary matches the study pin `b0ddf492…`; the entire `crates/` tree is identical at `68f767f` and `09a9d51`.
+
+On `csplit` 000046 the Rust host went from **1,391 conflicts / 2,344 decisions to zero / zero**. Its solver wall fell from 79.6 to 40.8 ms, binary DRAT from 2,938,512 to 56,088 bytes, and canonical proof verification from 1.223 to 0.446 s. Including eager compilation, writing, solving and independent clausal verification: **4.405 → 3.589 s**. All five CNF renamings had zero on-arm conflicts and decisions. Both `factor` controls already had cheap eager Boolean search; no credible end-to-end advantage there. Across the final 27 Rust cells, 19 canonical DRAT refutations and eight SAT witnesses checked back on the original SMT assertions. The DRAT claims are conditional on the SMT-to-CNF translation; compare them only to an equally verified pipeline. Do not compare 3.589 s including compilation and DRAT with 20.8 ms excluding external evidence as if they provided the same service.
+
+### Cost of a usable answer
+
+The stricter [snapshot confirmation](typed-snapshot-transfer.jsonl.gz) froze the binary and the input bytes in private read-only copies and ran all six arms in the same invocation. No inference change or retuning. Earlier primary/serial timings used trusted static paths between hashing and launch. The initial transfer queue job exited nonzero after the cell files were written; the driver log was empty. All 110 expected initial cells and all 110 stdout hashes survived and matched. The new invocation exited zero with all 132 cells, so the decision does not depend on assuming the first job succeeded. The early cvc5 comparison was scheduled separately while removing a crash-prone internal timeout; the confirmation uses a five-second external kill deadline, not cvc5's abort path.
+
+All readings below use the confirmation, 13 workers, fresh process, 5 s cap, 10 s penalty; typed caller guarantees one-shot scope. Status denominators are the **archive's labels**, eight SAT and fourteen UNSAT; labels do not verify answers. Entries are solved count and PAR-2 (s). No checker time is treated as zero just because a different arm returned byte-identical evidence.
+
+| Arm and service | SAT /8 (PAR-2) | UNSAT /14 (PAR-2) | Total /22 (PAR-2) |
+|---|---:|---:|---:|
+| Native, raw status | 7 (1.362) | 11 (2.652) | 18 (2.183) |
+| Range, raw status | 7 (1.331) | 11 (2.664) | 18 (2.179) |
+| Native, source SAT / independently generated clausal DRAT | 7 (1.691) | 1 (9.297) | 8 (6.531) |
+| Range, source SAT / independently generated clausal DRAT | 7 (1.660) | 1 (9.297) | 8 (6.520) |
+| Native, original SMT witness or CPC refutation | 7 (1.691) | 0 (10.000) | 7 (6.978) |
+| Range, original SMT witness or CPC refutation | 7 (1.660) | 0 (10.000) | 7 (6.967) |
+
+The native twin's corresponding pooled scores were 2.194, 6.530 and 6.977. None of the independent generators changed verified coverage. On the three expensive unseen `[` rows, the range/native evidence-charged time ratio was 0.806 (0.816 vs twin), not 0.5. In the primary raw run, `expr` was 1.054× native but 0.984× the twin with no treatment emissions; not a stable regression. No transfer family exceeded 1.05× in the evidence-charged comparison. Full arm/status results, untrusted-file costs and family ratios are reproducible with `uv run --no-project scripts/typed-score.py` and `--snapshot`.
+
+Across the main and supporting [1,059 evidence receipts](typed-check-evidence.jsonl.gz), 63 distinct SAT witness checks all passed, 28/35 distinct original-input *clausal* checks passed, and 4/35 original SMT problems got a complete, reference-bound CPC refutation at the primary checker caps. The other clausal results were `unsat_proof_inconclusive` (producer/checker limit or `sat-bench check-proof` exit 3), not DRAT rejections. Restricted CPC syntax/unsupported proof steps, insufficient proof budget and a wrong mathematical result are also different things. The six `csplit` formulas **all have original-SMT CPC refutations** in the [separate 45 s eager-array lane](typed-cpc-eager-evidence.jsonl.gz); proof generation alone took 11.11–13.12 s, so this does not turn the fast native replies into five-second theorem-prover answers. The Lean lemmas in [TypedRewrites.lean](TypedRewrites.lean) establish both local rewrite rules for arbitrary bit widths, not the correctness of the parser, matcher or C/RTL frontend.
+
+### Work organization and reproduction
+
+Times overlap; worker seconds below are occupancy, not session elapsed.
+
+| Work | Actual cost | What to reuse |
+|---|---:|---|
+| Cold QF_BV archive, shared by both panel owners | 27.4 min; QF_ABV 94 s concurrently | Fetch once and pin both archive and member hashes. Functional diagnosis started on the smaller archive while the larger one transferred. |
+| First 12 KLEE native profiles / four-arm discovery pilot | 7.65 s / 4.71 s elapsed | The native array-check and SAT timers eliminated the wrong XOR hypothesis before any XOR encoder was built. |
+| Exact-snapshot 31 discovery / 22 transfer, six arms | 38.34 / 42.04 s elapsed; 191.50 / 229.36 solver-worker seconds | Do not run full native confirmations to classify which sources even contain a feature. |
+| Non-KLEE structural census / native marker census | 235.79 s (serial Python), 7.02 s (13 workers), plus one 12.39 s follow-up | Different resources and scopes; the native parser found the sole missed case. A detector firing alone is not evidence of a solve-time benefit. |
+| Distinct SAT / clausal / original CPC checks | 114.65 / 601.88 / 240.37 checker-worker seconds | 133 fresh checks serviced 941 answer/lane requests. Charging the same measured costs independently to every request would total 8,353.68 worker seconds instead of 956.90. This is avoided duplicate work, **not** a solver speedup. |
+
+Within the clausal lane, lowering used 333.41 s, proof checking 179.82 s and Kissat 80.11 s. A separate emitter bottleneck was demonstrably avoidable: the fast emitter in the [clausal control](typed-clausal.md) reproduced the original collision-safe eager CNF for `csplit` byte-for-byte. CVC5 proof production accounted for 225.64 of the 240.37 CPC worker seconds. Score real elapsed time, especially for proofs; do not estimate experiment cost by summing PAR-2.
+
+Exact inputs and acquisition: [programs](typed-program-prereg.md), [proofs](typed-proof-prereg.md); reference build: [Bitwuzla capture recipe](2026-11-24-ConcolicTrace.md), tracing **disabled**. Hardware: Ryzen 9 9950X, Fedora Linux 7.3.4, one thread per solver, no GPU. Original Bitwuzla 0.11.0 `e9eff4f5…` with CaDiCaL 3.1.0 `libcadical.a` `33f2795f…`; Z3 CLI `a06c2a85…`; cvc5 `6aecddf4…`. The paired runner records full binary/input/stdout hashes. For the historical ledgers lacking the watchdog field, the actual prefix is `timeout -k 1 6` on native/Z3 and `timeout --signal=KILL 5` on the separate cvc5 lane. See the [checker setup](typed-check-evidence.md) for tool hashes, generation/signature pins, resource caps and commands.
+
+Use the study runner, not the experimental native binaries as a general-purpose interface: it rejects incremental/assumption commands, proof and export requests. The native hook guards core/interpolation and CNF/AIG export but does not itself implement command-line admission control for arbitrary `--print-formula` use.
+
+```sh
+set -euo pipefail
+P=/dev/shm/typed-study/program; Q=/dev/shm/typed-study/proof; S=/dev/shm/typed-study/shared
+R=/tmp/ConcolicTrace/research
+BUILD=$R/bitwuzla-381547632149ad52998f8ef202823d67fa694895/build
+scripts/build-typed-bitwuzla.sh range "$BUILD" "$R/prefix" "$S/rebuilt-range"
+# Z3 and CVC5 below are absolute paths to the pinned CLIs.
+for split in discovery transfer; do
+  scripts/queue.sh add 3 "typed-replay-$split" uv run --no-project scripts/typed-race.py \
+    --panel docs/experiments/typed-program-manifest.tsv "$P" --panel docs/experiments/typed-proof.tsv "$Q" \
+    --split "$split" --solver "$BUILD/src/main/bitwuzla" --feature range --candidate "$S/rebuilt-range/bitwuzla-range" \
+    --z3 "$Z3" --cvc5 "$CVC5" --jobs 13 --out "$S/replay-$split"
+done
+scripts/queue.sh run
+uv run --no-project scripts/typed-memory-cases.py "$S/rebuilt-range/bitwuzla-range"
+uv run --no-project scripts/typed-memory-copies.py docs/experiments/typed-program-manifest.tsv "$P" "$S/new-copies"
+# On original or regenerated copies use --split copies --panel "$S/new-copies/manifest.tsv" "$S/new-copies".
+# For passive Boolean work counts run the same named input with bitwuzla-range-count off/on
+# and sum its typed-sat deltas; don't use instrumented wall time as the speed result.
+```
+
+Raw: [primary discovery](typed-primary-discovery.jsonl.gz), [primary transfer](typed-primary-transfer.jsonl.gz), [confirmation discovery](typed-snapshot-discovery.jsonl.gz), [confirmation transfer](typed-snapshot-transfer.jsonl.gz), [serial](typed-one-core.jsonl.gz), [permutations](typed-copies-race.jsonl.gz), [backend counters](typed-memory-counters.jsonl), [native exposure](typed-native-exposure.jsonl.gz), [independent hardware pair](typed-ridecore-pair.txt) and [model check](typed-ridecore-model.json). No Rust solver-core or default configuration changed.
+
+### Recommendation
+
+Keep the experimental adapter and receipts; do **not** put range recognition or an SMT dependency in the Rust solver's default path. In a symbolic executor, preserve read-only memory ranges and object identity where already known, keep ordinary SMT/CNF for branches, arithmetic, aliased stores and out-of-range reads, and first test an existing front-end facility such as [KLEE `--optimize-array`](https://srg.doc.ic.ac.uk/projects/klee-array/). Our pointwise-to-range test is an independent mechanism demonstration on published path queries, not a comparison against a current live KLEE run with that option. For a theorem prover, require a certificate tied to the original formula; a separately certified CNF is useful differential evidence but not certification of the translation. The next discriminating capture is actual time in repeated immutable loads versus arithmetic on the intended assembly workloads, including the cost of witnesses/proofs. Another sweep over `csplit` siblings cannot answer that question.
+
+The unrelated expensive work uncovered in the CBMC discovery panel earned a [separately registered signed-remainder and Lean proof experiment](2026-11-24-typed-width.md). It does not change this transfer decision.
