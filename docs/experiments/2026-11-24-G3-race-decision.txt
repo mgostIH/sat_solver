@@ -1,0 +1,60 @@
+incumbent base: /tmp/sat-hour-c87b8cb/solver {input} (sha256 de55954cf024)
+
+== base-twin: /tmp/sat-hour-c87b8cb/solver {input} (sha256 de55954cf024)
+  dev-race /tmp/sat-bench-scr/s1008: base 250, base-twin 249, +0 -1, net -1
+  dev-race /tmp/sat-bench-scr/s1009: base 251, base-twin 251, +0 -0, net +0
+  dev-race /tmp/sat-bench-scr/s1010: base 254, base-twin 254, +0 -0, net +0
+  dev-race /tmp/sat-bench-scr/s1011: base 251, base-twin 250, +0 -1, net -1
+  dev-race pooled: net -2 (+0 -2), sign test p = 0.500, worse one-sided p = 0.250
+  dev-race SAT: wall_seconds geo ratio on 462 commonly solved 0.988; PAR-2 ratio 1.018
+  dev-race UNSAT: wall_seconds geo ratio on 542 commonly solved 1.000; PAR-2 ratio 0.998
+  dev-race families moving by 3 or more: none
+  TWINS VALID: at most two status differences per copy, each within 2 s of the limit
+
+== fpc: /tmp/sat-hour-c87b8cb/solver --focused-phase-cycle {input} (sha256 de55954cf024)
+  dev-race /tmp/sat-bench-scr/s1008: base 250, fpc 252, +12 -10, net +2
+  dev-race /tmp/sat-bench-scr/s1009: base 251, fpc 252, +8 -7, net +1
+  dev-race /tmp/sat-bench-scr/s1010: base 254, fpc 254, +8 -8, net +0
+  dev-race /tmp/sat-bench-scr/s1011: base 251, fpc 251, +10 -10, net +0
+  dev-race pooled: net +3 (+38 -35), sign test p = 0.815, worse one-sided p = 0.680
+  dev-race SAT: wall_seconds geo ratio on 435 commonly solved 1.043; PAR-2 ratio 0.917; twin 0.988
+  dev-race UNSAT: wall_seconds geo ratio on 536 commonly solved 0.975; PAR-2 ratio 1.067; twin 1.000
+  dev-race families moving by 3 or more: {'battleship': -3, 'brent-equations': 3, 'crafted-cec': 6, 'equivalence-chain-principle': -3, 'multiplier-circuits': 4}
+
+== sweep: /tmp/sat-hour-c87b8cb/solver --sweep --sweep-min-effort 100000 {input} (sha256 de55954cf024)
+  dev-race /tmp/sat-bench-scr/s1008: base 250, sweep 249, +9 -10, net -1
+  dev-race /tmp/sat-bench-scr/s1009: base 251, sweep 257, +14 -8, net +6
+  dev-race /tmp/sat-bench-scr/s1010: base 254, sweep 256, +9 -7, net +2
+  dev-race /tmp/sat-bench-scr/s1011: base 251, sweep 248, +8 -11, net -3
+  dev-race pooled: net +4 (+40 -36), sign test p = 0.731, worse one-sided p = 0.717
+  dev-race SAT: wall_seconds geo ratio on 436 commonly solved 1.021; PAR-2 ratio 0.929; twin 0.988
+  dev-race UNSAT: wall_seconds geo ratio on 534 commonly solved 0.995; PAR-2 ratio 1.014; twin 1.000
+  dev-race families moving by 3 or more: {'multiplier-circuits': 8, 'xor-chain': 3}
+
+== fpc-sweep: /tmp/sat-hour-c87b8cb/solver --focused-phase-cycle --sweep --sweep-min-effort 100000 {input} (sha256 de55954cf024)
+  dev-race /tmp/sat-bench-scr/s1008: base 250, fpc-sweep 260, +16 -6, net +10
+  dev-race /tmp/sat-bench-scr/s1009: base 251, fpc-sweep 252, +10 -9, net +1
+  dev-race /tmp/sat-bench-scr/s1010: base 254, fpc-sweep 253, +8 -9, net -1
+  dev-race /tmp/sat-bench-scr/s1011: base 251, fpc-sweep 251, +9 -9, net +0
+  dev-race pooled: net +10 (+43 -33), sign test p = 0.302, worse one-sided p = 0.897
+  dev-race SAT: wall_seconds geo ratio on 438 commonly solved 1.037; PAR-2 ratio 0.888; twin 0.988
+  dev-race UNSAT: wall_seconds geo ratio on 535 commonly solved 1.002; PAR-2 ratio 1.008; twin 1.000
+  dev-race families moving by 3 or more: {'equivalence-chain-principle': -3, 'hamiltonian': -4, 'multiplier-circuits': 8, 'xor-chain': 3}
+  PASS  fpc: dev-race solved count (worse p >= 0.10)
+  PASS  fpc: dev-race SAT geo 1.043 <= 1.1
+  PASS  fpc: dev-race UNSAT geo 0.975 <= 1.1
+  PASS  fpc: net over all sets +3 >= 0
+  PASS  fpc: no wrong or failed answers
+  GATE PASS: fpc
+  PASS  sweep: dev-race solved count (worse p >= 0.10)
+  PASS  sweep: dev-race SAT geo 1.021 <= 1.1
+  PASS  sweep: dev-race UNSAT geo 0.995 <= 1.1
+  PASS  sweep: net over all sets +4 >= 0
+  PASS  sweep: no wrong or failed answers
+  GATE PASS: sweep
+  PASS  fpc-sweep: dev-race solved count (worse p >= 0.10)
+  PASS  fpc-sweep: dev-race SAT geo 1.037 <= 1.1
+  PASS  fpc-sweep: dev-race UNSAT geo 1.002 <= 1.1
+  PASS  fpc-sweep: net over all sets +10 >= 0
+  PASS  fpc-sweep: no wrong or failed answers
+  GATE PASS: fpc-sweep
