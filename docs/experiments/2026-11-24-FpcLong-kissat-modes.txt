@@ -1,0 +1,419 @@
+# bcd753d0-s24014 kissat, cap 600000
+c focused mode took 1.92 seconds (1002 conflicts, 41882281 ticks)
+c [stable] switched to stable mode after 1002 conflicts
+c stable mode took 9.41 seconds (21270 conflicts, 41885721 ticks)
+c [focus] switching to focused mode after 22272 conflicts
+c focused mode took 0.06 seconds (1e3 conflicts, 3116990 ticks)
+c [stable] switched to stable mode after 23272 conflicts
+c stable mode took 0.13 seconds (1141 conflicts, 3117134 ticks)
+c [focus] switching to focused mode after 24413 conflicts
+c focused mode took 1.59 seconds (2352 conflicts, 47822458 ticks)
+c [stable] switched to stable mode after 26765 conflicts
+c stable mode took 5.07 seconds (26357 conflicts, 47823809 ticks)
+c [focus] switching to focused mode after 53122 conflicts
+c focused mode took 0.27 seconds (4069 conflicts, 13272407 ticks)
+c [stable] switched to stable mode after 57191 conflicts
+c stable mode took 1.32 seconds (7801 conflicts, 13273097 ticks)
+c [focus] switching to focused mode after 64992 conflicts
+c focused mode took 2.49 seconds (6159 conflicts, 47292508 ticks)
+c [stable] switched to stable mode after 71151 conflicts
+c stable mode took 2.76 seconds (24770 conflicts, 47293746 ticks)
+c [focus] switching to focused mode after 95921 conflicts
+c focused mode took 1.09 seconds (8627 conflicts, 48183047 ticks)
+c [stable] switched to stable mode after 104548 conflicts
+c stable mode took 4.07 seconds (25572 conflicts, 48183168 ticks)
+c [focus] switching to focused mode after 130120 conflicts
+c focused mode took 0.87 seconds (11484 conflicts, 42318743 ticks)
+c [stable] switched to stable mode after 141604 conflicts
+c stable mode took 2.53 seconds (21876 conflicts, 42326585 ticks)
+c [focus] switching to focused mode after 163480 conflicts
+c focused mode took 3.61 seconds (14720 conflicts, 73393817 ticks)
+c [stable] switched to stable mode after 178200 conflicts
+c stable mode took 4.06 seconds (35405 conflicts, 73394999 ticks)
+c [focus] switching to focused mode after 213605 conflicts
+c focused mode took 3.32 seconds (18338 conflicts, 75892e3 ticks)
+c [stable] switched to stable mode after 231943 conflicts
+c stable mode took 1.49 seconds (30699 conflicts, 75894689 ticks)
+c [focus] switching to focused mode after 262642 conflicts
+c focused mode took 5.74 seconds (22345 conflicts, 93411354 ticks)
+c [stable] switched to stable mode after 284987 conflicts
+c stable mode took 4.28 seconds (46334 conflicts, 93413192 ticks)
+c [focus] switching to focused mode after 331321 conflicts
+c focused mode took 2.43 seconds (26742 conflicts, 108758883 ticks)
+c [stable] switched to stable mode after 358063 conflicts
+c stable mode took 6.27 seconds (50289 conflicts, 108767328 ticks)
+c [focus] switching to focused mode after 408352 conflicts
+c focused mode took 3.20 seconds (31516 conflicts, 67097983 ticks)
+c [stable] switched to stable mode after 439868 conflicts
+c stable mode took 1.90 seconds (32497 conflicts, 67098570 ticks)
+c [focus] switching to focused mode after 472365 conflicts
+c focused mode took 6.40 seconds (36682 conflicts, 175489627 ticks)
+c [stable] switched to stable mode after 509047 conflicts
+c stable mode took 7.51 seconds (71102 conflicts, 175492657 ticks)
+c [focus] switching to focused mode after 580149 conflicts
+s UNKNOWN
+c conflicts:                           600003             6750.17 per second
+
+# bcd753d0-s24014 kissat-off, cap 600000
+c focused mode took 2.08 seconds (1002 conflicts, 41882281 ticks)
+c [stable] switched to stable mode after 1002 conflicts
+c stable mode took 10.27 seconds (21270 conflicts, 41885721 ticks)
+c [focus] switching to focused mode after 22272 conflicts
+c focused mode took 0.96 seconds (1e3 conflicts, 21862513 ticks)
+c [stable] switched to stable mode after 23272 conflicts
+c stable mode took 3.19 seconds (11956 conflicts, 21868129 ticks)
+c [focus] switching to focused mode after 35228 conflicts
+c focused mode took 1.25 seconds (2352 conflicts, 30466015 ticks)
+c [stable] switched to stable mode after 37580 conflicts
+c stable mode took 2.55 seconds (17023 conflicts, 30468932 ticks)
+c [focus] switching to focused mode after 54603 conflicts
+c focused mode took 2.26 seconds (4070 conflicts, 22636848 ticks)
+c [stable] switched to stable mode after 58673 conflicts
+c stable mode took 2.21 seconds (11856 conflicts, 22641834 ticks)
+c [focus] switching to focused mode after 70529 conflicts
+c focused mode took 0.80 seconds (6159 conflicts, 30627634 ticks)
+c [stable] switched to stable mode after 76688 conflicts
+c stable mode took 2.47 seconds (15094 conflicts, 30628136 ticks)
+c [focus] switching to focused mode after 91782 conflicts
+c focused mode took 0.77 seconds (8633 conflicts, 34595765 ticks)
+c [stable] switched to stable mode after 100415 conflicts
+c stable mode took 2.10 seconds (14880 conflicts, 34603008 ticks)
+c [focus] switching to focused mode after 115295 conflicts
+c focused mode took 3.29 seconds (11479 conflicts, 48163570 ticks)
+c [stable] switched to stable mode after 126774 conflicts
+c stable mode took 3.41 seconds (22220 conflicts, 48164116 ticks)
+c [focus] switching to focused mode after 148994 conflicts
+c focused mode took 1.25 seconds (14719 conflicts, 56786176 ticks)
+c [stable] switched to stable mode after 163713 conflicts
+c stable mode took 5.54 seconds (25929 conflicts, 56787255 ticks)
+c [focus] switching to focused mode after 189642 conflicts
+c focused mode took 1.71 seconds (18339 conflicts, 73522627 ticks)
+c [stable] switched to stable mode after 207981 conflicts
+c stable mode took 3.85 seconds (31975 conflicts, 73529666 ticks)
+c [focus] switching to focused mode after 239956 conflicts
+c focused mode took 1.94 seconds (22345 conflicts, 86870242 ticks)
+c [stable] switched to stable mode after 262301 conflicts
+c stable mode took 6.84 seconds (39306 conflicts, 86878114 ticks)
+c [focus] switching to focused mode after 301607 conflicts
+c focused mode took 4.23 seconds (26739 conflicts, 105090756 ticks)
+c [stable] switched to stable mode after 328346 conflicts
+c stable mode took 4.47 seconds (45870 conflicts, 105095648 ticks)
+c [focus] switching to focused mode after 374216 conflicts
+c focused mode took 3.96 seconds (31516 conflicts, 123059056 ticks)
+c [stable] switched to stable mode after 405732 conflicts
+c stable mode took 5.24 seconds (61265 conflicts, 123061204 ticks)
+c [focus] switching to focused mode after 466997 conflicts
+c focused mode took 4.66 seconds (36678 conflicts, 167812627 ticks)
+c [stable] switched to stable mode after 503675 conflicts
+c stable mode took 6.22 seconds (75063 conflicts, 167817616 ticks)
+c [focus] switching to focused mode after 578738 conflicts
+s UNKNOWN
+c conflicts:                           600000             6480.81 per second
+
+# 3f076d3f-s24014 kissat, cap 800000
+c focused mode took 0.01 seconds (1e3 conflicts, 1198466 ticks)
+c [stable] switched to stable mode after 1000 conflicts
+c stable mode took 0.01 seconds (847 conflicts, 1200640 ticks)
+c [focus] switching to focused mode after 1847 conflicts
+c focused mode took 0.03 seconds (1001 conflicts, 1315582 ticks)
+c [stable] switched to stable mode after 2848 conflicts
+c stable mode took 0.02 seconds (901 conflicts, 1318551 ticks)
+c [focus] switching to focused mode after 3749 conflicts
+c focused mode took 0.04 seconds (2352 conflicts, 3368941 ticks)
+c [stable] switched to stable mode after 6101 conflicts
+c stable mode took 0.04 seconds (2098 conflicts, 3377617 ticks)
+c [focus] switching to focused mode after 8199 conflicts
+c focused mode took 0.10 seconds (4070 conflicts, 6994495 ticks)
+c [stable] switched to stable mode after 12269 conflicts
+c stable mode took 0.09 seconds (4305 conflicts, 6994719 ticks)
+c [focus] switching to focused mode after 16574 conflicts
+c focused mode took 0.14 seconds (6160 conflicts, 12045418 ticks)
+c [stable] switched to stable mode after 22734 conflicts
+c stable mode took 0.14 seconds (7089 conflicts, 12046715 ticks)
+c [focus] switching to focused mode after 29823 conflicts
+c focused mode took 0.20 seconds (8628 conflicts, 17096100 ticks)
+c [stable] switched to stable mode after 38451 conflicts
+c stable mode took 0.26 seconds (9802 conflicts, 17099453 ticks)
+c [focus] switching to focused mode after 48253 conflicts
+c focused mode took 0.27 seconds (11480 conflicts, 26317570 ticks)
+c [stable] switched to stable mode after 59733 conflicts
+c stable mode took 0.33 seconds (14448 conflicts, 26321223 ticks)
+c [focus] switching to focused mode after 74181 conflicts
+c focused mode took 0.35 seconds (14717 conflicts, 33820312 ticks)
+c [stable] switched to stable mode after 88898 conflicts
+c stable mode took 0.43 seconds (17756 conflicts, 33821532 ticks)
+c [focus] switching to focused mode after 106654 conflicts
+c focused mode took 0.50 seconds (18338 conflicts, 43222880 ticks)
+c [stable] switched to stable mode after 124992 conflicts
+c stable mode took 0.47 seconds (22093 conflicts, 43225401 ticks)
+c [focus] switching to focused mode after 147085 conflicts
+c focused mode took 0.59 seconds (22345 conflicts, 43502046 ticks)
+c [stable] switched to stable mode after 169430 conflicts
+c stable mode took 0.50 seconds (21384 conflicts, 43503561 ticks)
+c [focus] switching to focused mode after 190814 conflicts
+c focused mode took 0.82 seconds (26739 conflicts, 78119020 ticks)
+c [stable] switched to stable mode after 217553 conflicts
+c stable mode took 0.92 seconds (38668 conflicts, 78121806 ticks)
+c [focus] switching to focused mode after 256221 conflicts
+c focused mode took 0.79 seconds (31516 conflicts, 68957446 ticks)
+c [stable] switched to stable mode after 287737 conflicts
+c stable mode took 0.72 seconds (32689 conflicts, 68960461 ticks)
+c [focus] switching to focused mode after 320426 conflicts
+c focused mode took 1.36 seconds (36679 conflicts, 121380643 ticks)
+c [stable] switched to stable mode after 357105 conflicts
+c stable mode took 1.43 seconds (59686 conflicts, 121383497 ticks)
+c [focus] switching to focused mode after 416791 conflicts
+c focused mode took 1.57 seconds (42220 conflicts, 131236666 ticks)
+c [stable] switched to stable mode after 459011 conflicts
+c stable mode took 1.49 seconds (60329 conflicts, 131237069 ticks)
+c [focus] switching to focused mode after 519340 conflicts
+c focused mode took 1.67 seconds (48138 conflicts, 152046664 ticks)
+c [stable] switched to stable mode after 567478 conflicts
+c stable mode took 1.82 seconds (72185 conflicts, 152049679 ticks)
+c [focus] switching to focused mode after 639663 conflicts
+c focused mode took 1.85 seconds (54435 conflicts, 162226130 ticks)
+c [stable] switched to stable mode after 694098 conflicts
+c stable mode took 1.90 seconds (73416 conflicts, 162226327 ticks)
+c [focus] switching to focused mode after 767514 conflicts
+s UNKNOWN
+c conflicts:                           800001            36162.54 per second
+
+# 3f076d3f-s24014 kissat-off, cap 800000
+c focused mode took 0.01 seconds (1e3 conflicts, 1198466 ticks)
+c [stable] switched to stable mode after 1000 conflicts
+c stable mode took 0.01 seconds (847 conflicts, 1200640 ticks)
+c [focus] switching to focused mode after 1847 conflicts
+c focused mode took 0.02 seconds (1002 conflicts, 1243174 ticks)
+c [stable] switched to stable mode after 2849 conflicts
+c stable mode took 0.01 seconds (812 conflicts, 1244005 ticks)
+c [focus] switching to focused mode after 3661 conflicts
+c focused mode took 0.04 seconds (2352 conflicts, 3323066 ticks)
+c [stable] switched to stable mode after 6013 conflicts
+c stable mode took 0.04 seconds (2062 conflicts, 3327915 ticks)
+c [focus] switching to focused mode after 8075 conflicts
+c focused mode took 0.11 seconds (4071 conflicts, 7041150 ticks)
+c [stable] switched to stable mode after 12146 conflicts
+c stable mode took 0.09 seconds (4244 conflicts, 7041354 ticks)
+c [focus] switching to focused mode after 16390 conflicts
+c focused mode took 0.13 seconds (6161 conflicts, 10963539 ticks)
+c [stable] switched to stable mode after 22551 conflicts
+c stable mode took 0.12 seconds (6501 conflicts, 10963636 ticks)
+c [focus] switching to focused mode after 29052 conflicts
+c focused mode took 0.22 seconds (8629 conflicts, 16357404 ticks)
+c [stable] switched to stable mode after 37681 conflicts
+c stable mode took 0.17 seconds (9465 conflicts, 16357731 ticks)
+c [focus] switching to focused mode after 47146 conflicts
+c focused mode took 0.29 seconds (11479 conflicts, 24781366 ticks)
+c [stable] switched to stable mode after 58625 conflicts
+c stable mode took 0.30 seconds (13896 conflicts, 24782629 ticks)
+c [focus] switching to focused mode after 72521 conflicts
+c focused mode took 0.32 seconds (14716 conflicts, 30859425 ticks)
+c [stable] switched to stable mode after 87237 conflicts
+c stable mode took 0.35 seconds (16608 conflicts, 30859950 ticks)
+c [focus] switching to focused mode after 103845 conflicts
+c focused mode took 0.58 seconds (18338 conflicts, 42590360 ticks)
+c [stable] switched to stable mode after 122183 conflicts
+c stable mode took 0.45 seconds (21970 conflicts, 42590419 ticks)
+c [focus] switching to focused mode after 144153 conflicts
+c focused mode took 0.59 seconds (22349 conflicts, 51968483 ticks)
+c [stable] switched to stable mode after 166502 conflicts
+c stable mode took 0.59 seconds (25501 conflicts, 51970279 ticks)
+c [focus] switching to focused mode after 192003 conflicts
+c focused mode took 0.71 seconds (26739 conflicts, 64101603 ticks)
+c [stable] switched to stable mode after 218742 conflicts
+c stable mode took 0.76 seconds (32357 conflicts, 64107702 ticks)
+c [focus] switching to focused mode after 251099 conflicts
+c focused mode took 0.86 seconds (31516 conflicts, 74070389 ticks)
+c [stable] switched to stable mode after 282615 conflicts
+c stable mode took 0.76 seconds (34859 conflicts, 74073887 ticks)
+c [focus] switching to focused mode after 317474 conflicts
+c focused mode took 1.21 seconds (36678 conflicts, 103007761 ticks)
+c [stable] switched to stable mode after 354152 conflicts
+c stable mode took 1.21 seconds (51601 conflicts, 103009281 ticks)
+c [focus] switching to focused mode after 405753 conflicts
+c focused mode took 1.29 seconds (42218 conflicts, 114747991 ticks)
+c [stable] switched to stable mode after 447971 conflicts
+c stable mode took 1.28 seconds (54690 conflicts, 114750982 ticks)
+c [focus] switching to focused mode after 502661 conflicts
+c focused mode took 1.34 seconds (48139 conflicts, 130899949 ticks)
+c [stable] switched to stable mode after 550800 conflicts
+c stable mode took 1.50 seconds (60404 conflicts, 130901792 ticks)
+c [focus] switching to focused mode after 611204 conflicts
+c focused mode took 1.94 seconds (54436 conflicts, 169386875 ticks)
+c [stable] switched to stable mode after 665640 conflicts
+c stable mode took 2.21 seconds (73470 conflicts, 169390601 ticks)
+c [focus] switching to focused mode after 739110 conflicts
+s UNKNOWN
+c conflicts:                           800002            36708.67 per second
+
+# Finished 3f076d3f-s24011.cnf kissat, SAT at 1533997
+c [stable] switched to stable mode after 1000 conflicts
+c [focus] switching to focused mode after 1782 conflicts
+c [stable] switched to stable mode after 2786 conflicts
+c [focus] switching to focused mode after 3644 conflicts
+c [stable] switched to stable mode after 5996 conflicts
+c [focus] switching to focused mode after 8545 conflicts
+c [stable] switched to stable mode after 12614 conflicts
+c [focus] switching to focused mode after 17125 conflicts
+c [stable] switched to stable mode after 23286 conflicts
+c [focus] switching to focused mode after 30279 conflicts
+c [stable] switched to stable mode after 38907 conflicts
+c [focus] switching to focused mode after 48353 conflicts
+c [stable] switched to stable mode after 59832 conflicts
+c [focus] switching to focused mode after 73178 conflicts
+c [stable] switched to stable mode after 87894 conflicts
+c [focus] switching to focused mode after 105960 conflicts
+c [stable] switched to stable mode after 124297 conflicts
+c [focus] switching to focused mode after 146528 conflicts
+c [stable] switched to stable mode after 168873 conflicts
+c [focus] switching to focused mode after 192178 conflicts
+c [stable] switched to stable mode after 218917 conflicts
+c [focus] switching to focused mode after 259553 conflicts
+c [stable] switched to stable mode after 291070 conflicts
+c [focus] switching to focused mode after 323610 conflicts
+c [stable] switched to stable mode after 360288 conflicts
+c [focus] switching to focused mode after 420783 conflicts
+c [stable] switched to stable mode after 463002 conflicts
+c [focus] switching to focused mode after 521852 conflicts
+c [stable] switched to stable mode after 569991 conflicts
+c [focus] switching to focused mode after 636039 conflicts
+c [stable] switched to stable mode after 690473 conflicts
+c [focus] switching to focused mode after 767016 conflicts
+c [stable] switched to stable mode after 828121 conflicts
+c [focus] switching to focused mode after 913822 conflicts
+c [stable] switched to stable mode after 981968 conflicts
+c [focus] switching to focused mode after 1064509 conflicts
+c [stable] switched to stable mode after 1140069 conflicts
+c [focus] switching to focused mode after 1253404 conflicts
+c [stable] switched to stable mode after 1336737 conflicts
+c [focus] switching to focused mode after 1442525 conflicts
+c [stable] switched to stable mode after 1533997 conflicts
+
+# Finished 3f076d3f-s24011.cnf kissat-off, SAT at 2910136
+c [stable] switched to stable mode after 1000 conflicts
+c [focus] switching to focused mode after 1782 conflicts
+c [stable] switched to stable mode after 2782 conflicts
+c [focus] switching to focused mode after 3683 conflicts
+c [stable] switched to stable mode after 6036 conflicts
+c [focus] switching to focused mode after 8365 conflicts
+c [stable] switched to stable mode after 12434 conflicts
+c [focus] switching to focused mode after 16731 conflicts
+c [stable] switched to stable mode after 22890 conflicts
+c [focus] switching to focused mode after 29091 conflicts
+c [stable] switched to stable mode after 37718 conflicts
+c [focus] switching to focused mode after 47104 conflicts
+c [stable] switched to stable mode after 58583 conflicts
+c [focus] switching to focused mode after 71118 conflicts
+c [stable] switched to stable mode after 85834 conflicts
+c [focus] switching to focused mode after 102493 conflicts
+c [stable] switched to stable mode after 120831 conflicts
+c [focus] switching to focused mode after 142629 conflicts
+c [stable] switched to stable mode after 164974 conflicts
+c [focus] switching to focused mode after 193503 conflicts
+c [stable] switched to stable mode after 220242 conflicts
+c [focus] switching to focused mode after 252433 conflicts
+c [stable] switched to stable mode after 283949 conflicts
+c [focus] switching to focused mode after 323525 conflicts
+c [stable] switched to stable mode after 360202 conflicts
+c [focus] switching to focused mode after 408326 conflicts
+c [stable] switched to stable mode after 450550 conflicts
+c [focus] switching to focused mode after 504913 conflicts
+c [stable] switched to stable mode after 553052 conflicts
+c [focus] switching to focused mode after 613880 conflicts
+c [stable] switched to stable mode after 668316 conflicts
+c [focus] switching to focused mode after 740014 conflicts
+c [stable] switched to stable mode after 801118 conflicts
+c [focus] switching to focused mode after 883704 conflicts
+c [stable] switched to stable mode after 951850 conflicts
+c [focus] switching to focused mode after 1041212 conflicts
+c [stable] switched to stable mode after 1116768 conflicts
+c [focus] switching to focused mode after 1231365 conflicts
+c [stable] switched to stable mode after 1314698 conflicts
+c [focus] switching to focused mode after 1429673 conflicts
+c [stable] switched to stable mode after 1521145 conflicts
+c [focus] switching to focused mode after 1655491 conflicts
+c [stable] switched to stable mode after 1755465 conflicts
+c [focus] switching to focused mode after 1893138 conflicts
+c [stable] switched to stable mode after 2001970 conflicts
+c [focus] switching to focused mode after 2161576 conflicts
+c [stable] switched to stable mode after 2279620 conflicts
+c [focus] switching to focused mode after 2448568 conflicts
+c [stable] switched to stable mode after 2576178 conflicts
+c [focus] switching to focused mode after 2767192 conflicts
+c [stable] switched to stable mode after 2904719 conflicts
+
+# Finished 3f076d3f-s24014.cnf kissat-off, SAT at 1324567
+c [stable] switched to stable mode after 1000 conflicts
+c [focus] switching to focused mode after 1847 conflicts
+c [stable] switched to stable mode after 2849 conflicts
+c [focus] switching to focused mode after 3661 conflicts
+c [stable] switched to stable mode after 6013 conflicts
+c [focus] switching to focused mode after 8075 conflicts
+c [stable] switched to stable mode after 12146 conflicts
+c [focus] switching to focused mode after 16390 conflicts
+c [stable] switched to stable mode after 22551 conflicts
+c [focus] switching to focused mode after 29052 conflicts
+c [stable] switched to stable mode after 37681 conflicts
+c [focus] switching to focused mode after 47146 conflicts
+c [stable] switched to stable mode after 58625 conflicts
+c [focus] switching to focused mode after 72521 conflicts
+c [stable] switched to stable mode after 87237 conflicts
+c [focus] switching to focused mode after 103845 conflicts
+c [stable] switched to stable mode after 122183 conflicts
+c [focus] switching to focused mode after 144153 conflicts
+c [stable] switched to stable mode after 166502 conflicts
+c [focus] switching to focused mode after 192003 conflicts
+c [stable] switched to stable mode after 218742 conflicts
+c [focus] switching to focused mode after 251099 conflicts
+c [stable] switched to stable mode after 282615 conflicts
+c [focus] switching to focused mode after 317474 conflicts
+c [stable] switched to stable mode after 354152 conflicts
+c [focus] switching to focused mode after 405753 conflicts
+c [stable] switched to stable mode after 447971 conflicts
+c [focus] switching to focused mode after 502661 conflicts
+c [stable] switched to stable mode after 550800 conflicts
+c [focus] switching to focused mode after 611204 conflicts
+c [stable] switched to stable mode after 665640 conflicts
+c [focus] switching to focused mode after 739110 conflicts
+c [stable] switched to stable mode after 800214 conflicts
+c [focus] switching to focused mode after 884282 conflicts
+c [stable] switched to stable mode after 952428 conflicts
+c [focus] switching to focused mode after 1046337 conflicts
+c [stable] switched to stable mode after 1121894 conflicts
+c [focus] switching to focused mode after 1235871 conflicts
+c [stable] switched to stable mode after 1319205 conflicts
+
+# Finished 3f076d3f-s24014.cnf kissat, SAT at 828618
+c [stable] switched to stable mode after 1000 conflicts
+c [focus] switching to focused mode after 1847 conflicts
+c [stable] switched to stable mode after 2848 conflicts
+c [focus] switching to focused mode after 3749 conflicts
+c [stable] switched to stable mode after 6101 conflicts
+c [focus] switching to focused mode after 8199 conflicts
+c [stable] switched to stable mode after 12269 conflicts
+c [focus] switching to focused mode after 16574 conflicts
+c [stable] switched to stable mode after 22734 conflicts
+c [focus] switching to focused mode after 29823 conflicts
+c [stable] switched to stable mode after 38451 conflicts
+c [focus] switching to focused mode after 48253 conflicts
+c [stable] switched to stable mode after 59733 conflicts
+c [focus] switching to focused mode after 74181 conflicts
+c [stable] switched to stable mode after 88898 conflicts
+c [focus] switching to focused mode after 106654 conflicts
+c [stable] switched to stable mode after 124992 conflicts
+c [focus] switching to focused mode after 147085 conflicts
+c [stable] switched to stable mode after 169430 conflicts
+c [focus] switching to focused mode after 190814 conflicts
+c [stable] switched to stable mode after 217553 conflicts
+c [focus] switching to focused mode after 256221 conflicts
+c [stable] switched to stable mode after 287737 conflicts
+c [focus] switching to focused mode after 320426 conflicts
+c [stable] switched to stable mode after 357105 conflicts
+c [focus] switching to focused mode after 416791 conflicts
+c [stable] switched to stable mode after 459011 conflicts
+c [focus] switching to focused mode after 519340 conflicts
+c [stable] switched to stable mode after 567478 conflicts
+c [focus] switching to focused mode after 639663 conflicts
+c [stable] switched to stable mode after 694098 conflicts
+c [focus] switching to focused mode after 767514 conflicts
+c [stable] switched to stable mode after 828618 conflicts

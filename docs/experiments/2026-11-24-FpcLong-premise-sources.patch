@@ -1,0 +1,54 @@
+--- a/crates/sat-bench/src/main.rs
++++ b/crates/sat-bench/src/main.rs
+@@ -398,6 +398,7 @@
+     model_ok: bool,
+     errors: Vec<String>,
+     work_ticks: Option<u64>,
++    conflicts: Option<u64>,
+ }
+ 
+ fn check_output(process: &Process, instance: &Instance) -> CheckedOutput {
+@@ -413,6 +414,12 @@
+     result.work_ticks = std::str::from_utf8(&process.stdout)
+         .ok()
+         .and_then(|text| text.lines().find_map(|line| line.strip_prefix("c work-ticks ")?.trim().parse().ok()));
++    result.conflicts = std::str::from_utf8(&process.stdout).ok().and_then(|text| {
++        text.lines().find_map(|line| {
++            let value = line.strip_prefix("c conflicts ").or_else(|| line.strip_prefix("c conflicts:"))?;
++            value.split_ascii_whitespace().next()?.parse().ok()
++        })
++    });
+     match std::str::from_utf8(&process.stdout)
+         .map_err(|e| e.to_string())
+         .and_then(|text| parse_solver_output_bounded(text, instance.cnf.num_vars()))
+@@ -550,6 +557,9 @@
+     if let Some(ticks) = result.output.work_ticks {
+         record["work_ticks"] = json!(ticks);
+     }
++    if let Some(conflicts) = result.output.conflicts {
++        record["conflicts"] = json!(conflicts);
++    }
+     record
+ }
+ 
+--- a/tools/src/kissat/src/options.h
++++ b/tools/src/kissat/src/options.h
+@@ -66,6 +66,7 @@
+   OPTION (fastelrounds, 4, 1, 1000, "fast elimination rounds") \
+   OPTION (fastelsub, 1, 0, 1, "forward subsuming fast variable elimination") \
+   OPTION (flushproof, 0, 0, 1, "flush proof lines immediately") \
++  OPTION (focusedphasecycle, 1, 0, 1, "constant decision phases in selected focused intervals") \
+   OPTION (focusedtiers, 1, 0, 1, "always used focused mode tiers") \
+   OPTION (forcephase, 0, 0, 1, "force initial phase") \
+   OPTION (forward, 1, 0, 1, "forward subsumption in BVE") \
+--- a/tools/src/kissat/src/decide.c
++++ b/tools/src/kissat/src/decide.c
+@@ -175,7 +175,7 @@
+ 
+   value res = 0;
+ 
+-  if (!solver->stable) {
++  if (!solver->stable && GET_OPTION (focusedphasecycle)) {
+     switch ((solver->statistics.switched >> 1) & 7) {
+     case 1:
+       res = INITIAL_PHASE;

@@ -1,0 +1,115 @@
+diff --git a/crates/sat-cdcl/src/solver.rs b/crates/sat-cdcl/src/solver.rs
+index 184b6dd..6009e44 100644
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -28,6 +28,15 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Instant;
+ 
++#[derive(Default)]
++struct FpcTrace {
++    restart_sum: [u64; 2],
++    restart_max: [u64; 2],
++    saved_agree: [u64; 2],
++    forced_decisions: u64,
++    logged_departure: bool,
++}
++
+ mod congruence;
+ mod eliminate;
+ mod factor;
+@@ -208,6 +217,7 @@ pub struct Solver {
+     stable: bool,
+     /// Constant decision phase of the current focused interval (`Config::focused_phase_cycle`).
+     forced_phase: Option<bool>,
++    fpc_trace: Option<FpcTrace>,
+     stable_luby_index: u32,
+     /// Ticks at the start of the current mode phase.
+     mode_start_ticks: u64,
+@@ -360,6 +370,7 @@ impl Solver {
+             kissat_learned_glue: 0,
+             stable,
+             forced_phase: None,
++            fpc_trace: std::env::var_os("FPC_TRACE").map(|_| FpcTrace::default()),
+             stable_luby_index: 0,
+             mode_start_ticks: 0,
+             mode_budget: 0,
+@@ -1653,6 +1664,9 @@ impl Solver {
+                     self.var_inc /= self.config.var_decay;
+                 }
+                 self.update_lbd_averages(lbd);
++                if self.stats.conflicts.is_multiple_of(50_000) {
++                    self.fpc_trace_window();
++                }
+                 if self.limit_reached(start_conflicts, true) {
+                     return Episode::Done(Status::Unknown);
+                 }
+@@ -1690,6 +1704,11 @@ impl Solver {
+                 let retained =
+                     if reuse == self.decision_level() { self.trail.len() } else { self.trail_lim[reuse as usize] };
+                 self.stats.restart_literals[mode] += (self.trail.len() - retained) as u64;
++                if let Some(trace) = &mut self.fpc_trace {
++                    let len = self.trail.len() as u64;
++                    trace.restart_sum[mode] += len;
++                    trace.restart_max[mode] = trace.restart_max[mode].max(len);
++                }
+                 self.save_phase_prefix(self.trail.len());
+                 self.conflicts_since_restart = 0;
+                 if self.config.kissat_restarts && restart_due && !self.stable {
+@@ -1751,6 +1770,7 @@ impl Solver {
+                 },
+             };
+             self.stats.mode_decisions[mode] += 1;
++            self.fpc_trace_decision(next, mode);
+             self.new_decision_level();
+             self.assign(next, ClauseRef::NONE);
+         }
+@@ -2047,6 +2067,48 @@ impl Solver {
+             3 if self.config.focused_phase_cycle && !self.stable => Some(!self.config.initial_phase),
+             _ => None,
+         };
++        if let Some(trace) = &mut self.fpc_trace {
++            trace.logged_departure = false;
++            eprintln!("FPC_SWITCH {} {} {} {:?} {} {}", self.stats.conflicts, self.stats.mode_switches,
++                usize::from(self.stable), self.forced_phase, self.mode_budget, self.stats.decisions);
++        }
++    }
++
++    fn fpc_trace_window(&mut self) {
++        let vars = self.num_vars();
++        if let Some(trace) = &mut self.fpc_trace {
++            let s = &self.stats;
++            eprintln!("FPC_WINDOW {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
++                s.conflicts, s.mode_switches, s.mode_conflicts[0], s.mode_conflicts[1],
++                s.rephase_original, s.rephase_inverted, s.rephase_best, s.rephase_walk,
++                s.mode_restarts[0], s.mode_restarts[1], trace.restart_sum[0], trace.restart_sum[1],
++                trace.restart_max[0], trace.restart_max[1], vars, s.mode_decisions[0], s.mode_decisions[1],
++                trace.saved_agree[0], trace.saved_agree[1], trace.forced_decisions);
++            trace.restart_max = [0; 2];
++        }
++    }
++
++    fn fpc_trace_decision(&mut self, next: Lit, mode: usize) {
++        let Some(trace) = &mut self.fpc_trace else { return; };
++        let v = next.var().index();
++        let saved = self.phase[v];
++        let chosen = next.is_positive();
++        trace.saved_agree[mode] += u64::from(chosen == saved);
++        trace.forced_decisions += u64::from(self.forced_phase.is_some());
++        if self.stable || trace.logged_departure {
++            return;
++        }
++        let forced = match (self.stats.mode_switches >> 1) & 7 {
++            1 => self.config.initial_phase,
++            3 => !self.config.initial_phase,
++            _ => return,
++        };
++        if forced != saved {
++            trace.logged_departure = true;
++            eprintln!("FPC_DEPARTURE {} {} {} {} {} {} {} {}", self.stats.conflicts,
++                self.stats.mode_switches, self.stats.decisions, v, u8::from(chosen), u8::from(saved),
++                self.trail.len(), self.stats.restarts);
++        }
+     }
+ 
+     /// Resets saved phases to escape a persistent assignment (Biere & Fleury 2020).
