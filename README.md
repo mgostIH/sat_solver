@@ -48,3 +48,15 @@ Raw drat-trim on the original input is not accepted as evidence: it can parse a 
 - `--retain-satisfied-watch` tests CaDiCaL's policy for a true replacement literal: keep the existing watch and use that literal as its blocker if backtracking cannot undo it before the falsification. It is off by default and does not affect bounded lucky attempts.
 - `--binary-minimize` resolves short learnt clauses against binaries containing their asserting literal. Off by default: five permutations of one Costas array favored it, but it slowed the tiling and Model RB controls and added no mixed-panel solves. [Direct CNF measurements](docs/experiments/2026-11-24-cnf-hour.md).
 - Library: `sat_cdcl::Solver` provides `add_clause`, `solve_with_assumptions`, `model`, `failed_assumptions`, plus limits and a terminate flag. These follow IPASIR semantics.
+
+### Optional direct-CNF counting
+
+For assignment, matching or exact-cover encodings, try the proof-producing counter before CDCL. It reads ordinary DIMACS, not a named problem format. On a miss it executes the unchanged host; models must satisfy the entire original CNF. Give it a fresh proof path in a private directory.
+
+```sh
+uv run --no-project scripts/cnf-hall.py --modular --host "$PWD/target/release/sat-solver" INPUT.cnf /tmp/new.drat
+# If exit code 20: independently verify against INPUT.cnf.
+target/release/sat-bench check-proof INPUT.cnf /tmp/new.drat
+```
+
+`scripts/cnf-mod3.py --linear --host HOST INPUT PROOF` also tries arbitrary overlapping signed exactly-one equations over GF(3). Neither wrapper is the default. A [native counting prefilter](docs/experiments/cnf-hour-router.md) avoids Python startup on ordinary misses; a [VeriPB certificate producer](docs/experiments/cnf-hour-pb.md) is available for consumers accepting arithmetic rather than clausal proofs. [Evidence and limits](docs/experiments/2026-11-24-cnf-hour.md).

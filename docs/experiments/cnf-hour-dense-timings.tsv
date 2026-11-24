@@ -1,0 +1,136 @@
+cohort	case	sha256	arm	verdict	exit	signal	wall_s	user_s	system_s	error
+addendum	d01	25d848871614e152028c17a9cde47b64b2c2d0179be6a73ad9be80bbbdac233a	dense	sat_verified	10		0.008837051	0.00865	0.0	
+addendum	d01	25d848871614e152028c17a9cde47b64b2c2d0179be6a73ad9be80bbbdac233a	kissat	sat_verified	10		0.017247985	0.016869	0.0	
+addendum	d01	25d848871614e152028c17a9cde47b64b2c2d0179be6a73ad9be80bbbdac233a	stock	crash	1		0.001199664	0.000725	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	d01	25d848871614e152028c17a9cde47b64b2c2d0179be6a73ad9be80bbbdac233a	stock-core-only	sat_verified	10		0.008985462	0.008173	0.0	
+addendum	d08	f673671312ec4f751464303ccee09a7dcd7f8d28439797ed4e456b1ac29dfb4f	dense	sat_verified	10		0.001636773	0.000514	0.0	
+addendum	d08	f673671312ec4f751464303ccee09a7dcd7f8d28439797ed4e456b1ac29dfb4f	kissat	sat_verified	10		0.001608008	0.0	0.000484	
+addendum	d08	f673671312ec4f751464303ccee09a7dcd7f8d28439797ed4e456b1ac29dfb4f	stock	crash	1		0.001836441	0.000701	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	d08	f673671312ec4f751464303ccee09a7dcd7f8d28439797ed4e456b1ac29dfb4f	stock-core-only	sat_verified	10		0.001927965	0.000745	0.0	
+addendum	d11	a0406b6cb576486cdc724288498086fc5d1a58ebe96d92b41d78a8d8b7d59864	dense	sat_verified	10		0.001437505	0.0	0.000648	
+addendum	d11	a0406b6cb576486cdc724288498086fc5d1a58ebe96d92b41d78a8d8b7d59864	kissat	sat_verified	10		0.00158795	0.000468	0.0	
+addendum	d11	a0406b6cb576486cdc724288498086fc5d1a58ebe96d92b41d78a8d8b7d59864	stock	crash	1		0.001764134	0.000643	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	d11	a0406b6cb576486cdc724288498086fc5d1a58ebe96d92b41d78a8d8b7d59864	stock-core-only	sat_verified	10		0.00191469	0.000785	0.0	
+addendum	d14	f82d90198c950d16ca910d42fd28f3b049334785b275cd02ae6ac1c33cb597ba	dense	sat_verified	10		0.008849916	0.008455	0.0	
+addendum	d14	f82d90198c950d16ca910d42fd28f3b049334785b275cd02ae6ac1c33cb597ba	kissat	sat_verified	10		0.011519827	0.010245	0.0	
+addendum	d14	f82d90198c950d16ca910d42fd28f3b049334785b275cd02ae6ac1c33cb597ba	stock	crash	1		0.002122323	0.000988	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	d14	f82d90198c950d16ca910d42fd28f3b049334785b275cd02ae6ac1c33cb597ba	stock-core-only	sat_verified	10		0.005720393	0.004525	0.000893	
+addendum	hole10	ca0db999a5d5d739cbe77b48d2fdea47aa82d5272bd05ca263002906707ae905	dense	unsat_unchecked	20		0.001931672	0.0	0.000728	
+addendum	hole10	ca0db999a5d5d739cbe77b48d2fdea47aa82d5272bd05ca263002906707ae905	kissat	unsat_unchecked	20		1.208004844	1.198931	0.001989	
+addendum	hole10	ca0db999a5d5d739cbe77b48d2fdea47aa82d5272bd05ca263002906707ae905	stock	crash	1		0.00180423	0.0	0.000677	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	hole10	ca0db999a5d5d739cbe77b48d2fdea47aa82d5272bd05ca263002906707ae905	stock-core-only	unsat_unchecked	20		0.033051312	0.030919	0.000999	
+addendum	hole12	3e66f30c26c007fb8c40215ed25e8a913c9b9b09071545bc7aaa0770f6dfe360	dense	unsat_unchecked	20		0.001904821	0.000694	0.0	
+addendum	hole12	3e66f30c26c007fb8c40215ed25e8a913c9b9b09071545bc7aaa0770f6dfe360	kissat	timeout		15	5.001760573	4.965466	0.009933	
+addendum	hole12	3e66f30c26c007fb8c40215ed25e8a913c9b9b09071545bc7aaa0770f6dfe360	stock	crash	1		0.001906293	0.000769	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	hole12	3e66f30c26c007fb8c40215ed25e8a913c9b9b09071545bc7aaa0770f6dfe360	stock-core-only	unsat_unchecked	20		0.698338038	0.691465	0.001987	
+addendum	hole7	aaecf25882b6dba05af38da03a7f8082aa362cd69d9b3f290e92029adecfb624	dense	unsat_unchecked	20		0.001541001	0.0	0.000445	
+addendum	hole7	aaecf25882b6dba05af38da03a7f8082aa362cd69d9b3f290e92029adecfb624	kissat	unsat_unchecked	20		0.012000678	0.010489	0.000998	
+addendum	hole7	aaecf25882b6dba05af38da03a7f8082aa362cd69d9b3f290e92029adecfb624	stock	crash	1		0.001764415	0.000642	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	hole7	aaecf25882b6dba05af38da03a7f8082aa362cd69d9b3f290e92029adecfb624	stock-core-only	unsat_unchecked	20		0.002611471	0.002223	0.0	
+addendum	php65x64-sequential	eb7c7507cb50ad4661731fed88c4ed8f96edd3cc23f9463b0f0559a782125d87	dense	unsat_unchecked	20		0.002387155	0.0	0.00118	
+addendum	php65x64-sequential	eb7c7507cb50ad4661731fed88c4ed8f96edd3cc23f9463b0f0559a782125d87	kissat	timeout		15	5.002442556	4.932853	0.042773	
+addendum	php65x64-sequential	eb7c7507cb50ad4661731fed88c4ed8f96edd3cc23f9463b0f0559a782125d87	stock	crash	1		0.00210009	0.0	0.000948	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	php65x64-sequential	eb7c7507cb50ad4661731fed88c4ed8f96edd3cc23f9463b0f0559a782125d87	stock-core-only	timeout	0		5.003124658	4.960648	0.013925	
+addendum	php8x8-pairwise	821f612f6438c2f0df09ed47f70664b4951cfbdd8ade481b809cd5e3ac0164fa	dense	sat_verified	10		0.00171963	0.000588	0.0	
+addendum	php8x8-pairwise	821f612f6438c2f0df09ed47f70664b4951cfbdd8ade481b809cd5e3ac0164fa	kissat	sat_verified	10		0.001642724	0.000506	0.0	
+addendum	php8x8-pairwise	821f612f6438c2f0df09ed47f70664b4951cfbdd8ade481b809cd5e3ac0164fa	stock	crash	1		0.001877719	0.000747	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+addendum	php8x8-pairwise	821f612f6438c2f0df09ed47f70664b4951cfbdd8ade481b809cd5e3ac0164fa	stock-core-only	sat_verified	10		0.002175033	0.001018	0.0	
+boards	chessboard12	0feb636b512a2ccfc3c8ce3e56976951ded2efb894953b8277db9e00ae6a2bf4	dense	unsat_unchecked	20		0.001730561	0.000604	0.0	
+boards	chessboard12	0feb636b512a2ccfc3c8ce3e56976951ded2efb894953b8277db9e00ae6a2bf4	kissat	unsat_unchecked	20		0.320404774	0.317759	0.0	
+boards	chessboard12	0feb636b512a2ccfc3c8ce3e56976951ded2efb894953b8277db9e00ae6a2bf4	stock	crash	1		0.001767	0.0	0.000645	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard12	0feb636b512a2ccfc3c8ce3e56976951ded2efb894953b8277db9e00ae6a2bf4	stock-core-only	unsat_unchecked	20		0.433927155	0.428251	0.002988	
+boards	chessboard12-s8531	41b4afa43a3c9891cf1c0b6a34060182f549945555e7043d0f8c60d01600c1a2	dense	unsat_unchecked	20		0.002040257	0.000878	0.0	
+boards	chessboard12-s8531	41b4afa43a3c9891cf1c0b6a34060182f549945555e7043d0f8c60d01600c1a2	kissat	unsat_unchecked	20		0.392987731	0.388224	0.001992	
+boards	chessboard12-s8531	41b4afa43a3c9891cf1c0b6a34060182f549945555e7043d0f8c60d01600c1a2	stock	crash	1		0.001237185	0.000881	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard12-s8531	41b4afa43a3c9891cf1c0b6a34060182f549945555e7043d0f8c60d01600c1a2	stock-core-only	unsat_unchecked	20		0.334123128	0.330275	0.000993	
+boards	chessboard12-s8532	19f4fbf38b31b9d7ce2f7d0a38b09a972ba4bbf9cadc54a60da1445919cd49ef	dense	unsat_unchecked	20		0.001855968	0.0	0.000723	
+boards	chessboard12-s8532	19f4fbf38b31b9d7ce2f7d0a38b09a972ba4bbf9cadc54a60da1445919cd49ef	kissat	unsat_unchecked	20		0.411971546	0.405167	0.003994	
+boards	chessboard12-s8532	19f4fbf38b31b9d7ce2f7d0a38b09a972ba4bbf9cadc54a60da1445919cd49ef	stock	crash	1		0.001860727	0.0	0.000722	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard12-s8532	19f4fbf38b31b9d7ce2f7d0a38b09a972ba4bbf9cadc54a60da1445919cd49ef	stock-core-only	unsat_unchecked	20		0.521675229	0.517748	0.000996	
+boards	chessboard12-s8533	419ce1c5d2c2aa32c6898b829872214cd2a1ad903ce4bff492a3779fbfa2a6f6	dense	unsat_unchecked	20		0.001845599	0.000719	0.0	
+boards	chessboard12-s8533	419ce1c5d2c2aa32c6898b829872214cd2a1ad903ce4bff492a3779fbfa2a6f6	kissat	unsat_unchecked	20		0.365547416	0.362134	0.000996	
+boards	chessboard12-s8533	419ce1c5d2c2aa32c6898b829872214cd2a1ad903ce4bff492a3779fbfa2a6f6	stock	crash	1		0.001809941	0.000684	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard12-s8533	419ce1c5d2c2aa32c6898b829872214cd2a1ad903ce4bff492a3779fbfa2a6f6	stock-core-only	unsat_unchecked	20		0.945441152	0.937319	0.002982	
+boards	chessboard12-s8534	7f70ca185569a7c81a5b0cc041d9ecdc3f07bc4fe15f2e34ffde83bf7d1f7d33	dense	unsat_unchecked	20		0.001816854	0.000694	0.0	
+boards	chessboard12-s8534	7f70ca185569a7c81a5b0cc041d9ecdc3f07bc4fe15f2e34ffde83bf7d1f7d33	kissat	unsat_unchecked	20		0.355001515	0.352158	0.0	
+boards	chessboard12-s8534	7f70ca185569a7c81a5b0cc041d9ecdc3f07bc4fe15f2e34ffde83bf7d1f7d33	stock	crash	1		0.0014192	0.0	0.000649	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard12-s8534	7f70ca185569a7c81a5b0cc041d9ecdc3f07bc4fe15f2e34ffde83bf7d1f7d33	stock-core-only	unsat_unchecked	20		0.424701767	0.421634	0.0	
+boards	chessboard12-s8535	d12792420dc2eb04cfdc12713cccd6b194a322d9652998e9876b50d3b8a0f4c4	dense	unsat_unchecked	20		0.001836922	0.0	0.000705	
+boards	chessboard12-s8535	d12792420dc2eb04cfdc12713cccd6b194a322d9652998e9876b50d3b8a0f4c4	kissat	unsat_unchecked	20		0.465593471	0.46113	0.001002	
+boards	chessboard12-s8535	d12792420dc2eb04cfdc12713cccd6b194a322d9652998e9876b50d3b8a0f4c4	stock	crash	1		0.001776988	0.000679	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard12-s8535	d12792420dc2eb04cfdc12713cccd6b194a322d9652998e9876b50d3b8a0f4c4	stock-core-only	unsat_unchecked	20		0.290925063	0.288861	0.0	
+boards	chessboard16	d5fed1b12dd979aca6eb764c1f096e10f370ce2fec73ca7b29e4f4c83eb0f7d0	dense	unsat_unchecked	20		0.00217871	0.0	0.000963	
+boards	chessboard16	d5fed1b12dd979aca6eb764c1f096e10f370ce2fec73ca7b29e4f4c83eb0f7d0	kissat	timeout		15	5.002095518	4.934028	0.039785	
+boards	chessboard16	d5fed1b12dd979aca6eb764c1f096e10f370ce2fec73ca7b29e4f4c83eb0f7d0	stock	crash	1		0.001964784	0.0	0.000821	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard16	d5fed1b12dd979aca6eb764c1f096e10f370ce2fec73ca7b29e4f4c83eb0f7d0	stock-core-only	timeout	0		5.001153202	4.969422	0.005969	
+boards	chessboard16-s8531	149166b66c45c08c64f3b8809803c8a04ae6b6ba9b9c9876001766188cdfdbb7	dense	unsat_unchecked	20		0.002077598	0.0	0.00094	
+boards	chessboard16-s8531	149166b66c45c08c64f3b8809803c8a04ae6b6ba9b9c9876001766188cdfdbb7	kissat	timeout		15	5.001349414	4.932199	0.041769	
+boards	chessboard16-s8531	149166b66c45c08c64f3b8809803c8a04ae6b6ba9b9c9876001766188cdfdbb7	stock	crash	1		0.001786446	0.0	0.000664	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard16-s8531	149166b66c45c08c64f3b8809803c8a04ae6b6ba9b9c9876001766188cdfdbb7	stock-core-only	timeout	0		5.001789198	4.973387	0.000994	
+boards	chessboard16-s8532	397a2d64fdbbe862bd0338955f93001e94a1b73b7de7f0066104980eeebd74ae	dense	unsat_unchecked	20		0.002360625	0.001139	0.0	
+boards	chessboard16-s8532	397a2d64fdbbe862bd0338955f93001e94a1b73b7de7f0066104980eeebd74ae	kissat	timeout		15	5.001762086	4.928237	0.046761	
+boards	chessboard16-s8532	397a2d64fdbbe862bd0338955f93001e94a1b73b7de7f0066104980eeebd74ae	stock	crash	1		0.002233674	0.00101	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard16-s8532	397a2d64fdbbe862bd0338955f93001e94a1b73b7de7f0066104980eeebd74ae	stock-core-only	timeout	0		5.001504247	4.965783	0.008955	
+boards	chessboard16-s8533	1827327235bcfa655e2e005d8576e0c9b13e62caae807569e623e22e659c4753	dense	unsat_unchecked	20		0.002390231	0.001182	0.0	
+boards	chessboard16-s8533	1827327235bcfa655e2e005d8576e0c9b13e62caae807569e623e22e659c4753	kissat	timeout		15	5.001448131	4.945459	0.027848	
+boards	chessboard16-s8533	1827327235bcfa655e2e005d8576e0c9b13e62caae807569e623e22e659c4753	stock	crash	1		0.001942923	0.0	0.000795	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard16-s8533	1827327235bcfa655e2e005d8576e0c9b13e62caae807569e623e22e659c4753	stock-core-only	timeout	0		5.001918492	4.9683530000000005	0.006962	
+boards	chessboard16-s8534	53ac526ef6b3c749dd2574de5d737176be29b4e38f04117aad681f2b08ec1c6b	dense	unsat_unchecked	20		0.00206814	0.0	0.000933	
+boards	chessboard16-s8534	53ac526ef6b3c749dd2574de5d737176be29b4e38f04117aad681f2b08ec1c6b	kissat	timeout		15	5.002059339	4.934088	0.039761	
+boards	chessboard16-s8534	53ac526ef6b3c749dd2574de5d737176be29b4e38f04117aad681f2b08ec1c6b	stock	crash	1		0.001815592	0.0	0.000688	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard16-s8534	53ac526ef6b3c749dd2574de5d737176be29b4e38f04117aad681f2b08ec1c6b	stock-core-only	timeout	0		5.001553029	4.969071	0.004973	
+boards	chessboard16-s8535	c0ea4ae1e9f43186f26c9c468239ae9a3bf6a061d81943002884dcdb57945400	dense	unsat_unchecked	20		0.002388287	0.000582	0.000582	
+boards	chessboard16-s8535	c0ea4ae1e9f43186f26c9c468239ae9a3bf6a061d81943002884dcdb57945400	kissat	timeout		15	5.001697514	4.938408	0.034794	
+boards	chessboard16-s8535	c0ea4ae1e9f43186f26c9c468239ae9a3bf6a061d81943002884dcdb57945400	stock	crash	1		0.002199409	0.000991	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard16-s8535	c0ea4ae1e9f43186f26c9c468239ae9a3bf6a061d81943002884dcdb57945400	stock-core-only	timeout	0		5.001600539	4.968389	0.004969	
+boards	chessboard32	9334c0baff5f27c1203a6016c2154cd0d5b72df4d2b34fda98a7894000bfdbc2	dense	unsat_unchecked	20		0.002622481	0.000924	0.000923	
+boards	chessboard32	9334c0baff5f27c1203a6016c2154cd0d5b72df4d2b34fda98a7894000bfdbc2	kissat	timeout		15	5.001492204	4.945841	0.028846	
+boards	chessboard32	9334c0baff5f27c1203a6016c2154cd0d5b72df4d2b34fda98a7894000bfdbc2	stock	crash	1		0.002085172	0.0	0.000943	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard32	9334c0baff5f27c1203a6016c2154cd0d5b72df4d2b34fda98a7894000bfdbc2	stock-core-only	timeout	0		5.002878792	4.961774	0.012931	
+boards	chessboard32-s8531	15869ca65c9d5221ae7baae8109c7fbab39b91a4e8782a31ceeb6fe8b2c768da	dense	unsat_unchecked	20		0.003602309	0.001739	0.000868	
+boards	chessboard32-s8531	15869ca65c9d5221ae7baae8109c7fbab39b91a4e8782a31ceeb6fe8b2c768da	kissat	timeout		15	5.001148743	4.950012	0.022872	
+boards	chessboard32-s8531	15869ca65c9d5221ae7baae8109c7fbab39b91a4e8782a31ceeb6fe8b2c768da	stock	crash	1		0.002036921	0.000902	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard32-s8531	15869ca65c9d5221ae7baae8109c7fbab39b91a4e8782a31ceeb6fe8b2c768da	stock-core-only	timeout	0		5.002849037	4.963151	0.01094	
+boards	chessboard32-s8532	5703e20118ba98555dc6f5e9d157242f5a4d15d106d48aeca637ae08c44edc99	dense	unsat_unchecked	20		0.00369805	0.002629	0.0	
+boards	chessboard32-s8532	5703e20118ba98555dc6f5e9d157242f5a4d15d106d48aeca637ae08c44edc99	kissat	timeout		15	5.001651977	4.945599	0.027687	
+boards	chessboard32-s8532	5703e20118ba98555dc6f5e9d157242f5a4d15d106d48aeca637ae08c44edc99	stock	crash	1		0.00247414	0.0	0.00124	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard32-s8532	5703e20118ba98555dc6f5e9d157242f5a4d15d106d48aeca637ae08c44edc99	stock-core-only	timeout	0		5.002578123	4.968636	0.005967	
+boards	chessboard32-s8533	40a3526216b56ad4a561794b6ea241e7e29696aa128ec11f7f454bdd0c0ac60b	dense	unsat_unchecked	20		0.003681148	0.000947	0.001882	
+boards	chessboard32-s8533	40a3526216b56ad4a561794b6ea241e7e29696aa128ec11f7f454bdd0c0ac60b	kissat	timeout		15	5.001883205	4.951683	0.021887	
+boards	chessboard32-s8533	40a3526216b56ad4a561794b6ea241e7e29696aa128ec11f7f454bdd0c0ac60b	stock	crash	1		0.00216819	0.001016	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard32-s8533	40a3526216b56ad4a561794b6ea241e7e29696aa128ec11f7f454bdd0c0ac60b	stock-core-only	timeout	0		5.003053904	4.966195	0.007955	
+boards	chessboard32-s8534	7610fadd8050c0082d09781eb890166ec14d8fb42686477c2901cd6761e02b27	dense	unsat_unchecked	20		0.003590436	0.001694	0.000847	
+boards	chessboard32-s8534	7610fadd8050c0082d09781eb890166ec14d8fb42686477c2901cd6761e02b27	kissat	timeout		15	5.001460574	4.945083	0.028849	
+boards	chessboard32-s8534	7610fadd8050c0082d09781eb890166ec14d8fb42686477c2901cd6761e02b27	stock	crash	1		0.002029577	0.000892	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard32-s8534	7610fadd8050c0082d09781eb890166ec14d8fb42686477c2901cd6761e02b27	stock-core-only	timeout	0		5.002907196	4.967876	0.005965	
+boards	chessboard32-s8535	13973f2978d68a1ca2e02b4dffd7dbe40791a25d8bc27843cec9ecce89a18e87	dense	unsat_unchecked	20		0.003684995	0.003003	0.0	
+boards	chessboard32-s8535	13973f2978d68a1ca2e02b4dffd7dbe40791a25d8bc27843cec9ecce89a18e87	kissat	timeout		15	5.001419867	4.951953	0.022883	
+boards	chessboard32-s8535	13973f2978d68a1ca2e02b4dffd7dbe40791a25d8bc27843cec9ecce89a18e87	stock	crash	1		0.002374591	0.001176	0.0	"stderr tail: sat-solver: signal handler: Ctrl-C error: Unexpected system error
+"
+boards	chessboard32-s8535	13973f2978d68a1ca2e02b4dffd7dbe40791a25d8bc27843cec9ecce89a18e87	stock-core-only	timeout	0		5.002847894	4.9681180000000005	0.006965	
