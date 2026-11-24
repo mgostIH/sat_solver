@@ -214,3 +214,79 @@ Changes, all in the repository: `scripts/queue.sh` (one priority queue for the m
 1. Elimination: a pass that continues after a derived unit, as kissat does (`eliminate.c:490-495`), behind the `elimbudget` switch.
 2. Read the S4 losses: more elimination also costs kissat conflicts on random-modularity copy 11 (591,113 with elimination, 176,093 with `--eliminate=0`), so part of S4's SAT cost may be the technique's, not ours.
 3. Review the agent notes as they land (`FamilyGap`, `SweepParity`, `SatOrder`) in full.
+
+## 13:49 Elimination: kissat's candidates are incremental; measure the prize in kissat before porting (screen K1, fixed now)
+
+Reading `tools/src/kissat/src/eliminate.c` and `inline.h` for the per-round difference `ElimParity` left open: a kissat variable is an elimination candidate only while flagged; the flag is set for every variable at the start and whenever an irredundant clause containing it is removed (`kissat_mark_removed_literal`, `clause.c:154`), cleared when the variable is tried (`eliminate.c:396`). Each call raises the bound (0, 1, 2, 4, 8, 16) and re-flags all variables (`try_to_eliminate_all_variables_again`) until the bound reaches 16; after that a call happens only if new variables were flagged since the last (`kissat_eliminating`, `eliminate.c:33-37`). Ours tries every variable with occurrences in every round and has no such gate, which fits S4's extra work on commonly solved SAT instances (tick ratio 1.155 after two copies).
+
+S4 so far (two copies): −5, −1; random-circuits +4; SAT tick PAR-2 1.265. Porting the whole scheduling (flags, gate, bound, budget) is a day's work; first measure what kissat's own scheduling is worth.
+
+**Screen K1, fixed now** (wall clock, kissat has no tick limit): copies 11 to 14, 20 s, 13 jobs, queue priority 2 (after G2). Arms: `kissat` (default); `kissat-noelim` (`--eliminate=0`); `kissat-ourelim` (`--eliminateinit=10000 --eliminateint=10000 --eliminateeffort=20 --eliminatebound=0`, the approximation of our values `CircuitGap` used). Decision: if `kissat-ourelim` loses six or more pooled against `kissat` (or the one-sided worse test gives p < 0.10), porting kissat's elimination scheduling is worth building; if not, elimination scheduling is not where our distance to kissat is, and S4's switch is dropped unless S4 itself passes.
+
+## 13:59 Robust losses on subsumptiontest and termination-analysis: sweeping and phases, not decided
+
+`FamilyGap` (merged, notes only; worktree removed). On the three robust losses, five copies each, conflicts to solve (T = censored at 120 s):
+
+- subsumptiontest `74931e82`: default 748k to 820k (one T); with `--sweep` our runs are all censored near 240k because sweeping takes most of the time, and it finds **0 units and 0 equivalences** after about 1,700 environments, where kissat finds 302 sweep units. Kissat refuses candidates with a polarity that has no occurrences or more than the environment clause limit (`sweep.c:1478-1495`); ours takes every representative with any occurrence (`sweep.rs:735-747`). Passed to `SweepParity`.
+- subsumptiontest `0c9da400`: our sweeping again finds nothing (kissat: 122 units); kissat without sweeping needs more conflicts but not ours (about 380k against our 480k to 530k).
+- termination-analysis `efc0a77b`: `--focused-phase-cycle` solves two of five copies in 2,184 and 2,696 conflicts (kissat 6,549 and 10,489), the other three stay censored; `--eliminate-effort 100` helps three copies. Kissat without stable mode is much slower on it.
+
+No single kissat switch is decisive on these three; the reference census was not completed in the time box. What is established: our sweeping, when on, produces nothing on the subsumption tests where kissat's produces hundreds of units, and the candidate rule differs.
+
+## 14:10 Screen S4: kissat's elimination budget is not forwarded; it trades random-circuits for small instances
+
+`elimkb` (`--eliminate-kissat-budget`) against S1's `base`, four copies: −5, −1, −1, +5, pooled −2 (35 gained, 37 lost, p = 0.91). Ticks on commonly solved: SAT 1.123, UNSAT 1.064 (rule: at most 1.05). Families: **random-circuits +7** (of 20 instance-copies), random-graph-xorsat +3; brent-equations, planning and random-modularity −3 each. Not forwarded.
+
+Where the cost sits: on commonly solved instances that need more than 3·10⁸ ticks the ratio is 1.001 (242 cells); the excess is on small instances, where every round, at least a million resolution pairs over all variables, is large against the run. And on some instances more elimination makes the search itself worse: test-configuration `65138afd` copy 13 needs 297,280 conflicts instead of 74,330 (3,902 eliminated instead of 2,008), and on random-modularity copy 11 kissat too needs 591,113 conflicts with elimination and 176,093 without. Kissat bounds the per-round cost by retrying only variables whose clauses changed since the last call (see 13:49); ours retries all. Whether building that is worth it is K1's question. The G1 proof re-check: the four inconclusive `fpc` proofs verified with a 3,000 s checker limit, so `fpc`'s proof lane is 100 verified, 0 rejected.
+
+## 14:20 Gate G2, `dev-race` part: all three arms pass; together they gain 19
+
+`uv run scripts/screen-compare.py --set benchmarks/sets/dev-race.tsv --base base --twin base-twin --wall --gate runs/gate-G2-race-s100*.jsonl`. Twins valid (one status difference in total, on copy 1005, within 2 s of the limit; time ratios 0.981 and 1.005).
+
+| Arm | 1004 | 1005 | 1006 | 1007 | pooled (+/−) | SAT geo / PAR-2 | UNSAT geo / PAR-2 | families ±3 |
+|---|---|---|---|---|---|---|---|---|
+| `kred` | +4 | +1 | +7 | 0 | **+12** (42/30) | 0.986 / 0.872 | 0.981 / 0.969 | hamiltonian +4, sorting-networks −3, termination-analysis −3 |
+| `fpc` | −1 | +1 | −3 | +5 | +2 (38/36) | 0.995 / 1.011 | 1.022 / 0.975 | multiplier-circuits +6, planning −3 |
+| `fpc-kred` | +5 | +3 | +8 | +3 | **+19** (52/33, p = 0.05) | 0.991 / 0.821 | 0.983 / 0.916 | multiplier-circuits +7, cardinality-constraints +3 |
+
+The reduction rules repeat the screen (+17 in work units there, +12 in wall time here). `fpc` alone is near zero on these copies (it was +14 in G1 and +11 in S1), but with `kred` it adds the multiplier-circuits family again and the combination is positive on every copy. `dev-confirm` and the proof lane are running.
+
+## 14:39 Ready for G2's verdict; what follows
+
+Prepared while `dev-confirm` runs: branch `kreddef` (`4f74169`) carries both default flips (`--focused-phase-cycle` and the three reduction rules, with `--no-focused-phase-cycle` and `--no-reduce-kissat`, differential configurations `default-without-focused-phase-cycle` and `default-without-kissat-reduce`, README). Its default search equals the gate's `fpc-kred` arm and its `--no-…` pair equals `base` (same decisions, propagations and ticks at 30,000 conflicts on the xor-chain copy). Its IPASIR library verifies 200 of 200 queries on both application traces (backbone 156 SAT / 44 UNSAT, essentials 86 / 114). Workspace tests, clippy and fmt are queued at priority 1.
+
+Machine queue after G2 (priority order): tests for `kreddef`; K1 (kissat's elimination scheduling prize); `SatOrder`'s premise and ablation jobs. If G2 passes and `kreddef` merges, the next screen needs a new `base` on copies 11 to 14 (the default changes), queued then.
+
+## 14:49 Sweeping: `SweepParity` finds where the yield gap is; batched flips merged-ready; screen S5 fixed
+
+`SweepParity` (merged, notes and research patches only; 205 refutations proof-checked). Per-round traces of both solvers on five xor-chain copies and two zero-yield controls (fpga-routing `10f58658`, brent-equations `18babbd2`), then one intervention at a time:
+
+- The yield gap is effort, not queue completion or depth growth: kissat funds a second sweep in productive probing episodes; a repeat of a productive round recovers 46 to 84% of the gap at 100,000 conflicts. Candidate eligibility by polarity counts (`FamilyGap`'s lead) changes nothing on xor-chain.
+- The cost on zero-yield instances was our partition refinement after every successful flip of the first model: refining once at the end gives the same classes (each flipped variable would become a dropped singleton) and cuts the fpga round from 7.1M to 1.95M work ticks.
+- A floor of 10M ticks per round **only after an equivalence has been proved** refutes all five xor-chain copies in 110,504 to 130,036 conflicts (0.29 times stock sweeping, all proofs verified) and is identical to stock sweeping on the ten zero-yield cells. A global 10M floor costs 4.4 times the no-sweep work on fpga-routing.
+
+Implemented on branch `sweepbatch` (`a820b22`): the one-pass flip filter (`drop_flipped`, with a test against sequential refinement on 500 random cases; reviewed, one finding fixed: the pass is charged at the first flip so the work limit sees it; same search on uninterrupted runs, verified at 20,000 conflicts on xor-chain and fpga copies, sweep work 12.5M to 7.6M and 11.4M to 3.6M ticks) and an opt-in `--sweep-yield-floor TICKS`. Xor-chain copy 11: `--sweep` 456,410 conflicts, 15.7 s; with `--sweep-yield-floor 10000000` 111,212 conflicts, 4.5 s.
+
+**Screen S5, fixed now** (mechanism: the two `SweepParity` results above): binary `/tmp/review-bins/sat-solver-sweepbatch-a820b22` (sha256 `7ca459f7…`; without `--sweep` the search is main's), arms `sweepb` (`--sweep`) and `sweepy` (`--sweep --sweep-yield-floor 10000000`), `--tick-limit 5300000000`, copies 11 to 14, `base` from S1, forwarding rule of S1. Queue priority 2, after K1. If `sweepy` is forwarded, its gate runs against the new default (G2's outcome).
+
+## 15:04 Elimination scheduling ported (unscreened, waits for K1)
+
+While the machine ran G2, `elimbudget` got the rest of kissat's scheduling under the same switch (`fbdf642`): candidate marks (new variables, every variable of a deleted irredundant clause), candidates cleared when tried, bound 0, 1, 2, 4, 8, 16 one step per round with every variable retried, and at 16 a round only after new marks. Single-process checks: random-circuits copies 1 and 2 solve at 375,659 and 303,752 conflicts (8 and 7 rounds, about 1,080 variables eliminated); test-configuration `65138afd` copy 13 still needs 298,624 conflicts (default 74,330) and now eliminates 4,867 variables, more than kissat's 2,931 (kissat: 154,780 conflicts, 129,373 without elimination). So the port eliminates more than kissat on that instance, and some restriction of kissat's is still missing (candidates: its occurrence and clause-size limits, two inner rounds per call, flushing units). Not screened; K1 decides whether to continue.
+
+## 15:17 Gate G2 verdict: kissat's reduction rules become the default; `--focused-phase-cycle` does not
+
+`uv run scripts/screen-compare.py --set benchmarks/sets/dev-race.tsv --set benchmarks/sets/dev-confirm.tsv --base base --twin base-twin --wall --gate runs/gate-G2-*-s100*.jsonl`. Twins valid on both sets (one status difference on `dev-race` copy 1005 and one on `dev-confirm` copy 1003, each within 2 s of the limit).
+
+| Arm | `dev-race` (4 copies) | `dev-confirm` (2 copies) | over both | `dev-confirm` time lines | gate |
+|---|---|---|---|---|---|
+| `kred` | +12 (42/30) | 0 (8/8), worse p = 0.60 | +12 | SAT PAR-2 0.900, UNSAT geo 1.022 | **pass** |
+| `fpc` | +2 (38/36) | −2 (6/8), worse p = 0.40 | 0 | SAT PAR-2 1.016, UNSAT geo 1.000 | pass |
+| `fpc-kred` | +19 (52/33) | −8 (6/14; copy 1003: 0/9), worse p = 0.058 | +11 | **SAT PAR-2 1.231** | **fail** |
+
+Decision by the rule fixed at 13:25: both single arms pass, the combined arm fails, so only the one with the larger pooled `dev-race` gain is taken: **`--reduce-kissat` becomes the default**. `--focused-phase-cycle` stays opt-in: over two gates and two screens it is +14, +2 (wall) and +11, +5 (screens) on `dev-race` but −1 and −2 on `dev-confirm`, and it does not combine with the new reduction rules on `dev-confirm`. The nine `fpc-kred` losses on confirm copy 1003 are mostly instances that the single arms also lose there (random-graph-xorsat `19305642` is lost by all three arms; heule-nol `0d81711a`, miter `567964f0`, ensemble-computation `d6402b48` by `kred` too), so they look like order effects on one copy, but the rule is applied as written.
+
+Proof lane (copy 1004, 3 s): `kred` 99 UNSAT proofs verified, 0 rejected, 4 inconclusive at the 120 s checker limit (re-check with 3,000 s running); `fpc-kred` 100 verified, 3 inconclusive. UNSAT instances lost by `kred` (named, to be looked at): `dev-race` none beyond the families listed at 14:20; `dev-confirm` miter `567964f0` (base 80.8 s), ensemble-computation `d6402b48` (35.7 s), offset by register-allocation `c9af5b23` gained.
+
+Branch `kreddef` reset to the reduction-only default (`cb6a17a`, rebased on main): its default search equals the gate's `kred` arm (same decisions, propagations and ticks at 30,000 conflicts); workspace tests (100 unit, 34 differential), clippy and fmt pass (queue job `tests-kreddef`). Merge after the proof re-check and the IPASIR trace verification, both running.
+
+**`SatOrder` (merged, notes only): negative.** On the 37 SAT instances whose status depends on the variable order for us, kissat is not more order-robust: 108 of 148 cells solved against our 105, conflict spread lower on only 15 of 34 instances (median 5.96 times against our 4.19). The premise failed, so no ablation was run and nothing is to be ported.
