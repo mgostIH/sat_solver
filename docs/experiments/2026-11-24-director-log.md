@@ -478,3 +478,21 @@ The sign difference is a port error, whatever its effect on five selected losers
 I checked the source myself. kissat `decide.c:178–187` forces `INITIAL_PHASE` in the second interval and `-INITIAL_PHASE` in the fourth. Our `solver.rs:2045–2047` does the same with `config.initial_phase`. The rule is the same; the default initial phase differs: kissat's `phase` option is 1 (true, options.h:87), ours is false (config.rs:283). On 2026-11-23 the multiplier 157c7496 was solved by our fpc with false signs, and not with `--initial-phase true` plus fpc. So `fpc-ksign` is a hybrid (true/false forced signs, false initial phase elsewhere), not parity, and the 17:53 entry's "port error" is wrong.
 
 S10 rule amended before it runs: `fpc-ksign` replaces our signs only with net ≥ +4 against `fpc` pooled (a non-parity tweak needs a gain, as for screens). The default-gate line (≥ +6 against base, tick geo ≤ 1.10) is unchanged. The cadence difference (kissat's first forced period is about 1,000 conflicts, ours 1,586 to 15,803) is the parity item; it comes after S10.
+
+## 18:00 S9: charging extraction to the mini budget cost the yield; S11 screens a separate extraction allowance
+
+S9 against B2, copies 11 to 14 (`runs/screen-S9-2026-11-24-s1*.jsonl`):
+
+| Variant | s11 | s12 | s13 | s14 | pooled (+/−), p | SAT / UNSAT tick geo |
+|---|---|---|---|---|---|---|
+| V1 (empty rounds halve the delay) | −2 | 0 | +5 | −1 | +2 (34/32) | 1.140 / 1.089 |
+| V2 (extraction not charged) | +2 | +4 | +8 | −2 | **+12** (41/29), 0.19 | 1.148 / 1.094 |
+
+By the 17:40 rule, V2 names the cost. Per-environment extraction is 20 to 35% of mini-solver work on four sweep-heavy instances at 100k conflicts (`--stats`), and taking it out of the mini budget costs about ten instance-copies. The delay rule (V1) is neutral.
+
+Shippable form on branch `sweepgather` `a09d73f` (sha256 60682adf…; test rename `6b1e0ed`): the mini budget charges mini-solver, setup and flip work only, as kissat does (sweep.c:53–67). Extraction gets a separate per-round allowance of the same size, polled inside extraction, so the reviewer's worst cases stay bounded per round. The 26 sweep tests pass, and review round 5 is requested.
+
+S11 (queued after S10): `sweepgather` at floor 1M and at floor 100k, against B2. Rule fixed now:
+- an arm with net ≥ +6 and tick geo ≤ 1.10 for SAT and UNSAT gets a wall-clock default gate (after review, the proof lane and tests);
+- otherwise `sweepgather` is merged as the opt-in implementation if net ≥ +6 at either floor, since it then beats main's `--sweep` (+2 in S8b);
+- otherwise both stay as they are.
