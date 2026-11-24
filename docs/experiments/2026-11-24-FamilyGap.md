@@ -142,4 +142,57 @@ The termination copy-1 reference elimination-off result grows to 70,374 conflict
 
 ### Incomplete work
 
-The user interrupted the research to request wrapping up after the current step. Therefore the remaining one-switch ablations, top-five pair tests, register-allocation operational ablations, our on/off feature runs and elimination-effort run were **not performed**. No decisive mechanism or counterfactual code explanation has been established; the table is a partial screen, not an exhaustive negative result. Continue from the preserved outputs and checked records if the investigation is resumed. No solver code was changed.
+At this checkpoint a runtime instruction requested wrapping up after the current step; the director did not request stopping. The remaining one-switch ablations, top-five pair tests, our on/off feature runs and elimination-effort run were not performed at that checkpoint. The following continuation resumes those experiments. No solver code was changed.
+
+## Continuation: three robust conflict gaps
+
+The director restricted this round to `0c9da400`, `74931e82` and `efc0a77b`, preserving the five renamed copies and the 2M-conflict / 120-second caps. Before results: compare default with `--sweep`, `--eliminate-effort 100` (pinned `ea408f1` binary above), and `--focused-phase-cycle` on all five copies; pursue reference single-switch ablations and pairs, prioritizing sweep plus the largest effects on the subsumptiontest instances. One solver at a time, no machine lock, total continuation budget 90 minutes. Censored results are lower bounds; SAT is model-checked and UNSAT not proof-checked is marked `unsat_unchecked`.
+
+### Our interventions
+
+For each row and copy, use the same CLI and limits as the premise, adding the indicated flag. `elim100` uses `/tmp/review-bins/sat-solver-elim-ea408f1` and `--eliminate-effort 100`; the other arms use `/tmp/review-bins/sat-solver-8c7d812`. All SAT models are checked internally by the CLI; `T` marks the observed conflicts on an `UNKNOWN` time-censored run. Runs started 12:27 and ended 13:37, one process at a time without the lock. As before, elapsed times include other machine activity and are not a promotion gate.
+
+| ID | Arm | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Seed 5 |
+|---|---|---:|---:|---:|---:|---:|
+| `0c9da400` | default | 532,238 | 496,020 | 490,801 | 476,944 | 496,026 |
+| | `--sweep` | 533,542 | 483,035 | 563,315 T | 484,691 | 534,346 |
+| | elim100 | 533,313 | 486,928 | 491,394 | 488,190 | 496,026 |
+| | `--focused-phase-cycle` | 471,237 | 463,809 | 476,016 | 456,234 | 496,018 |
+| `74931e82` | default | 747,563 T | 758,589 | 820,029 | 807,501 | 788,344 |
+| | `--sweep` | 237,952 T | 237,176 T | 254,172 T | 240,003 T | 232,730 T |
+| | elim100 | 820,018 | 794,937 | 820,028 | 793,798 | 794,753 |
+| | `--focused-phase-cycle` | 768,530 | 784,192 | 786,954 | 761,490 | 807,592 |
+| `efc0a77b` | default | 132,659 T | 129,470 T | 130,009 T | 110,371 | 142,461 T |
+| | `--sweep` | 108,808 | 104,832 | 122,632 | 82,302 | 128,382 T |
+| | elim100 | 68,017 | 88,440 | 78,341 | 154,003 T | 156,018 T |
+| | `--focused-phase-cycle` | 140,457 T | 2,184 | 2,696 | 138,717 T | 128,739 T |
+
+The focused-phase intervention on termination seeds 2–3 finds verified models in fewer conflicts than even reference default (6,549 and 10,489), but not consistently across five copies. Kissat imposes initial or inverted fixed phases in the second and fourth of eight focused intervals (`tools/src/kissat/src/decide.c:155–187`); our default disables this exact policy (`crates/sat-cdcl/src/config.rs:215`), while the intervention enables it at mode switch (`crates/sat-cdcl/src/solver.rs:2018–2040`). On seed 2 our default's censored run has 47,055 focused and 82,415 stable conflicts; the phase-cycle run solves with 1,102 focused and 1,082 stable conflicts, after two mode switches. [INFERENCE] This strongly implicates a phase-sensitive search trajectory on these copies, not a demonstrated general causal explanation of the full five-copy gap; the copies 1, 4 and 5 do not show a comparable solve.
+
+#### Sweeping and subsumption counters
+
+On `0c9da400` seed 1 our default/sweep-enabled/reference-default report sweep units `0 / 0 / 122`, sweep equivalences `0 / 0 / 1`; our sweep-enabled run processes 1,488 environments and 7,776 SAT mini-queries, with no UNSAT mini-query, and spends 35.67 s in sweep on this shared-load run. Kissat reports 291 sweep mini-solves and 25.83 million kitten ticks. On `74931e82` seed 1 our sweep-enabled censored run has zero units/equivalences after 1,723 environments and 6,661 SAT mini-queries, while kissat has 302 sweep units. Thus simply turning on our sweep does not reproduce the reference's useful sweep counters; the additional 83.13 s spent sweeping on that censored run is not a controlled timing comparison.
+
+Reference refuses a sweeping candidate if either polarity's occurrence count is zero or exceeds the environment clause limit (`tools/src/kissat/src/sweep.c:1478–1495`); ours schedules every unassigned representative with any occurrence and sorts by total occurrences (`crates/sat-cdcl/src/solver/sweep.rs:735–747`). Its extraction also builds a capped local environment (`:345–435`). [INFERENCE] A targeted confirming intervention is to apply reference polarity-occurrence eligibility and compare scheduled candidates, environment sizes, units/equivalences and conflicts on the same three copies; this source difference is established, but its responsibility for the counter divergence is not yet shown.
+
+For `0c9da400` seed 1, our default reports zero subsumed and 3,404 strengthened in 0.330 s of its subsumption rounds; reference reports 32,293 subsumed and 58,053 strengthened over its full different trajectory. These aggregate counters are not equal-work pass comparisons. The earlier `2026-11-23-satgap.md:48,96–102` 3.35 s startup observation predates a signature-filter optimization; the pinned binary here reports 0.330 s for its full subsumption counter, and its productive strengthenings must not be dismissed.
+
+### Additional reference ablations
+
+Same `sat-bench` wrapper and limits as the partial screen above; completed records including prior ones are in [continuation JSONL](2026-11-24-FamilyGap-continuation.jsonl). Unmarked results are verified SAT. `T` means `UNKNOWN` after the 120-second reference limit, with observed lower-bound conflicts; cancelled runs are not used. These screens were selected for phase/sweep hypotheses rather than from a complete ranking of all single switches.
+
+| ID | Disabled switches | Seed 1 | Seed 2 | Seed 3 |
+|---|---|---:|---:|---:|
+| `efc0a77b` | stable | 144,455 T | 117,744 T | 102,519 |
+| | target | 161,576 | 11,428 | 12,605 |
+| | phase | 46,326 | 2,485 | 30,554 |
+| `0c9da400` | sweep + vivify | 382,406 | 371,257 | 381,679 |
+| | sweep + stable | 389,937 | 392,495 | 395,438 |
+| | sweep + target | 369,792 | 394,912 | 385,433 |
+| `74931e82` | sweep + vivify | 552,639 | 531,058 | 580,773 |
+| | sweep + stable | 652,779 | 638,042 | 645,886 |
+| | sweep + target | 582,428 | not run | not run |
+
+Disabling stable mode in kissat substantially increases work on termination, but does not demonstrate an ablation at least as hard as the unknown full solve conflicts for all three copies: seed 2's bound is lower than ours' observed bound and seed 3 actually solves below ours' bound. Neither target nor initial phase alone is decisive. None of the completed pairs reaches the observed default-ours lower bound for all three copies. Among the completed subsumption pairs, sweep+stable is the largest consistently on both instances; this is not a global top-five ranking. The partially completed target pair is shown only for its completed checked cell.
+
+At the 90-minute continuation limit the remaining single switches, most pairs, and the last two target-pair cells were not run; the batch was stopped while the second target-pair cell was running, which is excluded. No complete reference switch census, exhaustive pair comparison, or decisive reference-feature mechanism is established. [Detailed Rust counters](2026-11-24-FamilyGap-ours.tsv) and all verified reference records are retained for continuation. All claims here are instance-and-copy specific, not a general speed or promotion claim.
