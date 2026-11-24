@@ -385,13 +385,21 @@ impl Solver {
         false
     }
 
+    /// Stops an extraction when the solver must stop or the extraction has
+    /// used up the round's remaining `allowance`.
+    fn sweep_gather_stopped(&self, start: u64, allowance: u64) -> bool {
+        self.sweep_stopped() || self.stats.sweep_ticks.saturating_sub(start) > allowance
+    }
+
     fn sweep_environment(
         &mut self,
         seed: usize,
         clauses: &[Vec<Lit>],
         occurs: &[Vec<usize>],
         scratch: &mut SweepScratch,
+        allowance: u64,
     ) -> Environment {
+        let gather_start = self.stats.sweep_ticks;
         let var_limit = sweep_cap(self.config.sweep_vars, self.sweep_completed, 8192);
         let clause_limit = sweep_cap(self.config.sweep_clauses, self.sweep_completed, 32768);
         // Kissat lets one variable's occurrences overshoot the clause cap. A
@@ -418,7 +426,7 @@ impl Solver {
             // clause limit. Put both signs in the environment, in sign order.
             for &id in occurs[2 * global].iter().chain(&occurs[2 * global + 1]) {
                 self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-                if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
+                if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_gather_stopped(gather_start, allowance) {
                     break 'expand;
                 }
                 if clauses[id].is_empty() {
@@ -433,7 +441,8 @@ impl Solver {
                 let mut skip = false;
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
+                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_gather_stopped(gather_start, allowance)
+                    {
                         break 'expand;
                     }
                     let value = self.value(lit);
@@ -443,24 +452,26 @@ impl Solver {
                     }
                     if value == 0 {
                         active_len += 1;
-                        // A clause too wide for the literal bound is rejected
-                        // without scanning the rest of it.
+                        // A clause too wide for the literal bound is passed
+                        // over without scanning the rest of it.
                         if literals.saturating_add(active_len) > literal_limit {
-                            break 'expand;
+                            skip = true;
+                            break;
                         }
                     }
                 }
                 if skip {
                     continue;
                 }
-                if local_clauses.len() >= hard_clause_limit || literals.saturating_add(active_len) > literal_limit {
+                if local_clauses.len() >= hard_clause_limit {
                     break 'expand;
                 }
                 literals += active_len;
                 let mut local = Vec::with_capacity(active_len);
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
-                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_stopped() {
+                    if self.stats.sweep_ticks.is_multiple_of(4096) && self.sweep_gather_stopped(gather_start, allowance)
+                    {
                         break 'expand;
                     }
                     if self.value(lit) != 0 {
@@ -836,7 +847,8 @@ impl Solver {
                 self.sweep_log_root_units();
                 let extraction_start = self.stats.sweep_ticks;
                 scratch.seen.resize(index.clauses.len(), 0);
-                let env = self.sweep_environment(v, &index.clauses, &index.occurs, &mut scratch);
+                let allowance = self.sweep_remaining(start, budget);
+                let env = self.sweep_environment(v, &index.clauses, &index.occurs, &mut scratch, allowance);
                 let extraction = self.stats.sweep_ticks.saturating_sub(extraction_start);
                 self.stats.sweep_extraction_ticks = self.stats.sweep_extraction_ticks.saturating_add(extraction);
                 // Extraction counts against the round budget, so seeds whose
@@ -1196,7 +1208,7 @@ mod tests {
         let clauses = vec![vec![x, y, z], vec![x, w], vec![!x, y]];
         let occurs = vec![vec![0, 1], vec![2], vec![0, 2], vec![], vec![0], vec![], vec![1], vec![]];
         let mut scratch = SweepScratch::new(4, clauses.len());
-        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch, u64::MAX);
         // Like Kissat, the first clause is admitted whole and then the
         // variable cap stops the expansion.
         assert_eq!(env.vars.len(), 3);
@@ -1216,7 +1228,7 @@ mod tests {
         let clauses = vec![vec![x, y], vec![!x, w], vec![y, z]];
         let occurs = vec![vec![0], vec![1], vec![0, 2], vec![], vec![2], vec![], vec![1], vec![]];
         let mut scratch = SweepScratch::new(4, clauses.len());
-        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch, u64::MAX);
         // Both signs of the seed are copied, positive first, although the
         // first clause already reaches the cap; y is not expanded.
         assert_eq!(env.clauses.len(), 2);
@@ -1235,9 +1247,51 @@ mod tests {
         let clauses = vec![vec![x, z, y]];
         let occurs = vec![vec![0], vec![], vec![0], vec![], vec![0], vec![]];
         let mut scratch = SweepScratch::new(3, 1);
-        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch, u64::MAX);
         assert_eq!(env.vars.len(), 2);
         assert_eq!(env.clauses, vec![vec![Lit::from_code(0), Lit::from_code(2)]]);
+    }
+
+    #[test]
+    fn wide_satisfied_clause_does_not_end_the_extraction() {
+        let mut solver = solver();
+        solver.config.sweep_clauses = 2;
+        solver.ensure_vars(131);
+        let x = Lit::from_code(0);
+        let h = Lit::from_code(2);
+        let r = Lit::from_code(4);
+        solver.add_clause(&[r]);
+        // 129 unassigned literals exceed the literal bound of 2 * 64 before
+        // the scan reaches the true literal r.
+        let mut wide = vec![x];
+        wide.extend((3..131).map(|v| Lit::from_code(2 * v)));
+        wide.push(r);
+        let clauses = vec![wide, vec![x, h], vec![!x, h]];
+        let occurs = signed_occurrences(&clauses, 131);
+        let mut scratch = SweepScratch::new(131, clauses.len());
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch, u64::MAX);
+        assert_eq!(env.clauses, vec![vec![x, h], vec![!x, h]]);
+    }
+
+    #[test]
+    fn extraction_stops_at_the_round_allowance() {
+        let mut solver = solver();
+        solver.ensure_vars(3);
+        let x = Lit::from_code(0);
+        let h = Lit::from_code(2);
+        let r = Lit::from_code(4);
+        solver.add_clause(&[r]);
+        let mut clauses = vec![vec![x, h], vec![!x, h]];
+        clauses.extend(std::iter::repeat_n(vec![h, r], 100_000));
+        let occurs = signed_occurrences(&clauses, 3);
+        let mut scratch = SweepScratch::new(3, clauses.len());
+        let before = solver.stats.sweep_ticks;
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch, 10_000);
+        // Expanding h visits root-satisfied clauses only; the allowance is
+        // polled every 4096 ticks.
+        assert_eq!(env.clauses.len(), 2);
+        let used = solver.stats.sweep_ticks - before;
+        assert!(used <= 10_000 + 4096 + 2, "extraction ticks: {used}");
     }
 
     #[test]
@@ -1363,7 +1417,7 @@ mod tests {
         }
         let occurs = signed_occurrences(&clauses, vars);
         let mut scratch = SweepScratch::new(vars, clauses.len());
-        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch, u64::MAX);
         // The seed's two clauses fit the cap of 4, so h is expanded; its 30
         // further clauses stop at four times the cap.
         assert_eq!(env.clauses.len(), 16);
