@@ -338,14 +338,13 @@ impl Solver {
             || self.callback_terminated()
     }
 
-    /// Mini-solver, setup, flip and per-environment extraction work: the part
-    /// of a round its budget limits.
+    /// Mini-solver, setup and flip work: the part of a round its budget
+    /// limits. Extraction has an allowance of its own (see `sweep`).
     fn sweep_charged(&self) -> u64 {
         self.stats
             .sweep_mini_ticks
             .saturating_add(self.stats.sweep_setup_ticks)
             .saturating_add(self.stats.sweep_flip_ticks)
-            .saturating_add(self.stats.sweep_gather_ticks)
     }
 
     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {
@@ -770,6 +769,7 @@ impl Solver {
         let main_ticks = self.stats.ticks;
         let work_start = self.stats.sweep_ticks;
         let start = self.sweep_charged();
+        let gather_start = self.stats.sweep_gather_ticks;
         let previous_equivalences = self.stats.sweep_equivalences;
         let previous_units = self.stats.sweep_units;
         let previous_extraction = self.stats.sweep_extraction_ticks;
@@ -830,8 +830,15 @@ impl Solver {
         let candidates = self.sweep_pending.len();
         if candidates != 0 {
             let mut scratch = SweepScratch::new(vars, index.clauses.len());
+            // Kissat charges only mini-solver work to its sweeping limit
+            // (sweep.c:53-67). Extraction gets a separate allowance of the same
+            // size, so seeds whose clauses are all rejected cannot drain the
+            // queue for free, while productive rounds keep their mini budget
+            // (charging extraction to it cost most of the yield, screen S9).
+            let gather_left = |solver: &Self| budget.saturating_sub(solver.stats.sweep_gather_ticks - gather_start);
             while !self.sweep_pending.is_empty()
                 && self.sweep_remaining(start, budget) > 0
+                && gather_left(self) > 0
                 && !self.sweep_stopped()
                 && self.ok
             {
@@ -847,12 +854,10 @@ impl Solver {
                 self.sweep_log_root_units();
                 let extraction_start = self.stats.sweep_ticks;
                 scratch.seen.resize(index.clauses.len(), 0);
-                let allowance = self.sweep_remaining(start, budget);
+                let allowance = gather_left(self);
                 let env = self.sweep_environment(v, &index.clauses, &index.occurs, &mut scratch, allowance);
                 let extraction = self.stats.sweep_ticks.saturating_sub(extraction_start);
                 self.stats.sweep_extraction_ticks = self.stats.sweep_extraction_ticks.saturating_add(extraction);
-                // Extraction counts against the round budget, so seeds whose
-                // clauses are rejected cannot drain the queue for free.
                 self.stats.sweep_gather_ticks = self.stats.sweep_gather_ticks.saturating_add(extraction);
                 if env.clauses.is_empty() {
                     continue;
