@@ -1,0 +1,617 @@
+diff --git a/crates/sat-cdcl/src/solver.rs b/crates/sat-cdcl/src/solver.rs
+index c1635dd..30331ae 100644
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -252,6 +252,10 @@ pub struct Solver {
+     sweep_completed: u32,
+     sweep_delay: u32,
+     sweep_delay_remaining: u32,
++    sweep_parity: sweep::SweepParity,
++    sweep_parity_attempts: u64,
++    sweep_parity_used: u64,
++    sweep_parity_repeat: Option<u64>,
+ 
+     next_eliminate: u64,
+     last_eliminate_search_ticks: u64,
+@@ -395,6 +399,10 @@ impl Solver {
+             sweep_completed: 0,
+             sweep_delay: 0,
+             sweep_delay_remaining: 0,
++            sweep_parity: sweep::SweepParity::from_env(),
++            sweep_parity_attempts: 0,
++            sweep_parity_used: 0,
++            sweep_parity_repeat: None,
+             next_eliminate,
+             last_eliminate_search_ticks: 0,
+             proof: None,
+@@ -1912,6 +1920,10 @@ impl Solver {
+             return false;
+         }
+         self.mode_switch_due() || self.rephase_due() || self.vivify_due() || self.probe_due()
++            || (self.sweep_parity.mode == sweep::ParityMode::Cadence
++                && self.config.sweep
++                && self.config.sweep_int > 0
++                && self.stats.conflicts > self.next_sweep)
+     }
+ 
+     /// Runs at decision level 0 after every restart.
+@@ -1982,6 +1994,7 @@ impl Solver {
+         }
+         if self.ok && self.config.sweep && self.config.sweep_int > 0 && self.stats.conflicts >= self.next_sweep {
+             self.sweep();
++            self.sweep_parity_repeat();
+         }
+     }
+ 
+diff --git a/crates/sat-cdcl/src/solver/kitten.rs b/crates/sat-cdcl/src/solver/kitten.rs
+index 8d09405..235aa92 100644
+--- a/crates/sat-cdcl/src/solver/kitten.rs
++++ b/crates/sat-cdcl/src/solver/kitten.rs
+@@ -18,6 +18,7 @@ pub(super) struct Kitten {
+     /// Decision phase per variable; see `randomize_phases`.
+     phases: Vec<bool>,
+     pub ticks: u64,
++    pub(super) budget_proxy: Option<u64>,
+     pub lemmas: Vec<Vec<Lit>>,
+     inconsistent: bool,
+ }
+@@ -38,6 +39,7 @@ impl Kitten {
+             head: 0,
+             phases: vec![true; vars],
+             ticks: vars as u64,
++            budget_proxy: None,
+             lemmas: Vec::new(),
+             inconsistent: false,
+         };
+@@ -108,11 +110,18 @@ impl Kitten {
+         self.limits.truncate(level);
+     }
+ 
++    pub(super) fn budget_ticks(&self) -> u64 {
++        self.budget_proxy.unwrap_or(self.ticks)
++    }
++
+     fn propagate(&mut self) -> Option<usize> {
+         while self.head < self.trail.len() {
+             let false_lit = !self.trail[self.head];
+             self.head += 1;
+             let mut pending = std::mem::take(&mut self.watches[false_lit.code()]);
++            if let Some(proxy) = &mut self.budget_proxy {
++                *proxy += 1 + pending.len() as u64 / 16;
++            }
+             while let Some(id) = pending.pop() {
+                 self.ticks = self.ticks.saturating_add(1);
+                 let clause = &mut self.clauses[id];
+@@ -120,6 +129,11 @@ impl Kitten {
+                     clause.swap(0, 1);
+                 }
+                 let other = clause[0];
++                if let Some(proxy) = &mut self.budget_proxy
++                    && clause.len() > 2
++                {
++                    *proxy += 1;
++                }
+                 if self.vals[other.code()] > 0 {
+                     self.watches[false_lit.code()].push(id);
+                     continue;
+@@ -192,6 +206,9 @@ impl Kitten {
+         }
+         self.backtrack(back);
+         let id = self.clauses.len();
++        if let Some(proxy) = &mut self.budget_proxy {
++            *proxy += 1;
++        }
+         self.clauses.push(learnt.clone());
+         self.lemmas.push(learnt.clone());
+         if learnt.len() > 1 {
+@@ -209,13 +226,13 @@ impl Kitten {
+         mut stopped: impl FnMut(u64) -> bool,
+     ) -> Status {
+         self.backtrack(0);
+-        let end = self.ticks.saturating_add(ticks);
++        let end = self.budget_ticks().saturating_add(ticks);
+         let mut conflicts = 0;
+         if conflict_limit == 0 {
+             return Status::Unknown;
+         }
+         loop {
+-            if self.ticks >= end || stopped(self.ticks) {
++            if self.budget_ticks() >= end || stopped(self.ticks) {
+                 return Status::Unknown;
+             }
+             if self.inconsistent {
+diff --git a/crates/sat-cdcl/src/solver/sweep.rs b/crates/sat-cdcl/src/solver/sweep.rs
+index aef9fb5..0635dd1 100644
+--- a/crates/sat-cdcl/src/solver/sweep.rs
++++ b/crates/sat-cdcl/src/solver/sweep.rs
+@@ -9,6 +9,45 @@ use sat_types::Status;
+ use std::sync::atomic::Ordering;
+ use std::time::Instant;
+ 
++#[derive(Clone, Copy, Default, Eq, PartialEq)]
++pub(super) enum ParityMode {
++    #[default]
++    Native,
++    Units,
++    Queue,
++    Cadence,
++    Repeat,
++    Complete,
++    Flip,
++    FloorAfterYield,
++    Warmup,
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct SweepParity {
++    pub(super) mode: ParityMode,
++    trace: bool,
++}
++
++impl SweepParity {
++    pub(super) fn from_env() -> Self {
++        use ParityMode::*;
++        let mode = match std::env::var("SWEEP_PARITY_MODE").as_deref() {
++            Ok("units") => Units,
++            Ok("queue") => Queue,
++            Ok("cadence") => Cadence,
++            Ok("repeat") => Repeat,
++            Ok("complete") => Complete,
++            Ok("flip") => Flip,
++            Ok("yield") => FloorAfterYield,
++            Ok("warmup") => Warmup,
++            Ok("") | Err(_) => Native,
++            Ok(mode) => panic!("unknown SWEEP_PARITY_MODE={mode}"),
++        };
++        Self { mode, trace: std::env::var_os("SWEEP_PARITY_TRACE").is_some() }
++    }
++}
++
+ struct Environment {
+     /// Local variable -> positive global literal.
+     vars: Vec<Lit>,
+@@ -68,6 +107,39 @@ impl SweepQueue {
+         self.last = Some(v);
+     }
+ 
++    fn count(&self, mut keep: impl FnMut(usize) -> bool) -> usize {
++        let mut result = 0;
++        let mut current = self.first;
++        while let Some(v) = current {
++            result += usize::from(keep(v));
++            current = self.next[v];
++        }
++        result
++    }
++
++    fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
++        let mut current = self.first;
++        while let Some(v) = current {
++            let next = self.next[v];
++            if !keep(v) {
++                let prev = self.prev[v];
++                if let Some(p) = prev {
++                    self.next[p] = next;
++                } else {
++                    self.first = next;
++                }
++                if let Some(n) = next {
++                    self.prev[n] = prev;
++                } else {
++                    self.last = prev;
++                }
++                self.queued[v] = false;
++                self.len -= 1;
++            }
++            current = next;
++        }
++    }
++
+     fn pop(&mut self) -> Option<usize> {
+         let v = self.last?;
+         self.last = self.prev[v];
+@@ -170,7 +242,12 @@ struct Answer {
+ 
+ impl Environment {
+     fn new_mini(&self, parent: &mut Solver) -> Kitten {
+-        let mini = Kitten::new(self.vars.len(), &self.clauses);
++        let mut mini = Kitten::new(self.vars.len(), &self.clauses);
++        if parent.sweep_parity.mode == ParityMode::Units {
++            let proxy = self.clauses.len() as u64;
++            mini.budget_proxy = Some(proxy);
++            parent.sweep_parity_used += proxy;
++        }
+         parent.stats.sweep_setup_ticks = parent.stats.sweep_setup_ticks.saturating_add(mini.ticks);
+         parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(mini.ticks);
+         mini
+@@ -179,11 +256,16 @@ impl Environment {
+     fn query(&self, parent: &mut Solver, mini: &mut Kitten, assumptions: &[Lit], remaining: u64) -> Answer {
+         let mut charged = mini.ticks;
+         let before = mini.ticks;
++        let proxy_before = mini.budget_ticks();
+         if parent.config.sweep_random_phases {
+             mini.randomize_phases(parent.next_random());
+         }
+         // The redraw is charged to this query: it shortens the search allowance.
+-        let allowance = remaining.saturating_sub(mini.ticks.saturating_sub(before));
++        let allowance = if mini.budget_proxy.is_some() {
++            remaining
++        } else {
++            remaining.saturating_sub(mini.ticks.saturating_sub(before))
++        };
+         let conflict_limit = parent.config.sweep_query_conflicts;
+         let status = mini.solve(assumptions, allowance, conflict_limit, |ticks| {
+             let work = ticks.saturating_sub(charged);
+@@ -192,6 +274,9 @@ impl Environment {
+             parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(work);
+             parent.sweep_stopped()
+         });
++        if mini.budget_proxy.is_some() {
++            parent.sweep_parity_used += mini.budget_ticks() - proxy_before;
++        }
+         let work = mini.ticks.saturating_sub(charged).saturating_add(assumptions.len() as u64 + 1);
+         parent.stats.sweep_mini_ticks = parent.stats.sweep_mini_ticks.saturating_add(work);
+         parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(work);
+@@ -200,7 +285,11 @@ impl Environment {
+             Status::Unsat => parent.stats.sweep_unsat += 1,
+             Status::Unknown => {
+                 parent.stats.sweep_unknown += 1;
+-                if mini.ticks.saturating_sub(before) >= remaining {
++                if if mini.budget_proxy.is_some() {
++                    mini.budget_ticks() - proxy_before >= remaining
++                } else {
++                    mini.ticks.saturating_sub(before) >= remaining
++                } {
+                     parent.stats.sweep_unknown_ticks += 1;
+                 }
+             }
+@@ -305,6 +394,9 @@ impl Solver {
+     }
+ 
+     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {
++        if self.sweep_parity.mode == ParityMode::Units {
++            return budget.saturating_sub(self.sweep_parity_used);
++        }
+         let mini = self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks);
+         budget.saturating_sub(mini.saturating_sub(start))
+     }
+@@ -470,6 +562,8 @@ impl Solver {
+             return;
+         }
+         let mut model = first.model;
++        let flip_candidates = self.sweep_parity.mode == ParityMode::Flip;
++        let mut has_model = true;
+         let mut backbone: Vec<_> =
+             (0..env.vars.len()).map(|v| Lit::from_code((2 * v + usize::from(!model[v])) as u32)).collect();
+         let mut classes = vec![backbone.clone()];
+@@ -494,7 +588,16 @@ impl Solver {
+             if remaining == 0 || self.sweep_stopped() || !self.ok {
+                 return;
+             }
++            if flip_candidates
++                && has_model
++                && env.flip(lit.var().index(), &mut model, &occurs, &mut self.stats.sweep_ticks)
++            {
++                self.stats.sweep_flips += 1;
++                refine(&mut backbone, &mut classes, &model, &mut self.stats.sweep_ticks);
++                continue;
++            }
+             let answer = env.query(self, &mut mini, &[!lit], remaining);
++            has_model = answer.status == Status::Sat;
+             match answer.status {
+                 Status::Unsat => {
+                     let global = env.global(lit);
+@@ -504,7 +607,10 @@ impl Solver {
+                         self.stats.sweep_units += 1;
+                     }
+                 }
+-                Status::Sat => refine(&mut backbone, &mut classes, &answer.model, &mut self.stats.sweep_ticks),
++                Status::Sat => {
++                    refine(&mut backbone, &mut classes, &answer.model, &mut self.stats.sweep_ticks);
++                    model = answer.model;
++                }
+                 Status::Unknown => {}
+             }
+         }
+@@ -524,11 +630,25 @@ impl Solver {
+                 if remaining == 0 || self.sweep_stopped() || !self.ok {
+                     return;
+                 }
++                if flip_candidates
++                    && has_model
++                    && [lit, repr].iter().any(|l| {
++                        env.flip(l.var().index(), &mut model, &occurs, &mut self.stats.sweep_ticks)
++                    })
++                {
++                    self.stats.sweep_flips += 1;
++                    class.push(lit);
++                    classes.push(class);
++                    refine(&mut backbone, &mut classes, &model, &mut self.stats.sweep_ticks);
++                    break;
++                }
+                 let first = env.query(self, &mut mini, &[!lit, repr], remaining);
++                has_model = first.status == Status::Sat;
+                 if first.status == Status::Sat {
+                     class.push(lit);
+                     classes.push(class);
+                     refine(&mut backbone, &mut classes, &first.model, &mut self.stats.sweep_ticks);
++                    model = first.model;
+                     break;
+                 }
+                 if first.status != Status::Unsat {
+@@ -539,10 +659,12 @@ impl Solver {
+                     return;
+                 }
+                 let second = env.query(self, &mut mini, &[lit, !repr], remaining);
++                has_model = second.status == Status::Sat;
+                 if second.status == Status::Sat {
+                     class.push(lit);
+                     classes.push(class);
+                     refine(&mut backbone, &mut classes, &second.model, &mut self.stats.sweep_ticks);
++                    model = second.model;
+                     break;
+                 }
+                 if second.status != Status::Unsat {
+@@ -676,19 +798,73 @@ impl Solver {
+         if interrupted { None } else { Some(index) }
+     }
+ 
++    fn sweep_parity_cadence(&mut self) {
++        // Count every probe-like episode, including delays; use the reference's
++        // clause-scaled initial interval and N log10(N+9) growth.
++        self.sweep_parity_attempts += 1;
++        let c = self
++            .db
++            .refs()
++            .filter(|&r| !self.db.is_deleted(r) && (!self.db.is_learnt(r) || self.db.len(r) == 2))
++            .count();
++        let count = self.sweep_parity_attempts as f64;
++        let delta = (self.config.sweep_int as f64 * count * (count + 9.0).log10()) as u64;
++        let factor = ((c as f64 + 2.0).log10() - 5.0).powi(2) * 4.5 + 25.0;
++        self.sweep_interval = (delta as f64 * factor) as u64;
++        self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval).saturating_add(1);
++    }
++
+     pub(super) fn sweep(&mut self) {
++        self.sweep_impl(None);
++    }
++
++    pub(super) fn sweep_parity_repeat(&mut self) {
++        if self.ok && self.sweep_parity.mode == ParityMode::Repeat
++            && let Some(budget) = self.sweep_parity_repeat.take()
++        {
++            self.sweep_impl(Some(budget));
++        }
++    }
++
++    fn sweep_impl(&mut self, repeating: Option<u64>) {
+         debug_assert_eq!(self.decision_level(), 0);
+         debug_assert_eq!(self.qhead, self.trail.len());
+-        self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
+-        // Kissat's sweep.c:1655 and kimits.c:179-183 skip delayed calls.
+-        if self.sweep_delay_remaining != 0 {
+-            self.sweep_delay_remaining -= 1;
+-            return;
++        let due = self.next_sweep;
++        let pending = self.sweep_pending.len();
++        let trace = self.sweep_parity.trace;
++        let conflict = self.stats.conflicts;
++        let mode = self.sweep_parity.mode;
++        let completed = self.sweep_completed;
++        let depth = self.config.sweep_depth.saturating_add(completed as usize).min(3);
++        let delay = self.sweep_delay_remaining;
++        self.sweep_parity_repeat = None;
++        if mode == ParityMode::Cadence {
++            self.sweep_parity_cadence();
++        } else if repeating.is_none() {
++            self.next_sweep = conflict.saturating_add(self.sweep_interval);
+         }
+-        if self.sweep_stopped() {
++        let skip = if mode == ParityMode::Warmup && conflict == 0 {
++            "warmup"
++        } else if delay != 0 {
++            // Kissat's sweep.c:1655 and kimits.c:179-183 skip delayed calls.
++            self.sweep_delay_remaining -= 1;
++            "delay"
++        } else if self.sweep_stopped() {
++            "stopped"
++        } else {
++            ""
++        };
++        if !skip.is_empty() {
++            if trace {
++                eprintln!(
++                    "sp round={} conflict={conflict} due={due} next={} skip={skip} retained={pending} depth={depth} delay={delay}",
++                    self.stats.sweep_rounds, self.next_sweep
++                );
++            }
+             return;
+         }
+         let now = Instant::now();
++        let previous_setup = self.stats.sweep_setup_ticks;
+         let main_ticks = self.stats.ticks;
+         let work_start = self.stats.sweep_ticks;
+         let start = self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks);
+@@ -696,7 +872,7 @@ impl Solver {
+         let previous_units = self.stats.sweep_units;
+         let previous_extraction = self.stats.sweep_extraction_ticks;
+         let previous_rewrite = self.stats.sweep_rewrite_ticks;
+-        let depth = self.config.sweep_depth.saturating_add(self.sweep_completed as usize).min(3);
++        let previous_flips = self.stats.sweep_flips;
+         let previous_sat = self.stats.sweep_sat;
+         let previous_unsat = self.stats.sweep_unsat;
+         let previous_unknown = self.stats.sweep_unknown;
+@@ -709,10 +885,20 @@ impl Solver {
+         let search = self.search_ticks();
+         // Kissat uses the same effort floor for preprocessing and later rounds
+         // (sweep.c:139-146, kimits.h:135-162, probe.c:48-60).
+-        let budget = self.config.sweep_min_effort.max(
+-            search.saturating_sub(self.last_sweep_search_ticks).saturating_mul(self.config.sweep_effort_permille)
+-                / 1000,
+-        );
++        let delta = search.saturating_sub(self.last_sweep_search_ticks);
++        let budget = repeating.unwrap_or_else(|| {
++            if mode == ParityMode::Complete && self.stats.sweep_rounds == 0 {
++                250_000_000
++            } else {
++                let floor = if mode == ParityMode::FloorAfterYield && previous_equivalences > 0 {
++                    10_000_000
++                } else {
++                    self.config.sweep_min_effort
++                };
++                floor.max(delta.saturating_mul(self.config.sweep_effort_permille) / 1000)
++            }
++        });
++        self.sweep_parity_used = 0;
+         if self.stats.sweep_rounds == 0 {
+             self.stats.sweep_first_conflict = self.stats.conflicts;
+         }
+@@ -720,33 +906,64 @@ impl Solver {
+         self.stats.sweep_rounds += 1;
+         self.sweep_log_root_units();
+         let Some(mut index) = self.sweep_index(Self::sweep_stopped) else {
++            if trace {
++                eprintln!("sp round={} conflict={conflict} due={due} skip=index-interrupted offered={budget} used=0 retained={pending} depth={depth}", self.stats.sweep_rounds);
++            }
+             self.stats.sweep_seconds += now.elapsed().as_secs_f64();
+             return;
+         };
+-        if self.stats.sweep_rounds > 1 {
++        let cadence_count = if mode == ParityMode::Repeat {
++            if repeating.is_none() {
++                self.sweep_parity_attempts += 1;
++            }
++            self.sweep_parity_attempts
++        } else {
++            self.stats.sweep_rounds
++        };
++        if cadence_count > 1 && mode != ParityMode::Cadence && repeating.is_none() {
+             // Kissat 4.0.4 kimits.c: N log10(N+9), scaled by the current
+             // irredundant-plus-binary clause count.
+-            let count = self.stats.sweep_rounds as f64;
++            let count = cadence_count as f64;
+             let nlogn = count * (count + 9.0).log10();
+             let factor = ((index.clauses.len() as f64 + 2.0).log10() - 5.0).powi(2) * 4.5 + 25.0;
+             self.sweep_interval = (self.config.sweep_int as f64 * nlogn * factor) as u64;
+             self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
+         }
+         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.internal_num_vars() as u64);
+-        if self.sweep_pending.is_empty() {
+-            let mut candidates: Vec<_> = (0..index.occurs.len())
+-                .filter(|&v| {
+-                    !index.occurs[v].is_empty()
+-                        && self.vals[2 * v] == 0
+-                        && self.representatives[2 * v].var().index() == v
+-                })
+-                .collect();
++        let signed_counts = (mode == ParityMode::Queue).then(|| {
++            let mut counts = vec![[0usize; 2]; index.occurs.len()];
++            for clause in &index.clauses {
++                for lit in clause {
++                    counts[lit.var().index()][usize::from(lit.is_negative())] += 1;
++                    self.stats.sweep_ticks += 1;
++                }
++            }
++            counts
++        });
++        let eligible = |v: usize| {
++            let clause_cap = self.config.sweep_clauses.saturating_mul(1 << completed.min(5)).min(32768);
++            !index.occurs[v].is_empty()
++                && self.vals[2 * v] == 0
++                && self.representatives[2 * v].var().index() == v
++                && (mode != ParityMode::Queue || !self.eliminated[v])
++                && signed_counts.as_ref().is_none_or(|counts| counts[v].iter().all(|&c| c > 0 && c <= clause_cap))
++        };
++        if mode == ParityMode::Queue && pending != 0 {
++            self.sweep_pending.retain(eligible);
++            self.stats.sweep_ticks += pending as u64;
++            if self.sweep_pending.is_empty() {
++                self.sweep_completed = self.sweep_completed.saturating_add(1);
++            }
++        }
++        if self.sweep_pending.is_empty() && (mode != ParityMode::Queue || pending == 0) {
++            let mut candidates: Vec<_> = (0..index.occurs.len()).filter(|&v| eligible(v)).collect();
+             candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
+             for candidate in candidates {
+                 self.sweep_pending.schedule(candidate);
+             }
+         }
+         let candidates = self.sweep_pending.len();
++        let mut index_break = false;
+         if candidates != 0 {
+             let mut scratch = SweepScratch::new(index.occurs.len(), index.clauses.len());
+             while !self.sweep_pending.is_empty()
+@@ -774,6 +991,7 @@ impl Solver {
+                 self.stats.sweep_environment_clauses += env.clauses.len() as u64;
+                 self.sweep_process(&env, &mut index, start, budget);
+                 if index.needs_rebuild() {
++                    index_break = true;
+                     break;
+                 }
+             }
+@@ -781,6 +999,16 @@ impl Solver {
+                 self.sweep_completed = self.sweep_completed.saturating_add(1);
+             }
+         }
++        let live_retained = if trace {
++            self.sweep_pending.count(|v| {
++                !self.eliminated[v]
++                    && self.vals[2 * v] == 0
++                    && self.representatives[2 * v].var().index() == v
++                    && index.occurs[v].iter().any(|&id| !index.clauses[id].is_empty())
++            })
++        } else {
++            0
++        };
+         drop(index);
+         self.learnts.retain(|&cref| !self.db.is_deleted(cref));
+         self.remove_deleted_watches();
+@@ -789,6 +1017,9 @@ impl Solver {
+         // the delay; a productive round halves it.
+         let found = self.stats.sweep_equivalences - previous_equivalences + self.stats.sweep_units - previous_units;
+         let swept = self.stats.sweep_environments - previous_environments;
++        if mode == ParityMode::Repeat && found > 0 && repeating.is_none() {
++            self.sweep_parity_repeat = Some(budget);
++        }
+         if found.saturating_mul(1000) < swept {
+             self.sweep_delay = self.sweep_delay.saturating_add(1);
+         } else {
+@@ -800,6 +1031,38 @@ impl Solver {
+         // fund later search or inprocessing budgets.
+         self.stats.ticks = main_ticks;
+         self.stats.sweep_seconds += now.elapsed().as_secs_f64();
++        if trace {
++            let used = self.stats.sweep_mini_ticks + self.stats.sweep_setup_ticks - start;
++            let budget_used = if mode == ParityMode::Units { self.sweep_parity_used } else { used };
++            eprintln!(
++                concat!("sp round={} conflict={conflict} due={due} next={} skip=- offered={budget} used={budget_used} ",
++                        "search={search} delta={delta} input_pending={pending} candidates={candidates} visited={visited} ",
++                        "retained={} depth={depth} env={swept} vars={} clauses={} sat={} unsat={} unknown={} ",
++                        "eq={} units={} completed={} flip_success={} stale={skipped_assigned} rebuild={index_break} ",
++                        "actual_mini={used} work={} extraction={} rewrite={} delay={} live_retained={live_retained} setup={}"),
++                self.stats.sweep_rounds,
++                self.next_sweep,
++                self.sweep_pending.len(),
++                self.stats.sweep_environment_vars - previous_environment_vars,
++                self.stats.sweep_environment_clauses - previous_environment_clauses,
++                self.stats.sweep_sat - previous_sat,
++                self.stats.sweep_unsat - previous_unsat,
++                self.stats.sweep_unknown - previous_unknown,
++                self.stats.sweep_equivalences - previous_equivalences,
++                self.stats.sweep_units - previous_units,
++                self.sweep_completed - completed,
++                self.stats.sweep_flips - previous_flips,
++                self.stats.sweep_ticks - work_start,
++                self.stats.sweep_extraction_ticks - previous_extraction,
++                self.stats.sweep_rewrite_ticks - previous_rewrite,
++                self.sweep_delay_remaining,
++                self.stats.sweep_setup_ticks - previous_setup,
++                conflict=conflict, due=due, budget=budget, budget_used=budget_used, search=search,
++                delta=delta, pending=pending, candidates=candidates, visited=visited, depth=depth,
++                swept=swept, skipped_assigned=skipped_assigned, index_break=index_break, used=used,
++                live_retained=live_retained,
++            );
++        }
+         if self.config.sweep_trace {
+             self.stats.sweep_timeline.push(SweepRound {
+                 conflicts: self.stats.conflicts,

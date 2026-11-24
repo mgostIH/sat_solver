@@ -1,0 +1,193 @@
+diff --git a/src/probe.c b/src/probe.c
+index 6067105..0fc8b20 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -12,6 +12,8 @@
+ #include "vivify.h"
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ bool kissat_probing (kissat *solver) {
+   if (!solver->enabled.probe)
+@@ -23,7 +25,7 @@ bool kissat_probing (kissat *solver) {
+   return solver->limits.probe.conflicts < conflicts;
+ }
+ 
+-static void probe (kissat *solver) {
++static void probe (kissat *solver, unsigned pass) {
+   kissat_backtrack_propagate_and_flush_trail (solver);
+   assert (!solver->inconsistent);
+   STOP_SEARCH_AND_START_SIMPLIFIER (probe);
+@@ -34,7 +36,13 @@ static void probe (kissat *solver) {
+   kissat_substitute (solver, false);
+   kissat_binary_clauses_backbone (solver);
+   kissat_vivify (solver);
+-  kissat_sweep (solver);
++  const char *mode = getenv ("SWEEP_PARITY_MODE");
++  if (!pass || !mode || strcmp (mode, "norepeat"))
++    kissat_sweep (solver);
++  else if (getenv ("SWEEP_PARITY_TRACE"))
++    fprintf (stderr, "sp round=%" PRIu64 " conflict=%" PRIu64
++             " due=%" PRIu64 " skip=repeat-pruned probe=%" PRIu64 "\n",
++             GET (sweep), CONFLICTS, solver->limits.probe.conflicts, GET (probings));
+   kissat_substitute (solver, false);
+   kissat_transitive_reduction (solver);
+   kissat_binary_clauses_backbone (solver);
+@@ -75,7 +83,7 @@ int kissat_probe (kissat *solver) {
+   const unsigned max_rounds = GET_OPTION (proberounds);
+   for (unsigned round = 0; round != max_rounds; round++) {
+     unsigned before = solver->active;
+-    probe (solver);
++    probe (solver, round);
+     if (solver->inconsistent)
+       break;
+     if (before == solver->active)
+diff --git a/src/sweep.c b/src/sweep.c
+index 8668671..48fae66 100644
+--- a/src/sweep.c
++++ b/src/sweep.c
+@@ -13,9 +13,11 @@
+ #include "terminate.h"
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ struct sweeper {
++  bool no_flip;
+   kissat *solver;
+   unsigned *depths;
+   unsigned *reprs;
+@@ -37,6 +39,10 @@ struct sweeper {
+ 
+ typedef struct sweeper sweeper;
+ 
++static bool sweep_try_flip (sweeper *sweeper, unsigned lit) {
++  return !sweeper->no_flip && kitten_flip_literal (sweeper->solver->kitten, lit);
++}
++
+ static int sweep_solve (sweeper *sweeper) {
+   kissat *solver = sweeper->solver;
+   kitten *kitten = solver->kitten;
+@@ -74,6 +80,8 @@ static bool kitten_ticks_limit_hit (sweeper *sweeper, const char *when) {
+ }
+ 
+ static void init_sweeper (kissat *solver, sweeper *sweeper) {
++  const char *parity_mode = getenv ("SWEEP_PARITY_MODE");
++  sweeper->no_flip = parity_mode && !strcmp (parity_mode, "noflip");
+   sweeper->solver = solver;
+   sweeper->encoded = 0;
+   CALLOC (sweeper->depths, VARS);
+@@ -641,7 +649,7 @@ static void flip_backbone_literals (struct sweeper *sweeper) {
+     while (p != end) {
+       const unsigned lit = *p++;
+       INC (sweep_flip_backbone);
+-      if (kitten_flip_literal (kitten, lit)) {
++      if (sweep_try_flip (sweeper, lit)) {
+         LOG ("flipping backbone candidate %s succeeded", LOGLIT (lit));
+ #ifdef LOGGING
+         total_flipped++;
+@@ -678,7 +686,7 @@ static bool sweep_backbone_candidate (sweeper *sweeper, unsigned lit) {
+   }
+ 
+   INC (sweep_flip_backbone);
+-  if (kitten_status (kitten) == 10 && kitten_flip_literal (kitten, lit)) {
++  if (kitten_status (kitten) == 10 && sweep_try_flip (sweeper, lit)) {
+     INC (sweep_flipped_backbone);
+     LOG ("flipping %s succeeded", LOGLIT (lit));
+     LOGBACKBONE ("refined backbone candidates");
+@@ -1104,7 +1112,7 @@ static void flip_partition_literals (struct sweeper *sweeper) {
+       unsigned *q = dst;
+       for (const unsigned *p = src; p != end_src; p++) {
+         const unsigned lit = *p;
+-        if (kitten_flip_literal (kitten, lit)) {
++        if (sweep_try_flip (sweeper, lit)) {
+           LOG ("flipping equivalence candidate %s succeeded", LOGLIT (lit));
+ #ifdef LOGGING
+           total_flipped++;
+@@ -1150,7 +1158,7 @@ static bool sweep_equivalence_candidates (sweeper *sweeper, unsigned lit,
+   assert (end[-2] == other);
+   const unsigned third = (end - begin == 3) ? INVALID_LIT : end[-4];
+   const int status = kitten_status (kitten);
+-  if (status == 10 && kitten_flip_literal (kitten, lit)) {
++  if (status == 10 && sweep_try_flip (sweeper, lit)) {
+     INC (sweep_flip_equivalences);
+     INC (sweep_flipped_equivalences);
+     LOG ("flipping %s succeeded", LOGLIT (lit));
+@@ -1166,7 +1174,7 @@ static bool sweep_equivalence_candidates (sweeper *sweeper, unsigned lit,
+     }
+     LOGPARTITION ("refined equivalence candidates");
+     return false;
+-  } else if (status == 10 && kitten_flip_literal (kitten, other)) {
++  } else if (status == 10 && sweep_try_flip (sweeper, other)) {
+     ADD (sweep_flip_equivalences, 2);
+     INC (sweep_flipped_equivalences);
+     LOG ("flipping %s succeeded", LOGLIT (other));
+@@ -1646,14 +1654,30 @@ static void unschedule_sweeping (sweeper *sweeper, unsigned swept,
+ }
+ 
+ bool kissat_sweep (kissat *solver) {
++  const bool trace = getenv ("SWEEP_PARITY_TRACE") != 0;
++  const statistics before = solver->statistics;
++  const unsigned completed = before.sweep_completed;
++  const uint64_t last = solver->last.ticks.probe;
++  const uint64_t next = solver->limits.probe.conflicts;
++  const unsigned pending = SIZE_STACK (solver->sweep_schedule);
++  const char *skip = 0;
+   if (!GET_OPTION (sweep))
++    skip = "disabled";
++  else if (solver->inconsistent)
++    skip = "inconsistent";
++  else if (TERMINATED (sweep_terminated_7))
++    skip = "terminated";
++  else if (DELAYING (sweep))
++    skip = "delay";
++  if (skip) {
++    if (trace)
++      fprintf (stderr, "sp round=%" PRIu64 " conflict=%" PRIu64
++               " due=%" PRIu64 " skip=%s retained=%u depth=%u probe=%" PRIu64 "\n",
++               before.sweep, before.conflicts, next, skip, pending,
++               MIN (GET_OPTION (sweepdepth) + completed, (unsigned) GET_OPTION (sweepmaxdepth)),
++               before.probings);
+     return false;
+-  if (solver->inconsistent)
+-    return false;
+-  if (TERMINATED (sweep_terminated_7))
+-    return false;
+-  if (DELAYING (sweep))
+-    return false;
++  }
+   assert (!solver->level);
+   assert (!solver->unflushed);
+   START (sweep);
+@@ -1719,6 +1743,28 @@ bool kissat_sweep (kissat *solver) {
+     BUMP_DELAY (sweep);
+   else
+     REDUCE_DELAY (sweep);
++  if (trace) {
++#define D(N) (statistics->N - before.N)
++    fprintf (stderr,
++             "sp round=%" PRIu64 " conflict=%" PRIu64 " due=%" PRIu64
++             " skip=- offered=%" PRIu64 " used=%" PRIu64 " search=%" PRIu64
++             " delta=%" PRIu64 " input_pending=%u candidates=%u visited=%" PRIu64
++             " retained=%zu depth=%u depth_sum=%" PRIu64 " env=%" PRIu64
++             " vars=%" PRIu64 " clauses=%" PRIu64 " sat=%" PRIu64
++             " unsat=%" PRIu64 " unknown=%" PRIu64 " eq=%" PRIu64
++             " units=%" PRIu64 " completed=%" PRIu64 " probe=%" PRIu64
++             " flip_success=%" PRIu64 "\n",
++             statistics->sweep, before.conflicts, next,
++             sweeper.limit.ticks - before.kitten_ticks, D (kitten_ticks),
++             before.search_ticks, before.search_ticks - last,
++             pending, scheduled, swept, SIZE_STACK (solver->sweep_schedule),
++             sweeper.limit.depth, D (sweep_depth), D (sweep_variables),
++             D (sweep_environment), D (sweep_clauses), D (sweep_sat),
++             D (sweep_unsat), D (sweep_solved) - D (sweep_sat) - D (sweep_unsat),
++             equivalences, units, D (sweep_completed), before.probings,
++             D (sweep_flipped_backbone) + D (sweep_flipped_equivalences));
++#undef D
++  }
+   STOP (sweep);
+   return eliminated;
+ }
