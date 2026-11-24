@@ -1408,6 +1408,23 @@ mod tests {
     }
 
     #[test]
+    fn extraction_does_not_spend_the_mini_budget() {
+        let mut solver = solver();
+        solver.config.sweep_random_phases = false;
+        solver.config.sweep_min_effort = 20;
+        let x = Lit::from_code(0);
+        let h = Lit::from_code(2);
+        solver.add_clause(&[x, h]);
+        solver.add_clause(&[!x, h]);
+        solver.sweep();
+        // Extraction and setup together use up a budget of 20, so a shared
+        // budget would stop before the first query.
+        let spent = solver.stats.sweep_gather_ticks + solver.stats.sweep_setup_ticks;
+        assert!(spent >= 20, "gather and setup ticks: {spent}");
+        assert!(solver.stats.sweep_sat + solver.stats.sweep_unsat > 0);
+    }
+
+    #[test]
     fn dense_secondary_expansion_stops_at_the_hard_clause_bound() {
         let mut solver = solver();
         solver.config.sweep_vars = 64;
