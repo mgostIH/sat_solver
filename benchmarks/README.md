@@ -16,6 +16,8 @@ target/release/sat-bench run ... --instances benchmarks/gbd/dev ...
 `sat-bench` reads `.cnf.xz` directly. Races use `--cache-dir /tmp/sat-bench-cache`
 for decompressed copies, avoiding bulk SSD writes.
 
+To budget reruns, `uv run scripts/experiment-cost.py runs/NAME.jsonl` reports measured solver wall/CPU and proof-checker worker seconds by arm, including time consumed by timeouts. It accepts disjoint `sat-bench run` logs only: cached or simulated race timings are not fresh work. Summed worker seconds are neither elapsed experiment time nor PAR-2. Use queue start/finish times or an outer timer for elapsed time.
+
 ## Sets
 
 | Set | Instances | Families | SAT / UNSAT | Kissat time (calibration) | Use |
