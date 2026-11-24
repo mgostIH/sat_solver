@@ -70,3 +70,76 @@ Each cell is `ours / kissat` conflicts; bold means ours is at least twice kissat
 Drop all three under the fixed four-of-five rule. The original copy-1 observations reproduce, but neither the fpga-routing nor the xorsat gap reaches 2× on any other copy; parity-games does so on only one other copy. These are instance-and-seed results, not a claim about every instance of these families, equal runtime, or a measure of average family performance.
 
 No instance qualifies for the conditional ablation stage. Accordingly there is no switch or switch-pair table, no identified mechanism, no counter/code comparison, and no justified confirming intervention in ours. This is a negative premise result, not evidence that the solvers have no important implementation differences. The 2.5-hour budget was an upper bound; continuing reference ablations on these dropped instances would violate the specified selection rule. No solver code was changed.
+
+## Second round: six frontier instances
+
+**Plan, fixed before results.** Screen the six named development instances on five renamed copies (seeds 1–5), baseline binaries above, 2,000,000 conflicts and 120 seconds per run. A copy whose solve is censored is reported with its observed conflict count, and the requested operational rule treats censoring as above the conflict cap. An instance qualifies if ours is at least twice kissat's conflicts on four copies; distinguish this operational rule from what the observed lower bounds alone prove. For each qualifying instance ablate one reference switch at a time on copies 1–3; a decisive switch raises reference conflicts to at least ours on all three copies. If none is decisive, test the pairs among the five most impactful switches. For any decisive switch compare corresponding counters and ours on/off, inspect both implementations, and propose a confirming intervention. Where elimination is implicated also test `/tmp/review-bins/sat-solver-elim-ea408f1 --eliminate-effort 100`. One solver at a time; no lock; two-hour total time box. SAT models checked; UNSAT remains `unsat_unchecked` without a checked proof.
+
+### Premise setup and results
+
+Reference SAT models are checked by `sat-bench`; UNSAT is `unsat_unchecked`. Our SAT models are checked by the solver. Censored runs print `UNKNOWN`; conflict counts in those cells are observed lower bounds, not hypothetical solved counts. With `C` denoting a conflict-capped run, the requested convention ranks it above 2,000,000, but this does **not** prove that its true solve conflict count is twice another count above 1,000,000. Such cases are separately identified rather than falsely called proven.
+
+Input cache keys (manifest column 2, compressed SHA-256):
+
+| ID | Family | Cache key |
+|---|---|---|
+| `0c9da400944b002f90fd385d4fdab385` | subsumptiontest | `4b6bc8b33e5508719a545f042c6b202a914c9aa937e8d22df16bf01e4a43ca76` |
+| `74931e82fd208ed949fa44bccd80df6b` | subsumptiontest | `0646652c84226b2d00338353ea1fcef10f0c55ce4b6a87319f0e81671d4f2166` |
+| `efc0a77b8cddd9041d3073a5c83298f0` | termination-analysis | `642ffb34a1d7643fac02dfc6e72a57ccfc7aa60ca1b56e59dbe3e5b6b1dc8995` |
+| `ab0853dbdacc81a2f06a5906b5f48bab` | edge-matching | `b3a126c27b5c9ed217c874332e2174f0bcc6623be7e085b74e21fb7dff45d0e5` |
+| `bc71c439e136607aadbbac91cc34d378` | cellular-automata | `50e049204717153f3f9408132cf07e5f94bff3ab0a2c5eb1a4370ebe1cd17875` |
+| `b09585f2346c207e9e14a3daf0de46cf` | register-allocation | `a27367ed4a2db62de3fce5ed42ca73c1311a81c9b7f91e1e60d40ee2c077995b` |
+
+Each `ID` below is the first eight characters of the ID above, `SHA` the corresponding cache key and `N=1..5`:
+
+```sh
+F="/tmp/FamilyGap/round2/$ID-$N.cnf"
+/tmp/review-bins/sat-scramble-8c7d812 ".cache/sat-bench/$SHA.cnf" seed=$N > "$F"
+/tmp/review-bins/sat-solver-8c7d812 -n --conflicts 2000000 --time-limit 120 "$F" \
+  > "/tmp/FamilyGap/round2/$ID-$N.ours.out" 2> "/tmp/FamilyGap/round2/$ID-$N.ours.err"
+/tmp/review-bins/sat-bench-8c7d812 run \
+  --solver "kissat=/tmp/FamilyGap/kissat-capture2.sh /tmp/FamilyGap/round2/$ID-$N.kissat.out {input}" \
+  --instances "$F" --timeout 140 --out /tmp/FamilyGap/round2/checked.jsonl --tag premise
+```
+
+The capture wrapper is the first-round wrapper above but invokes `kissat -s --conflicts=2000000 --time=120 "$@"`; its SHA-256 is `bba06ea23b19a213e188b7d0ee203293cdecbdd24d7dc246fe1e6827c8a1c5dc`. The harness timeout is only a 20-second shutdown grace; kissat's `--time` sets a real-time alarm (`tools/src/kissat/src/application.c:466–467`). The Rust limit is measured inside the solver; model checking and input parsing may add elapsed wall time. All 30 reference runs completed: [checked JSONL](2026-11-24-FamilyGap-round2-checked.jsonl) contains 20 `sat_verified`, 10 `unsat_unchecked`, and each scrambled input's SHA-256. All Rust SAT results were internally model checked; Rust UNSAT results below are also `unsat_unchecked`. Run sequentially and unlocked on the same hardware/binaries as round 1, 11:33–12:15.
+
+Cells are `ours / kissat` conflicts. `T` is time-censored, `C` conflict-censored; both are lower bounds. Every unmarked pair solved.
+
+| Instance | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Seed 5 | ≥2× established |
+|---|---:|---:|---:|---:|---:|---:|
+| `0c9da400` subsumptiontest | 532,238 / 208,286 | 496,020 / 140,863 | 490,801 / 141,354 | 476,944 / 215,077 | 496,026 / 134,290 | 5/5 |
+| `74931e82` subsumptiontest | 747,563 T / 162,039 | 758,589 / 165,125 | 820,029 / 158,357 | 807,501 / 157,443 | 788,344 / 157,765 | 5/5 |
+| `efc0a77b` termination | 132,659 T / 14,461 | 129,470 T / 6,549 | 130,009 T / 10,489 | 110,371 / 11,172 | 142,461 T / 13,806 | 5/5 |
+| `ab0853db` edge-matching | 618,765 / 210,660 | 689,595 / 274,407 | 156,119 / 696,198 | 303,825 / 340,727 | 306,520 / 116,500 | 3/5 |
+| `bc71c439` cellular | 2,000,000 C / 583,708 | 2,000,000 C / 570,747 | 251,320 / 717,025 | 654,678 / 716,754 | 136,140 / 1,891,386 | 2/5 |
+| `b09585f2` register | 2,000,000 C / 1,553,867 | 2,000,000 C / 1,512,380 | 2,000,000 C / 1,786,307 | 2,000,000 C / 1,145,726 | 2,000,000 C / 1,601,411 | 0/5 established; 5/5 indeterminate |
+
+The first three meet the four-of-five threshold even using the actual lower bounds. Edge-matching and cellular fail. Register-allocation is indeterminate: treating censoring as an arbitrarily large number would select it, but a lower bound of 2,000,000 cannot establish twice any of the reference results here. Its operational selection and any ablations must not be interpreted as a measured twofold conflict gap.
+
+### Partial reference ablations
+
+For `FEATURE` in the table, copies 1–3 were run with the same harness and limits as above, inserting `--$FEATURE=0` before `{input}`. All 27 resulting SAT models are independently checked in [ablation JSONL](2026-11-24-FamilyGap-round2-ablations.jsonl). Raw solver output is `/tmp/FamilyGap/round2/$ID-$N.off-$FEATURE.out`. The automation was `/tmp/FamilyGap/round2/run-ablations.sh`, SHA-256 `13999d262f870d52bf1facece033cb805a91e724e0bb54e3b7dfc0e5c2b8e192`.
+
+| ID | Reference option disabled | Seed 1 | Seed 2 | Seed 3 |
+|---|---|---:|---:|---:|
+| `0c9da400` | none | 208,286 | 140,863 | 141,354 |
+| | `sweep` | 358,355 | 374,376 | 370,888 |
+| | `vivify` | 139,898 | 206,617 | 140,901 |
+| | `probe` | 419,101 | 381,122 | 372,935 |
+| `74931e82` | none | 162,039 | 165,125 | 158,357 |
+| | `sweep` | 586,953 | 527,426 | 529,380 |
+| | `vivify` | 176,647 | 169,153 | 158,993 |
+| | `probe` | 604,658 | 525,189 | 524,339 |
+| `efc0a77b` | none | 14,461 | 6,549 | 10,489 |
+| | `eliminate` | 70,374 | 6,549 | 10,489 |
+| | `congruence` | 12,786 | 13,207 | 10,538 |
+| | `substitute` | 10,882 | 7,433 | 11,742 |
+
+None of these switches is decisive against the observed Rust conflict counts, even where those counts are only lower bounds. Disabling sweeping consistently increases conflicts on both subsumptiontest instances but never reaches ours on these copies. Probe-off produces a similar increase, but it is not an independent proof of probing itself as the cause: probing controls other inprocessing. The reference default on `0c9da400` seed 1 reports 122 sweep units and one sweep equivalence versus zero of each for ours, where sweeping is disabled by default (`crates/sat-cdcl/src/config.rs:182–192,232`); `--sweep=0` reports zero sweep units. That is a counter difference and a testable lead, **not** an established explanation of the full gap. Reference sweep calls `kitten_randomize_phases` per query (`tools/src/kissat/src/sweep.c:40–45`); our experimental sweep also randomizes per query when configured (`crates/sat-cdcl/src/solver/sweep.rs:179–188`), so claiming that ours lacks phase randomization would be wrong. A confirming intervention would enable `--sweep` in ours on copies 1–3 and compare conflicts, sweep units and equivalences, including a proof-checked lane before any promotion.
+
+The termination copy-1 reference elimination-off result grows to 70,374 conflicts, but copies 2–3 remain unchanged; elimination is not decisive. On its default copy 1 kissat reports 42,806 eliminated variables, ours 30,915 at time censoring; on copy 2 kissat reports zero and ours 23,545 at censoring, so totals across unequal trajectories do not by themselves identify a mechanism. A useful next intervention, not performed here, is the specified `/tmp/review-bins/sat-solver-elim-ea408f1 --eliminate-effort 100`, binary SHA-256 `50e96e3f14f97dcf56ca1d342a5f572217fae97468930cc1574a3af2ee9bcbf4`, compared to its flag-off counterpart on each copy. Rust budgets occurrence work from search ticks and skips a later round if budget is below twice setup (`crates/sat-cdcl/src/solver/eliminate.rs:45–59`); kissat limits elimination resolutions (`tools/src/kissat/src/eliminate.c:416–428`) and uses a separate conflict schedule (`:21–38,595–601`). Different budgets and counters are not directly interchangeable.
+
+### Incomplete work
+
+The user interrupted the research to request wrapping up after the current step. Therefore the remaining one-switch ablations, top-five pair tests, register-allocation operational ablations, our on/off feature runs and elimination-effort run were **not performed**. No decisive mechanism or counterfactual code explanation has been established; the table is a partial screen, not an exhaustive negative result. Continue from the preserved outputs and checked records if the investigation is resumed. No solver code was changed.
