@@ -124,6 +124,9 @@ pub struct Stats {
     /// Flip-pass work on first models, included in sweep ticks and charged
     /// to the round budget like mini-solver work.
     pub sweep_flip_ticks: u64,
+    /// Per-environment extraction work (part of `sweep_extraction_ticks`),
+    /// charged to the round budget.
+    pub sweep_gather_ticks: u64,
     /// Occurrence-index and environment extraction work included in sweep ticks.
     pub sweep_extraction_ticks: u64,
     /// Connected rewriting and its root propagation, included in sweep ticks.
@@ -272,6 +275,7 @@ impl fmt::Display for Stats {
             ("sweep_setup_ticks", self.sweep_setup_ticks.to_string()),
             ("sweep_mini_ticks", self.sweep_mini_ticks.to_string()),
             ("sweep_flip_ticks", self.sweep_flip_ticks.to_string()),
+            ("sweep_gather_ticks", self.sweep_gather_ticks.to_string()),
             ("sweep_ticks", self.sweep_ticks.to_string()),
             ("sweep_extraction_ticks", self.sweep_extraction_ticks.to_string()),
             ("sweep_rewrite_ticks", self.sweep_rewrite_ticks.to_string()),

@@ -338,12 +338,14 @@ impl Solver {
             || self.callback_terminated()
     }
 
-    /// Mini-solver, setup and flip work: the part of a round its budget limits.
+    /// Mini-solver, setup, flip and per-environment extraction work: the part
+    /// of a round its budget limits.
     fn sweep_charged(&self) -> u64 {
         self.stats
             .sweep_mini_ticks
             .saturating_add(self.stats.sweep_setup_ticks)
             .saturating_add(self.stats.sweep_flip_ticks)
+            .saturating_add(self.stats.sweep_gather_ticks)
     }
 
     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {
@@ -441,6 +443,11 @@ impl Solver {
                     }
                     if value == 0 {
                         active_len += 1;
+                        // A clause too wide for the literal bound is rejected
+                        // without scanning the rest of it.
+                        if literals.saturating_add(active_len) > literal_limit {
+                            break 'expand;
+                        }
                     }
                 }
                 if skip {
@@ -830,10 +837,14 @@ impl Solver {
                 let extraction_start = self.stats.sweep_ticks;
                 scratch.seen.resize(index.clauses.len(), 0);
                 let env = self.sweep_environment(v, &index.clauses, &index.occurs, &mut scratch);
-                self.stats.sweep_extraction_ticks = self
-                    .stats
-                    .sweep_extraction_ticks
-                    .saturating_add(self.stats.sweep_ticks.saturating_sub(extraction_start));
+                let extraction = self.stats.sweep_ticks.saturating_sub(extraction_start);
+                self.stats.sweep_extraction_ticks = self.stats.sweep_extraction_ticks.saturating_add(extraction);
+                // Extraction counts against the round budget, so seeds whose
+                // clauses are rejected cannot drain the queue for free.
+                self.stats.sweep_gather_ticks = self.stats.sweep_gather_ticks.saturating_add(extraction);
+                if env.clauses.is_empty() {
+                    continue;
+                }
                 self.stats.sweep_environments += 1;
                 self.stats.sweep_environment_vars += env.vars.len() as u64;
                 self.stats.sweep_environment_clauses += env.clauses.len() as u64;
@@ -1287,11 +1298,54 @@ mod tests {
         // Cap 1: x has two clauses of each sign and the leaves are pure.
         assert_eq!(solver.stats.sweep_timeline[0].candidates, 0);
         assert_eq!(solver.sweep_completed, 1);
-        solver.sweep_delay_remaining = 0;
+        // An empty round has yield zero and bumps the delay.
+        assert_eq!(solver.sweep_delay_remaining, 1);
+        solver.sweep();
+        assert_eq!(solver.stats.sweep_timeline.len(), 1);
         solver.sweep();
         // Cap 2: only x qualifies.
         assert_eq!(solver.stats.sweep_timeline[1].candidates, 1);
         assert_eq!(solver.stats.sweep_timeline[1].environments, 1);
+    }
+
+    #[test]
+    fn seed_becomes_eligible_after_the_sixth_doubling() {
+        let mut solver = solver();
+        solver.config.sweep_trace = true;
+        solver.config.sweep_clauses = 1;
+        let x = Lit::from_code(0);
+        for leaf in 1..=66 {
+            let lit = Lit::from_code(2 * leaf);
+            let seed = if leaf <= 33 { x } else { !x };
+            solver.add_clause(&[seed, lit]);
+        }
+        for _ in 0..7 {
+            solver.sweep_delay_remaining = 0;
+            solver.sweep();
+        }
+        // 33 clauses of each sign fit only the cap of 64 = 2^6.
+        let candidates: Vec<_> = solver.stats.sweep_timeline.iter().map(|round| round.candidates).collect();
+        assert_eq!(candidates, vec![0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn rejected_wide_clauses_are_charged_to_the_round_budget() {
+        let mut solver = solver();
+        // Wider than the literal bound of 64 times the clause cap of 1024.
+        let n = 70_000;
+        let clause: Vec<_> = (0..n).map(|v| Lit::from_code(2 * v)).collect();
+        let negated: Vec<_> = clause.iter().map(|&lit| !lit).collect();
+        solver.add_clause(&clause);
+        solver.add_clause(&negated);
+        solver.sweep();
+        assert_eq!(solver.stats.sweep_environments, 0);
+        assert!(!solver.sweep_pending.is_empty(), "the budget must stop the round");
+        // Unbounded, every seed would scan a whole clause: about n * n ticks.
+        assert!(
+            solver.stats.sweep_extraction_ticks < 3_000_000,
+            "extraction ticks: {}",
+            solver.stats.sweep_extraction_ticks
+        );
     }
 
     #[test]
@@ -1319,6 +1373,8 @@ mod tests {
     fn wide_clause_flips_are_charged_to_the_round_budget() {
         let mut solver = solver();
         solver.config.sweep_min_effort = 20_000;
+        // All-true first models make the flip pass quadratic when unbudgeted.
+        solver.config.sweep_random_phases = false;
         let n = 2_000;
         let clause: Vec<_> = (0..n).map(|v| Lit::from_code(2 * v)).collect();
         let negated: Vec<_> = clause.iter().map(|&lit| !lit).collect();
