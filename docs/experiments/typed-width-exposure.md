@@ -1,0 +1,28 @@
+# Static exposure of signed remainder on sign-extended operands
+
+Protocol frozen 2026-11-24 at 22:16 CET, before this census inspected any formula syntax. This is a separate, parser-only supplement to the [width study](2026-11-24-typed-width.md). The motivating CBMC GCD siblings are not independent confirmations and are excluded from candidate selection. No SAT/SMT solving, simplification/tactics, or performance inspection in this census.
+
+## Frozen frame and rule
+
+- Use the cached [SMT-LIB non-incremental QF_BV archive](https://doi.org/10.5281/zenodo.16740866), SHA-256 `c6b7010feac048f5ef6c455f7454de519cd07d7c4642da6a41465f92e3a8b560`. Inventory all regular `.smt2` members, and inspect all source-screened members matching the full regex on the path relative to their family in [the scope manifest](typed-width-exposure-scope.tsv), SHA-256 `c382f1fe1ccbe2ec76b420d9e560ade1ff8b57ec1add05bf27ef37f60fab172b`. There is no outcome, size rank or operation-frequency sample; these are source-defined denominators, not a representative sample of SMT-LIB.
+- Skip all exact members of [the program panel](typed-program-manifest.tsv) (`33e1ebae29911816e596bed8c0a71440a3f079f46fc9a1bc769a2e922e8f12e6`) and [the proof panel](typed-proof.tsv) (`50e190b0cca9c450802d5d2a1f4fe586b1baf590e0e1a84f7e67c95ae948ec6e`) by normalized archive path and original SHA-256, across both splits. Exclude the entire old Gurtner/Calypto transfer and CBMC GCD families, even unsampled siblings. The 2017/2019 Ultimate arithmetic submissions reuse programs sourced in the original CBMC panel; they are excluded, as are the SSL rows. Other security/opaque inputs and isolated hand-crafted parser conformance unit tests are not admitted. In mixed families only screened hardware/proof programs are eligible; omit security protocols, unscreened MMU checks, and LLBMC opaque `exN` cases. `cohencu` and `geo3` are [SV-COMP numerical invariants](https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks/-/tree/main/c/nla-digbench), not reused CBMC GCD code. Benchmark links supply provenance for each admitted family; models with shared or unknown exact design lineage are conservatively grouped by generator.
+- Inspect unchanged bytes only. Apply a cheap case-sensitive substring prefilter requiring both `bvsrem` and `sign_extend`. Comments, similarly named symbols, inactive definitions and other coincidences can pass the filter. It cannot see signed remainder or sign extension encoded as different operations, built-ins spelled differently by a nonstandard parser, or definitions from external inputs; semantic aliases or operations reconstructible after rewriting are not claimable negatives. SMT-LIB `let` and `define-fun` bindings in the same file are resolved by the real parser rather than guessed lexically.
+- On filter positives, parse original bytes with the Z3 4.16.0 Python API `parse_smt2_file`; traverse the original reachable assertion DAG before rewriting, after ordinary SMT-LIB binding/definition expansion. Count a node only if it has exact declaration kind `Z3_OP_BSREM`, both direct operands have kind `Z3_OP_SIGN_EXT`, the source widths match at `n`, and both extensions and the result have width `W` with `0<n<W`. AST ID deduplication in a fresh process avoids symbol-text and hash collisions; it counts shared subexpressions once, not once per printed occurrence. Never infer the target node from `bvsmod`, signed division, concatenation, equalities, or range deductions.
+- Use one parser worker at a time; each is a separate process with core dumps disabled, 3 GiB virtual address-space ceiling, 8 s soft CPU/9 s hard CPU, and 10 s external wall cap. Files above 256 MiB are censored before the prefilter (archive-path exclusion still applies); parser failures and limits are not negative evidence. Save coverage per family and per-candidate raw SHA-256, widths and exact node counts. If there are positives, nominate one smallest by `(uncompressed bytes, archive path)` per grouped lineage from completed qualifying candidates, without timing-based replacement. The scope is purposive, and positive detection alone shows representation, not effectiveness or verified correctness.
+
+## Reproduction
+
+```sh
+set -e
+archive=/dev/shm/typed-study/program/archives/QF_BV.tar.zst
+out=/dev/shm/typed-study/typed-width-exposure
+uv run --offline --no-project --with z3-solver==4.16.0.0 \
+  scripts/typed-width-exposure.py "$archive" docs/experiments/typed-width-exposure-scope.tsv "$out" \
+  docs/experiments/typed-program-manifest.tsv docs/experiments/typed-proof.tsv > "$out.json"
+```
+
+## Result
+
+The complete scan covered 46,191 archive members. After 34 prior-panel exclusions and 44,954 source-scope exclusions, **1,203 inputs across 24 families** were admitted. All were within the file cap and none contained both signatures. Consequently there were **zero parser candidates**, no parser failures or censors, no eligible representation found by this protocol, and no confirmation representative to time. No parser or solver was invoked on these rows. This rules out direct standard source spellings in the screened cohort, not equivalent arithmetic expressed via different operators or unreviewed sources. It does not establish transfer beyond the motivating CBMC siblings.
+
+The cached archive hash, stream inventory and lexical pass took 12.16 s wall and had peak RSS of 206,204 KiB. [Per-family coverage](typed-width-exposure-counts.tsv) includes excluded families. Raw output: `/dev/shm/typed-study/typed-width-exposure.json`; `candidates.jsonl` in the output directory is empty, so there are no candidate input hashes to report.

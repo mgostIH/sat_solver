@@ -1,0 +1,27 @@
+--- a/src/preprocess/preprocessor.cpp
++++ b/src/preprocess/preprocessor.cpp
+@@ -16,6 +16,7 @@
+ #include "solving_context.h"
+ #include "util/logger.h"
+ #include "util/resources.h"
++#include "typed-narrow-srem.h"
+ 
+ namespace bzla::preprocess {
+ 
+@@ -254,6 +255,16 @@
+ #endif
+ 
+   auto& options = d_env.options();
++  const char* enabled = std::getenv("TYPED_NARROW_SREM");
++  if (enabled && std::string_view(enabled) == "1" && d_num_preprocess == 1
++      && assertions.initial_assertions() && assertions.d_level == 0
++      && d_global_backtrack_mgr.num_levels() == 0 && !d_assertion_tracker
++      && !options.produce_unsat_assumptions() && !options.produce_interpolants()
++      && !options.produce_unsat_cores() && options.write_cnf().empty()
++      && options.write_aiger().empty())
++  {
++    narrow_srem(d_env.nm(), assertions);
++  }
+   // Only apply skeleton preprocessing once to the initial assertions to
+   // limit the overhead.
+   bool skel_done = !assertions.initial_assertions();

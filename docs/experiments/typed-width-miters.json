@@ -1,0 +1,131 @@
+[
+  {
+    "n": 1,
+    "w": 2,
+    "miter": "(set-logic QF_BV)\n(declare-const _let0 (_ BitVec 1))\n(declare-const y (_ BitVec 1))\n(assert (not (= (bvsrem ((_ sign_extend 1) _let0) ((_ sign_extend 1) y)) ((_ sign_extend 1) (bvsrem _let0 y)))))\n(check-sat)\n",
+    "receipt": {
+      "status": "clausal_unsat_verified",
+      "mode": "unsat",
+      "timings_s": {
+        "identify_z3": 0.012548380000225734,
+        "parse_source": 0.003717389001394622,
+        "pin_tools": 0.007912382003269158,
+        "lower_to_cnf": 0.0052141530031803995,
+        "kissat": 0.02045372800057521,
+        "proof_check": 0.05289737800194416
+      },
+      "cpu_s": {
+        "identify_z3": 0.012479999999999998,
+        "parse_source": 0.003693000000000002,
+        "pin_tools": 0.007868,
+        "lower_to_cnf": 0.005199000000000002,
+        "kissat": 0.019650000000000015,
+        "proof_check": 0.045113000000000014
+      },
+      "checker_sha256": "b95d765354cd14d63ac9675c2b83364658871840994df0c63453ed954f86c88e",
+      "stage": "proof_check",
+      "z3_version": "4.16.0",
+      "z3_library_sha256": "7d8507589c3f5cd194c156d70bfcdc935a713784f7df36553c8f0b8d22347fc8",
+      "supervisor_sha256": "5316ca76264987180c5737cf4d92f56ccac5f42c915b01a57c4510c48dca1929",
+      "source_sha256": "0c53d8b96051525c406b2b568f1c55789d512e6421d0f7d89b08b5e894ae562a",
+      "assertions": 1,
+      "tool_sha256": {
+        "kissat": "53ff479bd7890a2448e37b7a4cb4d67741f6622723cdb0509f934ed41241787c",
+        "sat-bench": "04c42e3fe7cf237b56d342881a03abe69f0a65b01421776418255ae73a46fefc",
+        "drat-trim": "b85e025e00784cce12619c02c003191ec0586c782fca9c302e2fe50fb9cd2ac4"
+      },
+      "cnf_variables": 7,
+      "cnf_clauses": 22,
+      "array_read_links": 0,
+      "cnf_sha256": "5e89bf8b6cb116ffcd7d6f859cb286125c294c0a69068d29673e477d9a70b690",
+      "proof_sha256": "c21045b0dae91ecacc171fe02821da19740549779ebc3cd7c038aac534cbf4cd",
+      "canonical_cnf_sha256": "8dc3e5bce3381d86e48ff6903f59888010b6dee3db70b8a3e13f6bb843470917"
+    }
+  },
+  {
+    "n": 3,
+    "w": 8,
+    "miter": "(set-logic QF_BV)\n(declare-const _let0 (_ BitVec 3))\n(declare-const y (_ BitVec 3))\n(assert (not (= (bvsrem ((_ sign_extend 5) _let0) ((_ sign_extend 5) (bvadd y #b001))) ((_ sign_extend 5) (bvsrem _let0 (bvadd y #b001))))))\n(check-sat)\n",
+    "receipt": {
+      "status": "clausal_unsat_verified",
+      "mode": "unsat",
+      "timings_s": {
+        "identify_z3": 0.010458092001499608,
+        "parse_source": 0.003744690999155864,
+        "pin_tools": 0.006796198002120946,
+        "lower_to_cnf": 0.07196220599871594,
+        "kissat": 0.03415516099630622,
+        "proof_check": 0.08336050900106784
+      },
+      "cpu_s": {
+        "identify_z3": 0.010419999999999999,
+        "parse_source": 0.003721999999999996,
+        "pin_tools": 0.006775999999999997,
+        "lower_to_cnf": 0.071703,
+        "kissat": 0.030705999999999997,
+        "proof_check": 0.05041300000000001
+      },
+      "checker_sha256": "b95d765354cd14d63ac9675c2b83364658871840994df0c63453ed954f86c88e",
+      "stage": "proof_check",
+      "z3_version": "4.16.0",
+      "z3_library_sha256": "7d8507589c3f5cd194c156d70bfcdc935a713784f7df36553c8f0b8d22347fc8",
+      "supervisor_sha256": "5316ca76264987180c5737cf4d92f56ccac5f42c915b01a57c4510c48dca1929",
+      "source_sha256": "4edbded9e258cf8ac252145b5245d339ee26881f9327080cfa0811e54b5668ab",
+      "assertions": 1,
+      "tool_sha256": {
+        "kissat": "53ff479bd7890a2448e37b7a4cb4d67741f6622723cdb0509f934ed41241787c",
+        "sat-bench": "04c42e3fe7cf237b56d342881a03abe69f0a65b01421776418255ae73a46fefc",
+        "drat-trim": "b85e025e00784cce12619c02c003191ec0586c782fca9c302e2fe50fb9cd2ac4"
+      },
+      "cnf_variables": 288,
+      "cnf_clauses": 1491,
+      "array_read_links": 0,
+      "cnf_sha256": "9f63af87a9065ab0c1a5280613cd04eb37c2d5b8c3273fff6e37e73b26875c98",
+      "proof_sha256": "d32653074afdeda77f4f313723d60456c9a2d11b5a0b782ed9ad437c64c3b584",
+      "canonical_cnf_sha256": "bd117124805cb94af2e8054f68d25d4abd4aec5f9936705d191b1571aed2aa41"
+    }
+  },
+  {
+    "n": 8,
+    "w": 32,
+    "miter": "(set-logic QF_BV)\n(declare-const _let0 (_ BitVec 8))\n(declare-const y (_ BitVec 8))\n(assert (not (= (bvsrem ((_ sign_extend 24) _let0) ((_ sign_extend 24) y)) ((_ sign_extend 24) (bvsrem _let0 y)))))\n(check-sat)\n",
+    "receipt": {
+      "status": "clausal_unsat_verified",
+      "mode": "unsat",
+      "timings_s": {
+        "identify_z3": 0.014825962003669702,
+        "parse_source": 0.006405016996723134,
+        "pin_tools": 0.008885515002475586,
+        "lower_to_cnf": 1.0809952870040433,
+        "kissat": 0.2333971050029504,
+        "proof_check": 0.2831880009980523
+      },
+      "cpu_s": {
+        "identify_z3": 0.014689,
+        "parse_source": 0.0063570000000000015,
+        "pin_tools": 0.008840999999999988,
+        "lower_to_cnf": 1.073467,
+        "kissat": 0.20585399999999998,
+        "proof_check": 0.27803100000000014
+      },
+      "checker_sha256": "b95d765354cd14d63ac9675c2b83364658871840994df0c63453ed954f86c88e",
+      "stage": "proof_check",
+      "z3_version": "4.16.0",
+      "z3_library_sha256": "7d8507589c3f5cd194c156d70bfcdc935a713784f7df36553c8f0b8d22347fc8",
+      "supervisor_sha256": "5316ca76264987180c5737cf4d92f56ccac5f42c915b01a57c4510c48dca1929",
+      "source_sha256": "273e696789d6865f410389ebbaf1632011fbcc867933b53e9072ec89166df9c0",
+      "assertions": 1,
+      "tool_sha256": {
+        "kissat": "53ff479bd7890a2448e37b7a4cb4d67741f6622723cdb0509f934ed41241787c",
+        "sat-bench": "04c42e3fe7cf237b56d342881a03abe69f0a65b01421776418255ae73a46fefc",
+        "drat-trim": "b85e025e00784cce12619c02c003191ec0586c782fca9c302e2fe50fb9cd2ac4"
+      },
+      "cnf_variables": 3556,
+      "cnf_clauses": 21944,
+      "array_read_links": 0,
+      "cnf_sha256": "1fb4921665eb5f284f08632767d81d070abca06d5454c3e41d6886c7ceb3c6eb",
+      "proof_sha256": "cf2c3015a489b985716e640847eaa6304de16d68b5a6527e52b61effd14f7d3d",
+      "canonical_cnf_sha256": "ee925b7a037235df86d1e2a56753e00699fb33089f224e8587d54f2b76a5a22e"
+    }
+  }
+]

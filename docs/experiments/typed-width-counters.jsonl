@@ -1,0 +1,6 @@
+{"sha256": "2bc633f7615c937b3d91cded8f178803252ea68709e622684b1eb215ef1df1de", "name": "gcd_1_true.c.17.smt2", "on": 0, "token": "unsat", "conflicts": 4089, "decisions": 13770, "propagations": 4601959, "ticks": 18826032}
+{"sha256": "2bc633f7615c937b3d91cded8f178803252ea68709e622684b1eb215ef1df1de", "name": "gcd_1_true.c.17.smt2", "on": 1, "token": "unsat", "conflicts": 2146, "decisions": 4084, "propagations": 861469, "ticks": 3647353}
+{"sha256": "4656ccab2ccacf73e4ca9d4bb342182181dfb52f809b1a7932389f1e83394aea", "name": "gcd_2_true.c.17.smt2", "on": 0, "token": "unsat", "conflicts": 34860, "decisions": 78607, "propagations": 45821220, "ticks": 212751116}
+{"sha256": "4656ccab2ccacf73e4ca9d4bb342182181dfb52f809b1a7932389f1e83394aea", "name": "gcd_2_true.c.17.smt2", "on": 1, "token": "unsat", "conflicts": 16033, "decisions": 33784, "propagations": 3768042, "ticks": 20232123}
+{"sha256": "aca687b546365a77bd83d94c12a709c833d10a63a0993b317a16b09b91c07835", "name": "gcd_3_true.c.17.smt2", "on": 0, "token": "unsat", "conflicts": 22265, "decisions": 56775, "propagations": 36988250, "ticks": 171940280}
+{"sha256": "aca687b546365a77bd83d94c12a709c833d10a63a0993b317a16b09b91c07835", "name": "gcd_3_true.c.17.smt2", "on": 1, "token": "unsat", "conflicts": 14863, "decisions": 28477, "propagations": 3835358, "ticks": 19571094}
