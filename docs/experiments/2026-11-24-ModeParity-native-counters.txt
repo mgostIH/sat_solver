@@ -1,0 +1,819 @@
+
+=== 0be1e12a.kissat.1000000.log ===
+c conflict limit set to 1000000 conflicts
+c starting focused mode at 0.03 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 688993 ticks)
+c stable mode took 0.01 seconds (443 conflicts, 691583 ticks)
+c focused mode took 0.01 seconds (1002 conflicts, 1634521 ticks)
+c stable mode took 0.01 seconds (920 conflicts, 1636709 ticks)
+c focused mode took 0.06 seconds (2352 conflicts, 3558933 ticks)
+c stable mode took 0.03 seconds (2208 conflicts, 3560593 ticks)
+c focused mode took 0.13 seconds (4069 conflicts, 7957094 ticks)
+c stable mode took 0.07 seconds (3941 conflicts, 7957417 ticks)
+c focused mode took 0.09 seconds (6159 conflicts, 6365374 ticks)
+c stable mode took 0.06 seconds (6356 conflicts, 6366315 ticks)
+c focused mode took 0.10 seconds (8628 conflicts, 9488176 ticks)
+c stable mode took 0.12 seconds (9205 conflicts, 9489541 ticks)
+c focused mode took 0.12 seconds (11479 conflicts, 11310103 ticks)
+c stable mode took 0.12 seconds (10919 conflicts, 11312179 ticks)
+c focused mode took 0.16 seconds (14716 conflicts, 15455345 ticks)
+c stable mode took 0.17 seconds (16520 conflicts, 15455565 ticks)
+c focused mode took 0.18 seconds (18338 conflicts, 17944717 ticks)
+c stable mode took 0.23 seconds (16545 conflicts, 17945439 ticks)
+c focused mode took 0.27 seconds (22346 conflicts, 28719228 ticks)
+c stable mode took 0.29 seconds (25576 conflicts, 28721469 ticks)
+c focused mode took 0.32 seconds (26739 conflicts, 30713459 ticks)
+c stable mode took 0.27 seconds (26141 conflicts, 30713637 ticks)
+c focused mode took 0.37 seconds (31517 conflicts, 37053944 ticks)
+c stable mode took 0.33 seconds (35664 conflicts, 37056107 ticks)
+c focused mode took 0.52 seconds (36677 conflicts, 45381859 ticks)
+c stable mode took 0.45 seconds (38190 conflicts, 45383201 ticks)
+c focused mode took 0.57 seconds (42219 conflicts, 61476528 ticks)
+c stable mode took 0.58 seconds (49232 conflicts, 61476757 ticks)
+c focused mode took 0.60 seconds (48138 conflicts, 59356664 ticks)
+c stable mode took 0.53 seconds (47222 conflicts, 59359019 ticks)
+c focused mode took 0.65 seconds (54435 conflicts, 63736547 ticks)
+c stable mode took 0.71 seconds (51715 conflicts, 63736584 ticks)
+s UNSATISFIABLE
+c conflicts:                           677116            81738.15 per second
+c search_ticks:                     808713627 
+c switched:                                32            21160    interval
+
+=== 0be1e12a.kissat.200000.log ===
+c conflict limit set to 200000 conflicts
+c starting focused mode at 0.03 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 688993 ticks)
+c stable mode took 0.01 seconds (443 conflicts, 691583 ticks)
+c focused mode took 0.02 seconds (1002 conflicts, 1634521 ticks)
+c stable mode took 0.01 seconds (920 conflicts, 1636709 ticks)
+c focused mode took 0.07 seconds (2352 conflicts, 3558933 ticks)
+c stable mode took 0.03 seconds (2208 conflicts, 3560593 ticks)
+c focused mode took 0.13 seconds (4069 conflicts, 7957094 ticks)
+c stable mode took 0.07 seconds (3941 conflicts, 7957417 ticks)
+c focused mode took 0.09 seconds (6159 conflicts, 6365374 ticks)
+c stable mode took 0.06 seconds (6356 conflicts, 6366315 ticks)
+c focused mode took 0.10 seconds (8628 conflicts, 9488176 ticks)
+c stable mode took 0.13 seconds (9205 conflicts, 9489541 ticks)
+c focused mode took 0.12 seconds (11479 conflicts, 11310103 ticks)
+c stable mode took 0.13 seconds (10919 conflicts, 11312179 ticks)
+c focused mode took 0.16 seconds (14716 conflicts, 15455345 ticks)
+c stable mode took 0.17 seconds (16520 conflicts, 15455565 ticks)
+c focused mode took 0.18 seconds (18338 conflicts, 17944717 ticks)
+c stable mode took 0.23 seconds (16545 conflicts, 17945439 ticks)
+c focused mode took 0.27 seconds (22346 conflicts, 28719228 ticks)
+c stable mode took 0.29 seconds (25576 conflicts, 28721469 ticks)
+c conflict limit 200000 hit after 200000 conflicts
+s UNKNOWN
+c conflicts:                           200000            80000.58 per second
+c search_ticks:                     226448200 
+c switched:                                20            10000    interval
+
+=== 0be1e12a.kissat.50000.log ===
+c conflict limit set to 50000 conflicts
+c starting focused mode at 0.03 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 688993 ticks)
+c stable mode took 0.01 seconds (443 conflicts, 691583 ticks)
+c focused mode took 0.02 seconds (1002 conflicts, 1634521 ticks)
+c stable mode took 0.01 seconds (920 conflicts, 1636709 ticks)
+c focused mode took 0.06 seconds (2352 conflicts, 3558933 ticks)
+c stable mode took 0.03 seconds (2208 conflicts, 3560593 ticks)
+c focused mode took 0.13 seconds (4069 conflicts, 7957094 ticks)
+c stable mode took 0.07 seconds (3941 conflicts, 7957417 ticks)
+c focused mode took 0.09 seconds (6159 conflicts, 6365374 ticks)
+c stable mode took 0.06 seconds (6356 conflicts, 6366315 ticks)
+c focused mode took 0.10 seconds (8628 conflicts, 9488176 ticks)
+c stable mode took 0.13 seconds (9205 conflicts, 9489541 ticks)
+c conflict limit 50000 hit after 50001 conflicts
+s UNKNOWN
+c conflicts:                            50001            63326.39 per second
+c search_ticks:                      63455731 
+c switched:                                12             4167    interval
+
+=== 0be1e12a.kissat.609740.log ===
+c conflict limit set to 609740 conflicts
+c starting focused mode at 0.03 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 688993 ticks)
+c stable mode took 0.01 seconds (443 conflicts, 691583 ticks)
+c focused mode took 0.02 seconds (1002 conflicts, 1634521 ticks)
+c stable mode took 0.02 seconds (920 conflicts, 1636709 ticks)
+c focused mode took 0.07 seconds (2352 conflicts, 3558933 ticks)
+c stable mode took 0.04 seconds (2208 conflicts, 3560593 ticks)
+c focused mode took 0.15 seconds (4069 conflicts, 7957094 ticks)
+c stable mode took 0.08 seconds (3941 conflicts, 7957417 ticks)
+c focused mode took 0.10 seconds (6159 conflicts, 6365374 ticks)
+c stable mode took 0.07 seconds (6356 conflicts, 6366315 ticks)
+c focused mode took 0.10 seconds (8628 conflicts, 9488176 ticks)
+c stable mode took 0.13 seconds (9205 conflicts, 9489541 ticks)
+c focused mode took 0.13 seconds (11479 conflicts, 11310103 ticks)
+c stable mode took 0.13 seconds (10919 conflicts, 11312179 ticks)
+c focused mode took 0.17 seconds (14716 conflicts, 15455345 ticks)
+c stable mode took 0.18 seconds (16520 conflicts, 15455565 ticks)
+c focused mode took 0.19 seconds (18338 conflicts, 17944717 ticks)
+c stable mode took 0.24 seconds (16545 conflicts, 17945439 ticks)
+c focused mode took 0.29 seconds (22346 conflicts, 28719228 ticks)
+c stable mode took 0.31 seconds (25576 conflicts, 28721469 ticks)
+c focused mode took 0.34 seconds (26739 conflicts, 30713459 ticks)
+c stable mode took 0.29 seconds (26141 conflicts, 30713637 ticks)
+c focused mode took 0.40 seconds (31517 conflicts, 37053944 ticks)
+c stable mode took 0.35 seconds (35664 conflicts, 37056107 ticks)
+c focused mode took 0.57 seconds (36677 conflicts, 45381859 ticks)
+c stable mode took 0.48 seconds (38190 conflicts, 45383201 ticks)
+c focused mode took 0.61 seconds (42219 conflicts, 61476528 ticks)
+c stable mode took 0.61 seconds (49232 conflicts, 61476757 ticks)
+c focused mode took 0.64 seconds (48138 conflicts, 59356664 ticks)
+c stable mode took 0.55 seconds (47222 conflicts, 59359019 ticks)
+c conflict limit 609740 hit after 609740 conflicts
+s UNKNOWN
+c conflicts:                           609740            77137.71 per second
+c search_ticks:                     728072086 
+c switched:                                30            20325    interval
+
+=== 0be1e12a.kissat.609741.log ===
+c conflict limit set to 609741 conflicts
+c starting focused mode at 0.03 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 688993 ticks)
+c stable mode took 0.01 seconds (443 conflicts, 691583 ticks)
+c focused mode took 0.02 seconds (1002 conflicts, 1634521 ticks)
+c stable mode took 0.02 seconds (920 conflicts, 1636709 ticks)
+c focused mode took 0.07 seconds (2352 conflicts, 3558933 ticks)
+c stable mode took 0.04 seconds (2208 conflicts, 3560593 ticks)
+c focused mode took 0.15 seconds (4069 conflicts, 7957094 ticks)
+c stable mode took 0.08 seconds (3941 conflicts, 7957417 ticks)
+c focused mode took 0.09 seconds (6159 conflicts, 6365374 ticks)
+c stable mode took 0.06 seconds (6356 conflicts, 6366315 ticks)
+c focused mode took 0.10 seconds (8628 conflicts, 9488176 ticks)
+c stable mode took 0.13 seconds (9205 conflicts, 9489541 ticks)
+c focused mode took 0.13 seconds (11479 conflicts, 11310103 ticks)
+c stable mode took 0.13 seconds (10919 conflicts, 11312179 ticks)
+c focused mode took 0.17 seconds (14716 conflicts, 15455345 ticks)
+c stable mode took 0.18 seconds (16520 conflicts, 15455565 ticks)
+c focused mode took 0.19 seconds (18338 conflicts, 17944717 ticks)
+c stable mode took 0.24 seconds (16545 conflicts, 17945439 ticks)
+c focused mode took 0.29 seconds (22346 conflicts, 28719228 ticks)
+c stable mode took 0.31 seconds (25576 conflicts, 28721469 ticks)
+c focused mode took 0.35 seconds (26739 conflicts, 30713459 ticks)
+c stable mode took 0.31 seconds (26141 conflicts, 30713637 ticks)
+c focused mode took 0.41 seconds (31517 conflicts, 37053944 ticks)
+c stable mode took 0.36 seconds (35664 conflicts, 37056107 ticks)
+c focused mode took 0.56 seconds (36677 conflicts, 45381859 ticks)
+c stable mode took 0.50 seconds (38190 conflicts, 45383201 ticks)
+c focused mode took 0.63 seconds (42219 conflicts, 61476528 ticks)
+c stable mode took 0.64 seconds (49232 conflicts, 61476757 ticks)
+c focused mode took 0.64 seconds (48138 conflicts, 59356664 ticks)
+c stable mode took 0.57 seconds (47222 conflicts, 59359019 ticks)
+c conflict limit 609741 hit after 609743 conflicts
+s UNKNOWN
+c conflicts:                           609743            75942.36 per second
+c search_ticks:                     728073355 
+c switched:                                30            20325    interval
+
+=== 0be1e12a.kissat.609742.log ===
+c conflict limit set to 609742 conflicts
+c starting focused mode at 0.03 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 688993 ticks)
+c stable mode took 0.01 seconds (443 conflicts, 691583 ticks)
+c focused mode took 0.02 seconds (1002 conflicts, 1634521 ticks)
+c stable mode took 0.02 seconds (920 conflicts, 1636709 ticks)
+c focused mode took 0.07 seconds (2352 conflicts, 3558933 ticks)
+c stable mode took 0.04 seconds (2208 conflicts, 3560593 ticks)
+c focused mode took 0.15 seconds (4069 conflicts, 7957094 ticks)
+c stable mode took 0.08 seconds (3941 conflicts, 7957417 ticks)
+c focused mode took 0.09 seconds (6159 conflicts, 6365374 ticks)
+c stable mode took 0.07 seconds (6356 conflicts, 6366315 ticks)
+c focused mode took 0.10 seconds (8628 conflicts, 9488176 ticks)
+c stable mode took 0.13 seconds (9205 conflicts, 9489541 ticks)
+c focused mode took 0.13 seconds (11479 conflicts, 11310103 ticks)
+c stable mode took 0.14 seconds (10919 conflicts, 11312179 ticks)
+c focused mode took 0.18 seconds (14716 conflicts, 15455345 ticks)
+c stable mode took 0.19 seconds (16520 conflicts, 15455565 ticks)
+c focused mode took 0.21 seconds (18338 conflicts, 17944717 ticks)
+c stable mode took 0.25 seconds (16545 conflicts, 17945439 ticks)
+c focused mode took 0.30 seconds (22346 conflicts, 28719228 ticks)
+c stable mode took 0.32 seconds (25576 conflicts, 28721469 ticks)
+c focused mode took 0.36 seconds (26739 conflicts, 30713459 ticks)
+c stable mode took 0.29 seconds (26141 conflicts, 30713637 ticks)
+c focused mode took 0.39 seconds (31517 conflicts, 37053944 ticks)
+c stable mode took 0.35 seconds (35664 conflicts, 37056107 ticks)
+c focused mode took 0.54 seconds (36677 conflicts, 45381859 ticks)
+c stable mode took 0.48 seconds (38190 conflicts, 45383201 ticks)
+c focused mode took 0.60 seconds (42219 conflicts, 61476528 ticks)
+c stable mode took 0.62 seconds (49232 conflicts, 61476757 ticks)
+c focused mode took 0.63 seconds (48138 conflicts, 59356664 ticks)
+c stable mode took 0.56 seconds (47222 conflicts, 59359019 ticks)
+c conflict limit 609742 hit after 609743 conflicts
+s UNKNOWN
+c conflicts:                           609743            76370.90 per second
+c search_ticks:                     728073355 
+c switched:                                30            20325    interval
+
+=== 157c7496.kissat.1000000.log ===
+c conflict limit set to 1000000 conflicts
+c starting focused mode at 0.12 seconds (0 conflicts, 368 ticks)
+c focused mode took 0.01 seconds (1002 conflicts, 1400187 ticks)
+c stable mode took 0.02 seconds (1370 conflicts, 1409246 ticks)
+c focused mode took 0.16 seconds (1001 conflicts, 2119210 ticks)
+c stable mode took 0.03 seconds (423 conflicts, 2129305 ticks)
+c focused mode took 0.06 seconds (2352 conflicts, 5739672 ticks)
+c stable mode took 0.08 seconds (529 conflicts, 5753369 ticks)
+s SATISFIABLE
+c conflicts:                            10004            11060.24 per second
+c search_ticks:                      34806104 
+c switched:                                 6             1667    interval
+
+=== 157c7496.kissat.200000.log ===
+c conflict limit set to 200000 conflicts
+c starting focused mode at 0.10 seconds (0 conflicts, 368 ticks)
+c focused mode took 0.01 seconds (1002 conflicts, 1400187 ticks)
+c stable mode took 0.02 seconds (1370 conflicts, 1409246 ticks)
+c focused mode took 0.13 seconds (1001 conflicts, 2119210 ticks)
+c stable mode took 0.03 seconds (423 conflicts, 2129305 ticks)
+c focused mode took 0.06 seconds (2352 conflicts, 5739672 ticks)
+c stable mode took 0.08 seconds (529 conflicts, 5753369 ticks)
+s SATISFIABLE
+c conflicts:                            10004            12492.51 per second
+c search_ticks:                      34806104 
+c switched:                                 6             1667    interval
+
+=== 157c7496.kissat.50000.log ===
+c conflict limit set to 50000 conflicts
+c starting focused mode at 0.14 seconds (0 conflicts, 368 ticks)
+c focused mode took 0.02 seconds (1002 conflicts, 1400187 ticks)
+c stable mode took 0.03 seconds (1370 conflicts, 1409246 ticks)
+c focused mode took 0.16 seconds (1001 conflicts, 2119210 ticks)
+c stable mode took 0.04 seconds (423 conflicts, 2129305 ticks)
+c focused mode took 0.07 seconds (2352 conflicts, 5739672 ticks)
+c stable mode took 0.09 seconds (529 conflicts, 5753369 ticks)
+s SATISFIABLE
+c conflicts:                            10004            10242.81 per second
+c search_ticks:                      34806104 
+c switched:                                 6             1667    interval
+
+=== d88c6afc.kissat.1000000.log ===
+c conflict limit set to 1000000 conflicts
+c starting focused mode at 0.02 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 264612 ticks)
+c stable mode took 0.00 seconds (743 conflicts, 264845 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 282307 ticks)
+c stable mode took 0.00 seconds (854 conflicts, 282344 ticks)
+c focused mode took 0.02 seconds (2354 conflicts, 919728 ticks)
+c stable mode took 0.02 seconds (2129 conflicts, 920477 ticks)
+c focused mode took 0.10 seconds (4071 conflicts, 9527488 ticks)
+c stable mode took 0.15 seconds (12065 conflicts, 9527499 ticks)
+c focused mode took 0.07 seconds (6160 conflicts, 4396401 ticks)
+c stable mode took 0.05 seconds (5517 conflicts, 4400044 ticks)
+c focused mode took 0.10 seconds (8631 conflicts, 8467231 ticks)
+c stable mode took 0.12 seconds (12600 conflicts, 8468253 ticks)
+c focused mode took 0.11 seconds (11480 conflicts, 8364300 ticks)
+c stable mode took 0.16 seconds (9960 conflicts, 8365124 ticks)
+c focused mode took 0.14 seconds (14715 conflicts, 12025561 ticks)
+c stable mode took 0.14 seconds (12622 conflicts, 12027374 ticks)
+c focused mode took 0.23 seconds (18338 conflicts, 17475023 ticks)
+c stable mode took 0.18 seconds (14101 conflicts, 17478441 ticks)
+c focused mode took 0.32 seconds (22345 conflicts, 25977145 ticks)
+c stable mode took 0.28 seconds (22700 conflicts, 25983205 ticks)
+c focused mode took 0.65 seconds (26742 conflicts, 49963378 ticks)
+c stable mode took 0.48 seconds (26017 conflicts, 49966892 ticks)
+c focused mode took 2.58 seconds (31518 conflicts, 211074099 ticks)
+c stable mode took 2.47 seconds (197985 conflicts, 211074623 ticks)
+c focused mode took 0.46 seconds (36681 conflicts, 41724277 ticks)
+c stable mode took 0.53 seconds (34856 conflicts, 41724934 ticks)
+c focused mode took 0.63 seconds (42219 conflicts, 55593527 ticks)
+c stable mode took 0.88 seconds (41326 conflicts, 55595063 ticks)
+c focused mode took 0.86 seconds (48138 conflicts, 80258416 ticks)
+c stable mode took 0.93 seconds (53475 conflicts, 80261552 ticks)
+c focused mode took 0.83 seconds (54435 conflicts, 74992072 ticks)
+c stable mode took 0.95 seconds (48817 conflicts, 74993911 ticks)
+c focused mode took 1.14 seconds (61104 conflicts, 102884679 ticks)
+c stable mode took 1.30 seconds (66123 conflicts, 102887035 ticks)
+s UNSATISFIABLE
+c conflicts:                           993797            56972.84 per second
+c search_ticks:                    1462988565 
+c switched:                                34            29229    interval
+
+=== d88c6afc.kissat.200000.log ===
+c conflict limit set to 200000 conflicts
+c starting focused mode at 0.02 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 264612 ticks)
+c stable mode took 0.00 seconds (743 conflicts, 264845 ticks)
+c focused mode took 0.00 seconds (1e3 conflicts, 282307 ticks)
+c stable mode took 0.00 seconds (854 conflicts, 282344 ticks)
+c focused mode took 0.02 seconds (2354 conflicts, 919728 ticks)
+c stable mode took 0.02 seconds (2129 conflicts, 920477 ticks)
+c focused mode took 0.10 seconds (4071 conflicts, 9527488 ticks)
+c stable mode took 0.16 seconds (12065 conflicts, 9527499 ticks)
+c focused mode took 0.07 seconds (6160 conflicts, 4396401 ticks)
+c stable mode took 0.05 seconds (5517 conflicts, 4400044 ticks)
+c focused mode took 0.10 seconds (8631 conflicts, 8467231 ticks)
+c stable mode took 0.12 seconds (12600 conflicts, 8468253 ticks)
+c focused mode took 0.10 seconds (11480 conflicts, 8364300 ticks)
+c stable mode took 0.16 seconds (9960 conflicts, 8365124 ticks)
+c focused mode took 0.15 seconds (14715 conflicts, 12025561 ticks)
+c stable mode took 0.13 seconds (12622 conflicts, 12027374 ticks)
+c focused mode took 0.23 seconds (18338 conflicts, 17475023 ticks)
+c stable mode took 0.18 seconds (14101 conflicts, 17478441 ticks)
+c focused mode took 0.36 seconds (22345 conflicts, 25977145 ticks)
+c stable mode took 0.28 seconds (22700 conflicts, 25983205 ticks)
+c conflict limit 200000 hit after 200000 conflicts
+s UNKNOWN
+c conflicts:                           200000            74886.45 per second
+c search_ticks:                     204587098 
+c switched:                                20            10000    interval
+
+=== d88c6afc.kissat.50000.log ===
+c conflict limit set to 50000 conflicts
+c starting focused mode at 0.02 seconds (0 conflicts, 0 ticks)
+c focused mode took 0.01 seconds (1e3 conflicts, 264612 ticks)
+c stable mode took 0.00 seconds (743 conflicts, 264845 ticks)
+c focused mode took 0.00 seconds (1e3 conflicts, 282307 ticks)
+c stable mode took 0.01 seconds (854 conflicts, 282344 ticks)
+c focused mode took 0.02 seconds (2354 conflicts, 919728 ticks)
+c stable mode took 0.02 seconds (2129 conflicts, 920477 ticks)
+c focused mode took 0.10 seconds (4071 conflicts, 9527488 ticks)
+c stable mode took 0.16 seconds (12065 conflicts, 9527499 ticks)
+c focused mode took 0.07 seconds (6160 conflicts, 4396401 ticks)
+c stable mode took 0.05 seconds (5517 conflicts, 4400044 ticks)
+c focused mode took 0.09 seconds (8631 conflicts, 8467231 ticks)
+c conflict limit 50000 hit after 50001 conflicts
+s UNKNOWN
+c conflicts:                            50001            83107.56 per second
+c search_ticks:                      42382104 
+c switched:                                11             4546    interval
+
+=== efc0a77b.kissat.1000000.log ===
+c conflict limit set to 1000000 conflicts
+c starting focused mode at 0.77 seconds (0 conflicts, 13995 ticks)
+c focused mode took 0.99 seconds (1001 conflicts, 46197658 ticks)
+c stable mode took 1.10 seconds (1115 conflicts, 46219632 ticks)
+c focused mode took 1.28 seconds (1e3 conflicts, 27547052 ticks)
+c stable mode took 0.53 seconds (1025 conflicts, 27665223 ticks)
+c focused mode took 1.49 seconds (2352 conflicts, 76138961 ticks)
+c stable mode took 2.17 seconds (3333 conflicts, 76160574 ticks)
+c focused mode took 5.13 seconds (4070 conflicts, 255931919 ticks)
+c stable mode took 8.89 seconds (12085 conflicts, 255935433 ticks)
+c focused mode took 6.67 seconds (6161 conflicts, 165504928 ticks)
+c stable mode took 3.23 seconds (10478 conflicts, 165569410 ticks)
+c focused mode took 7.17 seconds (8627 conflicts, 220139216 ticks)
+c stable mode took 4.04 seconds (12963 conflicts, 220143978 ticks)
+c focused mode took 8.26 seconds (11479 conflicts, 262895748 ticks)
+c stable mode took 7.71 seconds (14166 conflicts, 263012182 ticks)
+c focused mode took 7.33 seconds (14715 conflicts, 360199749 ticks)
+s SATISFIABLE
+c conflicts:                           111560             1610.45 per second
+c search_ticks:                    2583100141 
+c switched:                                15             7437    interval
+
+=== efc0a77b.kissat.200000.log ===
+c conflict limit set to 200000 conflicts
+c starting focused mode at 0.65 seconds (0 conflicts, 13995 ticks)
+c focused mode took 0.86 seconds (1001 conflicts, 46197658 ticks)
+c stable mode took 0.98 seconds (1115 conflicts, 46219632 ticks)
+c focused mode took 1.10 seconds (1e3 conflicts, 27547052 ticks)
+c stable mode took 0.45 seconds (1025 conflicts, 27665223 ticks)
+c focused mode took 1.39 seconds (2352 conflicts, 76138961 ticks)
+c stable mode took 1.97 seconds (3333 conflicts, 76160574 ticks)
+c focused mode took 4.84 seconds (4070 conflicts, 255931919 ticks)
+c stable mode took 7.68 seconds (12085 conflicts, 255935433 ticks)
+c focused mode took 5.34 seconds (6161 conflicts, 165504928 ticks)
+c stable mode took 2.19 seconds (10478 conflicts, 165569410 ticks)
+c focused mode took 6.77 seconds (8627 conflicts, 220139216 ticks)
+c stable mode took 5.43 seconds (12963 conflicts, 220143978 ticks)
+c focused mode took 7.88 seconds (11479 conflicts, 262895748 ticks)
+c stable mode took 10.44 seconds (14166 conflicts, 263012182 ticks)
+c focused mode took 9.00 seconds (14715 conflicts, 360199749 ticks)
+s SATISFIABLE
+c conflicts:                           111560             1605.70 per second
+c search_ticks:                    2583100141 
+c switched:                                15             7437    interval
+
+=== efc0a77b.kissat.50000.log ===
+c conflict limit set to 50000 conflicts
+c starting focused mode at 0.74 seconds (0 conflicts, 13995 ticks)
+c focused mode took 1.12 seconds (1001 conflicts, 46197658 ticks)
+c stable mode took 1.29 seconds (1115 conflicts, 46219632 ticks)
+c focused mode took 1.50 seconds (1e3 conflicts, 27547052 ticks)
+c stable mode took 0.58 seconds (1025 conflicts, 27665223 ticks)
+c focused mode took 1.68 seconds (2352 conflicts, 76138961 ticks)
+c stable mode took 2.55 seconds (3333 conflicts, 76160574 ticks)
+c focused mode took 6.33 seconds (4070 conflicts, 255931919 ticks)
+c stable mode took 10.39 seconds (12085 conflicts, 255935433 ticks)
+c focused mode took 6.41 seconds (6161 conflicts, 165504928 ticks)
+c stable mode took 2.94 seconds (10478 conflicts, 165569410 ticks)
+c conflict limit 50000 hit after 50000 conflicts
+s UNKNOWN
+c conflicts:                            50000             1171.42 per second
+c search_ticks:                    1323743178 
+c switched:                                10             5000    interval
+
+=== 0be1e12a.default.200000.log ===
+c conflicts            200000
+c mode-boundary 0 0
+c mode-boundary 1001 429933
+c mode-boundary 2070 860815
+c mode-boundary 4252 1721255
+c mode-boundary 6401 3442241
+c mode-boundary 11875 6882530
+c mode-boundary 23724 13762118
+c mode-boundary 51530 27520455
+c mode-boundary 112030 55036731
+c mode-boundary 200000 102852133
+c work-ticks 735822832
+s UNKNOWN
+
+=== 0be1e12a.default.50001.log ===
+c conflicts            50001
+c mode-boundary 0 0
+c mode-boundary 1001 429933
+c mode-boundary 2070 860815
+c mode-boundary 4252 1721255
+c mode-boundary 6401 3442241
+c mode-boundary 11875 6882530
+c mode-boundary 23724 13762118
+c mode-boundary 50001 26759839
+c work-ticks 169175833
+s UNKNOWN
+
+=== 0be1e12a.default.609740.log ===
+c conflicts            609740
+c mode-boundary 0 0
+c mode-boundary 1001 429933
+c mode-boundary 2070 860815
+c mode-boundary 4252 1721255
+c mode-boundary 6401 3442241
+c mode-boundary 11875 6882530
+c mode-boundary 23724 13762118
+c mode-boundary 51530 27520455
+c mode-boundary 112030 55036731
+c mode-boundary 212128 110070188
+c mode-boundary 371641 220133065
+c mode-boundary 609740 396149735
+c work-ticks 2968354977
+s UNKNOWN
+
+=== 0be1e12a.default.677116.log ===
+c conflicts            609742
+c mode-boundary 0 0
+c mode-boundary 1001 429933
+c mode-boundary 2070 860815
+c mode-boundary 4252 1721255
+c mode-boundary 6401 3442241
+c mode-boundary 11875 6882530
+c mode-boundary 23724 13762118
+c mode-boundary 51530 27520455
+c mode-boundary 112030 55036731
+c mode-boundary 212128 110070188
+c mode-boundary 371641 220133065
+c mode-boundary 609742 396151352
+c work-ticks 2968361707
+s UNSATISFIABLE
+
+=== 157c7496.default.1000000.log ===
+c conflicts            406266
+c mode-boundary 0 0
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3364 14591954
+c mode-boundary 4678 29187302
+c mode-boundary 7825 58351939
+c mode-boundary 11676 116653729
+c mode-boundary 20847 233305183
+c mode-boundary 39907 466542546
+c mode-boundary 80080 932960613
+c mode-boundary 152928 1865759519
+c mode-boundary 406266 3311807327
+c work-ticks 29834292168
+s SATISFIABLE
+
+=== 157c7496.default.10004.log ===
+c conflicts            10004
+c mode-boundary 0 0
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3364 14591954
+c mode-boundary 4678 29187302
+c mode-boundary 7825 58351939
+c mode-boundary 10004 91845279
+c work-ticks 840133839
+s UNKNOWN
+
+=== 157c7496.default.200000.log ===
+c conflicts            200000
+c mode-boundary 0 0
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3364 14591954
+c mode-boundary 4678 29187302
+c mode-boundary 7825 58351939
+c mode-boundary 11676 116653729
+c mode-boundary 20847 233305183
+c mode-boundary 39907 466542546
+c mode-boundary 80080 932960613
+c mode-boundary 152928 1865759519
+c mode-boundary 200000 2237407969
+c work-ticks 19315064876
+s UNKNOWN
+
+=== 157c7496.default.50000.log ===
+c conflicts            50000
+c mode-boundary 0 0
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3364 14591954
+c mode-boundary 4678 29187302
+c mode-boundary 7825 58351939
+c mode-boundary 11676 116653729
+c mode-boundary 20847 233305183
+c mode-boundary 39907 466542546
+c mode-boundary 50000 609587968
+c work-ticks 5686734758
+s UNKNOWN
+
+=== d88c6afc.default.1000000.log ===
+c conflicts            1000000
+c mode-boundary 0 0
+c mode-boundary 1002 157675
+c mode-boundary 1705 315505
+c mode-boundary 3403 630996
+c mode-boundary 6079 1261734
+c mode-boundary 12464 2523848
+c mode-boundary 24145 5046849
+c mode-boundary 49126 10092990
+c mode-boundary 87756 20184322
+c mode-boundary 205440 40366728
+c mode-boundary 345573 80731722
+c mode-boundary 763493 161462085
+c mode-boundary 1000000 227758401
+c work-ticks 2838738739
+s UNKNOWN
+
+=== d88c6afc.default.200000.log ===
+c conflicts            200000
+c mode-boundary 0 0
+c mode-boundary 1002 157675
+c mode-boundary 1705 315505
+c mode-boundary 3403 630996
+c mode-boundary 6079 1261734
+c mode-boundary 12464 2523848
+c mode-boundary 24145 5046849
+c mode-boundary 49126 10092990
+c mode-boundary 87756 20184322
+c mode-boundary 200000 39458675
+c work-ticks 508138042
+s UNKNOWN
+
+=== d88c6afc.default.50001.log ===
+c conflicts            50001
+c mode-boundary 0 0
+c mode-boundary 1002 157675
+c mode-boundary 1705 315505
+c mode-boundary 3403 630996
+c mode-boundary 6079 1261734
+c mode-boundary 12464 2523848
+c mode-boundary 24145 5046849
+c mode-boundary 49126 10092990
+c mode-boundary 50001 10265368
+c work-ticks 134248894
+s UNKNOWN
+
+=== d88c6afc.default.993797.log ===
+c conflicts            993797
+c mode-boundary 0 0
+c mode-boundary 1002 157675
+c mode-boundary 1705 315505
+c mode-boundary 3403 630996
+c mode-boundary 6079 1261734
+c mode-boundary 12464 2523848
+c mode-boundary 24145 5046849
+c mode-boundary 49126 10092990
+c mode-boundary 87756 20184322
+c mode-boundary 205440 40366728
+c mode-boundary 345573 80731722
+c mode-boundary 763493 161462085
+c mode-boundary 993797 226378355
+c work-ticks 2821351888
+s UNKNOWN
+
+=== efc0a77b.default.1000000.log ===
+
+=== efc0a77b.default.111560.log ===
+c conflicts            111560
+c mode-boundary 0 0
+c mode-boundary 1001 10446700
+c mode-boundary 2068 20899255
+c mode-boundary 3846 41794508
+c mode-boundary 8388 83594501
+c mode-boundary 17531 167171443
+c mode-boundary 31497 334327303
+c mode-boundary 60751 668625730
+c mode-boundary 111560 1204498620
+c work-ticks 6860289650
+s UNKNOWN
+
+=== efc0a77b.default.200000.log ===
+c conflicts            200000
+c mode-boundary 0 0
+c mode-boundary 1001 10446700
+c mode-boundary 2068 20899255
+c mode-boundary 3846 41794508
+c mode-boundary 8388 83594501
+c mode-boundary 17531 167171443
+c mode-boundary 31497 334327303
+c mode-boundary 60751 668625730
+c mode-boundary 125929 1337227726
+c mode-boundary 200000 2286028255
+c work-ticks 11659391624
+s UNKNOWN
+
+=== efc0a77b.default.50000.log ===
+c conflicts            50000
+c mode-boundary 0 0
+c mode-boundary 1001 10446700
+c mode-boundary 2068 20899255
+c mode-boundary 3846 41794508
+c mode-boundary 8388 83594501
+c mode-boundary 17531 167171443
+c mode-boundary 31497 334327303
+c mode-boundary 50000 551873222
+c work-ticks 3217337057
+s UNKNOWN
+
+=== 157c7496.mode-kissat.1000000.log ===
+c conflicts            646811
+c mode-boundary 0 234
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3184 10690503
+c mode-boundary 3738 14110001
+c mode-boundary 6091 56832596
+c mode-boundary 8748 99576569
+c mode-boundary 12818 155511039
+c mode-boundary 16597 211484452
+c mode-boundary 22758 291061567
+c mode-boundary 27897 370688123
+c mode-boundary 36524 411758375
+c mode-boundary 38571 452829195
+c mode-boundary 50050 566791111
+c mode-boundary 60075 680786283
+c mode-boundary 74790 860556792
+c mode-boundary 88606 1040331354
+c mode-boundary 106944 1318376543
+c mode-boundary 123829 1596422558
+c mode-boundary 146175 1867187799
+c mode-boundary 167226 2137958665
+c mode-boundary 193966 2457200857
+c mode-boundary 216353 2776445126
+c mode-boundary 247870 3187003172
+c mode-boundary 281382 3597568629
+c mode-boundary 318059 4306821144
+c mode-boundary 377168 5016088182
+c mode-boundary 419387 5600416934
+c mode-boundary 471465 6184754111
+c mode-boundary 519603 6615634432
+c mode-boundary 635404 7046520085
+c mode-boundary 646811 7065007672
+c work-ticks 52485392083
+s SATISFIABLE
+
+=== 157c7496.mode-kissat.10004.log ===
+c conflicts            10004
+c mode-boundary 0 234
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3184 10690503
+c mode-boundary 3738 14110001
+c mode-boundary 6091 56832596
+c mode-boundary 8748 99576569
+c mode-boundary 10004 122915911
+c work-ticks 1084203701
+s UNKNOWN
+
+=== 157c7496.mode-kissat.200000.log ===
+c conflicts            200000
+c mode-boundary 0 234
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3184 10690503
+c mode-boundary 3738 14110001
+c mode-boundary 6091 56832596
+c mode-boundary 8748 99576569
+c mode-boundary 12818 155511039
+c mode-boundary 16597 211484452
+c mode-boundary 22758 291061567
+c mode-boundary 27897 370688123
+c mode-boundary 36524 411758375
+c mode-boundary 38571 452829195
+c mode-boundary 50050 566791111
+c mode-boundary 60075 680786283
+c mode-boundary 74790 860556792
+c mode-boundary 88606 1040331354
+c mode-boundary 106944 1318376543
+c mode-boundary 123829 1596422558
+c mode-boundary 146175 1867187799
+c mode-boundary 167226 2137958665
+c mode-boundary 193966 2457200857
+c mode-boundary 200000 2554058926
+c work-ticks 21050218082
+s UNKNOWN
+
+=== 157c7496.mode-kissat.50000.log ===
+c conflicts            50000
+c mode-boundary 0 234
+c mode-boundary 1001 3643700
+c mode-boundary 2183 7304086
+c mode-boundary 3184 10690503
+c mode-boundary 3738 14110001
+c mode-boundary 6091 56832596
+c mode-boundary 8748 99576569
+c mode-boundary 12818 155511039
+c mode-boundary 16597 211484452
+c mode-boundary 22758 291061567
+c mode-boundary 27897 370688123
+c mode-boundary 36524 411758375
+c mode-boundary 38571 452829195
+c mode-boundary 50000 566401948
+c work-ticks 5003869584
+s UNKNOWN
+
+=== efc0a77b.mode-kissat.111560.log ===
+c conflicts            111560
+c mode-boundary 0 6530
+c mode-boundary 1001 10446700
+c mode-boundary 2067 20886915
+c mode-boundary 3067 32408333
+c mode-boundary 4177 43933693
+c mode-boundary 6529 68878504
+c mode-boundary 9034 93823440
+c mode-boundary 13103 145190831
+c mode-boundary 17892 196561182
+c mode-boundary 24052 267863943
+c mode-boundary 30709 339195559
+c mode-boundary 39336 445338436
+c mode-boundary 49645 551490643
+c mode-boundary 61125 693478640
+c mode-boundary 77012 835476483
+c mode-boundary 91727 997249031
+c mode-boundary 111560 1133267677
+c work-ticks 6176825695
+s UNKNOWN
+
+=== efc0a77b.mode-kissat.200000.log ===
+c conflicts            152897
+c mode-boundary 0 6530
+c mode-boundary 1001 10446700
+c mode-boundary 2067 20886915
+c mode-boundary 3067 32408333
+c mode-boundary 4177 43933693
+c mode-boundary 6529 68878504
+c mode-boundary 9034 93823440
+c mode-boundary 13103 145190831
+c mode-boundary 17892 196561182
+c mode-boundary 24052 267863943
+c mode-boundary 30709 339195559
+c mode-boundary 39336 445338436
+c mode-boundary 49645 551490643
+c mode-boundary 61125 693478640
+c mode-boundary 77012 835476483
+c mode-boundary 91727 997249031
+c mode-boundary 114275 1159025241
+c mode-boundary 132616 1390666249
+c mode-boundary 152897 1596109966
+c work-ticks 8578434454
+s SATISFIABLE
+
+=== efc0a77b.mode-kissat.50000.log ===
+c conflicts            50000
+c mode-boundary 0 6530
+c mode-boundary 1001 10446700
+c mode-boundary 2067 20886915
+c mode-boundary 3067 32408333
+c mode-boundary 4177 43933693
+c mode-boundary 6529 68878504
+c mode-boundary 9034 93823440
+c mode-boundary 13103 145190831
+c mode-boundary 17892 196561182
+c mode-boundary 24052 267863943
+c mode-boundary 30709 339195559
+c mode-boundary 39336 445338436
+c mode-boundary 49645 551490643
+c mode-boundary 50000 556010661
+c work-ticks 3374567131
+s UNKNOWN
+
+=== 0be1e12a.pin.50001.log ===
+c conflicts            50001
+c work-ticks 169175833
+s UNKNOWN
+
+=== 157c7496.pin.10004.log ===
+c conflicts            10004
+c work-ticks 840133839
+s UNKNOWN
+
+=== d88c6afc.pin.50001.log ===
+c conflicts            50001
+c work-ticks 134248894
+s UNKNOWN
+
+=== efc0a77b.pin.50000.log ===
+c conflicts            50000
+c work-ticks 3217337057
+s UNKNOWN

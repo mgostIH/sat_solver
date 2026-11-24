@@ -568,3 +568,13 @@ By the 18:00 rule:
 - the combination, since both qualified, so the gate sees whether they add up (G2 showed they need not).
 
 Copies `s1008` to `s1011` at 20 s and `confirm-s1004`/`1005` at 100 s run only for arms that pass the 20 s part. Proofs are checked with `--proof-timeout 600`. The binary is main at `4d4d9af` or later.
+
+## 18:40 ModeParity: kissat's mode schedule is a real difference but no gain; not promoted
+
+ModeParity (note `2026-11-24-ModeParity.md`; scratch code saved as `2026-11-24-ModeParity-scratch.patch`, branch `ModeParity` kept unmerged):
+- Our tick budgets double each switch, so by 200k conflicts we switch 8 times where kissat switches 20 (both UNSAT traces).
+- An opt-in kissat-style schedule reproduces kissat's window budgets on both SAT traces.
+- At 120 s on 20 renamed copies of four instances, default and port each solve 12 and kissat 20. The port gains a multiplier copy and loses a termination-analysis copy. It uses 1.18× the conflicts on the ten UNSAT copies both solve (UNSAT unchecked).
+- No broad screen started (wind-down). The schedule alone does not explain kissat's lead on these copies.
+
+Main tests after the sweepgather merge: 25 test groups ok, clippy and fmt clean.

@@ -1,0 +1,268 @@
+diff --git a/crates/sat-cdcl/src/config.rs b/crates/sat-cdcl/src/config.rs
+index ccf63e3..1ef7d21 100644
+--- a/crates/sat-cdcl/src/config.rs
++++ b/crates/sat-cdcl/src/config.rs
+@@ -148,6 +148,8 @@ pub enum ModePolicy {
+     Stable,
+     /// Alternate modes, starting in focused mode with this initial conflict budget.
+     Switch { mode_init: u64 },
++    /// Alternate using focused conflict budgets and the preceding focused window's search ticks.
++    Kissat { mode_init: u64, mode_int: u64 },
+ }
+ 
+ /// When target phases are used for decisions.
+@@ -295,9 +297,12 @@ impl Config {
+         if !(0.0..=1.0).contains(&self.random_var_freq) {
+             return Err(format!("random_var_freq must be in [0, 1], got {}", self.random_var_freq));
+         }
+-        if matches!(self.mode, ModePolicy::Switch { mode_init: 0 }) {
++        if matches!(self.mode, ModePolicy::Switch { mode_init: 0 } | ModePolicy::Kissat { mode_init: 0, .. }) {
+             return Err("mode_init must be at least 1 conflict".into());
+         }
++        if matches!(self.mode, ModePolicy::Kissat { mode_int: 0, .. }) {
++            return Err("mode_int must be at least 1 conflict".into());
++        }
+         if self.stable_restart_unit == 0 {
+             return Err("stable_restart_unit must be at least 1 conflict".into());
+         }
+diff --git a/crates/sat-cdcl/src/solver.rs b/crates/sat-cdcl/src/solver.rs
+index 184b6dd..6fe7a68 100644
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -211,8 +211,10 @@ pub struct Solver {
+     stable_luby_index: u32,
+     /// Ticks at the start of the current mode phase.
+     mode_start_ticks: u64,
+-    /// Tick budget of the current mode phase; 0 during the initial focused phase.
++    /// Search ticks per window, or the absolute conflict limit in Kissat-style focused mode.
+     mode_budget: u64,
++    /// Optional trace: cumulative (conflicts, search ticks) at mode entry.
++    mode_trace: Option<Vec<(u64, u64)>>,
+     next_rephase: u64,
+     /// Position in the rephase cycle; restarts at every incremental call.
+     rephase_count: u64,
+@@ -363,6 +365,7 @@ impl Solver {
+             stable_luby_index: 0,
+             mode_start_ticks: 0,
+             mode_budget: 0,
++            mode_trace: None,
+             next_rephase,
+             next_vivify,
+             vivify_interval: next_vivify,
+@@ -851,6 +854,15 @@ impl Solver {
+             return status;
+         }
+         let start_conflicts = self.stats.conflicts;
++        if let ModePolicy::Kissat { mode_init, .. } = self.config.mode {
++            if self.mode_budget == 0 && self.stats.mode_switches == 0 {
++                self.mode_budget = start_conflicts.saturating_add(mode_init);
++                self.mode_start_ticks = self.search_ticks();
++                if let Some(trace) = &mut self.mode_trace {
++                    trace[0] = (start_conflicts, self.mode_start_ticks);
++                }
++            }
++        }
+         let status = loop {
+             match self.search(start_conflicts) {
+                 Episode::Restart => continue,
+@@ -2008,26 +2020,43 @@ impl Solver {
+             .saturating_sub(self.stats.substitute_ticks)
+     }
+ 
+-    /// CaDiCaL-style mode switching. The first focused phase lasts `mode_init`
+-    /// conflicts. Every later phase gets a tick budget that starts at the ticks spent
+-    /// in that first phase and doubles at each switch. Budgeting in ticks rather than
+-    /// conflicts gives both modes comparable work, since stable mode has far fewer
+-    /// conflicts per second.
++    /// The default starts in conflicts, then doubles the previous window's tick budget at each
++    /// switch. Kissat keeps focused limits in conflicts and only uses ticks for stable windows.
+     fn mode_switch_due(&self) -> bool {
+-        let ModePolicy::Switch { mode_init } = self.config.mode else {
+-            return false;
+-        };
+-        if self.mode_budget == 0 {
+-            self.stats.conflicts >= mode_init
+-        } else {
+-            self.search_ticks() - self.mode_start_ticks >= self.mode_budget
++        match self.config.mode {
++            ModePolicy::Switch { mode_init } if self.mode_budget == 0 => self.stats.conflicts >= mode_init,
++            ModePolicy::Kissat { .. } if !self.stable => self.stats.conflicts >= self.mode_budget,
++            ModePolicy::Switch { .. } | ModePolicy::Kissat { .. } => {
++                self.search_ticks() - self.mode_start_ticks >= self.mode_budget
++            }
++            ModePolicy::Focused | ModePolicy::Stable => false,
+         }
+     }
+ 
+     fn switch_mode(&mut self) {
+-        let elapsed = self.search_ticks() - self.mode_start_ticks;
+-        self.mode_budget = if self.mode_budget == 0 { elapsed.max(1) } else { self.mode_budget.saturating_mul(2) };
+-        self.mode_start_ticks = self.search_ticks();
++        let ticks = self.search_ticks();
++        let elapsed = ticks - self.mode_start_ticks;
++        self.mode_budget = match self.config.mode {
++            ModePolicy::Kissat { .. } if !self.stable => elapsed,
++            ModePolicy::Kissat { mode_int, .. } => {
++                // Kissat mode.c / kimits.c: on returning to focus, scale by the number
++                // of completed pairs. Preserve the reference's floating-point operation order.
++                let n = self.stats.mode_switches.div_ceil(2);
++                let log = ((n + 9) as f64).log10();
++                let mut factor = 1.0;
++                for _ in 0..4 {
++                    factor *= log;
++                }
++                let interval = (mode_int as f64 * (n as f64 * factor)) as u64;
++                self.stats.conflicts.saturating_add(interval)
++            }
++            _ if self.mode_budget == 0 => elapsed.max(1),
++            _ => self.mode_budget.saturating_mul(2),
++        };
++        self.mode_start_ticks = ticks;
++        if let Some(trace) = &mut self.mode_trace {
++            trace.push((self.stats.conflicts, ticks));
++        }
+         self.stable = !self.stable;
+         self.start_randec();
+         if self.config.bump_reasons {
+@@ -2049,6 +2078,20 @@ impl Solver {
+         };
+     }
+ 
++    /// Record mode boundaries, including the initial one. Call before solving.
++    pub fn enable_mode_trace(&mut self) {
++        self.mode_trace = Some(vec![(0, 0)]);
++    }
++
++    /// Cumulative (conflicts, search ticks) at each mode entry and at the current endpoint.
++    pub fn mode_trace(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
++        self.mode_trace
++            .iter()
++            .flatten()
++            .copied()
++            .chain(std::iter::once((self.stats.conflicts, self.search_ticks())))
++    }
++
+     /// Resets saved phases to escape a persistent assignment (Biere & Fleury 2020).
+     /// Rephases are spaced arithmetically: the k-th rephase of the solver's lifetime is
+     /// followed by `k + 1` intervals. Each incremental call restarts the cycle.
+@@ -2979,6 +3022,50 @@ mod tests {
+         assert!(s.watches.iter().flatten().all(|w| w.cref() == relocated && w.is_binary()));
+     }
+ 
++    #[test]
++    fn kissat_mode_uses_conflicts_in_focus_and_preceding_ticks_in_stable() {
++        let mut solver = Solver::new(Config {
++            mode: ModePolicy::Kissat { mode_init: 1000, mode_int: 1000 },
++            ..Config::baseline()
++        });
++        solver.enable_mode_trace();
++        solver.stats.conflicts = 13;
++        solver.stats.ticks = 11;
++        assert_eq!(solver.solve(), Status::Sat);
++        assert_eq!(solver.mode_budget, 1013);
++        assert!(!solver.mode_switch_due());
++
++        solver.stats.conflicts = 1013;
++        solver.stats.ticks = 211;
++        assert!(solver.mode_switch_due());
++        solver.switch_mode();
++        assert!(solver.stable);
++        assert_eq!(solver.mode_budget, 200);
++        solver.stats.conflicts = 1093;
++        solver.stats.ticks = 410;
++        assert!(!solver.mode_switch_due());
++        solver.stats.ticks = 411;
++        assert!(solver.mode_switch_due());
++        solver.switch_mode();
++        assert!(!solver.stable);
++        assert_eq!(solver.mode_budget, 2093);
++        assert_eq!(solver.solve(), Status::Sat);
++        assert_eq!(solver.mode_budget, 2093);
++
++        solver.stats.conflicts = 2093;
++        solver.stats.ticks = 850;
++        solver.switch_mode();
++        assert_eq!(solver.mode_budget, 439);
++        solver.stats.conflicts = 2500;
++        solver.stats.ticks = 1290;
++        solver.switch_mode();
++        assert_eq!(solver.mode_budget, 4852);
++        assert_eq!(
++            solver.mode_trace().collect::<Vec<_>>(),
++            [(13, 11), (1013, 211), (1093, 411), (2093, 850), (2500, 1290), (2500, 1290)]
++        );
++    }
++
+     #[test]
+     fn vivification_watch_scans_consume_budget_not_search_ticks() {
+         let config = Config { vivify_min_effort: 1, vivify_effort_permille: 0, ..Config::baseline() };
+diff --git a/crates/sat-cdcl/tests/differential.rs b/crates/sat-cdcl/tests/differential.rs
+index 65bdc62..2ffc878 100644
+--- a/crates/sat-cdcl/tests/differential.rs
++++ b/crates/sat-cdcl/tests/differential.rs
+@@ -90,6 +90,10 @@ fn configs() -> Vec<(&'static str, Config)> {
+                 ..all_passes
+             },
+         ),
++        (
++            "kissat-mode-schedule",
++            Config { mode: ModePolicy::Kissat { mode_init: 1, mode_int: 1 }, ..stress.clone() },
++        ),
+         ("eager-subsume", Config { eager_subsume: true, ..stress.clone() }),
+         ("kissat-reduce", kissat_reduce()),
+         (
+diff --git a/crates/sat-cli/src/main.rs b/crates/sat-cli/src/main.rs
+index 6a40438..8f38edb 100644
+--- a/crates/sat-cli/src/main.rs
++++ b/crates/sat-cli/src/main.rs
+@@ -29,6 +29,7 @@ enum Mode {
+     Focused,
+     Stable,
+     Switch,
++    Kissat,
+ }
+ 
+ #[derive(Copy, Clone, Debug, ValueEnum)]
+@@ -115,6 +116,12 @@ struct Args {
+     /// Initial conflict budget for switching modes.
+     #[arg(long, default_value_t = 1000)]
+     mode_init: u64,
++    /// Focused conflict interval base for `--mode kissat`.
++    #[arg(long, default_value_t = 1000)]
++    mode_int: u64,
++    /// Print cumulative conflict and search-tick counters at each mode boundary.
++    #[arg(long)]
++    trace_modes: bool,
+     /// When to use target phases.
+     #[arg(long, value_enum, default_value_t = Target::Stable)]
+     target_phases: Target,
+@@ -309,6 +316,7 @@ fn config(args: &Args) -> Config {
+             Mode::Focused => ModePolicy::Focused,
+             Mode::Stable => ModePolicy::Stable,
+             Mode::Switch => ModePolicy::Switch { mode_init: args.mode_init },
++            Mode::Kissat => ModePolicy::Kissat { mode_init: args.mode_init, mode_int: args.mode_int },
+         },
+         focused_vmtf: switch(args.focused_vmtf, args.no_focused_vmtf, defaults.focused_vmtf),
+         bump_reasons: switch(args.bump_reasons, args.no_bump_reasons, defaults.bump_reasons),
+@@ -459,6 +467,9 @@ fn run(args: &Args) -> Result<Status, String> {
+     }
+ 
+     let mut solver = Solver::new(config);
++    if args.trace_modes {
++        solver.enable_mode_trace();
++    }
+     if let Some(path) = &args.proof {
+         let file = File::create(path).map_err(|e| format!("creating proof file: {e}"))?;
+         let format = match args.proof_format {
+@@ -514,6 +525,11 @@ fn run(args: &Args) -> Result<Status, String> {
+         }
+         writeln!(out, "c total_seconds {:.3}", start.elapsed().as_secs_f64()).map_err(io_err)?;
+     }
++    if args.trace_modes {
++        for (conflicts, ticks) in solver.mode_trace() {
++            writeln!(out, "c mode-boundary {conflicts} {ticks}").map_err(io_err)?;
++        }
++    }
+     writeln!(out, "c work-ticks {}", solver.stats().work_ticks()).map_err(io_err)?;
+     let printed_model = if args.no_model { None } else { model.as_ref() };
+     write_solution(&mut out, status, printed_model, cnf.num_vars()).map_err(io_err)?;
