@@ -523,3 +523,12 @@ Branch `fpcsign` `b8cf4c2` (sha256 e1f83fd3…):
 - its `--focused-phase-cycle` search equals the screened scratch binary (same decisions and ticks at 40k conflicts on two instances).
 
 Workspace tests are queued at priority 1, and review is requested. The gate (G3) is planned once S11 is in, so that sweeping can share it if it qualifies.
+
+## 18:21 fpcsign merged
+
+Review: correct, no blockers.
+- Interval indexing matches kissat's switch count.
+- Assumptions are assigned before `pick_branch_lit`, so forced phases never override them.
+- The updated test fails on the old signs.
+
+Workspace tests pass (`tests-fpcsign`). Merged as `6ed7fb7`; `--focused-phase-cycle` stays opt-in until gate G3.
