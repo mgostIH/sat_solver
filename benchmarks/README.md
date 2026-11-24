@@ -11,7 +11,10 @@
 ```sh
 scripts/fetch-gbd.sh benchmarks/sets/dev.tsv benchmarks/gbd/dev       # likewise dev-wide, heldout, heldout-wide
 target/release/sat-bench run ... --instances benchmarks/gbd/dev ...
+target/release/sat-bench run ... --stat conflicts --stat sweep_seconds --stat subsume_seconds
 ```
+
+`run --stat NAME` retains requested numeric `c NAME VALUE` comments in the JSONL `solver_stats` object, avoiding a second run just to recover counters. A colon-form reference statistic (`c NAME: VALUE ...`) may include a rate or unit after the value. Missing, repeated, malformed and nonfinite measurements are `null`, never zero. Omit `-q` when the solver suppresses these comments. These are solver-reported diagnostics, not harness timings, and they never affect verification or verdicts.
 
 `sat-bench` reads `.cnf.xz` directly. Races use `--cache-dir /tmp/sat-bench-cache`
 for decompressed copies, avoiding bulk SSD writes.

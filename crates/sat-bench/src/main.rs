@@ -116,6 +116,9 @@ struct RunArgs {
     /// Optional label recorded with every run.
     #[arg(long)]
     tag: Option<String>,
+    /// Record a named numeric solver comment in solver_stats (repeatable; missing/ambiguous values are null).
+    #[arg(long, value_name = "NAME")]
+    stat: Vec<String>,
     /// Directory for decompressed instances (default: repository .cache/sat-bench).
     #[arg(long)]
     cache_dir: Option<PathBuf>,
@@ -398,9 +401,49 @@ struct CheckedOutput {
     model_ok: bool,
     errors: Vec<String>,
     work_ticks: Option<u64>,
+    stats: serde_json::Map<String, Value>,
 }
 
-fn check_output(process: &Process, instance: &Instance) -> CheckedOutput {
+/// Counts remain integers, including u64 values outside the exact range of f64.
+fn stat_value(token: &str) -> Value {
+    if token.contains(['.', 'e', 'E']) {
+        token.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number)
+    } else if let Ok(n) = token.parse::<u64>() {
+        Value::from(n)
+    } else {
+        token.parse::<i64>().map_or(Value::Null, Value::from)
+    }
+}
+
+fn collect_stats(text: &str, names: &[String], output: &mut CheckedOutput) {
+    for line in text.lines() {
+        let Some(comment) = line.strip_prefix("c ") else { continue };
+        if output.work_ticks.is_none() {
+            output.work_ticks = comment.strip_prefix("work-ticks ").and_then(|s| s.trim().parse().ok());
+        }
+        if names.is_empty() {
+            if output.work_ticks.is_some() {
+                break;
+            }
+            continue;
+        }
+        let mut words = comment.split_ascii_whitespace();
+        let Some(label) = words.next() else { continue };
+        // CaDiCaL and Kissat also print "name: value ...rate/units...".
+        let name = label.strip_suffix(':').unwrap_or(label);
+        if names.binary_search_by(|s| s.as_str().cmp(name)).is_err() {
+            continue;
+        }
+        if let Some(previous) = output.stats.get_mut(name) {
+            *previous = Value::Null;
+        } else {
+            let value = words.next().filter(|_| label.ends_with(':') || words.next().is_none());
+            output.stats.insert(name.to_owned(), value.map_or(Value::Null, stat_value));
+        }
+    }
+}
+
+fn check_output(process: &Process, instance: &Instance, names: &[String]) -> CheckedOutput {
     let mut result = CheckedOutput::default();
     let stderr = String::from_utf8_lossy(&process.stderr);
     if !stderr.is_empty() {
@@ -410,13 +453,15 @@ fn check_output(process: &Process, instance: &Instance) -> CheckedOutput {
         result.errors.push("stdout exceeded 64 MiB limit".into());
         return result;
     }
-    result.work_ticks = std::str::from_utf8(&process.stdout)
-        .ok()
-        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("c work-ticks ")?.trim().parse().ok()));
-    match std::str::from_utf8(&process.stdout)
-        .map_err(|e| e.to_string())
-        .and_then(|text| parse_solver_output_bounded(text, instance.cnf.num_vars()))
-    {
+    let text = match std::str::from_utf8(&process.stdout) {
+        Ok(text) => text,
+        Err(e) => {
+            result.errors.push(format!("solver output: {e}"));
+            return result;
+        }
+    };
+    collect_stats(text, names, &mut result);
+    match parse_solver_output_bounded(text, instance.cnf.num_vars()) {
         Ok(output) => {
             result.parsed = true;
             result.claimed = output.status;
@@ -550,6 +595,15 @@ fn build_record(
     if let Some(ticks) = result.output.work_ticks {
         record["work_ticks"] = json!(ticks);
     }
+    if !args.stat.is_empty() {
+        let mut stats = result.output.stats;
+        for name in &args.stat {
+            if !stats.contains_key(name) {
+                stats.insert(name.clone(), Value::Null);
+            }
+        }
+        record["solver_stats"] = Value::Object(stats);
+    }
     record
 }
 
@@ -564,7 +618,7 @@ fn run_one(args: &RunArgs, solver: &Solver, instance: &Instance, index: usize, t
             proof_info: Value::Null,
         },
         Ok(process) => {
-            let output = check_output(&process, instance);
+            let output = check_output(&process, instance, &args.stat);
             let mut proof_info = Value::Null;
             let mut proof_check = None;
             if output.claimed == Some(Status::Unsat)
@@ -609,7 +663,9 @@ fn metadata() -> Value {
     });
     json!({"commit":commit,"dirty":dirty,"hostname":hostname,"cpu_model":cpu})
 }
-fn run(args: RunArgs) -> Result<()> {
+fn run(mut args: RunArgs) -> Result<()> {
+    args.stat.sort_unstable();
+    args.stat.dedup();
     if args.jobs == 0 || args.repeat == 0 || !args.timeout.is_finite() || args.timeout <= 0.0 || args.proof_timeout == 0
     {
         return Err("jobs, repeat and timeouts must be positive".into());
@@ -754,6 +810,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_comments_preserve_large_counters_and_do_not_guess_ambiguous_values() {
+        let names = ["ambiguous", "cycles", "overflow", "seconds", "timeline"].map(str::to_owned);
+        let mut out = CheckedOutput::default();
+        collect_stats(
+            "c cycles: 18446744073709551615 events\nc ambiguous 20\nc ambiguous 21\n\
+             c seconds 0.125\nc overflow 18446744073709551616\nc timeline 4 5\nc other 19\nc work-ticks 91",
+            &names,
+            &mut out,
+        );
+        assert_eq!(out.stats["cycles"].as_u64(), Some(u64::MAX));
+        assert_eq!(out.stats["seconds"], 0.125);
+        assert!(["ambiguous", "overflow", "timeline"].iter().all(|&k| out.stats[k].is_null()));
+        assert!(!out.stats.contains_key("other"));
+        assert_eq!(out.work_ticks, Some(91));
+    }
+
     #[test]
     fn checker_requires_explicit_verdict_and_canonical_input() {
         use std::os::unix::fs::PermissionsExt;
