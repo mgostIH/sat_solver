@@ -540,3 +540,31 @@ Seeds chosen at 18:26, after `--focused-phase-cycle` with kissat's signs was fro
 - `dev-confirm` copies 1004 and 1005 in `/tmp/sat-bench-scr/confirm-s{N}`.
 
 They were made with `sat-scramble seed=N` from the decompressed originals (`.cache/sat-bench`, `/tmp/confirm-plain` for confirm). None have been run.
+
+## 18:33 Wind-down (user instruction): finish running work, start nothing new
+
+Still running: S11 copy 14 and ModeParity (its one premise job is queued). ModeParity has been told to finish its current plan without extra jobs. Gate G3 is not started; its copies and plan are ready. The queue holds nothing else.
+
+## 18:35 S11: sweepgather merged as the opt-in sweeping; floor 100k qualifies for G3 (not started)
+
+Ticks 5.3e9, copies 11 to 14, base B2 (`runs/screen-S11-2026-11-24-s1*.jsonl`):
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−), p | SAT / UNSAT tick geo | SAT / UNSAT PAR-2 |
+|---|---|---|---|---|---|---|---|
+| `--sweep` (floor 1M) | +4 | +2 | +8 | −2 | **+12** (41/29), 0.19 | 1.142 / 1.094 | 0.940 / 0.952 |
+| `--sweep --sweep-min-effort 100000` | 0 | +6 | +3 | 0 | **+9** (41/32), 0.35 | 1.045 / 1.031 | 1.006 / 0.853 |
+
+Families: multiplier-circuits +7 or +3, xor-chain +4, termination-analysis −3, edge-matching −3.
+
+By the 18:00 rule:
+- floor 1M misses the gate on the SAT tick line (1.14);
+- floor 100k qualifies for a default gate (+9, 1.05 / 1.03);
+- `sweepgather` is merged as the opt-in sweeping implementation (+12 ≥ +6). Review was clean, 9 proofs verified, and workspace tests passed on the branch. Merged as `4d4d9af`; workspace tests on merged main are queued.
+
+**G3 is ready but not started** (wind-down). Arms:
+- base and base twin;
+- `--focused-phase-cycle` (kissat signs, S10 +10);
+- `--sweep --sweep-min-effort 100000` (S11 +9);
+- the combination, since both qualified, so the gate sees whether they add up (G2 showed they need not).
+
+Copies `s1008` to `s1011` at 20 s and `confirm-s1004`/`1005` at 100 s run only for arms that pass the 20 s part. Proofs are checked with `--proof-timeout 600`. The binary is main at `4d4d9af` or later.
