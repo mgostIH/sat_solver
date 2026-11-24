@@ -759,7 +759,8 @@ impl Solver {
         }
         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.internal_num_vars() as u64);
         let vars = self.internal_num_vars() as usize;
-        let occurrence_limit = self.config.sweep_clauses.saturating_mul(1usize << self.sweep_completed.min(5)).min(32768);
+        let occurrence_limit =
+            self.config.sweep_clauses.saturating_mul(1usize << self.sweep_completed.min(5)).min(32768);
         if self.sweep_pending.is_empty() {
             let mut candidates: Vec<_> = (0..vars)
                 .filter(|&v| {
@@ -768,7 +769,8 @@ impl Solver {
                         && self.representatives[2 * v].var().index() == v
                 })
                 .collect();
-            candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.candidate_occurrences(v, occurrence_limit), v)));
+            candidates
+                .sort_unstable_by_key(|&v| std::cmp::Reverse((index.candidate_occurrences(v, occurrence_limit), v)));
             for candidate in candidates {
                 self.sweep_pending.schedule(candidate);
             }
@@ -1039,8 +1041,11 @@ mod tests {
         solver.config.sweep_min_effort = 1;
         solver.stats.sweep_rounds = 1;
         let lits: Vec<_> = (0..4).map(|v| Lit::from_code(2 * v)).collect();
-        solver.add_clause(&lits[0..2]);
-        solver.add_clause(&lits[2..4]);
+        // Every variable needs both signs to be a candidate.
+        solver.add_clause(&[lits[0], lits[1], lits[2]]);
+        solver.add_clause(&[!lits[0], !lits[1], lits[3]]);
+        solver.add_clause(&[!lits[2], !lits[3], lits[0]]);
+        solver.add_clause(&[lits[1], !lits[3], !lits[2]]);
         for remaining in (0..4).rev() {
             solver.sweep_delay_remaining = 0;
             solver.sweep();
@@ -1137,26 +1142,48 @@ mod tests {
         check_drup(&cnf, &text).unwrap();
     }
     #[test]
-    fn environment_respects_variable_and_clause_caps() {
+    fn environment_copies_a_whole_clause_past_the_variable_cap() {
         let mut solver = solver();
         solver.config.sweep_vars = 2;
+        solver.config.sweep_clauses = 8;
+        solver.ensure_vars(4);
+        let x = Lit::from_code(0);
+        let y = Lit::from_code(2);
+        let z = Lit::from_code(4);
+        let w = Lit::from_code(6);
+        let clauses = vec![vec![x, y, z], vec![x, w], vec![!x, y]];
+        let occurs = vec![vec![0, 1], vec![2], vec![0, 2], vec![], vec![0], vec![], vec![1], vec![]];
+        let mut scratch = SweepScratch::new(4, clauses.len());
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        // Like Kissat, the first clause is admitted whole and then the
+        // variable cap stops the expansion.
+        assert_eq!(env.vars.len(), 3);
+        assert_eq!(env.clauses, vec![vec![x, y, z]]);
+    }
+
+    #[test]
+    fn environment_checks_the_clause_cap_between_expansions() {
+        let mut solver = solver();
+        solver.config.sweep_vars = 8;
         solver.config.sweep_clauses = 1;
         solver.ensure_vars(4);
         let x = Lit::from_code(0);
         let y = Lit::from_code(2);
         let z = Lit::from_code(4);
         let w = Lit::from_code(6);
-        let clauses = vec![vec![x, y, z], vec![x, w], vec![x, y]];
-        let occurs = vec![vec![0, 1, 2], vec![0, 2], vec![0], vec![1]];
+        let clauses = vec![vec![x, y], vec![!x, w], vec![y, z]];
+        let occurs = vec![vec![0], vec![1], vec![0, 2], vec![], vec![2], vec![], vec![1], vec![]];
         let mut scratch = SweepScratch::new(4, clauses.len());
         let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
-        assert_eq!(env.vars.len(), 2);
-        assert_eq!(env.clauses.len(), 1);
-        assert_eq!(env.clauses[0].len(), 2);
+        // Both signs of the seed are copied, positive first, although the
+        // first clause already reaches the cap; y is not expanded.
+        assert_eq!(env.clauses.len(), 2);
+        assert_eq!(env.vars.len(), 3);
+        assert_eq!(env.clauses[0], vec![x, y]);
     }
 
     #[test]
-    fn root_false_literals_allow_a_wide_clause_to_fit() {
+    fn root_false_literals_are_left_out_of_the_environment() {
         let mut solver = solver();
         solver.config.sweep_vars = 2;
         let x = Lit::from_code(0);
@@ -1164,7 +1191,7 @@ mod tests {
         let z = Lit::from_code(4);
         solver.add_clause(&[!z]);
         let clauses = vec![vec![x, z, y]];
-        let occurs = vec![vec![0], vec![0], vec![0]];
+        let occurs = vec![vec![0], vec![], vec![0], vec![], vec![0], vec![]];
         let mut scratch = SweepScratch::new(3, 1);
         let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
         assert_eq!(env.vars.len(), 2);
@@ -1176,9 +1203,12 @@ mod tests {
         let mut solver = solver();
         let n = 20_000;
         let clause: Vec<_> = (0..n).map(|v| Lit::from_code(2 * v)).collect();
+        let negated: Vec<_> = clause.iter().map(|&lit| !lit).collect();
         solver.add_clause(&clause);
+        solver.add_clause(&negated);
         solver.sweep();
-        // Each seed inspects at most the capped number of unassigned literals.
+        // A seed copies the whole wide clause and stops at the variable cap;
+        // the sweep budget bounds how many seeds do so.
         assert!(solver.stats.sweep_extraction_ticks < 6_000_000, "ticks: {}", solver.stats.sweep_extraction_ticks);
         assert!(solver.stats.sweep_environments > 0);
     }
