@@ -125,7 +125,7 @@ pub struct Stats {
     /// to the round budget like mini-solver work.
     pub sweep_flip_ticks: u64,
     /// Per-environment extraction work (part of `sweep_extraction_ticks`),
-    /// charged to the round budget.
+    /// limited per round by an allowance the size of the round budget.
     pub sweep_gather_ticks: u64,
     /// Occurrence-index and environment extraction work included in sweep ticks.
     pub sweep_extraction_ticks: u64,
