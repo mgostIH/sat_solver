@@ -472,3 +472,9 @@ The sign difference is a port error, whatever its effect on five selected losers
 - the kissat signs replace ours in `--focused-phase-cycle` if `fpc-ksign` is not worse than `fpc` pooled (net ≥ 0), because they are parity;
 - an fpc arm goes to a default gate only with net ≥ +6 against base and tick geo ≤ 1.10;
 - the cadence difference (forced-period length) is the next parity item if the signs do not close the gap.
+
+## 17:54 Correction before S10 starts: the sign difference is the initial-phase convention, not a port error
+
+I checked the source myself. kissat `decide.c:178–187` forces `INITIAL_PHASE` in the second interval and `-INITIAL_PHASE` in the fourth. Our `solver.rs:2045–2047` does the same with `config.initial_phase`. The rule is the same; the default initial phase differs: kissat's `phase` option is 1 (true, options.h:87), ours is false (config.rs:283). On 2026-11-23 the multiplier 157c7496 was solved by our fpc with false signs, and not with `--initial-phase true` plus fpc. So `fpc-ksign` is a hybrid (true/false forced signs, false initial phase elsewhere), not parity, and the 17:53 entry's "port error" is wrong.
+
+S10 rule amended before it runs: `fpc-ksign` replaces our signs only with net ≥ +4 against `fpc` pooled (a non-parity tweak needs a gain, as for screens). The default-gate line (≥ +6 against base, tick geo ≤ 1.10) is unchanged. The cadence difference (kissat's first forced period is about 1,000 conflicts, ours 1,586 to 15,803) is the parity item; it comes after S10.
