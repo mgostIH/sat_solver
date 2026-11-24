@@ -138,6 +138,10 @@ impl Solver {
         let mut units = Vec::new();
         let mut marks = vec![0u32; self.vals.len()];
         let mut stamp = 0u32;
+        let mut pos = Vec::new();
+        let mut neg = Vec::new();
+        let mut batch_lits = Vec::new();
+        let mut resolvents = Vec::<std::ops::Range<usize>>::new();
         'candidates: while let Some(Reverse((_, v))) = queue.pop() {
             ticks = ticks.saturating_add(1);
             if ticks >= budget || interrupted(ticks) {
@@ -150,8 +154,8 @@ impl Solver {
             {
                 continue;
             }
-            let mut pos = Vec::new();
-            let mut neg = Vec::new();
+            pos.clear();
+            neg.clear();
             for (code, collected) in [(2 * v, &mut pos), (2 * v + 1, &mut neg)] {
                 for &cref in &occurrences[code] {
                     ticks = ticks.saturating_add(1);
@@ -174,7 +178,8 @@ impl Solver {
                 continue;
             }
             let max_resolvents = (pos.len() + neg.len()).saturating_add(bound);
-            let mut resolvents = Vec::new();
+            resolvents.clear();
+            let mut accepted_lits = 0;
             let mut resolvent_hashes = HashSet::new();
             for &a in &pos {
                 for &b in &neg {
@@ -187,11 +192,13 @@ impl Solver {
                         marks.fill(0);
                         stamp = 1;
                     }
-                    let mut resolvent = Vec::new();
+                    // Only accepted ranges survive. Reuse the tail for the next
+                    // pair even when the previous pair was discarded mid-clause.
+                    batch_lits.truncate(accepted_lits);
                     for &lit in self.db.lits(a) {
                         if lit.var().index() != v {
                             marks[lit.code()] = stamp;
-                            resolvent.push(lit);
+                            batch_lits.push(lit);
                         }
                     }
                     let mut tautology = false;
@@ -205,12 +212,13 @@ impl Solver {
                         }
                         if marks[lit.code()] != stamp {
                             marks[lit.code()] = stamp;
-                            resolvent.push(lit);
+                            batch_lits.push(lit);
                         }
                     }
                     if tautology {
                         continue;
                     }
+                    let (accepted, resolvent) = batch_lits.split_at_mut(accepted_lits);
                     resolvent.sort_unstable();
                     if let Some(least) = resolvent.iter().min_by_key(|lit| occurrences[lit.code()].len()) {
                         let mut already_present = false;
@@ -240,14 +248,15 @@ impl Solver {
                         if ticks >= budget || interrupted(ticks) {
                             break 'candidates;
                         }
-                        if resolvents.contains(&resolvent) {
+                        if resolvents.iter().any(|r| accepted[r.clone()] == *resolvent) {
                             continue;
                         }
                     }
                     if resolvent.len() > self.config.eliminate_clause_limit || resolvents.len() >= max_resolvents {
                         continue 'candidates;
                     }
-                    resolvents.push(resolvent);
+                    resolvents.push(accepted_lits..batch_lits.len());
+                    accepted_lits = batch_lits.len();
                 }
             }
             // Account for copying extension clauses, proof/deletion and
@@ -256,11 +265,7 @@ impl Solver {
                 .iter()
                 .chain(&neg)
                 .fold(0u64, |sum, &cref| sum.saturating_add((self.db.len(cref) as u64).saturating_mul(2)))
-                .saturating_add(
-                    resolvents
-                        .iter()
-                        .fold(0u64, |sum, clause| sum.saturating_add((clause.len() as u64).saturating_mul(2))),
-                );
+                .saturating_add((accepted_lits as u64).saturating_mul(2));
             if ticks.saturating_add(commit_ticks) > budget {
                 continue;
             }
@@ -269,7 +274,8 @@ impl Solver {
             }
             ticks = ticks.saturating_add(commit_ticks);
             // Emit all RUP resolvents while both antecedents still exist.
-            for clause in &resolvents {
+            for range in &resolvents {
+                let clause = &batch_lits[range.clone()];
                 if clause.is_empty() {
                     self.mark_unsat();
                     break 'candidates;
@@ -315,6 +321,8 @@ impl Solver {
                 break;
             }
         }
+        // Release the largest pivot's scratch before cleanup can allocate a replacement arena.
+        drop((pos, neg, batch_lits, resolvents));
         // Learnt clauses mentioning an eliminated variable cannot constrain the
         // projected formula or model extension.
         let learnts = std::mem::take(&mut self.learnts);
