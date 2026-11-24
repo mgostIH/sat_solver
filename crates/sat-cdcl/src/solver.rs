@@ -177,7 +177,7 @@ pub struct Solver {
     db: ClauseDb,
     learnts: Vec<ClauseRef>,
     recent_learnts: [ClauseRef; 4],
-    eager_marks: Vec<bool>,
+    learnt_marks: Vec<bool>,
 
     // Conflict analysis scratch.
     learnt: Vec<Lit>,
@@ -338,7 +338,7 @@ impl Solver {
             db: ClauseDb::new(saved_positions),
             learnts: Vec::new(),
             recent_learnts: [ClauseRef::NONE; 4],
-            eager_marks: Vec::new(),
+            learnt_marks: Vec::new(),
             learnt: Vec::new(),
             analyze_stack: Vec::new(),
             analyze_clear: Vec::new(),
@@ -531,8 +531,8 @@ impl Solver {
         }
         self.vals.resize(2 * n, 0);
         self.watches.resize_with(2 * n, Vec::new);
-        if self.config.eager_subsume {
-            self.eager_marks.resize(2 * n, false);
+        if self.config.eager_subsume || self.config.binary_minimize {
+            self.learnt_marks.resize(2 * n, false);
         }
         self.representatives.extend((2 * old..2 * n).map(|code| Lit::from_code(code as u32)));
         self.eliminated.resize(n, false);
@@ -1344,6 +1344,9 @@ impl Solver {
             }
             learnt.truncate(kept);
         }
+        if self.config.binary_minimize {
+            self.minimize_with_binaries(&mut learnt);
+        }
         if self.config.focused_vmtf || self.config.bump_reasons {
             self.bump_analyzed(&learnt);
         }
@@ -1379,6 +1382,36 @@ impl Solver {
         debug_assert_eq!(backjump, learnt[1..].iter().map(|lit| self.level[lit.var().index()]).max().unwrap_or(0));
         self.learnt = learnt;
         (backjump, lbd)
+    }
+
+    /// From `u ∨ x ∨ D` and the live binary `u ∨ ¬x`, resolve away `x`.
+    /// All resolutions use the same asserting literal. Under negation of the
+    /// final clause, the binaries imply the omitted falsities before the
+    /// usual RUP check of the learnt clause.
+    fn minimize_with_binaries(&mut self, learnt: &mut Vec<Lit>) {
+        let watches = &self.watches[learnt[0].code()];
+        if !(2..=32).contains(&learnt.len()) || watches.is_empty() || watches.len() > 128 {
+            return;
+        }
+        self.stats.work_extra = self.stats.work_extra.saturating_add((2 * learnt.len() + watches.len()) as u64);
+        for &lit in &learnt[1..] {
+            self.learnt_marks[lit.code()] = true;
+        }
+        for w in watches {
+            if w.is_binary() {
+                self.learnt_marks[(!w.blocker).code()] = false;
+            }
+        }
+        let mut kept = 1;
+        for i in 1..learnt.len() {
+            let lit = learnt[i];
+            if std::mem::take(&mut self.learnt_marks[lit.code()]) {
+                learnt[kept] = lit;
+                kept += 1;
+            }
+        }
+        self.stats.binary_minimized_literals += (learnt.len() - kept) as u64;
+        learnt.truncate(kept);
     }
 
     #[inline]
@@ -1575,7 +1608,7 @@ impl Solver {
 
     fn eagerly_subsume(&mut self, learnt: &[Lit]) {
         for &lit in learnt {
-            self.eager_marks[lit.code()] = true;
+            self.learnt_marks[lit.code()] = true;
         }
         let mut removed = false;
         for i in 0..self.recent_learnts.len() {
@@ -1591,7 +1624,7 @@ impl Solver {
             let mut remain = self.db.len(cref);
             for &lit in self.db.lits(cref) {
                 self.stats.work_extra = self.stats.work_extra.saturating_add(1);
-                if self.eager_marks[lit.code()] {
+                if self.learnt_marks[lit.code()] {
                     needed -= 1;
                     if needed == 0 {
                         break;
@@ -1611,7 +1644,7 @@ impl Solver {
             }
         }
         for &lit in learnt {
-            self.eager_marks[lit.code()] = false;
+            self.learnt_marks[lit.code()] = false;
         }
         if removed {
             self.remove_deleted_watches();

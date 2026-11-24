@@ -241,6 +241,9 @@ struct Args {
     seed: u64,
     #[arg(long)]
     no_minimize: bool,
+    /// Resolve short learnt clauses with binaries on their asserting literal.
+    #[arg(long)]
+    binary_minimize: bool,
     /// Enable block-UIP learnt-clause shrinking.
     #[arg(long, conflicts_with = "no_shrink")]
     shrink: bool,
@@ -359,6 +362,7 @@ fn config(args: &Args) -> Config {
         initial_phase: args.initial_phase.unwrap_or(defaults.initial_phase),
         seed: args.seed,
         minimize: !args.no_minimize,
+        binary_minimize: args.binary_minimize,
         shrink: switch(args.shrink, args.no_shrink, defaults.shrink),
         tier1: args.tier1.unwrap_or(defaults.tier1),
         tier2: args.tier2.unwrap_or(defaults.tier2),

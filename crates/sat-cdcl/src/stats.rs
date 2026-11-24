@@ -183,6 +183,7 @@ pub struct Stats {
     /// Sum of LBD values of all learnt clauses, including units.
     pub learnt_lbd_sum: u64,
     pub shrunken_blocks: u64,
+    pub binary_minimized_literals: u64,
     pub deleted_learnts: u64,
     pub eager_subsumed: u64,
     pub deleted_satisfied: u64,
@@ -331,6 +332,7 @@ impl fmt::Display for Stats {
             ("learnt_literals", self.learnt_literals.to_string()),
             ("learnt_lbd_sum", self.learnt_lbd_sum.to_string()),
             ("shrunken_blocks", self.shrunken_blocks.to_string()),
+            ("binary_minimized_literals", self.binary_minimized_literals.to_string()),
             ("reduced_percent", format!("{reduced:.1}")),
             ("deleted_learnts", self.deleted_learnts.to_string()),
             ("eager_subsumed", self.eager_subsumed.to_string()),

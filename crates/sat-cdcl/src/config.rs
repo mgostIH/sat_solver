@@ -126,6 +126,8 @@ pub struct Config {
     pub reduce_fraction_growth: bool,
     /// Enable block-UIP learnt-clause shrinking (Fleury and Biere, 2021).
     pub shrink: bool,
+    /// Minimize short learnt clauses by resolution with binaries on their asserting literal.
+    pub binary_minimize: bool,
     /// Resume long-clause replacement scans at their previous position (changes search trajectory).
     pub watch_saved_position: bool,
     /// Cache a satisfied replacement as blocker instead of moving the watch (CaDiCaL).
@@ -279,6 +281,7 @@ impl Config {
             reduce_base: 1000,
             reduce_fraction_growth: false,
             shrink: true,
+            binary_minimize: false,
             watch_saved_position: false,
             retain_satisfied_watch: false,
             random_var_freq: 0.0,

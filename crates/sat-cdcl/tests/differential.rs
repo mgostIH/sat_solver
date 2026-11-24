@@ -76,6 +76,7 @@ fn configs() -> Vec<(&'static str, Config)> {
             },
         ),
         ("baseline", Config::baseline()),
+        ("binary-resolution", Config { binary_minimize: true, ..stress.clone() }),
         ("lucky", Config { lucky: true, ..Config::baseline() }),
         ("randec", Config { randec: true, ..Config::baseline() }),
         ("congruence", Config { congruence: true, subsume: false, ..Config::baseline() }),
@@ -293,6 +294,39 @@ fn solve_certified(cnf: &Cnf, config: &Config, expected_sat: Option<bool>) -> (S
     }
     (status, solver.stats().clone())
 }
+#[test]
+fn binary_resolution_learns_a_global_unit_with_a_drup_refutation() {
+    let mut cnf = Cnf::new();
+    for clause in [&[3, 1, 2, 4][..], &[3, 1, 2, -4], &[3, -1], &[3, -2], &[-3, 5], &[-3, -5]] {
+        cnf.add_dimacs_clause(clause);
+    }
+    let proof = SharedBuf::default();
+    let mut solver = Solver::new(Config { binary_minimize: true, subsume: false, ..Config::baseline() });
+    solver.set_proof(Box::new(proof.clone()), ProofFormat::Text);
+    solver.add_cnf(&cnf);
+    let assumptions = [-1, -2, -3].map(|i| Lit::from_dimacs(i).unwrap());
+    assert_eq!(solver.solve_with_assumptions(&assumptions), Status::Unsat);
+    assert_eq!(solver.stats().binary_minimized_literals, 2);
+    solver.finish_proof().unwrap();
+    check_drup(&cnf, &proof.text()).unwrap();
+}
+
+#[test]
+fn binary_resolution_ignores_long_and_wrong_polarity_watches() {
+    let mut cnf = Cnf::new();
+    for clause in [&[3, 1, 2, 4][..], &[3, 1, 2, -4], &[3, -2], &[3, -1, 5], &[-3, -1]] {
+        cnf.add_dimacs_clause(clause);
+    }
+    let mut solver = Solver::new(Config { binary_minimize: true, subsume: false, ..Config::baseline() });
+    solver.add_cnf(&cnf);
+    let assumptions = [-1, -2, -3].map(|i| Lit::from_dimacs(i).unwrap());
+    assert_eq!(solver.solve_with_assumptions(&assumptions), Status::Unsat);
+    assert_eq!(solver.stats().binary_minimized_literals, 1);
+    assert!(!solver.failed_assumptions().contains(&assumptions[1]));
+    assert_eq!(solver.solve_with_assumptions(&assumptions[2..]), Status::Sat);
+    check_model(&cnf, &solver.model().unwrap()).unwrap();
+}
+
 #[test]
 fn failed_literal_probing_derives_root_unit() {
     let mut solver = Solver::new(Config { probe: true, subsume: false, ..Config::baseline() });
