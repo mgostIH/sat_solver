@@ -60,8 +60,10 @@ tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn 
 
 - Develop and tune on `dev`/`dev-wide` only. Run `heldout*` for milestone results, and do not inspect per-instance held-out results while developing (AGENTS.md, "Avoid overfitting"). Once a held-out result has influenced a decision, the set is no longer fresh; say so.
 - Family results are not general results. Report per-family counts next to totals.
-- Use paired sequential races instead of a fixed three-seed A/B for screening:
-  `scripts/race.sh --incumbent base --arm 'base=BIN -q --seed {seed} {input}' --arm 'new=NEWBIN -q --seed {seed} {input}'`.
+- Screen on renamed copies with deterministic work budgets (AGENTS.md, "Do not rerun what is already known"): copies made with `sat-scramble FILE seed=N` (seeds chosen after the candidates are frozen) in `/tmp/sat-bench-scr/s<N>/<gbd-hash>.cnf`; one `sat-bench run` per copy under the machine lock with `--tick-limit 5300000000` in every arm; analysis once at the end:
+  `uv run scripts/screen-compare.py --set benchmarks/sets/dev-race.tsv --base base runs/screen-*.jsonl`.
+  Incumbent cells of the same binary and command are reused across screens; the script refuses mismatched binaries, commands or limits, and prints wrong answers. Example and timings: `docs/experiments/2026-11-24-director-log.md` (screens S1 to S3).
+- `scripts/race.sh` (paired sequential races) still works on the original variable order, which is one draw and favours the incumbent; use it only for questions where the order does not matter.
   The default is the kissat-selected `dev-race` set, 20 s and 16 jobs. Each
   instance has one deterministic seed shared by both arms; families are
   shuffled and interleaved. Supply `--set TSV` for family clustering when
@@ -88,9 +90,9 @@ tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn 
   Ticks charge each literal scanned as one unit, so a change that trades scans
   for extra memory traffic looks better in ticks than in time:
   `--watch-saved-position` runs at 0.86× the default's ticks per second.
-  Races select candidates; they do not promote defaults. Promotion needs a
-  separate fixed, uncapped wall-time confirmation with one prespecified
-  analysis: `dev-confirm` at 100 s plus an easy/negative-control slice.
+  Screens and races select candidates; they do not promote defaults. Promotion
+  is the wall-clock non-inferiority gate in AGENTS.md (`dev-race` 20 s on four
+  copies, `dev-confirm` 100 s on two, twin incumbent arm, `screen-compare.py --wall`).
 - The current promotion policy is authoritative in [AGENTS.md, Promoting defaults](../AGENTS.md#promoting-defaults-since-the-2026-11-23-review).
   `sat-bench confirm` is the older statistical confirmation analysis, not the
   parity gate. It requires complete primary and control cohorts, fixed seeds
