@@ -41,6 +41,8 @@ pub struct Stats {
     pub propagations: u64,
     /// Candidate literals inspected while searching for replacement watches.
     pub watch_replacement_probes: u64,
+    /// Satisfied replacements used as blockers instead of moving the watch.
+    pub retained_satisfied_watches: u64,
     pub conflicts: u64,
     pub restarts: u64,
     /// Search counters indexed by mode: focused (0), stable (1).
@@ -221,6 +223,7 @@ impl fmt::Display for Stats {
             ("random_sequences", self.random_sequences.to_string()),
             ("propagations", self.propagations.to_string()),
             ("watch_replacement_probes", self.watch_replacement_probes.to_string()),
+            ("retained_satisfied_watches", self.retained_satisfied_watches.to_string()),
             ("conflicts", self.conflicts.to_string()),
             ("restarts", self.restarts.to_string()),
             ("ticks", self.ticks.to_string()),
