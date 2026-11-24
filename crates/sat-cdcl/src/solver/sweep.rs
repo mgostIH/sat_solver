@@ -1388,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_wide_clauses_are_charged_to_the_round_budget() {
+    fn rejected_wide_clauses_use_up_the_extraction_allowance() {
         let mut solver = solver();
         // Wider than the literal bound of 64 times the clause cap of 1024.
         let n = 70_000;
@@ -1398,7 +1398,7 @@ mod tests {
         solver.add_clause(&negated);
         solver.sweep();
         assert_eq!(solver.stats.sweep_environments, 0);
-        assert!(!solver.sweep_pending.is_empty(), "the budget must stop the round");
+        assert!(!solver.sweep_pending.is_empty(), "the extraction allowance must stop the round");
         // Unbounded, every seed would scan a whole clause: about n * n ticks.
         assert!(
             solver.stats.sweep_extraction_ticks < 3_000_000,
