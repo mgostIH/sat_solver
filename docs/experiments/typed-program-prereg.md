@@ -9,7 +9,9 @@ Both objects come from the versioned [SMT-LIB 2025 non-incremental release](http
 | Archive | Bytes | Zenodo MD5 | Local SHA-256 |
 |---|---:|---|---|
 | `QF_ABV.tar.zst` | 138845256 | `ea239b30bbcc7a7f1042b2a98e38351a` | `e709bac5b6ec9d484f858134f927d0d025514b1b2dcbb8eca9c5dbc16eae0b17` |
-| `QF_BV.tar.zst` | 1732883333 | `9bb268ced812a004edfd9876aea025bb` | pending acquisition |
+| `QF_BV.tar.zst` | 1732883333 | `9bb268ced812a004edfd9876aea025bb` | `c6b7010feac048f5ef6c455f7454de519cd07d7c4642da6a41465f92e3a8b560` |
+
+Release MD5s and the path selection rule were frozen before the first KLEE run. Local SHA-256 values were computed from the completed downloads, before opening that archive's solver results.
 
 - [KLEE selected SMT-LIB queries](https://explore.smt-lib.org/family/86.html), Hristina Palikareva and Cristian Cadar, KLEE 2014 experiments. Real GNU Coreutils applications; `factor` factors integers, `csplit` splits text at argument-specified boundaries, `expr` evaluates an expression, and `[`/`test` evaluates a shell predicate. [The associated methodology](https://srg.doc.ic.ac.uk/projects/klee-multisolver/) explains how path constraints, branch queries and counterexample queries arise from KLEE's LLVM execution on Coreutils; the paper's suite uses Coreutils 6.10. The SMT archive does not establish the exact source revision, query-trigger classification, or live solver context per file. This is not an ISA/lifter trace. The selected archive contains prefiltered query populations, not random Coreutils traffic. The two `cu-*` strata for `[`/`test` are siblings of one program, not independent evidence. The two `pr` queries from the additional contributor are omitted because their execution setting is not established here.
 - [CBMC bmc-bv-svcomp14](https://explore.smt-lib.org/family/231.html), native CBMC 4.7 encodings of 32-bit SV-COMP C verification tasks, not raw traces or assembly. Only arithmetic/correctness tasks are allowed; no SSL protocol cases or bug-finding targets. See the [2014 competition description](https://sv-comp.sosy-lab.org/2014/benchmarks.php), [corresponding source directory](https://github.com/sosy-lab/sv-benchmarks/tree/2a7ed1d2bd437b862dff1f4ca21bee1d516fc88a/c/bitvector), and its [attribution to Alberto Griggio's Kratos evaluation package](https://raw.githubusercontent.com/sosy-lab/sv-benchmarks/2a7ed1d2bd437b862dff1f4ca21bee1d516fc88a/c/bitvector/README.txt). These are real verification conditions emitted from C programs, but curated verification kernels, not production-application traffic or independent path queries. The `byte_add` tests share multi-precision addition code; `gcd` tests share a GCD procedure; `sum02` checks the closed-form sum; `num_conversion_2` reconstructs a byte; `soft_float` tests share software floating-point code; interleave/modulus/parity share [Stanford Bit Twiddling Hacks](https://graphics.stanford.edu/~seander/bithacks.html) lineage. Files with different unwind bounds are siblings; only bound 17 is in the sampling frame. Do not count variants or possible repeated SSA fragments as independent.
@@ -31,11 +33,14 @@ In each block, select candidates using the literal relative-path glob(s) below. 
 | transfer | `cbmc-svcomp14-num-conversion` | `num_conversion_2_true.c.17.smt2` | 1 |
 | transfer | `cbmc-svcomp14-soft-float` | `soft_float_[12345]_true.c.cil.c.17.smt2` | 3 |
 
+The frozen `soft_float` rows are 2, 3 and 1 in rank order, from the Explorer sizes `13,997,826` (2 and 5, filename tie-break), `14,002,102` (3), `25,922,477` (4), `26,316,143` (1). The other CBMC globs select all matches. The KLEE byte-hash rows were produced locally from the pinned archive before any solver work. If either archive contains a different path slate, stop rather than resample after timing.
+
 Total: 32 rows, 18 discovery in five blocks; 14 untouched transfer in five other blocks. Distinct program blocks may still share compiler, tool, Coreutils/CBMC support code or source contributors; the split rules out known program siblings, not shared generator lineage. Report block-level conclusions and per-formula measurements separately. In particular, do not generalize a result from one factor query to applications, from these C/LLVM-derived benchmarks to instruction-set symbolic execution, or from this sample to general KLEE traffic.
 
 ## Reproduction and decision
 
 ```sh
+set -e
 uv run --no-project scripts/typed-program-fetch.py
 uv run --no-project scripts/typed-program-census.py \
   /tmp/ConcolicTrace/research/bitwuzla-381547632149ad52998f8ef202823d67fa694895/build/src/main/bitwuzla \

@@ -23,3 +23,18 @@ No shared named generator or project across the split. Goel’s public designs a
 - Hash raw archive and selected untouched bytes, keep the actual inputs under `/dev/shm/typed-study/proof`; deliver only path/hash manifests. For discovery, count SMT-LIB operation occurrences in source syntax outside comments/strings and record checks/assertions. Counts are not distinct typed DAG nodes or a semantic parity analysis.
 - Native Bitwuzla `0.11.0`, binary SHA-256 `e9eff4f5a1d31d68100688ef235b65046b514f0ebd5dc14c359e633e59ac1dde`, run each discovery row once sequentially with default options and `--stats --print-model -t 5000`. Measure per-process elapsed time (launch, parse, solve, stats and any model output); external kill at 10 seconds prevents stuck runs. Record solver status, return code, raw outputs in scratch, and whether observed wall exceeds 5 seconds. Discovery census only, not an otherwise-idle performance comparison. Failed parses/timeouts remain rows.
 - Native UNSAT without an independently checked certificate is `unsat_unchecked`. SAT output is not correctness evidence unless independently checked against the original SMT-LIB assertions. No solver status or archive `:status` is a proof. If the needed validation is unavailable, label the result accordingly and do not use it for correctness claims.
+
+## Reproduction
+
+Run from the study checkout. The optional second fetch argument reuses a previously downloaded archive; with no argument the fetcher downloads it under the proof input root. The fetched files themselves are not redistributed.
+
+```sh
+set -euo pipefail
+root=/dev/shm/typed-study/proof
+manifest=docs/experiments/typed-proof.tsv
+binary=/tmp/ConcolicTrace/research/bitwuzla-381547632149ad52998f8ef202823d67fa694895/build/src/main/bitwuzla
+bash scripts/typed-proof-fetch.sh "$root" | diff "$manifest" -
+env -u BITWUZLA_SAT_TRACE -u CADICAL_API_TRACE uv run --no-project \
+  scripts/typed-proof-census.py "$binary" "$manifest" "$root" "$root/typed-proof-raw" \
+  > "$root/typed-proof-native.jsonl"
+```
