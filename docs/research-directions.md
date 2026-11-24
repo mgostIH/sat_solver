@@ -10,10 +10,14 @@ Sources: [director log 2026-11-24](experiments/2026-11-24-director-log.md), [spe
 
 **How we work.** Screens: deterministic work budgets on four renamed copies, one `sat-bench run` per copy, `scripts/screen-compare.py`. Promotion: the wall-clock gate in `AGENTS.md`. Diagnosis: premise on five copies, then switch kissat's features off until it behaves like ours. The adaptive `sat-bench explore` was shelved after three review rounds.
 
-**Course.**
+**Course.** (Updated 18:10; details in the director log.)
 
-1. Parity on the named families, one mechanism at a time: constant-phase focused intervals (multiplier circuits; gate G1), kissat's learnt-clause reduction rules (gate G2), elimination scheduling (instrumentation first; kissat's effort alone helps random circuits and hurts argumentation), sweeping yield (we find a third to a half of kissat's equivalences on xor chains).
-2. Incremental: keep phases and restart the rephase cycle at every call (CaDiCaL's rule; merged 2026-11-24). Next: a query trace from a real concolic engine.
+1. Parity on the named families, one mechanism at a time:
+   - kissat's learnt-clause reduction rules: **default since gate G2**;
+   - constant-phase focused intervals (`--focused-phase-cycle`): opt-in. It gains at 20 s and loses at 100 s, and FpcLong found the forced period much longer than kissat's. ModeParity is checking the focused/stable schedule itself;
+   - elimination scheduling: ported (`--eliminate-kissat-budget` on branch `elimbudget`). It matches kissat's counts at equal horizons but is −1 in our solver (random circuits +8), and our elimination costs 2 to 4 times kissat's cycles per resolvent on two of three instances (ElimCost);
+   - sweeping: kissat-shaped environments merged as opt-in. With extraction kept off the mini budget (branch `sweepgather`) it screens +12 against the default; a default gate depends on screen S11.
+2. Incremental: keep phases and restart the rephase cycle at every call (merged). The first symbolic-execution traces are in (ConcolicTrace: VectorCAST sessions via Bitwuzla; microsecond queries, ours ≈ CaDiCaL). Next: larger sessions.
 3. Novel work (`dev-hard`, GPU) waits until the host's named family losses are explained.
 
 ## Status and course, 2026-11-23 (superseded by the section above)
