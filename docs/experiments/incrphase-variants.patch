@@ -1,0 +1,132 @@
+diff --git a/crates/sat-cdcl/src/solver.rs b/crates/sat-cdcl/src/solver.rs
+index d20a9bb..4bc17da 100644
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -158,6 +158,7 @@ pub struct Solver {
+     best: Vec<Option<bool>>,
+     target_assigned: usize,
+     best_assigned: usize,
++    previous_phase_assumptions: Option<Vec<usize>>,
+     seen: Vec<bool>,
+     heap: VarHeap,
+     var_inc: f64,
+@@ -318,6 +319,7 @@ impl Solver {
+             best: Vec::new(),
+             target_assigned: 0,
+             best_assigned: 0,
++            previous_phase_assumptions: None,
+             seen: Vec::new(),
+             heap: VarHeap::default(),
+             var_inc: 1.0,
+@@ -801,6 +803,26 @@ impl Solver {
+ 
+     /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
+     pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
++        let variant = std::env::var("INCR_PHASE").unwrap_or_default();
++        let mut reset = variant == "1";
++        if variant == "3" {
++            let mut set: Vec<_> = assumptions.iter().map(|lit| lit.code()).collect();
++            set.sort_unstable();
++            set.dedup();
++            reset = self.previous_phase_assumptions.as_ref().is_some_and(|previous| *previous != set);
++            self.previous_phase_assumptions = Some(set);
++        }
++        if self.stats.solves > 0 && reset {
++            self.phase.fill(self.config.initial_phase);
++            self.target.fill(None);
++            self.best.fill(None);
++            self.target_assigned = 0;
++            self.best_assigned = 0;
++        }
++        if self.stats.solves > 0 && variant == "2" {
++            self.rephase_count = 0;
++            self.next_rephase = self.stats.conflicts.saturating_add(self.config.rephase_int);
++        }
+         if let Some(latch) = &self.callback_latch {
+             latch.store(false, Ordering::Relaxed);
+         }
+@@ -2083,7 +2105,12 @@ impl Solver {
+         self.target.fill(None);
+         self.target_assigned = 0;
+         self.rephase_count += 1;
+-        self.next_rephase = self.stats.conflicts + self.config.rephase_int * (self.rephase_count + 1);
++        let intervals = if std::env::var("INCR_PHASE").as_deref() == Ok("2") {
++            self.stats.rephase_original + self.stats.rephase_inverted + self.stats.rephase_best + self.stats.rephase_walk + 1
++        } else {
++            self.rephase_count + 1
++        };
++        self.next_rephase = self.stats.conflicts + self.config.rephase_int * intervals;
+     }
+ 
+     /// Imports the best assignment that ProbSAT (Balint & Schöning 2012) finds on the
+diff --git a/crates/sat-ipasir/src/bin/ipasir-replay.rs b/crates/sat-ipasir/src/bin/ipasir-replay.rs
+index b1cb907..ef8a91d 100644
+--- a/crates/sat-ipasir/src/bin/ipasir-replay.rs
++++ b/crates/sat-ipasir/src/bin/ipasir-replay.rs
+@@ -7,10 +7,38 @@
+ use sat_ipasir::{ipasir_add, ipasir_assume, ipasir_init, ipasir_release, ipasir_solve};
+ use std::io::{self, BufRead};
+ use std::time::Instant;
++use std::io::Read;
++use std::os::fd::FromRawFd;
++
++unsafe extern "C" {
++    fn syscall(number: i64, ...) -> i64;
++}
++
++fn instruction_counter() -> io::Result<std::fs::File> {
++    // Linux x86-64 perf_event_open: hardware instructions, userspace only.
++    let mut attr = [0u64; 16];
++    attr[0] = 128u64 << 32;
++    attr[1] = 1;
++    attr[5] = (1 << 5) | (1 << 6);
++    // SAFETY: attr is a zero-initialized 128-byte perf_event_attr; this opens our thread.
++    let fd = unsafe { syscall(298, attr.as_ptr(), 0i32, -1i32, -1i32, 0u64) };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: perf_event_open returned a new owned file descriptor.
++    Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
++}
++
++fn instructions(counter: &mut std::fs::File) -> io::Result<u64> {
++    let mut bytes = [0u8; 8];
++    counter.read_exact(&mut bytes)?;
++    Ok(u64::from_ne_bytes(bytes))
++}
+ 
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let path = std::env::args().nth(1).ok_or("usage: ipasir-replay FILE.icnf")?;
+     let input = io::BufReader::new(std::fs::File::open(path)?);
++    let mut counter = instruction_counter()?;
+     let solver = ipasir_init();
+     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+         let mut query = 0;
+@@ -54,11 +82,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                     if assumption {
+                         if lit == 0 {
+                             query += 1;
++                            let before = instructions(&mut counter)?;
+                             let start = Instant::now();
+                             let status = ipasir_solve(solver);
+                             let elapsed = start.elapsed();
++                            let instruction_delta = instructions(&mut counter)? - before;
+                             solve_time += elapsed;
+-                            println!("{query} {status} {:.9}", elapsed.as_secs_f64());
++                            println!("{query} {status} {:.9} {instruction_delta}", elapsed.as_secs_f64());
+                             assumption = false;
+                         } else {
+                             assumptions += 1;
+diff --git a/crates/sat-ipasir/src/lib.rs b/crates/sat-ipasir/src/lib.rs
+index 7efdbaa..186d16e 100644
+--- a/crates/sat-ipasir/src/lib.rs
++++ b/crates/sat-ipasir/src/lib.rs
+@@ -112,6 +112,8 @@ pub unsafe extern "C" fn ipasir_solve(ptr: *mut c_void) -> c_int {
+         return 0;
+     }
+     let status = ctx.solver.solve_with_assumptions(&ctx.assumptions);
++    let s = ctx.solver.stats();
++    eprintln!("COUNTERS {} {}", s.solves, s.conflicts);
+     ctx.assumptions.clear();
+     ctx.status = Some(status);
+     match status {
