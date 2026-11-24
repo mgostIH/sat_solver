@@ -1,0 +1,82 @@
+diff --git a/crates/sat-cdcl/src/solver/sweep.rs b/crates/sat-cdcl/src/solver/sweep.rs
+index aef9fb5..12bb2b6 100644
+--- a/crates/sat-cdcl/src/solver/sweep.rs
++++ b/crates/sat-cdcl/src/solver/sweep.rs
+@@ -679,10 +679,18 @@ impl Solver {
+     pub(super) fn sweep(&mut self) {
+         debug_assert_eq!(self.decision_level(), 0);
+         debug_assert_eq!(self.qhead, self.trail.len());
++        let eligibility = std::env::var("SWEEP_PARITY_MODE").as_deref() == Ok("eligibility");
++        let trace = eligibility && std::env::var_os("SWEEP_PARITY_TRACE").is_some();
++        let due = self.next_sweep;
++        let completed = self.sweep_completed;
+         self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
+         // Kissat's sweep.c:1655 and kimits.c:179-183 skip delayed calls.
+         if self.sweep_delay_remaining != 0 {
+             self.sweep_delay_remaining -= 1;
++            if trace {
++                eprintln!("sp round={} conflict={} due={due} skip=delay retained={}",
++                    self.stats.sweep_rounds, self.stats.conflicts, self.sweep_pending.len());
++            }
+             return;
+         }
+         if self.sweep_stopped() {
+@@ -733,12 +741,28 @@ impl Solver {
+             self.next_sweep = self.stats.conflicts.saturating_add(self.sweep_interval);
+         }
+         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.internal_num_vars() as u64);
++        let signed = eligibility.then(|| {
++            let mut counts = vec![[0usize; 2]; index.occurs.len()];
++            for clause in &index.clauses {
++                for lit in clause {
++                    counts[lit.var().index()][usize::from(lit.is_negative())] += 1;
++                    self.stats.sweep_ticks += 1;
++                }
++            }
++            counts
++        });
++        let cap = self.config.sweep_clauses
++            .saturating_mul(1usize << completed.min(5)).min(32768);
++        let polarity_ok = |v: usize| signed.as_ref().is_none_or(|counts| {
++            counts[v].iter().all(|&count| count > 0 && count <= cap)
++        });
+         if self.sweep_pending.is_empty() {
+             let mut candidates: Vec<_> = (0..index.occurs.len())
+                 .filter(|&v| {
+                     !index.occurs[v].is_empty()
+                         && self.vals[2 * v] == 0
+                         && self.representatives[2 * v].var().index() == v
++                        && polarity_ok(v)
+                 })
+                 .collect();
+             candidates.sort_unstable_by_key(|&v| std::cmp::Reverse((index.occurs[v].len(), v)));
+@@ -757,6 +781,7 @@ impl Solver {
+                 let v = self.sweep_pending.pop().unwrap();
+                 visited += 1;
+                 if self.vals[2 * v] != 0 || self.representatives[2 * v].var().index() != v || index.occurs[v].is_empty()
++                    || !polarity_ok(v)
+                 {
+                     skipped_assigned += 1;
+                     continue;
+@@ -800,6 +825,21 @@ impl Solver {
+         // fund later search or inprocessing budgets.
+         self.stats.ticks = main_ticks;
+         self.stats.sweep_seconds += now.elapsed().as_secs_f64();
++        if trace {
++            let used = self.stats.sweep_mini_ticks + self.stats.sweep_setup_ticks - start;
++            eprintln!(
++                concat!("sp round={} conflict={} due={} next={} skip=- offered={} used={} actual_mini={} ",
++                        "candidates={} visited={} stale={} retained={} depth={} env={} sat={} unsat={} ",
++                        "unknown={} eq={} units={} completed={} work={} extraction={} rewrite={}"),
++                self.stats.sweep_rounds, self.stats.conflicts, due, self.next_sweep, budget, used, used,
++                candidates, visited, skipped_assigned, self.sweep_pending.len(), depth, swept,
++                self.stats.sweep_sat - previous_sat, self.stats.sweep_unsat - previous_unsat,
++                self.stats.sweep_unknown - previous_unknown, self.stats.sweep_equivalences - previous_equivalences,
++                self.stats.sweep_units - previous_units, self.sweep_completed - completed,
++                self.stats.sweep_ticks - work_start, self.stats.sweep_extraction_ticks - previous_extraction,
++                self.stats.sweep_rewrite_ticks - previous_rewrite,
++            );
++        }
+         if self.config.sweep_trace {
+             self.stats.sweep_timeline.push(SweepRound {
+                 conflicts: self.stats.conflicts,
