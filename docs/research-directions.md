@@ -1,8 +1,22 @@
 # Research directions (v1, 2026-11-23)
 
-These are opinions informed by the literature archive (`docs/literature/README.md`) and the experiments in `docs/experiments/`. They are an agenda, not a plan of record. Revise them as results arrive, and keep the reasons for discarding a direction. Sections 1–7 are the 2026-11-22 text; the status and course below replace its section 0 and section 8 where they differ.
+These are opinions informed by the literature archive (`docs/literature/README.md`) and the experiments in `docs/experiments/`. They are an agenda, not a plan of record. Revise them as results arrive, and keep the reasons for discarding a direction. Sections 1–7 are the 2026-11-22 text; the newest status and course below replace older ones and section 8 where they differ.
 
-## Status and course, 2026-11-23
+## Status and course, 2026-11-24
+
+Sources: [director log 2026-11-24](experiments/2026-11-24-director-log.md), [speed census](experiments/2026-11-24-SpeedCensus.md), [elimination parity](experiments/2026-11-24-ElimParity.md), [incremental phases](experiments/2026-11-24-IncrPhase.md).
+
+**Where the host stands.** Measured on renamed copies (one variable order is one draw): on `dev-race` at 20 s kissat solves about 265 of 292 instances per copy and our default about 245–250. On instances both solve, our total cost is within a few percent of kissat's (geometric means over 35 families: cycles 1.03, conflicts 0.97, propagations per conflict 0.98, cycles per propagation 1.09), so general speed is not the gap. The gap is a short list of families where our search needs several times kissat's conflicts on every copy (random circuits, subsumption tests, a termination-analysis instance, multiplier circuits, xor chains), plus more order-dependence on satisfiable instances than kissat has.
+
+**How we work.** Screens: deterministic work budgets on four renamed copies, one `sat-bench run` per copy, `scripts/screen-compare.py`. Promotion: the wall-clock gate in `AGENTS.md`. Diagnosis: premise on five copies, then switch kissat's features off until it behaves like ours. The adaptive `sat-bench explore` was shelved after three review rounds.
+
+**Course.**
+
+1. Parity on the named families, one mechanism at a time: constant-phase focused intervals (multiplier circuits; gate G1), kissat's learnt-clause reduction rules (gate G2), elimination scheduling (instrumentation first; kissat's effort alone helps random circuits and hurts argumentation), sweeping yield (we find a third to a half of kissat's equivalences on xor chains).
+2. Incremental: keep phases and restart the rephase cycle at every call (CaDiCaL's rule; merged 2026-11-24). Next: a query trace from a real concolic engine.
+3. Novel work (`dev-hard`, GPU) waits until the host's named family losses are explained.
+
+## Status and course, 2026-11-23 (superseded by the section above)
 
 Sources: [project review](experiments/2026-11-23-project-review.md), [director log](experiments/2026-11-23-director-log.md), [default promotion](experiments/2026-11-23-default-promotion.md).
 

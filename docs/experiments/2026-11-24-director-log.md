@@ -99,11 +99,97 @@ Reverse intervention in ours (branch `elim` at `ea408f1`: CLI flags `--eliminate
 
 | Setting | copy 1 | 2 | 3 | 4 | 5 | eliminated variables |
 |---|---:|---:|---:|---:|---:|---|
-| default (`CircuitGap` baseline) | 724,809 | 769,257 | >1,000,000 | 668,275 | >1,000,000 | 274 at 200k (copy 1) |
-| `--eliminate-effort 100` | **470,654** | **512,226** | **698,066** | **558,415** | **480,026** | 967 to 1,053, 8 to 10 rounds |
+| default (`CircuitGap` baseline) | 724,809 | 769,257 | >1,000,000 | 668,275 | >1,000,000 | 269 to 373 at 200k conflicts (2 rounds on copy 1) |
+| `--eliminate-effort 100` | **470,654** | **512,226** | **698,066** | **558,415** | **480,026** | 311 to 531 at 200k; 967 to 1,053 by the end of the run (8 to 10 rounds) |
 | `--eliminate-effort 100 --eliminate-int 500` | 768,202 | 730,975 | 764,269 | 567,558 | 745,352 | 768 to 882, 23 to 29 rounds |
 | kissat default | 201,681 | 230,852 | 209,556 | 195,378 | 229,707 | 997 to 1,061, 5 rounds |
 
-All SAT answers model-checked by our CLI. Kissat's effort closes about half of the distance in conflicts on all five copies; more frequent rounds with the same effort per round do not help. The remaining factor of 2.3 is still unexplained.
+All SAT answers model-checked by our CLI. Kissat's effort closes about half of the distance in conflicts on all five copies; more frequent rounds with the same effort per round do not help. The remaining factor of 2.3 is still unexplained. Correction (12:22, from `ElimParity`'s replay at a fixed 200,000 conflicts): the eliminated-variable counts first written in the last column compared our end-of-run counts with kissat's at 200,000 conflicts; at equal horizons effort 100 reaches 311 to 531, not kissat's 970 to 1,056, so it does not reach kissat's elimination volume either.
 
 **Screen S3, fixed now:** arm `elim100` = `/tmp/review-bins/sat-solver-elim-ea408f1 --eliminate-effort 100 --tick-limit 5300000000`, copies 11 to 14, `base` cells from S1 (search identical without the flag), same forwarding rule as S1.
+
+## 12:22 Elimination parity census: effort is not a general lever; instrument before changing policy
+
+`ElimParity` (branch at `a28ab4c`, note `2026-11-24-ElimParity.md`): 69 families, one instance each, at 50,000 conflicts; then five copies of three chosen instances to solve.
+
+- Effort 100 raises our eliminated-variable count in 27 of 37 comparable rows, but at a fixed 200,000 conflicts on random-circuits it reaches 311 to 531 against kissat's 970 to 1,056: the budget multiplier alone does not give kissat's elimination. The skip rule (a round is dropped while its budget is under twice the setup cost), the units of the budget (ticks for us, resolutions for kissat with a floor of 1,000,000), the conflict schedule and kissat's completion-driven bound are all different and none is isolated yet.
+- On random-circuits effort 100 saves a median 32% of conflicts on the four copies both settings solve; on argumentation `8b31606e` it is worse on four of five copies (two unsolved at 2,000,000). Not a general setting, consistent with screen S3 so far (−4 after two copies).
+- Kissat's gate extraction changes its elimination counts a lot on cellular-automata `bc71c439` (10,459 to 12,857 eliminated with it, 532 to 4,073 without) but the conflicts to refute go both ways over five copies (UNSAT unchecked). No prize shown for building definition-based elimination.
+
+Decision: no effort change. Next for elimination is instrumentation of our rounds (due, skipped and why, budget offered and used, bound, candidates left) next to kissat's, then one intervention per difference on random-circuits and argumentation copies.
+
+## 12:32 Three more robust losses confirmed on five copies
+
+`FamilyGap` second round (branch at `666ff59`), premise on five renamed copies each, conflicts capped at 2,000,000 or 120 s: subsumptiontest `0c9da400` and `74931e82` and termination-analysis `efc0a77b` (all SAT) need at least twice kissat's conflicts on all five copies (censored runs counted at their bound). Edge-matching `ab0853db` and cellular-automata `bc71c439` do not; register-allocation `b09585f2` is undetermined (all our runs censored, the bound does not show a factor of two). First ablations: kissat without sweeping needs more conflicts on both subsumptiontest instances, but not ours' level on all three copies tested. Sent back to finish the ablation on the three robust instances, with our `--sweep`, `--eliminate-effort 100` and `--focused-phase-cycle` as rows.
+
+## 12:35 Incremental: keep phases, restart the rephase cycle at every call (CaDiCaL's rule)
+
+`IncrPhase` (branch at `abddbc8`, note `2026-11-24-IncrPhase.md`, scratch patch `incrphase-variants.patch`). CaDiCaL 3.1.0 does not reset phase arrays between solve calls; it restarts its rephase schedule one interval after the start of each solve. Four variants on both recorded application traces, three alternating repetitions each, instructions and conflicts deterministic (spread across repetitions below 10⁻⁶), statuses identical in all 24 replays:
+
+| Variant | Backbone: instructions, conflicts, p95 query conflicts | Essentials: instructions, conflicts, max query instructions |
+|---|---|---|
+| V0 current | 49.92·10⁹, 276,121, 451 | 3.129·10¹², 4,707,929, 58.5·10⁹ |
+| V1 reset saved, target, best | 44.89·10⁹, 253,661, 108 | 2.693·10¹², 4,235,296, 59.4·10⁹ |
+| **V2 keep phases, restart rephase cycle** | 48.94·10⁹, 271,164, 290 | **2.411·10¹²**, **4,000,260**, **48.4·10⁹** |
+| V3 reset only on changed assumptions | same as V1 (no trace repeats an assumption set) | same as V1 |
+
+V2 is CaDiCaL's rule and the best on the long-refutation trace (−23% instructions); V1 is better on the backbone trace's p95 but worse at the essentials maximum. Both raise the backbone p99 (14,320 to 15,992 conflicts for V2). V2 verified on 200/200 queries of each trace by the agent.
+
+Implemented as production code on branch `rephasecall`: `solve_with_assumptions` restarts the cycle (`rephase_count = 0`, next rephase one interval ahead) at every call after the first; spacing uses a new lifetime counter. Single-call search is unchanged by construction. Backbone replay with it: 48.934·10⁹ instructions (the scratch V2, with its extra instrumentation, 48.936·10⁹), statuses identical to main on all 458 queries. Essentials replay and the independent verification of both traces are running; adversarial review requested. It goes into main without a switch if both pass: it is the reference's behaviour, it only acts between calls, and it lowers total work on both traces.
+
+## 12:41 Screen S2: kissat's reduction rules together gain on every copy; forwarded to gate G2
+
+`screen-compare.py` over S1's `base` and S2 (`runs/screen-S2-2026-11-24-s1*.jsonl`), four copies, 5.3·10⁹ ticks, no wrong answer, no wall timeout:
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−) | p | SAT ticks / PAR-2 | UNSAT ticks / PAR-2 |
+|---|---|---|---|---|---|---|---|---|
+| `kred` (all three) | +3 | +4 | +3 | +7 | **+17** (41/24) | 0.046 | 1.003 / 0.915 | **0.952 / 0.793** |
+| without use counter | +1 | +2 | +7 | +3 | +13 | 0.17 | 0.998 / 0.956 | 0.985 / 0.835 |
+| without √ interval | +5 | 0 | +1 | 0 | +6 | 0.56 | 1.020 / 1.005 | 0.967 / 0.835 |
+| without growing fraction | +5 | +5 | +1 | +3 | +14 | 0.15 | 1.030 / 0.982 | 0.966 / 0.803 |
+| use counter alone | 0 | +8 | +4 | +2 | +14 | 0.13 | 1.027 / 1.001 | 0.971 / 0.796 |
+| √ interval alone | 0 | 0 | −1 | +4 | +3 | 0.80 | 0.988 / 1.016 | 0.987 / 0.872 |
+| growing fraction alone | 0 | −2 | 0 | +1 | −1 | 1.00 | 0.999 / 1.094 | 1.004 / 0.935 |
+
+Families moving by three or more for `kred`: battleship +6, hamiltonian +4, coloring +3, or_randxor +3, random-graph-xorsat +3; none negative. The use counter carries most of it, the √ interval adds to it in combination, the growing fraction is neutral. Since this is kissat's policy (parity class), the candidate is the whole policy, `--reduce-kissat`, not a selection tuned on these copies. It meets the forwarding rule on every line.
+
+**Gate G2, fixed now.** Candidate: `reduce` after review fixes (`153820f`, second review pending), rebased on main after G1 is decided, so the incumbent is whatever main is then (with or without `--focused-phase-cycle`). Arms from one binary: `base`, `base-twin`, `kred` (`--reduce-kissat`). `dev-race` at 20 s on new copies 1004 to 1007, `dev-confirm` at 100 s on new copies 1002 and 1003 (seeds fixed now, after the candidate's code was frozen; the review fixes change only boundary rounding, rewrites and tests). Same validity and pass criteria as G1, plus the proof lane: every UNSAT answer of `kred` within 3 s on copy 1004 proof-checked, since this change deletes clauses.
+
+## 12:43 Reduction rules: two review rounds closed; one finding overruled
+
+`ReduceReview` round 1 found no soundness defect and five issues; all fixed on `reduce` (`153820f`, `85fbf99`): the use counter now survives vivification and substitution rewrites (kissat rewrites in place), the removed count truncates `size × (percent / 100)` in kissat's order (pinned by a test at reduction 91 with 90 candidates: 62, not 63), the deadline addition saturates, and the tests now go through `learn()` and `reduce_db`: tier 1 survives 31 reductions after its use, tier 2 two, tier 3 none, a locked reason survives and ages (the test fails if locking is removed). Round 2 confirmed the fixes.
+
+Overruled: the reviewer holds that widening the use counter to five bits must not lower the stored LBD ceiling (from 2²⁶ − 1 to 2²³ − 1). It changes behaviour only for clauses with more than 8,388,607 distinct decision levels (the reviewer's reproducer needs an 8.4-million-literal clause and `vivify_lbd` set just below it) and for `--tier2` values above that ceiling, which validation now rejects. Neither occurs in any run we make; keeping the old ceiling would need a second metadata word per clause. Documented at `clause_db.rs` `LBD_MAX`.
+
+## 12:53 Screen S3: kissat's elimination effort is not a general gain; gate G1 on `dev-race` passes
+
+**S3** (`elim100`, four copies): −7, +3, −3, +4, pooled −3 (30 gained, 33 lost, p = 0.80); SAT tick PAR-2 1.143, UNSAT 0.961; no family beyond random-graph-xorsat +3. Not forwarded. With `ElimParity`'s argumentation result, effort alone stays a random-circuits finding; the per-round instrumentation decides what to change.
+
+**G1, `dev-race` part (20 s, copies 1000 to 1003, 13 jobs under the lock):** twins identical on every copy (0 status differences; time ratios 0.996 and 0.993), so the run is valid.
+
+| Copy | base | fpc | gained / lost |
+|---|---:|---:|---|
+| 1000 | 247 | 256 | 14 / 5 |
+| 1001 | 250 | 248 | 9 / 11 |
+| 1002 | 249 | 251 | 13 / 11 |
+| 1003 | 246 | 251 | 13 / 8 |
+| pooled | 992 | **1,006** | 49 / 35 (p = 0.16) |
+
+Commonly solved: SAT wall ratio 0.985 (421 instances), UNSAT 1.036 (536), both within 1.10; PAR-2 SAT 0.842, UNSAT 1.025. Families: multiplier-circuits +7, ensemble-computation +3. UNSAT instances `base` solves and `fpc` does not (to be looked at, not vetoes): termination-analysis `5ba5f821` (base 19.6 s), set-covering `75cc1f02` (19.7 s), register-allocation `b09585f2` (16.0 s), or_randxor `e6d24729` (14.4 s), cellular-automata `bc71c439` (8.3 s). Four of the five were near the limit for `base`. The `dev-confirm` part and the proof lane are running.
+
+## 13:08 Elimination: 79 of 97 due rounds are skipped; kissat's budget units solve random-circuits at near kissat's conflicts. Screen S4 fixed
+
+`ElimParity` follow-up (branch at `af9b936`; research tracing neutral at 50,000 conflicts on two instances). Per-round traces at 200,000 conflicts on ten copies (random-circuits `303480ca`, argumentation `8b31606e`): our default skips **79 of 97** due rounds because the tick budget is below twice the setup cost; kissat runs 4 to 6 calls with at least 1,000,000 resolution pairs each and eliminates about 1,050 variables (ours 269 to 373). One intervention at a time, conflicts to solve (cap 2,000,000), SAT model-checked:
+
+| Intervention | random-circuits, 5 copies | argumentation, 5 copies |
+|---|---|---|
+| never skip (budget unchanged) | mixed; seed 2 solved | 0.107 to 7.48× default |
+| **kissat budget: resolution pairs, 0.1 × max(Δ search ticks, 10⁷)** | **all five solved, 0.25 to 0.53× default (geomean 0.345), 236k to 397k conflicts** | three better, one worse, one unsolved at 2M |
+| kissat conflict schedule | no gain | mixed |
+| kissat bound growth (doubling after every call, as 4.0.4 actually does: `eliminate.c` shadows `last_round_eliminated` and releases the schedule before computing `remain`) | near default | near default |
+
+Kissat solves these copies in 154k to 237k conflicts, so the budget unit and floor account for most of the random-circuits distance. A second difference found on the way: our pass stops at the first derived unit (`eliminate.rs:313-316` on main), kissat flushes the unit and continues (`eliminate.c:490-495`); not yet tested separately.
+
+Production version as an opt-in switch, branch `elimbudget` at `5e30906` (`--eliminate-kissat-budget`; binary `/tmp/review-bins/sat-solver-elimbudget-5e30906`, sha256 `793f74fc…`): the round's limit becomes a count of attempted resolution pairs, checked between candidates, no tick limit and no skip. Without the switch the search is unchanged (identical decisions, propagations and ticks at 30,000 conflicts on the xor-chain copy). With it, random-circuits copy 1 solves at 383,526 conflicts (default 724,809), 8 rounds, 1,070 variables eliminated.
+
+**Screen S4, fixed now:** arm `elimkb` = that binary with `--eliminate-kissat-budget --tick-limit 5300000000`, copies 11 to 14, `base` from S1, same forwarding rule as S1. It runs after the G1 confirmation part.
