@@ -9,3 +9,46 @@ Registered before running the solver, 2026-11-24 20:32 CET. Host commit `68f767f
 **Breadth probe.** Screen the original-order `dev-hard` members with at most 50,000 manifest clauses and at most 20,000 manifest variables, reporting denominator and family concentration. This is a development-set coverage census, not independent confirmation. Do not run a long CDCL baseline again on every census miss; do not count a linear contradiction as a solve without a checked proof. No native Rust port unless the data justify a subsequent test. Report measurement and verification time separately.
 
 **Pre-scoring clarification (20:38, after the queued target run, before reading its results).** Reviewer identified an ambiguity in the ratio. Report all three: median of paired candidate / fastest conventional solver per copy, ratio of candidate median / fastest conventional solver median, and maximum per-copy ratio. Treat genuine wall timeouts as exactly 20 s, not teardown duration; incomplete or invalid rows do not establish a lower bound; require a complete 5×arm cohort and manifest status match. Award no strong result if the different readings disagree. Separate a second one-worker, CPU-pinned 5 s comparison on all 20 target copies, with submitted proofs retained and checked only after timing, using the same rule capped at 5 s. This is a prospective independent measurement check, not a replacement for the first lane. General system activity remains possible; no idle-machine headline claim.
+
+## Result: a large but narrow search advantage
+
+On the 20 target cells the probe produced 5 checked SAT models and 15 `unsat_proof_verified` refutations. All 60 conventional solver runs timed out. These are four distinct competition formulas selected from a historical Kissat-timeout set, not 20 independent problems. A much stronger control: **the same CryptoMiniSat binary returned an answer on 20/20 with Gaussian matrices, and finished 0/20 after changing only the matrix limit to zero**. Its 15 no-proof UNSAT timings are `unsat_unchecked`; the probe's independent proof on each identical input does not certify a CMS proof. The prize is in the reasoning, not beating CMS: on UNSAT it ran faster without proof generation than the certifying Python pipeline.
+
+| Arm, 20 s per input, 13 workers | SAT solved /5 | UNSAT solved /15 | PAR-2 SAT / UNSAT / pooled (s) |
+|---|---:|---:|---|
+| Host / Kissat / CaDiCaL (each) | 0 | 0 | 40 / 40 / 40 |
+| CMS, matrices off; CMS, matrices and XOR discovery off (each) | 0 | 0 | 40 / 40 / 40 |
+| CMS, matrix autodisabling off | 5 | 15 unchecked | 0.0277 / 0.0183 / 0.0206 |
+| GF(2) model or PGPBS proof | 5 | 15 verified | 0.0278 / 0.1734 / 0.1370 |
+
+| Input | Equations / rank | Median solve s | Median solve + independent check s¹ | Median ratio to fastest conventional observed duration | Worst paired ratio |
+|---|---:|---:|---:|---:|---:|
+| xor-chain `07e851c7` | 143 / 142 | 0.1632 | 0.5819 | 0.00816 | 0.00918 |
+| xor-chain `1ba98bb5` | 111 / 110 | 0.1371 | 0.3646 | 0.00686 | 0.00727 |
+| random-graph-xorsat `9b07f26e` | 300 / 300 | 0.0283 | 0.0283 | 0.00142 | 0.00160 |
+| xor-chain `9fbd4006` | 191 / 190 | 0.2172 | 1.1314 | 0.01086 | 0.01149 |
+
+¹ UNSAT adds recorded checker wall; SAT model checking happens in the harness and is not separately clocked. The solver times already include writing the proof, not just the sub-millisecond-to-millisecond matrix step. Every baseline timed out on every copy; both ways of aggregating the median ratios coincide and all 20 per-copy comparisons clear the 10× screen. The proof files were 299–699 kB. CryptoMiniSat 5.18.0's `--maxnummatrices 0` prevents keeping the Gaussian matrices in `matrixfinder.cpp`; `--xor 0` additionally disables occurrence-based XOR discovery. Neither switch disables all Boolean simplification. Neither claim relies on estimating a completed baseline runtime beyond its cap.
+
+**Specificity.** The eight mixed controls gave 40 UNKNOWNs, no incorrect models and no solver errors. On original-order bounded-size dev-hard (63 labelled SAT, 70 labelled UNSAT), 64/133 inputs had extracted equations and 26 had rank ≥25% of the declared variables. Only **4/133** closed (1 checked SAT, 3 checked DRAT), exactly the four targets; 129 UNKNOWN. The set has 294 members overall; the other 161 were not screened. High affine rank alone is not a sufficient reason to use this as a general solver. The model finder tries only one setting of the free variables. The fixed research driver does not support every DIMACS variant in PGPBS's proof path (upstream reader rejects empty clauses and repeated/complementary literals). The independently checked cohort had no such failures; this is not production input handling.
+
+**Cost.** Five queued jobs consumed 200.25 s of machine time, 2,003.47 solver-worker seconds, 1,992.06 solver CPU seconds and 8.33 checker seconds. The 40 mixed-control probes took 1.58 s elapsed on one worker; the 133-input census took 7.03 s, including 1.38 s checker time. The expensive part was establishing how long the *controls* did not finish, not deciding whether the linear system was consistent.
+
+**Independent serial check:** 80 cells, one worker pinned to CPU 15, no inline proof checker. All 60 baseline cells again timed out (now at 5 s); all 5 SAT models verified. All 15 retained `xor` UNSAT proofs were subsequently checked against their exact input with `sat-bench check-proof`; the serial timing JSONL alone says `unsat_unchecked`, see its separate proof receipts. Respective candidate median solve seconds in the table's order were 0.1503, 0.1362, 0.0248, 0.2074; median ratios were 0.0301, 0.0272, 0.0050, 0.0415 under both median definitions. Worst per-copy ratio across all 20 was 0.04795. The same four instances satisfy both timing screens and all correctness checks. Timing lane: 302.82 s wall / 299.42 s CPU; deferred checker executions about 7.4 s in total. Other work was active on separate cores. This confirms a family-scoped search advantage; neither a 100× claim against every existing solver nor a general-purpose default change follows.
+
+## Reproduction
+
+[Driver](2026-11-24-algebra-probe.py) · [raw JSONL, serial proof receipts, actual queue commands and timing files](2026-11-24-algebra-data.tar.xz). Exact executable SHA-256: host `b0ddf49250e990e00882bd1b1cf1e08924a92e9e4b3cf01b4c568f8c35d459fa`; `sat-bench` `04c42e3fe7cf237b56d342881a03abe69f0a65b01421776418255ae73a46fefc`; `sat-scramble` `1d99c9a30385e326af2dd15660b7eb6dbe6ecca3b0b29c2732267e364075452c`; Kissat `53ff479bd7890a2448e37b7a4cb4d67741f6622723cdb0509f934ed41241787c`; CaDiCaL `702e0a9bc33d5cb40df8b4c1c6979b729c33fcd3fdcc67c36258a0921f9fad04`; drat-trim `b85e025e00784cce12619c02c003191ec0586c782fca9c302e2fe50fb9cd2ac4`; CMS `0e999ec6ce885dac16cf289739d54ef7a4948f83a98e46acbcff3770d7fd15b4`. Pinned CMS sources `857f5ea37e7b9a83557b2b2322d246669765baf5`, configured `-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSTATIC_BINARY=OFF -DNOCADICAL=ON -DENABLE_TESTING=OFF`, Fedora GMP 6.3.0. `uv run --no-project` used for Python. Archive contains the seven full arm templates, timeout, CPU affinity and `--stat` flags. For each manifest hash `h`, validate SHA-256 against the compressed pool file, then:
+
+```sh
+xz -dc benchmarks/gbd/pool-v2/dev/$h.cnf.xz > /dev/shm/$h.cnf
+target/release/sat-scramble /dev/shm/$h.cnf seed=2101 > /dev/shm/$h-2101.cnf
+git clone https://github.com/rebryant/pgpbs-artifact /dev/shm/pgpbs
+git -C /dev/shm/pgpbs checkout --detach 15e66b90873061e80cbb1c908a38b511c49f71e8
+uv run --no-project docs/experiments/2026-11-24-algebra-probe.py \
+    /dev/shm/pgpbs/src /dev/shm/$h-2101.cnf /dev/shm/$h-2101.drat
+# For exit 20:
+target/release/sat-bench check-proof /dev/shm/$h-2101.cnf /dev/shm/$h-2101.drat
+```
+
+Repeat the stated seeds using the archive's templates (substitute local directories); `sat-scramble` echoes its input pathname into a comment, so a different source path changes the byte hash, not the clauses. The original `/tmp/algebra-prize` cwd used `source/$h.cnf` as its scramble argument. Archive results are not regenerated from a solver's self-reported status.
