@@ -25,8 +25,8 @@ pub struct Config {
     pub rephase_int: u64,
     /// Rephase, and record best phases, in stable mode only (Kissat's behaviour).
     pub rephase_stable_only: bool,
-    /// In the second and fourth of every eight focused intervals decide with the initial
-    /// phase and its inverse instead of saved phases (Kissat's behaviour).
+    /// In the second and fourth of every eight focused intervals decide true, then false,
+    /// instead of saved phases (Kissat's initial phase and its inverse; Kissat's behaviour).
     pub focused_phase_cycle: bool,
     /// Start the walk from the decision phases (target, then saved) and import its result
     /// only when it improved on that start (Kissat's behaviour).
