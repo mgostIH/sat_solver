@@ -979,12 +979,20 @@ impl Solver {
     /// position is in `2..len`. Splitting off the first two leaves the scan
     /// positions within the remaining slice.
     fn propagate(&mut self) -> Option<ClauseRef> {
-        self.propagate_inner::<false>(&mut lucky::LuckyBudget::unlimited())
+        let mut budget = lucky::LuckyBudget::unlimited();
+        if self.config.retain_satisfied_watch {
+            self.propagate_inner::<false, true>(&mut budget)
+        } else {
+            self.propagate_inner::<false, false>(&mut budget)
+        }
     }
 
     /// A limited invocation may leave temporary watches incomplete on budget
     /// exhaustion. It is only used by lucky, which restores its snapshot.
-    fn propagate_inner<const LIMITED: bool>(&mut self, budget: &mut lucky::LuckyBudget) -> Option<ClauseRef> {
+    fn propagate_inner<const LIMITED: bool, const RETAIN: bool>(
+        &mut self,
+        budget: &mut lucky::LuckyBudget,
+    ) -> Option<ClauseRef> {
         let mut conflict = None;
         while self.qhead < self.trail.len() {
             if LIMITED && !budget.spend(1) {
@@ -1033,13 +1041,14 @@ impl Solver {
                     unreachable!("long watch on a short clause");
                 };
                 debug_assert!(!rest.is_empty());
-                if *first == false_lit {
+                let swapped = *first == false_lit;
+                if swapped {
                     std::mem::swap(first, second);
                 }
                 debug_assert_eq!(*second, false_lit);
-                let first = *first;
-                let kept = Watch::long(first, cref);
-                if first != w.blocker && self.vals[first.code()] > 0 {
+                let other = *first;
+                let kept = Watch::long(other, cref);
+                if other != w.blocker && self.vals[other.code()] > 0 {
                     ws[j] = kept;
                     j += 1;
                     continue;
@@ -1047,58 +1056,84 @@ impl Solver {
                 // The saved cursor is always in 2..clause length, or 2 when disabled.
                 let (before, after) = rest.split_at_mut(start - 2);
                 let rest_len = before.len() + after.len();
-                for (offset, slot) in after.iter_mut().enumerate() {
-                    if LIMITED && !budget.spend(1) {
-                        return Some(ClauseRef::NONE);
-                    }
-                    let candidate = *slot;
-                    if self.vals[candidate.code()] >= 0 {
-                        *second = candidate;
-                        *slot = false_lit;
-                        self.stats.watch_replacement_probes += (offset + 1) as u64;
-                        if saved {
+                // On the default path, move the replacement directly from the scan.
+                // Break out only when the optional rule can safely keep the old pair.
+                let can_retain = |lit: Lit, val: i8| {
+                    RETAIN && val > 0 && self.level[lit.var().index()] <= self.level[p.var().index()]
+                };
+                let blocked = 'scan: {
+                    for (offset, slot) in after.iter_mut().enumerate() {
+                        if LIMITED && !budget.spend(1) {
+                            return Some(ClauseRef::NONE);
+                        }
+                        let candidate = *slot;
+                        let value = self.vals[candidate.code()];
+                        if value >= 0 {
                             let next = if start + offset + 1 == rest_len + 2 { 2 } else { start + offset + 1 };
-                            self.db.set_saved_position(cref, next);
+                            if can_retain(candidate, value) {
+                                break 'scan Some((candidate, offset + 1, next));
+                            }
+                            *second = candidate;
+                            *slot = false_lit;
+                            self.stats.watch_replacement_probes += (offset + 1) as u64;
+                            if saved {
+                                self.db.set_saved_position(cref, next);
+                            }
+                            let target = &mut self.watches[candidate.code()];
+                            if LIMITED && target.len() == target.capacity() && !budget.spend(target.len() as u64) {
+                                return Some(ClauseRef::NONE);
+                            }
+                            target.push(kept);
+                            continue 'next_watch;
                         }
-                        if LIMITED
-                            && self.watches[candidate.code()].len() == self.watches[candidate.code()].capacity()
-                            && !budget.spend(self.watches[candidate.code()].len() as u64)
-                        {
+                    }
+                    for (offset, slot) in before.iter_mut().enumerate() {
+                        if LIMITED && !budget.spend(1) {
                             return Some(ClauseRef::NONE);
                         }
-                        self.watches[candidate.code()].push(kept);
-                        continue 'next_watch;
-                    }
-                }
-                // Wrap only for saved-position scans. Each candidate is visited at most once.
-                for (offset, slot) in before.iter_mut().enumerate() {
-                    if LIMITED && !budget.spend(1) {
-                        return Some(ClauseRef::NONE);
-                    }
-                    let candidate = *slot;
-                    if self.vals[candidate.code()] >= 0 {
-                        *second = candidate;
-                        *slot = false_lit;
-                        self.stats.watch_replacement_probes += (rest_len + offset + 3 - start) as u64;
-                        self.db.set_saved_position(cref, offset + 3);
-                        if LIMITED
-                            && self.watches[candidate.code()].len() == self.watches[candidate.code()].capacity()
-                            && !budget.spend(self.watches[candidate.code()].len() as u64)
-                        {
-                            return Some(ClauseRef::NONE);
+                        let candidate = *slot;
+                        let value = self.vals[candidate.code()];
+                        if value >= 0 {
+                            let probes = rest_len + offset + 3 - start;
+                            if can_retain(candidate, value) {
+                                break 'scan Some((candidate, probes, offset + 3));
+                            }
+                            *second = candidate;
+                            *slot = false_lit;
+                            self.stats.watch_replacement_probes += probes as u64;
+                            self.db.set_saved_position(cref, offset + 3);
+                            let target = &mut self.watches[candidate.code()];
+                            if LIMITED && target.len() == target.capacity() && !budget.spend(target.len() as u64) {
+                                return Some(ClauseRef::NONE);
+                            }
+                            target.push(kept);
+                            continue 'next_watch;
                         }
-                        self.watches[candidate.code()].push(kept);
-                        continue 'next_watch;
                     }
+                    None
+                };
+                if let Some((blocker, probes, next)) = blocked {
+                    // Backtracking below the blocker's level also undoes the falsification.
+                    if swapped {
+                        std::mem::swap(first, second);
+                    }
+                    self.stats.watch_replacement_probes += probes as u64;
+                    if saved {
+                        self.db.set_saved_position(cref, next);
+                    }
+                    ws[j] = Watch::long(blocker, cref);
+                    j += 1;
+                    self.stats.retained_satisfied_watches += 1;
+                    continue 'next_watch;
                 }
                 self.stats.watch_replacement_probes += rest_len as u64;
                 ws[j] = kept;
                 j += 1;
-                if self.vals[first.code()] < 0 {
+                if self.vals[other.code()] < 0 {
                     conflict = Some(cref);
                     break;
                 }
-                self.assign(first, cref);
+                self.assign(other, cref);
             }
             // Each visited watch costs one unit, including the conflicting watch.
             // No work-limit checks occur inside this loop.
@@ -2887,6 +2922,77 @@ mod tests {
             assert!(s.propagate().is_some());
             assert_eq!(s.stats.work_extra, initial.saturating_add(2));
         }
+    }
+
+    #[test]
+    fn retained_satisfied_replacement_does_not_hide_a_unit_after_backtracking() {
+        let mut s = Solver::new(Config { retain_satisfied_watch: true, ..Config::baseline() });
+        let [a, b, c] = [0, 1, 2].map(|v| Var::from_index(v).positive());
+        s.add_clause(&[a, b, c]);
+        let cref = s.watches[a.code()][0].cref();
+        s.new_decision_level();
+        s.assign(c, ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        s.new_decision_level();
+        s.assign(!a, ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        assert_eq!(s.stats.retained_satisfied_watches, 1);
+        assert_eq!(s.db.lits(cref), &[a, b, c]);
+        assert_eq!(s.watches[a.code()][0].blocker, c);
+        assert!(s.watches[c.code()].is_empty());
+        s.cancel_until(0);
+        s.new_decision_level();
+        s.assign(!c, ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        s.new_decision_level();
+        s.assign(!a, ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        assert_eq!(s.value(b), 1);
+        assert_eq!(s.reason[b.var().index()], cref);
+    }
+
+    #[test]
+    fn retained_blocker_can_be_queued_at_the_same_level_on_a_wrapped_scan() {
+        let mut s =
+            Solver::new(Config { retain_satisfied_watch: true, watch_saved_position: true, ..Config::baseline() });
+        let n = SAVED_POSITION_MIN_LEN as i32;
+        let clause = lits(&(1..=n).collect::<Vec<_>>());
+        s.add_clause(&clause);
+        let cref = s.watches[clause[0].code()][0].cref();
+        s.db.set_saved_position(cref, clause.len() - 1);
+        s.add_clause(&lits(&[-n]));
+        let d = n + 1;
+        s.add_clause(&lits(&[-d, -1]));
+        s.add_clause(&lits(&[-d, 3]));
+        s.new_decision_level();
+        s.assign(lits(&[d])[0], ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        assert_eq!(s.stats.retained_satisfied_watches, 1);
+        assert_eq!(s.stats.watch_replacement_probes, 2);
+        assert_eq!(s.db.saved_position(cref), 3);
+        assert_eq!(s.db.lits(cref), clause);
+    }
+
+    #[test]
+    fn conflict_after_a_move_and_retention_keeps_the_untouched_tail() {
+        let mut s = Solver::new(Config { retain_satisfied_watch: true, ..Config::baseline() });
+        // When a is falsified the first watch moves, the second stays, the
+        // third conflicts. The last binary is still needed after rollback.
+        for clause in [&[1, 2, 3][..], &[1, 4, 5], &[1, 6], &[1, 7], &[-8, -1], &[-8, -6]] {
+            s.add_clause(&lits(clause));
+        }
+        s.new_decision_level();
+        s.assign(lits(&[5])[0], ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        s.new_decision_level();
+        s.assign(lits(&[8])[0], ClauseRef::NONE);
+        assert!(s.propagate().is_some());
+        assert_eq!(s.stats.retained_satisfied_watches, 1);
+        s.cancel_until(0);
+        s.new_decision_level();
+        s.assign(lits(&[-1])[0], ClauseRef::NONE);
+        assert!(s.propagate().is_none());
+        assert_eq!(s.value(lits(&[7])[0]), 1);
     }
 
     #[test]

@@ -229,6 +229,9 @@ struct Args {
     /// Resume long-clause watch replacement scans at their saved positions.
     #[arg(long)]
     watch_saved_position: bool,
+    /// Experimental: retain a falsified watch when its replacement is already satisfied.
+    #[arg(long)]
+    retain_satisfied_watch: bool,
     #[arg(long, default_value_t = 0.0)]
     random_freq: f64,
     /// Value tried first for a variable that has no saved phase yet.
@@ -351,6 +354,7 @@ fn config(args: &Args) -> Config {
         eliminate: switch(args.eliminate, args.no_eliminate, defaults.eliminate),
         vivify_int: if args.no_vivify { 0 } else { defaults.vivify_int },
         watch_saved_position: args.watch_saved_position,
+        retain_satisfied_watch: args.retain_satisfied_watch,
         random_var_freq: args.random_freq,
         initial_phase: args.initial_phase.unwrap_or(defaults.initial_phase),
         seed: args.seed,

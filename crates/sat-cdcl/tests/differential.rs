@@ -80,6 +80,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("randec", Config { randec: true, ..Config::baseline() }),
         ("congruence", Config { congruence: true, subsume: false, ..Config::baseline() }),
         ("all-passes", all_passes.clone()),
+        ("all-passes-retain", Config { retain_satisfied_watch: true, ..all_passes.clone() }),
         ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
         (
             "all-passes-kissat-vmtf",
@@ -220,6 +221,10 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("stress", stress.clone()),
         ("shrink-stress", Config { shrink: true, ..stress.clone() }),
         ("saved-position", Config { watch_saved_position: true, ..stress.clone() }),
+        (
+            "retain-satisfied-watch",
+            Config { retain_satisfied_watch: true, watch_saved_position: true, ..stress.clone() },
+        ),
         ("shrink-tiers", Config { shrink: true, tier2: 3, ..stress.clone() }),
         ("tiers", Config { tier2: 3, ..stress.clone() }),
         ("stress-luby", Config { restart: RestartPolicy::Luby { unit: 1 }, ..stress }),

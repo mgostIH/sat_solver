@@ -156,7 +156,7 @@ impl Solver {
                 }
                 self.new_decision_level();
                 self.assign(Var::from_index(v as u32).lit(positive), ClauseRef::NONE);
-                if let Some(conflict) = self.propagate_inner::<true>(&mut budget) {
+                if let Some(conflict) = self.propagate_inner::<true, false>(&mut budget) {
                     complete = false;
                     aborted = conflict.is_none();
                     break;
@@ -286,7 +286,7 @@ mod tests {
         solver.new_decision_level();
         solver.assign(!x, ClauseRef::NONE);
         let mut budget = LuckyBudget::new(&solver, 5);
-        assert_eq!(solver.propagate_inner::<true>(&mut budget), Some(ClauseRef::NONE));
+        assert_eq!(solver.propagate_inner::<true, false>(&mut budget), Some(ClauseRef::NONE));
         assert_eq!(budget.remaining, 0);
     }
 

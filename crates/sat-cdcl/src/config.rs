@@ -128,6 +128,8 @@ pub struct Config {
     pub shrink: bool,
     /// Resume long-clause replacement scans at their previous position (changes search trajectory).
     pub watch_saved_position: bool,
+    /// Cache a satisfied replacement as blocker instead of moving the watch (CaDiCaL).
+    pub retain_satisfied_watch: bool,
     /// Probability of *attempting* a random decision (MiniSat semantics): a heap
     /// slot is drawn uniformly, and if that variable is already assigned the
     /// decision falls back to VSIDS. 0 disables random decisions.
@@ -278,6 +280,7 @@ impl Config {
             reduce_fraction_growth: false,
             shrink: true,
             watch_saved_position: false,
+            retain_satisfied_watch: false,
             random_var_freq: 0.0,
             seed: 0,
             initial_phase: false,
