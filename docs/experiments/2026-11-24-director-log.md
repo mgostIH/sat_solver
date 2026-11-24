@@ -496,3 +496,7 @@ S11 (queued after S10): `sweepgather` at floor 1M and at floor 100k, against B2.
 - an arm with net ≥ +6 and tick geo ≤ 1.10 for SAT and UNSAT gets a wall-clock default gate (after review, the proof lane and tests);
 - otherwise `sweepgather` is merged as the opt-in implementation if net ≥ +6 at either floor, since it then beats main's `--sweep` (+2 in S8b);
 - otherwise both stay as they are.
+
+## 18:02 sweepgather review: correct, no blockers
+
+Review round 5 on `a09d73f`: all four worst cases from rounds 1 to 4 stay bounded per round. Dense expansions keep the hard caps. Rejected wide clauses and satisfied occurrences consume the separate extraction allowance, overshooting by at most 4,096 ticks. Flips consume the mini budget. The index build stays outside both, charged to global work. One suggestion, now done (`81183bc`): a test that tells the split budget from the shared one. With a floor of 20 ticks, extraction plus setup use the whole budget, and a query still runs. 27 sweep tests pass; workspace tests are queued.
