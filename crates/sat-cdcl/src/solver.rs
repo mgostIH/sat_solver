@@ -2040,11 +2040,13 @@ impl Solver {
             self.vmtf.reset_cursor();
         }
         self.stats.mode_switches += 1;
-        // Kissat (`decide.c`): the second and fourth of every eight focused intervals
-        // decide with the initial phase and its inverse instead of saved phases.
+        // Kissat (`decide.c:178-187`): the second and fourth of every eight focused
+        // intervals decide with Kissat's initial phase (`phase=1`, true) and its inverse
+        // instead of saved phases. The signs are Kissat's, not `initial_phase`: with
+        // ours (false first) the rule screened +1, with Kissat's +10 (screen S10).
         self.forced_phase = match (self.stats.mode_switches >> 1) & 7 {
-            1 if self.config.focused_phase_cycle && !self.stable => Some(self.config.initial_phase),
-            3 if self.config.focused_phase_cycle && !self.stable => Some(!self.config.initial_phase),
+            1 if self.config.focused_phase_cycle && !self.stable => Some(true),
+            3 if self.config.focused_phase_cycle && !self.stable => Some(false),
             _ => None,
         };
     }
@@ -2490,12 +2492,13 @@ mod tests {
         let config = Config { focused_phase_cycle: true, initial_phase: false, ..Config::baseline() };
         let mut solver = Solver::new(config);
         solver.add_clause(&lits(&[1, 2]));
-        solver.phase[0] = true;
+        solver.phase[0] = false;
         assert!(!solver.stable);
         assert_eq!(solver.forced_phase, None);
         // Switches alternate stable, focused, ...; focused intervals are numbered 0, 1, 2, ...
-        // Interval 1 (after switch 2) decides the initial phase, interval 3 (after switch 6) its inverse.
-        let expected = [None, Some(false), None, None, None, Some(true), None, None];
+        // Interval 1 (after switch 2) decides true, interval 3 (after switch 6) false,
+        // whatever `initial_phase` is.
+        let expected = [None, Some(true), None, None, None, Some(false), None, None];
         for (switch, &forced) in expected.iter().enumerate() {
             solver.switch_mode();
             assert_eq!(solver.forced_phase, forced, "after switch {}", switch + 1);
@@ -2503,14 +2506,14 @@ mod tests {
                 assert!(!solver.stable);
                 assert_eq!(solver.branch_phase(0), forced);
             } else {
-                assert!(solver.branch_phase(0));
+                assert!(!solver.branch_phase(0));
             }
         }
         // Sixteen switches later the cycle repeats.
         for _ in 0..10 {
             solver.switch_mode();
         }
-        assert_eq!(solver.forced_phase, Some(false));
+        assert_eq!(solver.forced_phase, Some(true));
     }
 
     #[test]
