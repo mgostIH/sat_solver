@@ -60,3 +60,22 @@ target/release/sat-bench check-proof INPUT.cnf /tmp/new.drat
 ```
 
 `scripts/cnf-mod3.py --linear --host HOST INPUT PROOF` also tries arbitrary overlapping signed exactly-one equations over GF(3). Neither wrapper is the default. A [native counting prefilter](docs/experiments/cnf-hour-router.md) avoids Python startup on ordinary misses; a [VeriPB certificate producer](docs/experiments/cnf-hour-pb.md) is available for consumers accepting arithmetic rather than clausal proofs. [Evidence and limits](docs/experiments/2026-11-24-cnf-hour.md).
+
+### Optional single-worker portfolio
+
+The portfolio uses a native prefilter to send pure parity to a checked model/proof path and counting hints to the original-CNF certificate engine. Everything else runs the same Rust host. On a **3-second development screen** it decided 362/550 case-orders versus 350/349 for two identical hosts, with 5.3–5.5% lower PAR-2. All models and all selected/new UNSAT proof obligations checked. This was not the long default-promotion gate; gains were concentrated in a few families. [Protocol, results, proof coverage and limitations](docs/experiments/cnf-plus-combined.md).
+
+On Linux, with `cc`, `make`, `git`, `unzip`, and `uv`, the following builds an isolated directory. The script checks the dense archive SHA-256 and exports only the pinned PGPBS revision, not modifications to its checkout. No Cargo feature, system installation, or network access is needed by the builder itself.
+
+```sh
+cargo build --release -p sat-cli -p sat-bench
+curl -fL https://zenodo.org/api/records/24443907/files/dense-solver-v0.0.4.zip/content -o /tmp/dense-0.0.4.zip
+git init -q /tmp/pgpbs-src
+git -C /tmp/pgpbs-src fetch --depth 1 https://github.com/rebryant/pgpbs-artifact 15e66b90873061e80cbb1c908a38b511c49f71e8
+scripts/build-cnf-portfolio.sh /tmp/dense-0.0.4.zip /tmp/pgpbs-src target/release/sat-solver /tmp/cnf-portfolio
+/tmp/cnf-portfolio/sat-portfolio INPUT.cnf /tmp/fresh-portfolio.drat
+# Exit 20: verify the artifact on the same input, or use sat-bench run --proof-check.
+target/release/sat-bench check-proof INPUT.cnf /tmp/fresh-portfolio.drat
+```
+
+For the standalone, polarity-independent capacity path with **no external detector**, run `uv run --no-project scripts/cnf-hint.py --discover --host "$PWD/target/release/sat-solver" INPUT.cnf FRESH.drat`. [Independent register-allocation transfer](docs/experiments/cnf-plus-allocation.md). Both interfaces are one-shot; do not use their prepasses for incremental assumptions.
