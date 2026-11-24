@@ -500,3 +500,26 @@ S11 (queued after S10): `sweepgather` at floor 1M and at floor 100k, against B2.
 ## 18:02 sweepgather review: correct, no blockers
 
 Review round 5 on `a09d73f`: all four worst cases from rounds 1 to 4 stay bounded per round. Dense expansions keep the hard caps. Rejected wide clauses and satisfied occurrences consume the separate extraction allowance, overshooting by at most 4,096 ticks. Flips consume the mini budget. The index build stays outside both, charged to global work. One suggestion, now done (`81183bc`): a test that tells the split budget from the shared one. With a floor of 20 ticks, extraction plus setup use the whole budget, and a query still runs. 27 sweep tests pass; workspace tests are queued.
+
+## 18:17 S10: kissat's forced signs +9 over ours, +10 over the default; to a gate
+
+Ticks 5.3e9, copies 11 to 14, base B2 (`runs/screen-S10-2026-11-24-s1*.jsonl`):
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−), p | SAT / UNSAT tick geo | SAT / UNSAT PAR-2 |
+|---|---|---|---|---|---|---|---|
+| `fpc` (our signs) | −1 | 0 | +2 | 0 | +1 (34/33) | 0.936 / 1.013 | 0.867 / 1.070 |
+| `fpc-ksign` | +9 | −3 | +2 | +2 | **+10** (38/28), 0.27 | 0.974 / 1.005 | 0.870 / 0.966 |
+| `fpc-ksign` vs `fpc` | +10 | −3 | 0 | +2 | +9 (38/29), 0.33 | 1.046 / 0.993 | 0.998 / 0.901 |
+
+With kred as the default, our signs are worth +1 (S1 had +11 on the old default). By the amended 17:54 rule:
+- the kissat signs replace ours (+9 ≥ +4);
+- `fpc-ksign` qualifies for a default gate (+10 ≥ +6, tick geo 0.97 / 1.01).
+
+Families: multiplier-circuits +4 and equivalence-chain −3. Against our signs, crafted-cec +5.
+
+Branch `fpcsign` `b8cf4c2` (sha256 e1f83fd3…):
+- forced signs are true, then false (kissat `decide.c:178–187` with `phase=1`), independent of `initial_phase`;
+- the unit test is updated, and the config doc says so;
+- its `--focused-phase-cycle` search equals the screened scratch binary (same decisions and ticks at 40k conflicts on two instances).
+
+Workspace tests are queued at priority 1, and review is requested. The gate (G3) is planned once S11 is in, so that sweeping can share it if it qualifies.
