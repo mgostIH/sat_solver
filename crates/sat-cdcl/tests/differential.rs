@@ -66,6 +66,15 @@ fn configs() -> Vec<(&'static str, Config)> {
     vec![
         ("default", Config::default()),
         ("default-without-congruence", Config { congruence: false, ..Config::default() }),
+        (
+            "default-without-kissat-reduce",
+            Config {
+                reduce_kissat_used: false,
+                reduce_sqrt_interval: false,
+                reduce_fraction_growth: false,
+                ..Config::default()
+            },
+        ),
         ("baseline", Config::baseline()),
         ("lucky", Config { lucky: true, ..Config::baseline() }),
         ("randec", Config { randec: true, ..Config::baseline() }),

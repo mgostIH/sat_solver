@@ -191,7 +191,8 @@ impl RestartPolicy {
 impl Default for Config {
     /// The recommended configuration: [`Config::baseline`] plus the techniques that passed
     /// a promotion gate (`docs/experiments/2026-11-23-default-promotion.md`; congruence
-    /// closure: `docs/experiments/2026-11-23-congruence-default.md`).
+    /// closure: `docs/experiments/2026-11-23-congruence-default.md`; kissat's learnt-clause
+    /// reduction rules: `docs/experiments/2026-11-24-director-log.md`, gate G2).
     fn default() -> Config {
         Config {
             lucky: true,
@@ -203,6 +204,9 @@ impl Default for Config {
             substitute: true,
             congruence: true,
             eliminate: true,
+            reduce_kissat_used: true,
+            reduce_sqrt_interval: true,
+            reduce_fraction_growth: true,
             ..Config::baseline()
         }
     }
