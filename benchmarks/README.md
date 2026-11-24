@@ -98,6 +98,10 @@ tail -n +2 benchmarks/sets/dev-hard.tsv | cut -f1 | while read -r h; do ln -sfn 
   Screens and races select candidates; they do not promote defaults. Promotion
   is the wall-clock non-inferiority gate in AGENTS.md (`dev-race` 20 s on four
   copies, `dev-confirm` 100 s on two, twin incumbent arm, `screen-compare.py --wall`).
+  Adjudicate with `--wall --gate --twin NAME` and pass only the registered timing JSONLs.
+  Exit 0 means all selected arms passed, 1 a completed comparison failed a criterion, and
+  2 the run or inputs were invalid (no candidate verdict). Check the registered copy IDs:
+  a copy absent from every input file cannot be detected from the records alone.
 - The current promotion policy is authoritative in [AGENTS.md, Promoting defaults](../AGENTS.md#promoting-defaults-since-the-2026-11-23-review).
   `sat-bench confirm` is the older statistical confirmation analysis, not the
   parity gate. It requires complete primary and control cohorts, fixed seeds
