@@ -1,0 +1,12 @@
+--- a/src/base/check.cpp
++++ b/src/base/check.cpp
+@@ -31,7 +31,8 @@
+   Flush();
+   if (d_abort)
+   {
+-    abort();
++    // Batch checker: a rejected input stays a failure, not a desktop crash.
++    std::_Exit(EXIT_FAILURE);
+   }
+   else
+   {
