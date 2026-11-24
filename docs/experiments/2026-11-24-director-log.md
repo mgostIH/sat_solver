@@ -349,3 +349,20 @@ S7 (queued, priority 3 behind ElimParity's five-copy job): scratch branch `sweep
 ElimParity's five-copy solve job (`/tmp/ElimPort/secondary.jsonl`, 110 s cap, wall seconds under shared load): random-circuits 303480ca: default 2 of 5 (50, 54 s), port 5 of 5 (10 to 40 s), kissat 5 of 5 (3.1 to 4.4 s). Test-configuration 65138afd (UNSAT, unchecked): default 1.4 to 3.0 s, port 1.6 to 8.4 s, kissat 1.9 to 13.3 s. The port is the elimination schedule random-circuits needs, and that family is still 3 to 10 times slower than kissat with it.
 
 Gate G2 again, fpc on top of kred (the question now that kred is default): dev-race +7 (47/40, p = 0.52), dev-confirm −8 (4/12, worse p = 0.038; copy 1003 0/9). The confirm losses are satisfiable runs that kred solves in 13 to 88 s; hamiltonian-cycle ef64bc4d and school-timetabling bcd753d0 lose on both copies. FpcLong (spawned 16:23) checks the premise on five copies with kissat's constant-phase intervals ablated, and stops early if the losses are noise near the limit.
+
+## 16:51 S7: kissat-shaped sweep environments +21 against the default, but fail the tick-time line; the cost is the 1M-tick floor on trivial runs
+
+Ticks 5.3e9, copies 11 to 14, base B2 (default with kred). `runs/screen-S7-2026-11-24-s1*.jsonl`:
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−), p | SAT / UNSAT tick geo | SAT / UNSAT PAR-2 |
+|---|---|---|---|---|---|---|---|
+| `--sweep` (main) | −1 | +2 | +8 | +3 | +12 (40/28), 0.18 | 1.128 / 1.102 | 0.883 / 0.868 |
+| `sweepenv` | −2 | +10 | +5 | +8 | **+21** (45/24), 0.015 | 1.189 / 1.113 | 0.799 / 0.931 |
+| `sweepenv-nocap` | −3 | +10 | +5 | +8 | +20 (45/25), 0.022 | 1.187 / 1.107 | 0.804 / 0.929 |
+| `sweepenv` vs `--sweep` | −1 | +8 | −3 | +5 | +9 (40/31), 0.34 | 1.040 / 1.013 | 0.901 / 1.076 |
+
+Families: multiplier-circuits +6, xor-chain +4, hamiltonian +4. Against the rules fixed at 16:21: no arm goes to a default gate (tick geo 1.19 > 1.10), and `sweepenv` does not replace our sweeping (+9 but tick cost 1.04, not lower). Removing the query cap adds nothing at this budget.
+
+Where the tick-time cost sits (geo ratio of `sweepenv` to base by base ticks, commonly solved): SAT 2.4 to 2.5 at 1e4 to 1e5 ticks, 1.86 at 1e6, 1.21 at 1e7, 1.10 at 1e8, **0.76 at 1e9**; UNSAT 2.1 to 2.3 below 1e6, about 1.0 to 1.1 above, 0.9 at 1e8. On 68fb9e86 (231 variables, solved after 1 conflict) the preprocessing sweep at conflict 0 spends 1.60M ticks against 0.30M for the whole default run: the budget floor `sweep_min_effort` = 1M ticks, the same floor as kissat's (kimits.h `mineffort` 10M reference × 100‰), applied before any search. In wall time this is milliseconds; in a tick screen's geometric mean it is a factor of 2 to 6 on 109 of 197 commonly solved runs under 2M ticks.
+
+S8 (queued, priority 2, ahead of new diagnosis): `sweepenv` with `--sweep-min-effort 0` and `100000`, same copies and base. Rule fixed now: an arm with pooled net ≥ +6 against base and tick geo ≤ 1.10 for SAT and UNSAT goes to a review and a wall-clock gate as the new default with sweeping on. If both arms keep net ≥ +6 but miss the geo line only through runs under 1e6 ticks, the best arm gets a 20 s wall-clock screen on copies 11 to 14 before any gate. Otherwise sweeping stays opt-in and `sweepenv` is kept as the better opt-in after review.
