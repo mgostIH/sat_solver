@@ -386,3 +386,81 @@ env -u SAT_BVE_RESEARCH target/release/sat-solver --conflicts 200000 --time-limi
 ```
 
 The actual `sat-bench run` template for each arm was `/tmp/ElimParity/follow-wrapper.sh horizon ARM {input}` or `... solve ARM {input}` with `--instances /tmp/ElimParity/follow-input --timeout 120 --jobs 1 --out /tmp/ElimParity/follow-{horizon,solve}.jsonl`. The wrapper runs the corresponding command above with `set -o pipefail`, tees stdout to `/tmp/ElimParity/follow-{horizon,solve}/COPY-ARM.log`, and returns `${PIPESTATUS[0]}`. Raw logs and wrappers are scratch; committed JSONL and TSV contain the checked outcomes and extracted trace information. `--proof-check` was not requested because these ten instances are SAT and every reported solve was model-checked. No builds, tests or benchmarks beyond those named above were run as verification.
+
+## ElimPort: diagnosing the Kissat-budget port, 2026-11-24
+
+**Hypothesis:** on `test-configuration` 65138afd copy 13, the port's excessive BVE and conflict count reflect a restriction or scheduling difference from Kissat, not simply effort. Compare port commit `fbdf642` (`--eliminate-kissat-budget`) with Kissat 4.0.4, then intervene one mechanism at a time. Measure 50,000-conflict per-round counters on this copy, random-circuits `303480ca` s13 and argumentation `8b31606e` s13; compare each solver at the same horizon, except any early solve or wall cap explicitly marked. Check five copies each of 65138afd and 303480ca at a fixed horizon and to solve, 2,000,000-conflict cap, with independently model-checked SAT and unchecked UNSAT marked. Copies s11–s14 are the existing suite renamings; s15 is a fresh polarity-preserving scramble of s11 using seed 15. The shared machine uses the queue for multiprocess jobs and one unlocked process otherwise. Single changes are scratch-only; production port remains owned by the director.
+
+We will check reference forward-subsumption, gate extraction and inner-round ablations as well as source-level score, bound counting, clause-size and unit handling. Observing a difference in end-of-run counters alone is not a mechanism; any inference needs a matched-budget counter or targeted intervention. Stop when the three-instance round table and five-copy intervention comparisons are complete, or at the 90-minute time box.
+
+**Amendment at 15:47, before the replacement panel:** equal-horizon replay refuted the motivating 65138afd-s13 over-elimination premise. Per director instruction, cancel the pending per-copy intervention jobs and stop searching for a missing restriction. Replace them with an equal-horizon (50k, 120k conflicts) three-way counter panel: pinned `fbdf642` default, the same binary with `--eliminate-kissat-budget`, and Kissat. The additional instances are K1 discordant copies from battleship and termination-analysis, selected below. Report five-copy solve conflicts as secondary only; execute those 30 cells in one queued job with `--jobs 13`. UNSAT answers remain explicitly unchecked absent proofs. The earlier table and negative ablations remain documented rather than discarded.
+
+### Fixed-horizon round traces
+
+Port binary `fbdf642` SHA-256 `55a84a4b7e5e78775780de26e6695623dd5ebd816afb33b46aafbfb0a1fc6beb`; research instrumented port SHA-256 `a098c071785d604df507e4b662bbbafd7176dc6e79f37aebf021e6577b86f87f`; research Kissat with statistics and trace SHA-256 `2d5ddd50662959f73bb97916b2aa066e26bda4639640b0e7743c69adc5286ec4`. On all three s13 instances the research port with interventions off exactly matched the pinned port at 50,000 conflicts in decisions, propagations, ticks, eliminated variables, resolvents and work ticks. The instrumented Kissat comes from `tools/src/kissat` with `--statistics` plus this note's reference trace patch and adds counts for gate-eliminated variables and forward-subsumed clauses.
+
+Columns inside each cell are `conflicts / bound / pair budget / pair use / scheduled / tried / eliminated / resolvents / gate-eliminated / forward-subsumed`; Kissat counts use cumulative invocation budgets, and its inner rounds get separate rows. Adjacent cells align by row index, not search state. Dash denotes not applicable or no row. 65138afd uses **120,000 conflicts** (the original 50,000 table was extended after seeing little difference); 303480ca and 8b31606e use 50,000. All six runs reached those horizons with UNKNOWN. Full traces include timing/status and other fields in [the TSV](2026-11-24-ElimPort-rounds.tsv).
+
+| instance / row | port | Kissat |
+|---|---|---|
+| 65138afd / 1 | 0/0/1000000/203098/12174/12174/1933/7732/-/- | 12910/0/3418669/158949/12180/12305/1942/7761/1930/0 |
+| 65138afd / 2 | 10002/1/1000000/273554/10241/10241/968/8703/-/- | 12910/0/3418669/158949/0/0/0/0/0/0 |
+| 65138afd / 3 | 40007/2/2971326/268347/9273/9273/0/0/-/- | 25890/1/2456521/205046/10238/10307/969/8704/965/0 |
+| 65138afd / 4 | 82104/4/4410382/295862/9273/9273/27/246/-/- | 25890/1/2456521/205046/0/0/0/0/0/0 |
+| 65138afd / 5 | — | 53979/2/5333981/198129/9269/9275/2/12/0/0 |
+| 65138afd / 6 | — | 53979/2/5333981/198129/0/0/0/0/0/0 |
+| 65138afd / 7 | — | 99221/4/8692673/217729/9232/9256/18/144/0/0 |
+| 65138afd / 8 | — | 99221/4/8692673/217729/0/0/0/0/0/0 |
+| 303480ca / 1 | 0/0/1000000/1006873/2753/133/119/8488/-/- | 12574/0/1000000/1004346/2584/115/106/10726/67/542 |
+| 303480ca / 2 | 10001/1/1000000/1006860/2602/197/157/9417/-/- | 25109/1/1000000/1007107/2457/157/155/11830/56/1466 |
+| 303480ca / 3 | 40003/2/1000000/1008929/2422/202/136/8905/-/- | — |
+| 8b31606e / 1 | 0/0/1000000/289157/938/938/2/8/-/- | 14162/0/2752330/288178/954/954/1/4/0/0 |
+| 8b31606e / 2 | 10000/1/1000000/292013/936/936/175/1050/-/- | 14162/0/2752330/504929/230/230/0/0/0/0 |
+| 8b31606e / 3 | 40001/2/2232695/293744/761/761/111/888/-/- | 28398/1/2294552/290310/953/1047/213/1278/0/0 |
+| 8b31606e / 4 | — | 28398/1/2294552/544350/281/281/0/0/0/0 |
+
+At 120k on `65138afd-s13`, port/Kissat eliminate **2,928/2,931**, not 4,867/2,931: the latter comparison was between search endpoints at 298,624 and 154,780 conflicts. At 50k the counts are 2,901/2,911. This copy does not support a premise of excess port elimination at either matched horizon. Kissat attributes 1,930 of its first 1,942 and 965 of its next 969 eliminations to gates, but `--extract=0` yields 2,933 eliminated at 120,001 conflicts versus 2,931 default at 120,000; `--forward=0` yields 2,931 at 120,000, with zero forward-subsumed clauses in the default run. Thus neither reference extraction nor forward subsumption explains an alleged excess on this copy at this point. That ablation does not prove search outcomes or other copies are unaffected.
+
+On the random-circuits copy, Kissat forward-subsumes 542 and 1,466 clauses in its first two inner rounds; reference extraction-off changes 50k eliminated from 261 to 225 and forward-off to 297. Argumentation shows zero gate and zero forward-subsumed in its first two invocations; the port's 288 versus Kissat's 214 at 50k is an actual matched-horizon difference. These are descriptive counters, not matched clause databases.
+### Replacement panel: default versus port versus Kissat
+
+Selected by the requested K1 criterion from `runs/screen-K1-2026-11-24-s1*.jsonl`: battleship `2dd79829405516b6add235e8fc4732b8` s11 has Kissat `sat_verified` while `kissat-ourelim` times out; termination-analysis `5ba5f821d8f8891b41a822c9e374dc45` s13 has Kissat `unsat_unchecked` while `kissat-ourelim` times out. The latter is an unchecked UNSAT claim, not a verified result. Test configuration is `65138afdf7eb054be5131f2b0de84369` s13. All are dev-race instances.
+
+`default` and `port` are the same pinned `fbdf642` binary without and with `--eliminate-kissat-budget`. Kissat is the instrumented reference build described above. Each run was executed separately, `--conflicts 50000` or `120000` (`--conflicts=... -s` in Kissat), solver wall limit 110 s, harness 120 s, `sat-bench --jobs 1`, unlocked. Actual conflicts and verdicts are shown: UNKNOWN at the requested conflict cap is a matched observation except Kissat can overshoot by two conflicts. `unsat_unchecked` is not proof-verified and is **not** a 120k fixed-horizon observation. SAT models, if any, were independently checked. The 18 [raw records](2026-11-24-ElimPort-primary.jsonl) and [counter TSV](2026-11-24-ElimPort-primary.tsv) preserve copy SHA-256, counters and status.
+
+The two cost units are **not cross-solver comparable**. For ours the table shows `100 × eliminate_ticks / work-ticks`, deterministic instrumented work, not CPU time. For Kissat it shows the built-in CPU-process-time profile percentage (`profile.c:26–28,48–67`), nested BVE work included; coarse hundredths-of-a-second and shared-machine contention make it descriptive rather than a wall-speed comparison. The TSV retains absolute tick numerators and denominators and Kissat CPU seconds. For ours, resolvents are the built-in committed count including units. For Kissat they are instrumented sums of connected BVE resolvents plus direct derived units across its internal rounds. BVE invocations are not Kissat's internal rounds (the latter are separately in the TSV).
+
+| copy | limit | arm | verdict / conflicts | eliminated | resolvents added | BVE invocations | BVE work ticks / total % or Kissat CPU % |
+|---|---:|---|---|---:|---:|---:|---:|
+| 2dd79829405516b6add235e8fc4732b8 | 50000 | default | unknown/50000 | 0 | 0 | 1 | 0.116% ticks |
+| 2dd79829405516b6add235e8fc4732b8 | 50000 | port | unknown/50000 | 78 | 468 | 3 | 0.890% ticks |
+| 2dd79829405516b6add235e8fc4732b8 | 50000 | kissat | unknown/50002 | 77 | 462 | 2 | 1.53% CPU |
+| 2dd79829405516b6add235e8fc4732b8 | 120000 | default | unknown/120000 | 0 | 0 | 1 | 0.044% ticks |
+| 2dd79829405516b6add235e8fc4732b8 | 120000 | port | unknown/120000 | 156 | 1170 | 4 | 0.603% ticks |
+| 2dd79829405516b6add235e8fc4732b8 | 120000 | kissat | unknown/120000 | 78 | 470 | 3 | 0.98% CPU |
+| 5ba5f821d8f8891b41a822c9e374dc45 | 50000 | default | unknown/50000 | 1558 | 8364 | 1 | 0.626% ticks |
+| 5ba5f821d8f8891b41a822c9e374dc45 | 50000 | port | unknown/50000 | 1812 | 10451 | 3 | 2.198% ticks |
+| 5ba5f821d8f8891b41a822c9e374dc45 | 50000 | kissat | unknown/50000 | 1652 | 9105 | 2 | 6.11% CPU |
+| 5ba5f821d8f8891b41a822c9e374dc45 | 120000 | default | unknown/120000 | 1796 | 10352 | 3 | 0.510% ticks |
+| 5ba5f821d8f8891b41a822c9e374dc45 | 120000 | port | unknown/120000 | 1868 | 11300 | 4 | 0.985% ticks |
+| 5ba5f821d8f8891b41a822c9e374dc45 | 120000 | kissat | unknown/120000 | 2030 | 14378 | 4 | 3.25% CPU |
+| 65138afdf7eb054be5131f2b0de84369 | 50000 | default | unknown/50000 | 1933 | 7732 | 1 | 2.000% ticks |
+| 65138afdf7eb054be5131f2b0de84369 | 50000 | port | unknown/50000 | 2901 | 16435 | 3 | 12.941% ticks |
+| 65138afdf7eb054be5131f2b0de84369 | 50000 | kissat | unknown/50001 | 2911 | 16465 | 2 | 3.32% CPU |
+| 65138afdf7eb054be5131f2b0de84369 | 120000 | default | unsat_unchecked/74330 | 2008 | 8322 | 2 | 1.522% ticks |
+| 65138afdf7eb054be5131f2b0de84369 | 120000 | port | unknown/120000 | 2928 | 16681 | 4 | 7.776% ticks |
+| 65138afdf7eb054be5131f2b0de84369 | 120000 | kissat | unknown/120000 | 2931 | 16621 | 4 | 2.97% CPU |
+
+
+At 50k, port/Kissat eliminated 2,901/2,911 with 16,435/16,465 resolvents on test-configuration, and 78/77 with 468/462 on battleship: close for these counters despite different schedules and implementation. Termination differs more (1,812/1,652). At 120k, test-configuration port/Kissat remain close (2,928/2,931), but battleship port/Kissat are 156/78 and termination are 1,868/2,030. The port's and reference's equality is therefore **instance- and horizon-dependent**, not general full parity. In battleship the port enters its bound-4 round at conflict 88,009 and eliminates another 78; Kissat has only entered three invocations by 120k. This is an observable scheduling/bound-state difference, not proof it caused the K1 solve flip. The 120k default test-configuration answer came at 74,330 and is unchecked; do not treat its end counters as if measured at 120k.
+
+Reference-trace neutrality was checked against pinned `tools/bin/kissat` at 50k on all three instances: actual conflicts, decisions, propagations, eliminated variables and attempted resolutions matched exactly. The original reference did not print the same `ticks` field in this build, so tick equality was not established. Port tracing was checked against pinned fbdf642 on three prior s13 instances at 50k as above; the replacement panel itself uses the pinned port directly, so no tracing instrumentation was needed for its counters.
+
+Exact commands: construct the three symlinks under `/tmp/ElimPort/selected`, then `/tmp/review-bins/sat-bench-8c7d812 run` with six solver templates `/tmp/ElimPort/primary-wrapper.sh CAP ARM {input}`, `CAP` in `{50000,120000}`, `ARM` in `{default,port,kissat}`, `--instances /tmp/ElimPort/selected --timeout 120 --jobs 1`. The wrapper invokes the pinned solver with `--conflicts CAP --time-limit 110` and the port flag for `port`, or `/tmp/ElimPort/kissat-src/build/kissat --conflicts=CAP --time=110 -s` for `kissat`; it tees unchanged stdout and returns the solver exit status. Reference source was copied from `tools/src/kissat`, [patched](2026-11-24-ElimPort-kissat.patch), configured `--statistics -s`, and built `make -j4`. The port trace build was copied from `fbdf642` and [patched in scratch](2026-11-24-ElimPort-port.patch); that patch includes unused, unverified intervention switches prepared before the director canceled interventions and is **not a production change or a recommendation**.
+### Five-copy premise replay at 120k
+
+The fixed-horizon premise was also checked on five copies using pinned port versus research Kissat, one process at a time. [Extracted results](2026-11-24-ElimPort-five-copy.tsv) include all actual conflicts. Copies s11 and s13 reach 120k in both arms: port eliminates 2,928 on each, Kissat 2,931 on each (s11 overshoots by one conflict). The other three pairs are not matched: port claims `unsat_unchecked` on s12 at 66,307 and s14 at 71,869 conflicts; Kissat claims `unsat_unchecked` on s15 at 96,119. Do not infer 120k elimination counts for those early-exit arms or treat their UNSAT claims as evidence of correctness. This supports comparable elimination on two matched copies, not on all five.
+
+The secondary five-copy solve comparison has been submitted as **one** priority-3 queue job `ElimParity-secondary`: `/tmp/ElimPort/secondary-job.sh` invokes `sat-bench run --jobs 13 --timeout 120` over all ten copy CNFs with pinned default, port and Kissat, each at 2,000,000 conflicts and internal 110 s wall limit. Pending as of 15:52 behind existing S5/S6/B2 jobs; no result is claimed here. It writes `/tmp/ElimPort/secondary.jsonl` and logs in `/tmp/ElimPort/secondary-logs/`; the harness checks every SAT model and labels UNSAT `unsat_unchecked`. Earlier pending per-copy research jobs were removed as requested.
+
+**Decision:** The requested equal-horizon table is complete. The `65138afd-s13` excess-elimination premise was an unequal-horizon artifact; no missing restriction has been established. The port is near Kissat for two of the selected cases at 50k, but its battleship counter differs at 120k and termination varies across horizons, so this is evidence of partial counter parity, not general equality or a performance promotion. The broader S6 screen is the director's next step.
