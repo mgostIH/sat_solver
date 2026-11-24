@@ -331,3 +331,9 @@ Ticks 5.3e9, copies 11 to 14, against S1's base (`runs/screen-S5-2026-11-24-s1*.
 | floor vs plain sweep | 0 | 0 | 0 | −2 | −2 (12/14) | 0.996 / 1.024 | random-modularity +3 |
 
 Sweeping alone was 0 in S1 before the flip filter; now +5, not significant (p = 0.64). The yield floor is not forwarded: its xor-chain gain (456k to 111k conflicts on one copy) does not show at this budget, where plain sweeping already gains the same 4 xor-chain instance-copies. The commit stays on `sweepbatch` unmerged, recorded as a negative result. Sweeping stays opt-in: it costs 1.21 in SAT ticks. Multiplier-circuits +7 on every copy is the family signal; SweepUnits' result (environment size and per-query conflict cap) decides whether sweeping gets another screen.
+
+## 16:10 S6: the elimination port is −1 in our solver; not forwarded, cost is the open question
+
+`--eliminate-kissat-budget` (fbdf642) against S1's base, ticks 5.3e9, copies 11 to 14 (`runs/screen-S6-2026-11-24-s1*.jsonl`): −3, −1, −2, +5, pooled **−1** (44/45), SAT / UNSAT tick geo 1.147 / 1.083, PAR-2 1.099 / 1.099. Families: random-circuits +8 and battleship +4 (the families where kissat's schedule wins in K1 too), puzzle −5, clustered-random −3, edge-matching −3. Rule (+6 pooled) not met; not forwarded.
+
+The same schedule is worth about 8 instances to kissat (K1) and nothing to us. Its counts match kissat's at equal horizons, so the difference is cost: the port charges 1.15 in SAT ticks across the board. ElimCost (spawned 15:54) measures elimination cycles per resolvent against kissat; if ours is several times kissat's, cheaper elimination comes before another schedule screen. The random-circuits and battleship gains are the mechanism to keep.
