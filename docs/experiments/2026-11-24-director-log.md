@@ -458,3 +458,17 @@ Two incremental SMT-LIB sessions from a symbolic unit-test generator (VectorCAST
 | automotive | 168 / 5 | 14,613 | 66,135 | 52 (134) | 27.1–27.5 / 30.8–32.4 ms | 401–408 / 366–448 |
 
 All 273 models were checked, and all five UNSAT cores were verified with kissat proofs. These are microsecond queries: they measure per-call overhead, not search. Two short, mostly satisfiable streams rank no solver. They are regression workloads for incremental use and the first real-shaped latency baseline. Next on this line: larger sessions (other markets, or KLEE logs turned into a session) once incremental work is the focus.
+
+## 17:53 FpcLong merged: our forced phases have kissat's opposite signs; S10 screens the parity fix
+
+FpcLong ran five copies each of the five G2 losers, 300 s each:
+- Our fpc solved 19/25 and the default 21/25; kissat solved 21/25 with its constant phases and 22/25 without them.
+- The slowdown criterion held on 3 of 5 instances (school-timetabling, pythagorean-triples, random-graph-xorsat). The hamiltonian-cycle losses did not repeat on fresh copies.
+- On the 17 pairs both arms solved, fpc needed 1.27 times the conflicts.
+- At equal horizons the first divergence is the forced decision at the second mode switch: our forced sign is false/true where kissat's is true/false (`solver.rs:2046–2047` against kissat's `decide.c`). Kissat's first forced period is also about 1,000 conflicts where ours is 1,586 to 15,803.
+- Swapping our signs to kissat's (scratch binary, sha256 5afae0a2…) rescued some runs on the five losers but lost others; pooled conflict ratio against the default was 1.33.
+
+The sign difference is a port error, whatever its effect on five selected losers. S10 (queued after S9) screens it broadly. Arms: `fpc` (main `8b00cdd`) and `fpc-ksign` (`/tmp/review-bins/sat-solver-fpcksign-7517263`), against B2, copies 11 to 14, 5.3e9 ticks. Rules fixed now:
+- the kissat signs replace ours in `--focused-phase-cycle` if `fpc-ksign` is not worse than `fpc` pooled (net ≥ 0), because they are parity;
+- an fpc arm goes to a default gate only with net ≥ +6 against base and tick geo ≤ 1.10;
+- the cadence difference (forced-period length) is the next parity item if the signs do not close the gap.
