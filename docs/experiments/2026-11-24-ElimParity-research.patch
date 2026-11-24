@@ -1,0 +1,270 @@
+diff --git a/crates/sat-cdcl/src/solver.rs b/crates/sat-cdcl/src/solver.rs
+index d20a9bb..7e901ae 100644
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -252,6 +252,10 @@ pub struct Solver {
+ 
+     next_eliminate: u64,
+     last_eliminate_search_ticks: u64,
++    // Experimental controls for the ElimParity research branch only.
++    research_bve: u8,
++    research_eliminate_calls: u64,
++    research_eliminate_bound: usize,
+ 
+     proof: Option<ProofWriter>,
+     /// Root-trail prefix whose literals have been written to the proof as units.
+@@ -298,6 +302,13 @@ impl Solver {
+         let next_eliminate = config.eliminate_int;
+         let saved_positions = config.watch_saved_position;
+         let next_sweep = config.sweep_int;
++        let research_bve = match std::env::var("SAT_BVE_RESEARCH").as_deref() {
++            Ok("skip") => 1,
++            Ok("pairs") => 2,
++            Ok("schedule") => 3,
++            Ok("bound") => 4,
++            _ => 0,
++        };
+         Solver {
+             config,
+             ok: true,
+@@ -393,6 +404,9 @@ impl Solver {
+             sweep_delay_remaining: 0,
+             next_eliminate,
+             last_eliminate_search_ticks: 0,
++            research_bve,
++            research_eliminate_calls: 0,
++            research_eliminate_bound: 0,
+             proof: None,
+             proof_units: 0,
+             stats: Stats::default(),
+@@ -726,6 +740,9 @@ impl Solver {
+         self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
+         if self.config.eliminate && self.stats.eliminate_rounds == 0 {
+             self.eliminate();
++            if self.research_bve == 3 {
++                self.next_eliminate = self.research_elimination_delta(500);
++            }
+             if !self.ok {
+                 self.assumptions.clear();
+                 return Some(Status::Unsat);
+@@ -1956,7 +1973,14 @@ impl Solver {
+             && self.stats.conflicts >= self.next_eliminate
+         {
+             self.eliminate();
+-            let interval = self.config.eliminate_int.saturating_mul(self.stats.eliminate_rounds.saturating_add(1));
++            let interval = if self.research_bve == 3 {
++                self.research_eliminate_calls += 1;
++                let n = self.research_eliminate_calls as f64;
++                let scale = (n + 9.0).log10();
++                self.research_elimination_delta((500.0 * n * scale * scale) as u64)
++            } else {
++                self.config.eliminate_int.saturating_mul(self.stats.eliminate_rounds.saturating_add(1))
++            };
+             self.next_eliminate = self.stats.conflicts.saturating_add(interval);
+         }
+         if self.work_limit_reached() {
+@@ -1973,6 +1997,12 @@ impl Solver {
+         }
+     }
+ 
++    fn research_elimination_delta(&self, delta: u64) -> u64 {
++        let clauses = self.db.refs().filter(|&c| !self.db.is_deleted(c) && (!self.db.is_learnt(c) || self.db.len(c) == 2)).count();
++        let f = ((clauses as f64 + 10.0).log10() - 5.0).powi(2) * 4.5 + 25.0;
++        (delta as f64 * f) as u64
++    }
++
+     fn rephase_due(&self) -> bool {
+         let mode_allows = self.stable || !self.config.rephase_stable_only;
+         self.config.rephase_int > 0 && mode_allows && self.stats.conflicts >= self.next_rephase
+diff --git a/crates/sat-cdcl/src/solver/eliminate.rs b/crates/sat-cdcl/src/solver/eliminate.rs
+index 2951cf0..aa6825e 100644
+--- a/crates/sat-cdcl/src/solver/eliminate.rs
++++ b/crates/sat-cdcl/src/solver/eliminate.rs
+@@ -35,11 +35,17 @@ impl Solver {
+     pub(super) fn eliminate(&mut self) {
+         debug_assert_eq!(self.decision_level(), 0);
+         debug_assert_eq!(self.qhead, self.trail.len());
++        let conflict = self.stats.conflicts;
++        let due = if self.stats.eliminate_rounds == 0 { 0 } else { self.next_eliminate };
++        let active = (0..self.eliminated.len()).filter(|&v| !self.eliminated[v] && self.vals[2 * v] == 0).count();
++        let before_vars = self.stats.eliminated_vars;
++        let before_resolvents = self.stats.eliminate_resolvents;
+         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+             || self.callback_terminated()
+             || self.work_limit_reached()
+         {
++            self.stats.eliminate_timeline.push(format!("conflict={conflict} due={due} skip=interrupt active={active}"));
+             return;
+         }
+         let setup = (self.db.arena_words() as u64)
+@@ -52,9 +58,14 @@ impl Solver {
+                 .saturating_mul(self.config.eliminate_effort_permille)
+                 / 1000,
+         );
+-        if self.stats.eliminate_rounds == 0 {
++        if self.research_bve == 2 {
++            budget = search_ticks.saturating_sub(self.last_eliminate_search_ticks).max(10_000_000) / 10;
++        } else if self.stats.eliminate_rounds == 0 {
+             budget = budget.max(setup.saturating_mul(20));
+-        } else if budget < setup.saturating_mul(2) {
++        } else if budget < setup.saturating_mul(2) && self.research_bve != 1 {
++            self.stats.eliminate_timeline.push(format!(
++                "conflict={conflict} due={due} skip=setup budget={budget} used=0 setup={setup} active={active} scheduled=0 tried=0 eliminated=0 bound=NA complete=0 resolvents=0 pairs=0"
++            ));
+             return;
+         }
+         let terminate = self.terminate.clone();
+@@ -77,6 +88,7 @@ impl Solver {
+         for cref in refs {
+             work = work.saturating_add(self.db.len(cref) as u64 + 1);
+             if interrupted(work) {
++                self.stats.eliminate_timeline.push(format!("conflict={conflict} due={due} skip=interrupt_setup budget={budget} used={work} setup={setup} active={active}"));
+                 self.remove_deleted_watches();
+                 self.stats.eliminate_ticks = self.stats.eliminate_ticks.saturating_add(work);
+                 return;
+@@ -104,6 +116,7 @@ impl Solver {
+         for cref in self.db.refs() {
+             work = work.saturating_add(self.db.len(cref) as u64 + 1);
+             if interrupted(work) {
++                self.stats.eliminate_timeline.push(format!("conflict={conflict} due={due} skip=interrupt_occurrences budget={budget} used={work} setup={setup} active={active}"));
+                 self.stats.eliminate_ticks = self.stats.eliminate_ticks.saturating_add(work);
+                 return;
+             }
+@@ -134,13 +147,22 @@ impl Solver {
+             self.stats.eliminate_initial_clauses = clause_count;
+             self.stats.eliminate_initial_literals = self.db.irredundant_literals() as u64;
+         }
+-        let bound = self.config.eliminate_bound.saturating_add((self.stats.eliminate_rounds - 1).min(16) as usize);
++        let bound = if self.research_bve == 4 {
++            self.research_eliminate_bound
++        } else {
++            self.config.eliminate_bound.saturating_add((self.stats.eliminate_rounds - 1).min(16) as usize)
++        };
++        let scheduled = queue.len();
++        let mut tried = 0u64;
++        let mut pairs = 0u64;
++        let mut stopped = "none";
+         let mut units = Vec::new();
+         let mut marks = vec![0u32; self.vals.len()];
+         let mut stamp = 0u32;
+         'candidates: while let Some(Reverse((_, v))) = queue.pop() {
+             ticks = ticks.saturating_add(1);
+-            if ticks >= budget || interrupted(ticks) {
++            if (if self.research_bve == 2 { pairs > budget } else { ticks >= budget }) || interrupted(ticks) {
++                stopped = "budget_or_interrupt";
+                 break;
+             }
+             if self.eliminated[v]
+@@ -150,12 +172,14 @@ impl Solver {
+             {
+                 continue;
+             }
++            tried += 1;
+             let mut pos = Vec::new();
+             let mut neg = Vec::new();
+             for (code, collected) in [(2 * v, &mut pos), (2 * v + 1, &mut neg)] {
+                 for &cref in &occurrences[code] {
+                     ticks = ticks.saturating_add(1);
+-                    if ticks >= budget || interrupted(ticks) {
++                    if (self.research_bve != 2 && ticks >= budget) || interrupted(ticks) {
++                        stopped = "budget_or_interrupt";
+                         break 'candidates;
+                     }
+                     if !self.db.is_deleted(cref) {
+@@ -178,8 +202,10 @@ impl Solver {
+             let mut resolvent_hashes = HashSet::new();
+             for &a in &pos {
+                 for &b in &neg {
++                    pairs += 1;
+                     ticks = ticks.saturating_add((self.db.len(a) + self.db.len(b)) as u64);
+-                    if ticks >= budget || interrupted(ticks) {
++                    if (self.research_bve != 2 && ticks >= budget) || interrupted(ticks) {
++                        stopped = "budget_or_interrupt";
+                         break 'candidates;
+                     }
+                     stamp = stamp.wrapping_add(1);
+@@ -216,7 +242,8 @@ impl Solver {
+                         let mut already_present = false;
+                         for &cref in &occurrences[least.code()] {
+                             ticks = ticks.saturating_add(1);
+-                            if ticks >= budget || interrupted(ticks) {
++                            if (self.research_bve != 2 && ticks >= budget) || interrupted(ticks) {
++                                stopped = "budget_or_interrupt";
+                                 break 'candidates;
+                             }
+                             if self.db.is_deleted(cref) || self.db.len(cref) != resolvent.len() {
+@@ -237,7 +264,8 @@ impl Solver {
+                     let hash = hasher.finish();
+                     if !resolvent_hashes.insert(hash) {
+                         ticks = ticks.saturating_add((resolvents.len() as u64).saturating_mul(resolvent.len() as u64));
+-                        if ticks >= budget || interrupted(ticks) {
++                        if (self.research_bve != 2 && ticks >= budget) || interrupted(ticks) {
++                            stopped = "budget_or_interrupt";
+                             break 'candidates;
+                         }
+                         if resolvents.contains(&resolvent) {
+@@ -261,16 +289,18 @@ impl Solver {
+                         .iter()
+                         .fold(0u64, |sum, clause| sum.saturating_add((clause.len() as u64).saturating_mul(2))),
+                 );
+-            if ticks.saturating_add(commit_ticks) > budget {
++            if self.research_bve != 2 && ticks.saturating_add(commit_ticks) > budget {
+                 continue;
+             }
+             if interrupted(ticks) {
++                stopped = "interrupt";
+                 break;
+             }
+             ticks = ticks.saturating_add(commit_ticks);
+             // Emit all RUP resolvents while both antecedents still exist.
+             for clause in &resolvents {
+                 if clause.is_empty() {
++                    stopped = "unsat";
+                     self.mark_unsat();
+                     break 'candidates;
+                 }
+@@ -312,9 +342,21 @@ impl Solver {
+             self.stats.eliminated_vars += 1;
+             // Propagate newly derived units before examining further candidates.
+             if !units.is_empty() {
++                stopped = "unit";
+                 break;
+             }
+         }
++        let completed = stopped == "none";
++        let eliminated = self.stats.eliminated_vars - before_vars;
++        let generated = self.stats.eliminate_resolvents - before_resolvents;
++        if self.research_bve == 4 {
++            self.research_eliminate_bound = if bound == 0 { 1 } else { (2 * bound).min(16) };
++        }
++        let used = if self.research_bve == 2 { pairs } else { ticks };
++        self.stats.eliminate_timeline.push(format!(
++            "conflict={conflict} due={due} skip=none reason={stopped} budget={budget} used={used} ticks={ticks} setup={setup} active={active} scheduled={scheduled} tried={tried} eliminated={eliminated} bound={bound} complete={} resolvents={generated} pairs={pairs}",
++            u8::from(completed)
++        ));
+         // Learnt clauses mentioning an eliminated variable cannot constrain the
+         // projected formula or model extension.
+         let learnts = std::mem::take(&mut self.learnts);
+diff --git a/crates/sat-cdcl/src/stats.rs b/crates/sat-cdcl/src/stats.rs
+index 1003133..fa1d64e 100644
+--- a/crates/sat-cdcl/src/stats.rs
++++ b/crates/sat-cdcl/src/stats.rs
+@@ -130,6 +130,7 @@ pub struct Stats {
+     /// Per-round conflict count, cumulative substituted variables and swept units.
+     pub sweep_timeline: Vec<SweepRound>,
+     pub eliminate_rounds: u64,
++    pub(crate) eliminate_timeline: Vec<String>,
+     pub eliminated_vars: u64,
+     pub eliminate_resolvents: u64,
+     pub eliminate_removed: u64,
+@@ -328,6 +329,9 @@ impl fmt::Display for Stats {
+         for (name, value) in rows {
+             writeln!(f, "{name:<20} {value}")?;
+         }
++        for round in &self.eliminate_timeline {
++            writeln!(f, "bve_trace {round}")?;
++        }
+         for round in &self.sweep_timeline {
+             writeln!(
+                 f,

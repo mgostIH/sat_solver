@@ -1,0 +1,78 @@
+--- a/src/eliminate.c
++++ b/src/eliminate.c
+@@ -17,6 +17,9 @@
+ 
+ #include <inttypes.h>
+ #include <math.h>
++#include <stdio.h>
++static uint64_t research_added;
++uint64_t research_units;
+ 
+ bool kissat_eliminating (kissat *solver) {
+   if (!solver->enabled.eliminate)
+@@ -228,9 +231,11 @@
+         } else if (size == 1) {
+           const unsigned unit = PEEK_STACK (solver->clause, 0);
+           LOG ("resolved unit clause %s", LOGLIT (unit));
++          research_added++;
+           kissat_learned_unit (solver, unit);
+         } else {
+           assert (size > 1);
++          research_added++;
+           (void) kissat_new_irredundant_clause (solver);
+           update_after_adding_stack (solver, &solver->clause);
+ #ifdef LOGGING
+@@ -426,6 +431,8 @@
+   unsigned last_round_eliminated = 0;
+ 
+   SET_EFFORT_LIMIT (resolution_limit, eliminate, eliminate_resolutions);
++  const uint64_t research_start = solver->statistics.eliminate_resolutions;
++  const uint64_t research_budget = resolution_limit - research_start;
+ 
+   bool complete;
+   int round = 0;
+@@ -434,6 +441,11 @@
+ 
+   for (;;) {
+     round++;
++    const uint64_t research_before = solver->statistics.eliminate_resolutions;
++    const uint64_t research_before_added = research_added;
++    const uint64_t research_before_units = research_units;
++    const uint64_t research_before_tried = tried;
++    const unsigned research_active = solver->active;
+     LOG ("starting new elimination round %d", round);
+ 
+     if (forward) {
+@@ -493,6 +505,14 @@
+         break;
+       kissat_flush_units_while_connected (solver);
+     }
++    printf ("c bve_trace conflict=%" PRIu64 " due=%" PRIu64 " invocation=%" PRIu64 " round=%d budget=%" PRIu64 " used=%" PRIu64 " round_used=%" PRIu64 " active=%u scheduled=%u tried=%" PRIu64 " eliminated=%u bound=%u complete=%d resolvents=%" PRIu64 " units=%" PRIu64 "\n",
++            solver->statistics.conflicts, solver->limits.eliminate.conflicts, solver->statistics.eliminations, round,
++            research_budget, solver->statistics.eliminate_resolutions - research_start,
++            solver->statistics.eliminate_resolutions - research_before,
++            research_active, last_round_scheduled, tried - research_before_tried,
++            last_round_eliminated, solver->bounds.eliminate.additional_clauses,
++            kissat_empty_heap (&solver->schedule) && complete,
++            research_added - research_before_added, research_units - research_before_units);
+ 
+     if (last_round_eliminated) {
+       complete = false;
+--- a/src/resolve.c
++++ b/src/resolve.c
+@@ -6,6 +6,7 @@
+ 
+ #include <inttypes.h>
+ #include <string.h>
++extern uint64_t research_units;
+ 
+ static inline unsigned occurrences_literal (kissat *solver, unsigned lit,
+                                             bool *update) {
+@@ -226,6 +227,7 @@
+       if (size_resolvent == 1) {
+         const unsigned unit = PEEK_STACK (solver->resolvents, saved);
+         INC (eliminate_units);
++        research_units++;
+         kissat_learned_unit (solver, unit);
+         RESIZE_STACK (solver->resolvents, saved);
+         if (marks[unit] <= 0)
