@@ -421,3 +421,11 @@ Fixes are on `6f4e236`, with a test for each, 26 sweep unit tests passing and cl
 Cycles per committed resolvent at 50k conflicts (default / port / kissat): test-configuration 19,143 / 45,741 / 10,715; termination-analysis 5ba5f821 9,522 / 22,310 / 84,212 (kissat's forward subsumption is 84% of its elimination there); 546f8e06 13,956 / 24,452 / 10,271. Exact duplicate checks of resolvents (`eliminate.rs:250–282`, no kissat counterpart in `resolve.c:189–245`) take 38 to 39% of the port's elimination samples. A scratch fingerprint vector cut elimination cycles by 11 to 16% with identical search. Elimination ticks per cycle are 0.79 to 0.95 of propagation's, so tick screens do not penalise elimination.
 
 Priority: the default spends about 2% of its ticks in elimination, so a 16% cut is worth about 0.3% overall. It matters only if the kissat schedule (S6: −1, random-circuits +8) comes back, where elimination is 8 to 13% of ticks. Parked on the work list with ElimCost's next step (reuse resolvent storage, mark the first antecedent once per outer loop, keep exact deduplication) and the observation that the port's third pass on test-configuration spends 294M cycles and emits nothing.
+
+## 17:17 sweepenv merged (opt-in); ConcolicTrace spawned
+
+Proof lane for `6f4e236` with `--sweep`: 12 small UNSAT instances verified, then 10 runs on xor-chain, random-graph-xorsat, hamiltonian and cellular-automata copies, all `unsat_proof_verified`. Those runs include proofs with 705 sweep units and 4,295 equivalences, and with 53 / 3,118 (`runs/sweepenv-proofs{,2}-6f4e236.jsonl`). Review round 4: correct, no blockers for an opt-in merge. Workspace tests passed on the same head (queue job `tests-sweepenv-55f938a`, which built `6f4e236`).
+
+Merged as `e9f3954`; main's crates are identical to the branch head. `--sweep` stays off by default; S8b decides whether it goes to a default gate.
+
+ConcolicTrace (spawned 17:15, 2 h minimum) builds the first incremental traces from a real concolic or symbolic-execution workload (research-directions item 2), without root.
