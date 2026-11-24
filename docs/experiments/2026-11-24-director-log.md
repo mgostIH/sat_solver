@@ -578,3 +578,7 @@ ModeParity (note `2026-11-24-ModeParity.md`; scratch code saved as `2026-11-24-M
 - No broad screen started (wind-down). The schedule alone does not explain kissat's lead on these copies.
 
 Main tests after the sweepgather merge: 25 test groups ok, clippy and fmt clean.
+
+## BVE scratch reuse, search unchanged
+
+`d674c7c` removes per-pair literal allocations from the default elimination pass. A review caught scratch retained into arena compaction; fixed before the final tests and measurements. On five renamed copies of each of the three ElimCost instances, 1,000-conflict runs took 6.0% less wall time at the median of 60 pairs, with identical non-time stats. On the separate 40-input complete-solve panel, all three arms solved the same 37 and candidate PAR-2 was between the baseline twins. Kept the local speedup; no evidence of a general coverage or wall-time gain. [Commands, verified proofs and raw measurements](2026-11-24-bve-storage.md).
