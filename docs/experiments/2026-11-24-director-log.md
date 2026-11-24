@@ -319,3 +319,15 @@ ElimParity: on test-configuration 65138afd copy 13 at the same 120,000 conflicts
 Equal-horizon table (eliminated variables, default / port / kissat): test-configuration 65138afd s13 at 50k 1,933 / 2,901 / 2,911, at 120k – / 2,928 / 2,931; battleship 2dd79829 s11 at 50k 0 / 78 / 77, at 120k 0 / 156 / 78 (the port's bound-4 round at 88k conflicts; kissat has not got there); termination-analysis 5ba5f821 s13 at 50k 1,558 / 1,812 / 1,652, at 120k 1,796 / 1,868 / 2,030. Parity on counts is good at 50k and drifts later, because the bound schedules advance at different conflict counts. Kissat attributes 1,930 of its first 1,942 eliminations on test-configuration to gates, but `--extract=0` does not change the count there.
 
 Cost lead (`[INFERENCE]` until measured in common units): the port spends 12.9% of its ticks in elimination at 50k on test-configuration against 2.0% for the default with two thirds of the eliminations; kissat reports 3.3% of CPU time. If S6 shows a SAT tick ratio above 1.10, the cost of our elimination per resolvent is the next thing to compare (cycles under `perf stat` on the same horizon), not the schedule. Five-copy solve comparison (`ElimParity-secondary`, one 13-slot job) is still queued; I fixed its job file, which pointed into the removed worktree.
+
+## 16:00 S5: the yield floor adds nothing on dev-race; sweeping with the flip filter is +5 but costs SAT ticks
+
+Ticks 5.3e9, copies 11 to 14, against S1's base (`runs/screen-S5-2026-11-24-s1*.jsonl`):
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−) | SAT / UNSAT tick geo | families ≥3 |
+|---|---|---|---|---|---|---|---|
+| `--sweep` (flip filter) | 0 | +3 | +3 | −1 | +5 (40/35) | 1.214 / 1.104 | multiplier +7, xor-chain +4, cellular-automata +3, random-graph-xorsat +3, brent −3, clustered-random −3 |
+| `--sweep --sweep-yield-floor 1e7` | 0 | +3 | +3 | −3 | +3 (42/39) | 1.215 / 1.146 | multiplier +7, xor-chain +4, brent −3, clustered-random −3 |
+| floor vs plain sweep | 0 | 0 | 0 | −2 | −2 (12/14) | 0.996 / 1.024 | random-modularity +3 |
+
+Sweeping alone was 0 in S1 before the flip filter; now +5, not significant (p = 0.64). The yield floor is not forwarded: its xor-chain gain (456k to 111k conflicts on one copy) does not show at this budget, where plain sweeping already gains the same 4 xor-chain instance-copies. The commit stays on `sweepbatch` unmerged, recorded as a negative result. Sweeping stays opt-in: it costs 1.21 in SAT ticks. Multiplier-circuits +7 on every copy is the family signal; SweepUnits' result (environment size and per-query conflict cap) decides whether sweeping gets another screen.
