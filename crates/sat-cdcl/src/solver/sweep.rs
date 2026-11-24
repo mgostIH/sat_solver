@@ -296,6 +296,21 @@ fn refine(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool], 
     *classes = split;
 }
 
+/// After the flip pass over the first model (each successful flip changed one variable
+/// while keeping all clauses satisfied), keeps the literals the final model satisfies.
+/// Refining after every flip, as `refine` would, splits each flipped variable off as a
+/// singleton class, and singletons are dropped; this single pass gives the same backbone
+/// and classes in the same order (docs/experiments/2026-11-24-SweepParity.md).
+fn drop_flipped(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool], ticks: &mut u64) {
+    debug_assert!(classes.len() <= 1);
+    *ticks = ticks.saturating_add(2 * backbone.len() as u64);
+    backbone.retain(|&lit| local_true(lit, model));
+    for class in classes.iter_mut() {
+        class.retain(|&lit| local_true(lit, model));
+    }
+    classes.retain(|class| class.len() > 1);
+}
+
 impl Solver {
     fn sweep_stopped(&self) -> bool {
         self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -480,14 +495,18 @@ impl Solver {
                 self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
             }
         }
+        let mut flipped = false;
         for v in 0..model.len() {
             if self.sweep_remaining(start, budget) == 0 || self.sweep_stopped() {
                 break;
             }
             if env.flip(v, &mut model, &occurs, &mut self.stats.sweep_ticks) {
                 self.stats.sweep_flips += 1;
-                refine(&mut backbone, &mut classes, &model, &mut self.stats.sweep_ticks);
+                flipped = true;
             }
+        }
+        if flipped {
+            drop_flipped(&mut backbone, &mut classes, &model, &mut self.stats.sweep_ticks);
         }
         while let Some(lit) = backbone.pop() {
             let remaining = self.sweep_remaining(start, budget);
@@ -841,6 +860,33 @@ mod tests {
     use std::io::{self, Write};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn dropping_flipped_variables_matches_refining_after_every_flip() {
+        let mut rng = sat_testkit::Rng::new(24);
+        for _ in 0..500 {
+            let n = 1 + rng.below(12) as usize;
+            let mut model: Vec<bool> = (0..n).map(|_| rng.below(2) == 1).collect();
+            let first: Vec<Lit> = (0..n).map(|v| Lit::from_code((2 * v + usize::from(!model[v])) as u32)).collect();
+            let (mut seq_backbone, mut seq_classes) = (first.clone(), vec![first.clone()]);
+            let (mut batch_backbone, mut batch_classes) = (first.clone(), vec![first]);
+            let mut ticks = 0;
+            let mut flipped = false;
+            for v in 0..n {
+                if rng.below(3) == 0 {
+                    model[v] = !model[v];
+                    flipped = true;
+                    refine(&mut seq_backbone, &mut seq_classes, &model, &mut ticks);
+                }
+            }
+            // As in the sweep: the batch pass runs only after at least one flip.
+            if flipped {
+                drop_flipped(&mut batch_backbone, &mut batch_classes, &model, &mut ticks);
+            }
+            assert_eq!(batch_backbone, seq_backbone);
+            assert_eq!(batch_classes, seq_classes);
+        }
+    }
 
     #[test]
     fn factored_extension_consequence_stays_in_internal_namespace() {
