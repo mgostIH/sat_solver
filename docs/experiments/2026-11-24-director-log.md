@@ -415,3 +415,9 @@ Third round (`55f938a`), no blockers:
 - The reviewer agrees index construction stays outside the round allowance, as in kissat (sweep.c:53–67, 140–146).
 
 Fixes are on `6f4e236`, with a test for each, 26 sweep unit tests passing and clippy clean. S8b had not started, so its jobs now run `/tmp/review-bins/sat-solver-sweepenv-6f4e236` (sha256 ad8efde4…). The queued workspace tests will build the same head. A fourth round has been requested.
+
+## 17:14 ElimCost merged: elimination cost per resolvent; low priority for the default
+
+Cycles per committed resolvent at 50k conflicts (default / port / kissat): test-configuration 19,143 / 45,741 / 10,715; termination-analysis 5ba5f821 9,522 / 22,310 / 84,212 (kissat's forward subsumption is 84% of its elimination there); 546f8e06 13,956 / 24,452 / 10,271. Exact duplicate checks of resolvents (`eliminate.rs:250–282`, no kissat counterpart in `resolve.c:189–245`) take 38 to 39% of the port's elimination samples. A scratch fingerprint vector cut elimination cycles by 11 to 16% with identical search. Elimination ticks per cycle are 0.79 to 0.95 of propagation's, so tick screens do not penalise elimination.
+
+Priority: the default spends about 2% of its ticks in elimination, so a 16% cut is worth about 0.3% overall. It matters only if the kissat schedule (S6: −1, random-circuits +8) comes back, where elimination is 8 to 13% of ticks. Parked on the work list with ElimCost's next step (reuse resolvent storage, mark the first antecedent once per outer loop, keep exact deduplication) and the observation that the port's third pass on test-configuration spends 294M cycles and emits nothing.
