@@ -1,0 +1,152 @@
+--- a/crates/sat-cdcl/src/solver/eliminate.rs
++++ b/crates/sat-cdcl/src/solver/eliminate.rs
+@@ -40,6 +40,16 @@
+     pub(super) fn eliminate(&mut self) {
+         debug_assert_eq!(self.decision_level(), 0);
+         debug_assert_eq!(self.qhead, self.trail.len());
++        let research = std::env::var("SAT_ELIMPORT").unwrap_or_default();
++        let trace = std::env::var_os("SAT_ELIMPORT_TRACE").is_some();
++        let conflict = self.stats.conflicts;
++        let previous_vars = self.stats.eliminated_vars;
++        let previous_resolvents = self.stats.eliminate_resolvents;
++        let active = self.eliminated.iter().filter(|&&v| !v).count();
++        if research == "forward" {
++            self.try_simplify_round();
++            if !self.ok { return; }
++        }
+         if self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+             || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+             || self.callback_terminated()
+@@ -55,6 +65,9 @@
+             && self.elim_bound >= KISSAT_MAX_BOUND
+             && self.elim_marks == self.elim_marks_seen
+         {
++            if trace {
++                println!("c port_trace conflict={conflict} skip=marks");
++            }
+             return;
+         }
+         let setup = (self.db.arena_words() as u64)
+@@ -153,7 +166,15 @@
+             let pos = occurrences[2 * v].len();
+             let neg = occurrences[2 * v + 1].len();
+             if pos + neg > 0 {
+-                queue.push(Reverse((pos.saturating_mul(neg), v)));
++                let score = if research == "score" {
++                    let pos = pos.min(self.config.eliminate_occ_limit) as f64;
++                    let neg = neg.min(self.config.eliminate_occ_limit) as f64;
++                    let relevancy = if self.stable { self.activity[v] } else { self.vmtf.stamp(v) as f64 };
++                    ((relevancy + pos * neg - pos - neg) * 1024.0) as i128
++                } else {
++                    (pos.saturating_mul(neg) as i128) * 1024
++                };
++                queue.push(Reverse((score, v)));
+             }
+         }
+         if self.stats.eliminate_rounds == 1 {
+@@ -166,6 +187,9 @@
+         } else {
+             self.config.eliminate_bound.saturating_add((self.stats.eliminate_rounds - 1).min(16) as usize)
+         };
++        let scheduled = queue.len();
++        let mut tried = 0u64;
++        let mut reason = "complete";
+         let mut units = Vec::new();
+         let mut marks = vec![0u32; self.vals.len()];
+         let mut stamp = 0u32;
+@@ -173,6 +197,7 @@
+         'candidates: while let Some(Reverse((_, v))) = queue.pop() {
+             ticks = ticks.saturating_add(1);
+             if ticks >= budget || pairs > pair_budget || interrupted(ticks) {
++                reason = "budget_or_interrupt";
+                 break;
+             }
+             if kissat {
+@@ -185,6 +210,7 @@
+             {
+                 continue;
+             }
++            tried += 1;
+             let mut pos = Vec::new();
+             let mut neg = Vec::new();
+             for (code, collected) in [(2 * v, &mut pos), (2 * v + 1, &mut neg)] {
+@@ -194,6 +220,9 @@
+                         break 'candidates;
+                     }
+                     if !self.db.is_deleted(cref) {
++                        if research == "clslim" && self.db.len(cref) > self.config.eliminate_clause_limit {
++                            continue 'candidates;
++                        }
+                         collected.push(cref);
+                         if collected.len() > self.config.eliminate_occ_limit {
+                             continue 'candidates;
+@@ -211,6 +240,7 @@
+             let max_resolvents = (pos.len() + neg.len()).saturating_add(bound);
+             let mut resolvents = Vec::new();
+             let mut resolvent_hashes = HashSet::new();
++            let mut generated = 0usize;
+             for &a in &pos {
+                 for &b in &neg {
+                     pairs += 1;
+@@ -247,6 +277,10 @@
+                     if tautology {
+                         continue;
+                     }
++                    generated += 1;
++                    if research == "count" && generated > max_resolvents {
++                        continue 'candidates;
++                    }
+                     resolvent.sort_unstable();
+                     if let Some(least) = resolvent.iter().min_by_key(|lit| occurrences[lit.code()].len()) {
+                         let mut already_present = false;
+@@ -301,12 +335,14 @@
+                 continue;
+             }
+             if interrupted(ticks) {
++                reason = "interrupt";
+                 break;
+             }
+             ticks = ticks.saturating_add(commit_ticks);
+             // Emit all RUP resolvents while both antecedents still exist.
+             for clause in &resolvents {
+                 if clause.is_empty() {
++                    reason = "unsat";
+                     self.mark_unsat();
+                     break 'candidates;
+                 }
+@@ -348,9 +384,23 @@
+             self.stats.eliminated_vars += 1;
+             // Propagate newly derived units before examining further candidates.
+             if !units.is_empty() {
+-                break;
++                if research == "unit" {
++                    for lit in &units {
++                        protected[lit.var().index()] = true;
++                    }
++                } else {
++                    reason = "unit";
++                    break;
++                }
+             }
+         }
++        if trace {
++            println!("c port_trace conflict={conflict} due={} budget={pair_budget} used={pairs} active={} scheduled={scheduled} tried={tried} eliminated={} bound={bound} resolvents={} reason={reason}",
++                self.next_eliminate,
++                active,
++                self.stats.eliminated_vars - previous_vars,
++                self.stats.eliminate_resolvents - previous_resolvents);
++        }
+         // Learnt clauses mentioning an eliminated variable cannot constrain the
+         // projected formula or model extension.
+         let learnts = std::mem::take(&mut self.learnts);
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -745,7 +745,7 @@
+             return Some(Status::Unknown);
+         }
+         self.assumptions = assumptions.iter().map(|lit| self.representatives[lit.code()]).collect();
+-        if self.config.eliminate && self.stats.eliminate_rounds == 0 {
++        if self.config.eliminate && self.stats.eliminate_rounds == 0 && std::env::var("SAT_ELIMPORT").as_deref() != Ok("delayed") {
+             self.eliminate();
+             if !self.ok {
+                 self.assumptions.clear();
