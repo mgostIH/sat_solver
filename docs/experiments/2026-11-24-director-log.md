@@ -532,3 +532,11 @@ Review: correct, no blockers.
 - The updated test fails on the old signs.
 
 Workspace tests pass (`tests-fpcsign`). Merged as `6ed7fb7`; `--focused-phase-cycle` stays opt-in until gate G3.
+
+## 18:27 Copies for gate G3
+
+Seeds chosen at 18:26, after `--focused-phase-cycle` with kissat's signs was frozen (main `6ed7fb7`) and the sweeping candidate binary was frozen (`sweepgather` `a09d73f`; only the floor arm waits for S11):
+- `dev-race` copies s1008 to s1011 in `/tmp/sat-bench-scr/s{N}`;
+- `dev-confirm` copies 1004 and 1005 in `/tmp/sat-bench-scr/confirm-s{N}`.
+
+They were made with `sat-scramble seed=N` from the decompressed originals (`.cache/sat-bench`, `/tmp/confirm-plain` for confirm). None have been run.
