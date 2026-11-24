@@ -5,7 +5,8 @@ import argparse
 from collections import defaultdict
 from itertools import combinations, product
 from pathlib import Path
-import runpy
+from cnf_capacity import Proof, contract, emit
+from cnf_evidence import Budget
 
 
 def clauses_for(rows, exact_rows=False, exact_columns=False):
@@ -79,13 +80,12 @@ def degenerates(out):
     original, columns = clauses_for(rows)
     by_row = {j: {i: row[j] for i, row in rows.items() if j in row} for j in columns}
     write(out / 'forced-sparse.cnf', original, nvars=37)
-    hall = runpy.run_path(str(Path(__file__).with_name('cnf-hall.py')))
-    budget = hall['Budget'](2000, 'fixture-cap')
+    budget = Budget(2000, 'fixture-cap')
     with (out / 'forced-sparse.drat').open('wb') as stream:
-        proof = hall['Proof'](stream, 37)
-        assert not hall['contract'](rows, by_row, 3, 0, proof, budget)
+        proof = Proof(stream, 37)
+        assert not contract(rows, by_row, 3, 0, proof, budget)
         assert rows == {0: {2: 2, 1: 38}, 1: {1: 39}, 2: {1: 5, 2: 6}, 4: {1: 9, 3: 10}}
-        hall['emit'](rows, {0: 2, 1: 1, 4: 3}, proof, budget)
+        emit(rows, {0: 2, 1: 1, 4: 3}, proof, budget)
 
 
 def main():

@@ -7,7 +7,8 @@ from pathlib import Path
 import signal
 import sys
 
-from cnf_evidence import Budget, Miss, PROOF_BYTES, PROOF_STEPS, SCAN_WORK, input_path, read_cnf, staged_proof
+from cnf_cutting import CuttingProof
+from cnf_evidence import Budget, Miss, SCAN_WORK, input_path, read_cnf, staged_proof
 from cnf_linear import find
 from cnf_modular import component
 
@@ -16,46 +17,20 @@ def certificate(clauses, support, stream):
     # VeriPB's CNF input IDs are one-based, in original clause order. Never
     # use an assumed rectangular matrix or renumber variables in the file.
     ids = {tuple(sorted(c)): str(i) for i, c in enumerate(clauses, 1)}
-    nbytes = lines = 0
-
-    def line(text):
-        nonlocal nbytes, lines
-        record = (text + '\n').encode('ascii')
-        nbytes += len(record)
-        lines += 1
-        if nbytes > PROOF_BYTES or lines > PROOF_STEPS:
-            raise Miss('pb-proof-cap')
-        stream.write(record)
-
-    line('pseudo-Boolean proof version 3.0')
-    line(f'f {len(clauses)};')
+    proof = CuttingProof(stream, len(clauses))
     lower, upper = [], []
     for i, (row, sign) in enumerate(support):
         alo = ids[row]
-        if len(row) == 1:
-            lit = row[0]
-            amo = f'@u{i}'
-            line(f'{amo} rup 1 {"~" if lit > 0 else ""}x{abs(lit)} >= 0;')
-        else:
-            amo = ids[tuple(sorted((-row[0], -row[1])))]
-        for k, new in enumerate(row[2:], 2):
-            # (k-1) * AMO(k) + k pairwise AMOs, divided by k, gives AMO(k+1).
-            pairs = ''.join(' ' + ids[tuple(sorted((-x, -new)))] + ' +' for x in row[:k])
-            tag = f'@a{i}_{k}'
-            line(f'{tag} pol {amo} {k - 1} *{pairs} {k} d;')
-            amo = tag
+        amo = proof.upper(row, i, lambda x, y: ids[tuple(sorted((-x, -y)))])
         lower.append(alo if sign == 1 else amo)
         upper.append(amo if sign == 1 else alo)
     for name, bounds in (('@lo', lower), ('@hi', upper)):
         # Same integer expression bounded from opposite sides. Its coefficients
         # are multiples of three but its constant isn't; division rounds inward.
         expression = bounds[0] + ''.join(f' {idx} +' for idx in bounds[1:])
-        line(f'{name} pol {expression} 3 d;')
-    line('@bad pol @lo @hi +;')
-    line('output NONE;')
-    line('conclusion UNSAT : @bad;')
-    line('end pseudo-Boolean proof;')
-    return lines, nbytes
+        proof.line(f'{name} pol {expression} 3 d;')
+    proof.line('@bad pol @lo @hi +;')
+    return proof.finish('@bad')
 
 
 def main():

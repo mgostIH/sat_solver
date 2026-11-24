@@ -284,13 +284,14 @@ def linear_component(clauses, budget):
     return rows, graph, weights, list(range(len(rows)))
 
 
-def emit(clauses, nvars, stream, *, linear=False, step_limit=PROOF_STEPS, size_limit=PROOF_BYTES):
-    scan = Budget(SCAN_WORK, 'scan-work-cap')
+def emit(clauses, nvars, stream, *, linear=False, step_limit=PROOF_STEPS, size_limit=PROOF_BYTES, budget=None):
+    scan = budget if budget is not None else Budget(SCAN_WORK, 'scan-work-cap')
     if linear:
         rows, graph, colors, vertices = linear_component(clauses, scan)
     else:
         rows, graph, colors, vertices = component(clauses, scan)
-    budget = Budget(PROOF_WORK, 'proof-work-cap')
+    if budget is None:
+        budget = Budget(PROOF_WORK, 'proof-work-cap')
     tree = separator_tree(graph, vertices, budget)
     choices, rank = [], {}
 
