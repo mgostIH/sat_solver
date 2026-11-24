@@ -553,6 +553,7 @@ fn live_block(args: &RaceArgs, solvers: &[Solver], work: Work, meta: &Value) -> 
         keep_proofs: false,
         repeat: work.block.seed + 1,
         tag: Some("race".into()),
+        stat: Vec::new(),
         cache_dir: Some(args.cache_dir.clone()),
     };
     let mut inc = work
