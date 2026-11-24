@@ -1,0 +1,13 @@
+input: /tmp/SweepUnits/replay/ref-a.cnf sha256=fbe433707e676b82387c03716201792896bc2d1611d3687f70a553224138bd69
+proof: /tmp/SweepUnits/replay/ref-a.cnf.drup sha256=f756eb67666cf1b08b8d15f498f60a9dba6d477da834b8aa01039aa1e4430eb0
+relaxed parsing: false
+This verifies a proof stream against a formula; it does not establish whether the solver answered UNSAT.
+canonical formula sha256=fbe433707e676b82387c03716201792896bc2d1611d3687f70a553224138bd69
+verified
+
+input: /tmp/SweepUnits/replay/ref-b.cnf sha256=e7d2b52f2f416afff28af96aa0ba992f96bc15777918e55e1017c11f93b532ae
+proof: /tmp/SweepUnits/replay/ref-b.cnf.drup sha256=2303614646614bb43f1a4ead7461a9548d9aa6e2d164f01dc98bb0a901e48d8a
+relaxed parsing: false
+This verifies a proof stream against a formula; it does not establish whether the solver answered UNSAT.
+canonical formula sha256=e7d2b52f2f416afff28af96aa0ba992f96bc15777918e55e1017c11f93b532ae
+verified
