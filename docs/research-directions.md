@@ -10,13 +10,13 @@ Sources: [director log 2026-11-24](experiments/2026-11-24-director-log.md), [spe
 
 **How we work.** Screens: deterministic work budgets on four renamed copies, one `sat-bench run` per copy, `scripts/screen-compare.py`. Promotion: the wall-clock gate in `AGENTS.md`. Diagnosis: premise on five copies, then switch kissat's features off until it behaves like ours. The adaptive `sat-bench explore` was shelved after three review rounds.
 
-**Course.** (Updated 18:10; details in the director log.)
+**Course.** Updated after [gate G3](experiments/2026-11-24-G3-hour.md); its invalid long stage supports no default promotion.
 
 1. Parity on the named families, one mechanism at a time:
    - kissat's learnt-clause reduction rules: **default since gate G2**;
-   - constant-phase focused intervals (`--focused-phase-cycle`): opt-in. It gains at 20 s and loses at 100 s, and FpcLong found the forced period much longer than kissat's. ModeParity is checking the focused/stable schedule itself;
+   - constant-phase focused intervals (`--focused-phase-cycle`): opt-in. With the corrected signs, +3 solved over four G3 short copies when used alone. ModeParity measured a real cadence difference but no coverage gain on its diagnosis panel;
    - elimination scheduling: ported (`--eliminate-kissat-budget` on branch `elimbudget`). It matches kissat's counts at equal horizons but is −1 in our solver (random circuits +8), and our elimination costs 2 to 4 times kissat's cycles per resolvent on two of three instances (ElimCost);
-   - sweeping: kissat-shaped environments merged as opt-in. With extraction kept off the mini budget (branch `sweepgather`) it screens +12 against the default; a default gate depends on screen S11.
+   - sweeping: opt-in. At 20 s in G3, `--sweep --sweep-min-effort 100000` was +4 over four copies, or +10 with focused phases. The combination’s net gain came from one copy. Diagnose the cost/yield split before more tuning: at the same horizon sweeping cost 1.9% for 1,070 units on five multiplier copies versus 7.5% for no units or equivalences on five equivalence-chain copies ([measurement](experiments/2026-11-24-G3-mechanism.md)).
 2. Incremental: keep phases and restart the rephase cycle at every call (merged). The first symbolic-execution traces are in (ConcolicTrace: VectorCAST sessions via Bitwuzla; microsecond queries, ours ≈ CaDiCaL). Next: larger sessions.
 3. Novel work (`dev-hard`, GPU) waits until the host's named family losses are explained.
 

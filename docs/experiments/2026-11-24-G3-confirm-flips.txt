@@ -1,0 +1,36 @@
+confirm-s1004 360 solver-worker min 333.8 completion span min 25.398
+
+ base net/copy {'confirm-s1004': 0} family changes []
+SAT n 34 solved 21 par2 99.6568 geo 1.0
+UNSAT n 38 solved 32 par2 64.1981 geo 1.0
+all n 72 solved 53 par2 80.9425 geo 1.0
+lost UNSAT (uncertified timing lane) []
+fast proof target count 0
+
+ base-twin net/copy {'confirm-s1004': -1} family changes []
+SAT n 34 solved 20 par2 102.9359 geo 1.0075
+UNSAT n 38 solved 32 par2 64.7705 geo 1.02205
+all n 72 solved 52 par2 82.7931 geo 1.01643
+lost UNSAT (uncertified timing lane) []
+fast proof target count 0
+
+ fpc net/copy {'confirm-s1004': -2} family changes []
+SAT n 34 solved 19 par2 106.7334 geo 0.6979
+UNSAT n 38 solved 32 par2 64.3487 geo 1.06309
+all n 72 solved 51 par2 84.3637 geo 0.92119
+lost UNSAT (uncertified timing lane) [('confirm-s1004', 'ec84eecb124c63d4757e083dd0e5a9ff', 'mutilated-chessboard', 97.496)]
+fast proof target count 0
+
+ sweep net/copy {'confirm-s1004': 1} family changes []
+SAT n 34 solved 23 par2 91.6966 geo 0.76936
+UNSAT n 38 solved 31 par2 67.7759 geo 1.02816
+all n 72 solved 54 par2 79.0718 geo 0.92089
+lost UNSAT (uncertified timing lane) [('confirm-s1004', 'ec84eecb124c63d4757e083dd0e5a9ff', 'mutilated-chessboard', 97.496)]
+fast proof target count 1
+
+ fpc-sweep net/copy {'confirm-s1004': -2} family changes []
+SAT n 34 solved 21 par2 105.306 geo 0.94027
+UNSAT n 38 solved 30 par2 73.4153 geo 1.06432
+all n 72 solved 51 par2 88.4748 geo 1.01337
+lost UNSAT (uncertified timing lane) [('confirm-s1004', '567964f034c8ffa65952897ce4927c6c', 'miter', 82.454), ('confirm-s1004', 'ec84eecb124c63d4757e083dd0e5a9ff', 'mutilated-chessboard', 97.496), ('confirm-s1004', 'efc1b7cc3861df8c2b68ca10399b794e', 'oddball-weighing', 3.194)]
+fast proof target count 0

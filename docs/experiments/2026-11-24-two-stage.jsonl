@@ -1,0 +1,16 @@
+{"fold":0,"status":"SAT","n":112,"first":"base","t":0.0,"cv_cost":1321.3690064080004,"cv_solved":89,"base_cost":1584.7530704039993,"base_solved":81,"both_cost":1321.3690064080004,"both_solved":89}
+{"fold":0,"status":"UNSAT","n":52,"first":"base","t":0.0,"cv_cost":169.48380390500006,"cv_solved":52,"base_cost":168.45850093699997,"base_solved":52,"both_cost":169.48380390500006,"both_solved":52}
+{"fold":0,"status":"all","n":164,"first":"base","t":0.0,"cv_cost":1490.8528103130006,"cv_solved":141,"base_cost":1753.2115713409999,"base_solved":133,"both_cost":1490.8528103130006,"both_solved":141}
+{"fold":1,"status":"SAT","n":156,"first":"base","t":0.0,"cv_cost":2032.6771107280001,"cv_solved":115,"base_cost":2257.221725672999,"base_solved":110,"both_cost":2032.6771107280001,"both_solved":115}
+{"fold":1,"status":"UNSAT","n":160,"first":"base","t":0.0,"cv_cost":974.5239832039993,"cv_solved":146,"base_cost":1031.531278031,"base_solved":143,"both_cost":974.5239832039993,"both_solved":146}
+{"fold":1,"status":"all","n":316,"first":"base","t":0.0,"cv_cost":3007.2010939320016,"cv_solved":261,"base_cost":3288.7530037039996,"base_solved":253,"both_cost":3007.2010939320016,"both_solved":261}
+{"fold":2,"status":"SAT","n":64,"first":"base","t":0.0,"cv_cost":1452.7243848489998,"cv_solved":33,"base_cost":1239.9447090069998,"base_solved":39,"both_cost":1452.7243848489998,"both_solved":33}
+{"fold":2,"status":"UNSAT","n":92,"first":"base","t":0.0,"cv_cost":229.24778863200004,"cv_solved":91,"base_cost":192.423478488,"base_solved":92,"both_cost":229.24778863200004,"both_solved":91}
+{"fold":2,"status":"all","n":156,"first":"base","t":0.0,"cv_cost":1681.9721734809998,"cv_solved":124,"base_cost":1432.3681874949996,"base_solved":131,"both_cost":1681.9721734809998,"both_solved":124}
+{"fold":3,"status":"SAT","n":120,"first":"base","t":0.0,"cv_cost":1133.9798230739996,"cv_solved":99,"base_cost":1185.458274951,"base_solved":97,"both_cost":1133.9798230739996,"both_solved":99}
+{"fold":3,"status":"UNSAT","n":112,"first":"base","t":0.0,"cv_cost":406.86989397199994,"cv_solved":108,"base_cost":395.6223404640001,"base_solved":111,"both_cost":406.86989397199994,"both_solved":108}
+{"fold":3,"status":"all","n":232,"first":"base","t":0.0,"cv_cost":1540.849717046,"cv_solved":207,"base_cost":1581.0806154149996,"base_solved":208,"both_cost":1540.849717046,"both_solved":207}
+{"fold":4,"status":"SAT","n":144,"first":"base","t":0.0,"cv_cost":502.78751883099994,"cv_solved":139,"base_cost":509.2573346589999,"base_solved":137,"both_cost":502.78751883099994,"both_solved":139}
+{"fold":4,"status":"UNSAT","n":156,"first":"base","t":0.0,"cv_cost":663.2680773669998,"cv_solved":144,"base_cost":643.3696355059999,"base_solved":144,"both_cost":663.2680773669998,"both_solved":144}
+{"fold":4,"status":"all","n":300,"first":"base","t":0.0,"cv_cost":1166.0555961980006,"cv_solved":283,"base_cost":1152.6269701649999,"base_solved":281,"both_cost":1166.0555961980006,"both_solved":283}
+{"full_fit_first": "base", "t": 0.0}
