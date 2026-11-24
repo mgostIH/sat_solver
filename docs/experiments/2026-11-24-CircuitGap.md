@@ -124,3 +124,63 @@ All ten models are verified SAT. The modified initial glue alone or with the com
 The asserted baseline premise changes at the conflict cap: ours solves three, not one, within one million conflicts; Kissat solves all five below 231k. The combined available-option approximation solves all five within 405k and four below 400k. Mode scheduling, singleton restriction, order without shrink, initial scores, input tumbling and initial stored-glue interventions also do not make Kissat fail like ours; all measured reference SAT models are verified. These observations are specific to this instance and its five renamings, and do not prove that numeric or algorithmic parameters in general cannot explain the gap.
 
 The reference CLI cannot encode our exact dynamic tier, reduction, inprocessing, mode and minimization behavior. The singleton, ordering, score and glue changes are partial parity experiments, not complete ports; in particular ordering with shrink, exact activation/tie order, later glue recomputation, and the interaction of all differences remain open. The prescribed failure trigger was not met, so no bisection or reverse intervention in ours was performed, and no default was tuned or changed. [INFERENCE] The next useful mechanism experiment is a comparable early decision/bump/propagation trace with the combined approximation, rather than treating the conflict vectors as an isolated diagnosis.
+
+## Follow-up: leave-one-group-out attribution
+
+The combined approximation increases conflict counts on all five copies, but changes many options jointly. This follow-up measures add-one and leave-one-out groups to locate the cost, without attributing an interaction to any single flag. We reuse the deterministic, verified Kissat default and combined rows above; all other rows run the same 1M conflict cap, same five copies, `-s`, the checked wrapper, and `sat-bench run --jobs 1 --timeout 1800`. The 45-minute follow-up began at 11:06 on 2026-11-24. The exact invocation is `/tmp/CircuitGap/group-sweep.sh`, SHA-256 `8a457822407382af922c45f11f3038e64a6e9a119648cbe473848bd358d0628c`; each solver template and its checked outcome are retained in the follow-up JSONL.
+
+Groups:
+
+* A reduction: `--reduceinit=2000 --reduceint=2300 --reducehigh=500 --reducelow=500`.
+* B elimination: `--eliminateinit=10000 --eliminateint=10000 --eliminateeffort=20 --eliminatebound=0`.
+* C probing: `--probeinit=2000 --probeint=2000`.
+* D vivification: `--vivifyirr=0`.
+* E policy: `--chrono=0 --otfs=0 --randec=0 --sweep=0 --phase=0 --reorder=0 --jumpreasons=0 --backbone=0 --transitive=0 --warmup=0 --tumble=0`.
+
+For each row the ratio is the geometric mean over the five paired per-seed conflict-count ratios against the verified default; it is not a wall-clock speed ratio. Eliminated-variable values are Kissat's `c eliminated:` end-of-run statistic; different end points/searches make them descriptive rather than controlled per-round work.
+
+All 50 new group-run answers were `sat_verified`; the records are `2026-11-24-CircuitGap-groups.jsonl`. Each cell is conflicts / eliminated variables; ratios are to the original default row. `+X` means only group X is changed from default, and `−X` means the full combined set except X.
+
+| configuration | seed 1 | seed 2 | seed 3 | seed 4 | seed 5 | geomean ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 201681 / 1038 | 230852 / 1061 | 209556 / 997 | 195378 / 1020 | 229707 / 1022 | 1.0000 |
+| combined | 404544 / 989 | 338662 / 981 | 390544 / 967 | 306379 / 992 | 325842 / 992 | 1.6492 |
+| +A | 173431 / 1050 | 196605 / 1052 | 203292 / 1061 | 184172 / 1009 | 203332 / 1027 | 0.9007 |
+| +B | 340777 / 936 | 291024 / 890 | 314786 / 914 | 259447 / 979 | 265815 / 941 | 1.3751 |
+| +C | 209297 / 995 | 209588 / 1048 | 236403 / 1031 | 193034 / 1081 | 250104 / 1052 | 1.0272 |
+| +D | 242557 / 974 | 209577 / 1028 | 261868 / 1028 | 252879 / 1022 | 199335 / 1007 | 1.0891 |
+| +E | 190838 / 1113 | 237556 / 1133 | 140550 / 1075 | 199190 / 1086 | 149727 / 1056 | 0.8462 |
+| −A | 371324 / 999 | 378900 / 989 | 371675 / 1005 | 407177 / 1012 | 370306 / 1000 | 1.7827 |
+| −B | 380212 / 1133 | 208480 / 1100 | 230521 / 1100 | 148251 / 1067 | 148230 / 1080 | 0.9828 |
+| −C | 395368 / 958 | 368163 / 986 | 434055 / 918 | 411115 / 982 | 376471 / 965 | 1.8612 |
+| −D | 326259 / 967 | 226992 / 0 | 258269 / 978 | 354308 / 979 | 337474 / 981 | 1.3918 |
+| −E | 326252 / 847 | 387014 / 845 | 313551 / 863 | 327101 / 861 | 310867 / 831 | 1.5585 |
+
+The isolated elimination group increases conflicts on all five copies, while removing it from the combined set reduces the geometric ratio from 1.6492 to 0.9828; it is the dominant measured group in these comparisons, not an additive or unique accounting of the combined increase. Other groups interact: removing A or C raises the ratio. Seed 2 of `−D` reports zero eliminated variables and zero elimination rounds; it also reports 980 extension variables. The statistic is copied as reported, not corrected to resemble neighboring runs.
+
+The corresponding end-of-run `c eliminations:` round counts on seeds 1–5 are default `5,5,5,5,5`, combined `1,1,1,1,1`, +B `1,1,1,1,1`, and −B `7,5,5,4,4`. These establish that the interventions changed realized elimination activity, but do not by themselves establish which round or eliminated variable caused a search-path change.
+
+### Dissecting the elimination group
+
+Kissat starts its allowed additional-clause bound at zero (`tools/src/kissat/src/kimits.c:123-126`) and raises it after a complete elimination round from 0 to 1, then by doubling, up to `eliminatebound` (`eliminate.c:339-366`). Thus `--eliminatebound=0` clamps the maximum, not just the initial value. For the four single-option investigations below, write I=`--eliminateinit=10000`, T=`--eliminateint=10000`, F=`--eliminateeffort=20`, U=`--eliminatebound=0`; their unmodified defaults are 500, 500, 100 and 16 respectively. Each single option is tried alone, then reverted individually from the full combined configuration; to detect interactions within B, each is also reverted from B alone. The invocation is `/tmp/CircuitGap/elimination-sweep.sh` SHA-256 `a5f3c87b744ec237dfa1ecb3c3f7b830663c5bc0d8afd1b3e30cba29ad5213a5`, using the same checked runner and budget as above.
+
+All 60 results in `2026-11-24-CircuitGap-elimination.jsonl` are `sat_verified`. As above, each cell is conflicts / eliminated variables, and the ratio is the paired geometric mean relative to default. `only` changes that single option from default, `combined −` restores it from the combined configuration, and `B −` restores it from group B alone.
+
+| configuration | seed 1 | seed 2 | seed 3 | seed 4 | seed 5 | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| only I | 281396 / 1085 | 282670 / 951 | 272090 / 999 | 259447 / 979 | 265967 / 1066 | 1.2781 |
+| only T | 271653 / 879 | 286622 / 924 | 321532 / 934 | 285018 / 938 | 296663 / 954 | 1.3705 |
+| only F | 335176 / 995 | 259582 / 1051 | 231984 / 854 | 233269 / 782 | 195227 / 812 | 1.1599 |
+| only U | 218726 / 1103 | 215261 / 1108 | 240154 / 1053 | 211062 / 1122 | 228122 / 1088 | 1.0445 |
+| combined − I | 411850 / 994 | 380521 / 986 | 400004 / 983 | 407742 / 1032 | 357725 / 994 | 1.8363 |
+| combined − T | 412174 / 1160 | 301598 / 999 | 405585 / 1175 | 307906 / 1033 | 342487 / 1115 | 1.6476 |
+| combined − F | 404544 / 989 | 338662 / 981 | 390544 / 967 | 306379 / 992 | 325842 / 992 | 1.6492 |
+| combined − U | 387947 / 989 | 354478 / 981 | 393705 / 967 | 306379 / 992 | 336658 / 992 | 1.6639 |
+| B − I | 278196 / 982 | 286241 / 935 | 286794 / 974 | 268236 / 999 | 267759 / 1032 | 1.3023 |
+| B − T | 282882 / 945 | 295377 / 894 | 273190 / 917 | 259447 / 979 | 266021 / 950 | 1.2919 |
+| B − F | 340777 / 936 | 291024 / 890 | 314786 / 914 | 259447 / 979 | 265815 / 941 | 1.3751 |
+| B − U | 293727 / 936 | 299670 / 890 | 294689 / 914 | 259447 / 979 | 265815 / 941 | 1.3251 |
+
+The elimination interval options individually carry the largest isolated effects: T changes all five conflict counts upward, with ratio 1.3705; I also increases all five, ratio 1.2781. Removing either alone from the full combined configuration does **not** recover default behavior (ratios 1.6476 and 1.8363); their effects interact with each other and the rest. F alone has ratio 1.1599, but deleting F from B or from the full combined setting gives exactly the same five conflict counts as B or combined respectively; in these trajectories F adds no observable conflict-count effect once the other options are present. U alone has ratio 1.0445 and its removal from combined changes the ratio only from 1.6492 to 1.6639; this is not evidence that U can never matter.
+
+End-of-run elimination rounds in seed order: only I `2,2,2,1,2`; only T `2,2,2,2,2`; only F `6,6,5,5,5`; only U `5,5,5,5,5`; combined − I `2,2,2,2,2`; combined − T `4,2,4,3,4`; combined − F and combined − U both `1,1,1,1,1`. These counts support a concrete scheduling difference but do not isolate which eliminated clauses or variable order account for the changed search. The results are five-copy conflict counts, not wall-time measurements or a recommendation to change defaults.
