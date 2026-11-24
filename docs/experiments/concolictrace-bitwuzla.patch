@@ -1,0 +1,69 @@
+--- a/src/sat/cadical.h
++++ b/src/sat/cadical.h
+@@ -16,6 +16,7 @@
+ /*----------------------------------------------------------------------------*/
+ 
+ #include <cadical/cadical.hpp>
++#include <cstdio>
+ #include <memory>
+ 
+ #include "sat/sat_solver.h"
+@@ -77,6 +78,7 @@
+ 
+  protected:
+   int32_t d_max_var                           = 1;
++  std::unique_ptr<std::FILE, int (*)(std::FILE*)> d_trace{nullptr, std::fclose};
+   std::unique_ptr<CaDiCaL::Solver> d_solver   = nullptr;
+   std::unique_ptr<CaDiCaL::Terminator> d_term = nullptr;
+   std::unique_ptr<Propagator> d_propagator;
+--- a/src/sat/cadical.cpp
++++ b/src/sat/cadical.cpp
+@@ -15,6 +15,10 @@
+ #include "sat/cadical.h"
+ 
+ #include <cassert>
++#include <atomic>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
+ 
+ #include "bitblast/aig/aig_cnf.h"
+ #include "sat/interpolants/cadical_tracer.h"
+@@ -41,6 +45,17 @@
+ Cadical::Cadical()
+ {
+   d_solver.reset(new CaDiCaL::Solver());
++  // Opt-in per-handle recording. The CaDiCaL environment shortcut cannot
++  // trace the simultaneous main and preprocessing handles of one SMT session.
++  if (const char* prefix = std::getenv("BITWUZLA_SAT_TRACE"))
++  {
++    static std::atomic<unsigned> next_id{0};
++    std::string path = std::string(prefix) + "."
++                       + std::to_string(next_id.fetch_add(1)) + ".api";
++    d_trace.reset(std::fopen(path.c_str(), "w"));
++    if (!d_trace) throw std::runtime_error("cannot open SAT trace " + path);
++    d_solver->trace_api_calls(d_trace.get());
++  }
+   d_solver->set("shrink", 0);
+   d_solver->set("quiet", 1);
+   d_solver->set("ilb", 2);  // Useful for incremental
+@@ -104,6 +119,7 @@
+ void
+ Cadical::register_propagator(std::unique_ptr<SatPropagator> sp)
+ {
++  if (d_trace) throw std::runtime_error("SAT trace cannot record external propagation");
+   // Initialize propagator on demand.
+   if (!d_propagator)
+   {
+@@ -129,6 +145,11 @@
+   }
+   d_assumptions.clear();
+   int32_t res = d_solver->solve();
++  if (d_trace && (std::fprintf(d_trace.get(), "result %d\n", res) < 0
++                  || std::fflush(d_trace.get()) != 0))
++  {
++    throw std::runtime_error("cannot write SAT solve result");
++  }
+   if (res == 10) return Result::SAT;
+   if (res == 20) return Result::UNSAT;
+   return Result::UNKNOWN;
