@@ -301,9 +301,8 @@ fn refine(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool], 
 /// Refining after every flip, as `refine` would, splits each flipped variable off as a
 /// singleton class, and singletons are dropped; this single pass gives the same backbone
 /// and classes in the same order (docs/experiments/2026-11-24-SweepParity.md).
-fn drop_flipped(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool], ticks: &mut u64) {
+fn drop_flipped(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[bool]) {
     debug_assert!(classes.len() <= 1);
-    *ticks = ticks.saturating_add(2 * backbone.len() as u64);
     backbone.retain(|&lit| local_true(lit, model));
     for class in classes.iter_mut() {
         class.retain(|&lit| local_true(lit, model));
@@ -502,11 +501,16 @@ impl Solver {
             }
             if env.flip(v, &mut model, &occurs, &mut self.stats.sweep_ticks) {
                 self.stats.sweep_flips += 1;
-                flipped = true;
+                if !flipped {
+                    // Charge the one compaction pass now, so later flips see it in the work limit.
+                    let pass = 2 * backbone.len() as u64;
+                    self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(pass);
+                    flipped = true;
+                }
             }
         }
         if flipped {
-            drop_flipped(&mut backbone, &mut classes, &model, &mut self.stats.sweep_ticks);
+            drop_flipped(&mut backbone, &mut classes, &model);
         }
         while let Some(lit) = backbone.pop() {
             let remaining = self.sweep_remaining(start, budget);
@@ -881,7 +885,7 @@ mod tests {
             }
             // As in the sweep: the batch pass runs only after at least one flip.
             if flipped {
-                drop_flipped(&mut batch_backbone, &mut batch_classes, &model, &mut ticks);
+                drop_flipped(&mut batch_backbone, &mut batch_classes, &model);
             }
             assert_eq!(batch_backbone, seq_backbone);
             assert_eq!(batch_classes, seq_classes);
