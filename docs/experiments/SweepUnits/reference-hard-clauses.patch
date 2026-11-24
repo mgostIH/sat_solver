@@ -1,0 +1,29 @@
+--- a/src/sweep.c
++++ b/src/sweep.c
+@@ -26,6 +26,7 @@
+   unsigned save;
+   unsigned trace_seed;
+   bool trace_candidates, trace_clauses;
++  bool hard_clauses;
+   unsigneds vars;
+   references refs;
+   unsigneds clause;
+@@ -1365,6 +1366,10 @@
+           limit_reached = true;
+           break;
+         }
++        if (sweeper->hard_clauses && sweeper->encoded >= sweeper->limit.clauses) {
++          limit_reached = true;
++          break;
++        }
+       }
+       if (limit_reached)
+         break;
+@@ -1709,6 +1714,7 @@
+   const unsigned scheduled = schedule_sweeping (&sweeper);
+   sweeper.trace_candidates = getenv ("SWEEP_UNITS_TRACE") != 0;
+   sweeper.trace_clauses = false;
++  sweeper.hard_clauses = getenv ("SWEEP_UNITS_HARD_CLAUSES") != 0;
+   if (sweeper.trace_candidates) {
+     fprintf (stderr, "su round=%" PRIu64 " conflicts=%" PRIu64
+              " depth=%u active=%u\n",

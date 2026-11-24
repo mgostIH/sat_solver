@@ -1,0 +1,184 @@
+--- a/crates/sat-cdcl/src/solver/sweep.rs
++++ b/crates/sat-cdcl/src/solver/sweep.rs
+@@ -14,6 +14,7 @@
+     vars: Vec<Lit>,
+     /// Clauses in dense local literal numbering.
+     clauses: Vec<Vec<Lit>>,
++    trace: bool,
+ }
+ 
+ /// Intrusive pending queue. Moving a representative to the next position is O(1).
+@@ -195,6 +196,16 @@
+         let work = mini.ticks.saturating_sub(charged).saturating_add(assumptions.len() as u64 + 1);
+         parent.stats.sweep_mini_ticks = parent.stats.sweep_mini_ticks.saturating_add(work);
+         parent.stats.sweep_ticks = parent.stats.sweep_ticks.saturating_add(work);
++        if self.trace {
++            let a = assumptions.first().map_or(0, |&l| self.global(l).to_dimacs());
++            let b = assumptions.get(1).map_or(0, |&l| self.global(l).to_dimacs());
++            let code = match status {
++                Status::Sat => 10,
++                Status::Unsat => 20,
++                Status::Unknown => 0,
++            };
++            eprintln!("su query={code} assume={a},{b}");
++        }
+         match status {
+             Status::Sat => parent.stats.sweep_sat += 1,
+             Status::Unsat => parent.stats.sweep_unsat += 1,
+@@ -373,6 +384,7 @@
+         scratch.ids[seed] = 0;
+         let mut local_clauses = Vec::new();
+         let mut head = 0;
++        let mut explored = 0;
+         'expand: while head < vars.len() && local_clauses.len() < clause_limit {
+             let global = vars[head].var().index();
+             let level = depth[head];
+@@ -380,6 +392,7 @@
+             if level >= depth_limit {
+                 continue;
+             }
++            explored = explored.max(level + 1);
+             for &id in &occurs[global] {
+                 if local_clauses.len() >= clause_limit {
+                     break 'expand;
+@@ -446,7 +459,24 @@
+         for lit in &vars {
+             scratch.ids[lit.var().index()] = usize::MAX;
+         }
+-        Environment { vars, clauses: local_clauses }
++        let trace = std::env::var_os("SWEEP_UNITS_TRACE").is_some();
++        let env = Environment { vars, clauses: local_clauses, trace };
++        if trace {
++            let seed = seed + 1;
++            eprintln!("su begin={seed}");
++            if std::env::var("SWEEP_UNITS_FORMULA").ok().and_then(|s| s.parse::<usize>().ok()) == Some(seed) {
++                for clause in &env.clauses {
++                    let mut line = String::from("su clause");
++                    for &lit in clause {
++                        use std::fmt::Write;
++                        write!(line, " {}", env.global(lit).to_dimacs()).unwrap();
++                    }
++                    eprintln!("{line}");
++                }
++            }
++            eprintln!("su env={seed} vars={} clauses={} depth={explored}", env.vars.len(), env.clauses.len());
++        }
++        env
+     }
+ 
+     fn sweep_process(&mut self, env: &Environment, index: &mut SweepIndex, start: u64, budget: u64) {
+@@ -525,6 +555,9 @@
+                         env.export(self, &mini, &answer, &mut emitted, temporary);
+                         self.sweep_consequence(&[global]);
+                         self.stats.sweep_units += 1;
++                        if env.trace {
++                            eprintln!("su unit={}", global.to_dimacs());
++                        }
+                     }
+                 }
+                 Status::Sat => refine(&mut backbone, &mut classes, &answer.model, &mut self.stats.sweep_ticks),
+@@ -776,6 +809,20 @@
+             }
+         }
+         let candidates = self.sweep_pending.len();
++        if std::env::var_os("SWEEP_UNITS_TRACE").is_some() {
++            eprintln!(
++                "su round={} conflicts={} depth={} active={}",
++                self.stats.sweep_rounds, self.stats.conflicts, depth, self.internal_num_vars()
++            );
++            for (v, occurs) in index.occurs.iter().enumerate() {
++                let queued = self.sweep_pending.queued.get(v).copied().unwrap_or(false);
++                eprintln!(
++                    "su state={} queued={} occurs={} val={} rep={} elim={}",
++                    v + 1, u8::from(queued), occurs.len(), self.vals[2 * v],
++                    self.representatives[2 * v].var().index() + 1, u8::from(self.eliminated[v])
++                );
++            }
++        }
+         if candidates != 0 {
+             let mut scratch = SweepScratch::new(index.occurs.len(), index.clauses.len());
+             while !self.sweep_pending.is_empty()
+@@ -1089,7 +1136,7 @@
+     fn models_and_flips_refute_candidates() {
+         let x = Lit::from_code(0);
+         let y = Lit::from_code(2);
+-        let env = Environment { vars: vec![x, y], clauses: vec![vec![x, y]] };
++        let env = Environment { vars: vec![x, y], clauses: vec![vec![x, y]], trace: false };
+         let mut model = vec![true, true];
+         let mut backbone = vec![x, y];
+         let mut classes = vec![vec![x, y]];
+@@ -1108,7 +1155,7 @@
+         let a = Lit::from_code(2);
+         let b = Lit::from_code(4);
+         let clauses = vec![vec![x, a, b], vec![x, a, !b], vec![x, !a, b], vec![x, !a, !b]];
+-        let env = Environment { vars: vec![x, a, b], clauses: clauses.clone() };
++        let env = Environment { vars: vec![x, a, b], clauses: clauses.clone(), trace: false };
+         let mut solver = solver();
+         let output = Buffer::default();
+         solver.set_proof(Box::new(output.clone()), ProofFormat::Text);
+@@ -1197,7 +1244,7 @@
+         let mut solver = solver();
+         solver.config.sweep_query_conflicts = 0;
+         let x = Lit::from_code(0);
+-        let env = Environment { vars: vec![x], clauses: vec![vec![x]] };
++        let env = Environment { vars: vec![x], clauses: vec![vec![x]], trace: false };
+         let mut mini = env.new_mini(&mut solver);
+         let answer = env.query(&mut solver, &mut mini, &[], 100);
+         assert_eq!(answer.status, Status::Unknown);
+@@ -1217,7 +1264,7 @@
+         for clause in &clauses {
+             solver.add_clause(clause);
+         }
+-        let env = Environment { vars: vec![x, y, a, b], clauses };
++        let env = Environment { vars: vec![x, y, a, b], clauses, trace: false };
+         let mut mini = env.new_mini(&mut solver);
+         assert_eq!(env.query(&mut solver, &mut mini, &[!x, y], 1_000_000).status, Status::Unsat);
+         assert_eq!(env.query(&mut solver, &mut mini, &[x, !y], 1_000_000).status, Status::Unknown);
+--- /dev/null
++++ b/crates/sat-cdcl/examples/sweep-units-replay.rs
+@@ -0,0 +1,45 @@
++// Replay a single traced query. Input contains the environment plus one last
++// unit clause denoting the assumption; optional output is text DRUP.
++#[path = "../src/solver/kitten.rs"]
++mod kitten;
++
++use sat_types::dimacs::{ParseOptions, parse_dimacs};
++use sat_types::{Lit, Status};
++use std::io::{BufWriter, Write};
++
++fn main() {
++    let mut args = std::env::args().skip(1);
++    let input = std::fs::read(args.next().unwrap()).unwrap();
++    let proof = args.next();
++    let conflict_limit = args.next().map_or(100_000, |s| s.parse().unwrap());
++    let cnf = parse_dimacs(&input, ParseOptions::default()).unwrap().cnf;
++    let clauses: Vec<_> = cnf.clauses().map(|clause| clause.to_vec()).collect();
++    let (assumption, env) = clauses.split_last().unwrap();
++    assert_eq!(assumption.len(), 1);
++    let mut mini = kitten::Kitten::new(cnf.num_vars() as usize, env);
++    mini.randomize_phases(1);
++    let status = mini.solve(assumption, 100_000_000, conflict_limit, |_| false);
++    match status {
++        Status::Sat => {
++            let model = mini.model();
++            assert!(clauses.iter().all(|clause| clause.iter().any(|lit| model[lit.var().index()] != lit.is_negative())));
++            println!("SAT (checked against all environment clauses and assumption)");
++        }
++        Status::Unsat => {
++            if let Some(proof) = proof {
++                let mut out = BufWriter::new(std::fs::File::create(proof).unwrap());
++                for clause in &mini.lemmas {
++                    for lit in clause {
++                        write!(out, "{} ", lit.to_dimacs()).unwrap();
++                    }
++                    writeln!(out, "0").unwrap();
++                }
++                writeln!(out, "0").unwrap();
++                out.flush().unwrap();
++            }
++            println!("UNSAT (proof not checked by replay program)");
++        }
++        Status::Unknown => println!("UNKNOWN"),
++    }
++    println!("ticks {} lemmas {}", mini.ticks, mini.lemmas.len());
++}
