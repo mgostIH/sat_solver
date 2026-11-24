@@ -214,7 +214,10 @@ pub struct Solver {
     /// Tick budget of the current mode phase; 0 during the initial focused phase.
     mode_budget: u64,
     next_rephase: u64,
+    /// Position in the rephase cycle; restarts at every incremental call.
     rephase_count: u64,
+    /// Rephases over the solver's lifetime; spaces them.
+    rephases: u64,
     /// Ticks at the end of the last walk; the next walk's budget is relative to the search since.
     last_walk_ticks: u64,
 
@@ -371,6 +374,7 @@ impl Solver {
             vivify_candidates: Vec::new(),
             vivify_clause: Vec::new(),
             rephase_count: 0,
+            rephases: 0,
             last_walk_ticks: 0,
             next_reduce,
             reduce_interval: next_reduce,
@@ -806,6 +810,14 @@ impl Solver {
         }
         debug_assert_eq!(self.decision_level(), 0);
         self.stats.solves += 1;
+        if self.stats.solves > 1 {
+            // CaDiCaL 3.1.0 restarts the rephase schedule one interval after the start of
+            // every solve and keeps the phases (rephase.cpp, internal.cpp). Rephasing early in a
+            // short query would overwrite the phases the previous query left
+            // (docs/experiments/2026-11-24-IncrPhase.md, variant V2).
+            self.rephase_count = 0;
+            self.next_rephase = self.stats.conflicts.saturating_add(self.config.rephase_int);
+        }
         self.model = None;
         self.failed.clear();
         if let Some(max) = assumptions.iter().map(|l| l.var().index() as u32 + 1).max() {
@@ -2029,7 +2041,8 @@ impl Solver {
     }
 
     /// Resets saved phases to escape a persistent assignment (Biere & Fleury 2020).
-    /// Rephases are spaced arithmetically: the k-th is followed by `k + 1` intervals.
+    /// Rephases are spaced arithmetically: the k-th rephase of the solver's lifetime is
+    /// followed by `k + 1` intervals. Each incremental call restarts the cycle.
     fn rephase(&mut self) {
         self.stats.work_extra = self.stats.work_extra.saturating_add(self.phase.len() as u64);
         let index = self.rephase_count as usize;
@@ -2083,7 +2096,8 @@ impl Solver {
         self.target.fill(None);
         self.target_assigned = 0;
         self.rephase_count += 1;
-        self.next_rephase = self.stats.conflicts + self.config.rephase_int * (self.rephase_count + 1);
+        self.rephases += 1;
+        self.next_rephase = self.stats.conflicts + self.config.rephase_int * (self.rephases + 1);
     }
 
     /// Imports the best assignment that ProbSAT (Balint & Schöning 2012) finds on the
@@ -2546,6 +2560,24 @@ mod tests {
             s.stats.restarts
         };
         assert_eq!(restarts(false), restarts(true));
+    }
+
+    #[test]
+    fn each_incremental_call_restarts_the_rephase_cycle() {
+        let mut s = Solver::new(Config::baseline());
+        s.add_clause(&lits(&[1, 2]));
+        assert_eq!(s.solve_with_assumptions(&[]), Status::Sat);
+        // Pretend the first call rephased five times and left the next rephase far away.
+        s.rephase_count = 5;
+        s.rephases = 5;
+        s.next_rephase = s.stats.conflicts + 100 * s.config.rephase_int;
+        assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Sat);
+        assert_eq!(s.rephase_count, 0);
+        assert_eq!(s.next_rephase, s.stats.conflicts + s.config.rephase_int);
+        // Spacing still follows the lifetime count.
+        s.rephase();
+        assert_eq!(s.rephase_count, 1);
+        assert_eq!(s.next_rephase, s.stats.conflicts + 7 * s.config.rephase_int);
     }
 
     #[test]
