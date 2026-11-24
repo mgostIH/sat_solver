@@ -115,6 +115,10 @@ impl Solver {
             } else {
                 let lbd = self.db.lbd(cref).min((clause.len() - 1) as u32);
                 let replacement = self.db.alloc(&clause, true, lbd);
+                if self.config.reduce_kissat_used {
+                    // Kissat shortens the clause in place and keeps its use counter.
+                    self.db.set_used(replacement, self.db.used(cref));
+                }
                 self.db.set_vivified(replacement);
                 self.attach(replacement);
                 self.learnts.push(replacement);

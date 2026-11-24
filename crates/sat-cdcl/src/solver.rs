@@ -2267,7 +2267,7 @@ impl Solver {
         self.stats.reductions += 1;
         if self.config.reduce_sqrt_interval {
             let interval = self.config.reduce_base as f64 * (self.stats.reductions as f64).sqrt();
-            self.next_reduce = self.stats.conflicts + interval as u64;
+            self.next_reduce = self.stats.conflicts.saturating_add(interval as u64);
         } else {
             self.reduce_interval += self.config.reduce_increment;
             self.next_reduce = self.stats.conflicts + self.reduce_interval;
@@ -2314,8 +2314,10 @@ impl Solver {
         self.stats.work_extra = self.stats.work_extra.saturating_add(sort_work);
         let removed = if self.config.reduce_fraction_growth {
             // Kissat `reduce.c`: reducelow 50% and reducehigh 90%; `reductions` is at least 1.
+            // Same operation order as kissat, which truncates `size * (percent / 100)`.
             let percent = 90.0 - 40.0 / ((self.stats.reductions + 9) as f64).log10();
-            (candidates.len() as f64 * percent / 100.0) as usize
+            let fraction = percent / 100.0;
+            (candidates.len() as f64 * fraction) as usize
         } else {
             candidates.len() / 2
         };
@@ -2597,6 +2599,56 @@ mod tests {
             gaps.push(s.next_reduce - s.stats.conflicts);
         }
         assert_eq!(gaps, vec![100, 141, 173, 200]);
+    }
+
+    #[test]
+    fn kissat_counter_is_set_by_learning_and_ages_while_a_reason() {
+        let mut s = Solver::new(Config { reduce_kissat_used: true, ..Config::baseline() });
+        s.ensure_vars(3);
+        s.new_decision_level();
+        s.assign(lits(&[-1])[0], ClauseRef::NONE);
+        s.assign(lits(&[-2])[0], ClauseRef::NONE);
+        s.learnt = lits(&[3, 1, 2]);
+        s.learn(2);
+        let learnt = *s.learnts.last().unwrap();
+        assert_eq!(s.db.used(learnt), MAX_USED);
+        // The clause is now the reason of 3: it survives reductions while locked but still ages.
+        s.reduce_db();
+        assert!(!s.db.is_deleted(learnt));
+        assert_eq!(s.db.used(learnt), MAX_USED - 1);
+    }
+
+    /// Runs `rounds` reductions over `n` learnt clauses of one LBD, all just used, and
+    /// returns how many are deleted in each round.
+    fn kissat_deletions_per_round(lbd: u32, n: usize, rounds: usize) -> Vec<usize> {
+        let mut s = Solver::new(Config { reduce_kissat_used: true, ..Config::baseline() });
+        s.ensure_vars(n as u32 + 2);
+        for i in 0..n as i32 {
+            let cref = s.db.alloc(&lits(&[1, 2, 3 + i]), true, lbd);
+            s.db.set_used(cref, MAX_USED);
+            s.attach(cref);
+            s.learnts.push(cref);
+        }
+        // Garbage collection relocates clauses, so count the surviving learnt list.
+        let mut deleted = Vec::new();
+        for _ in 0..rounds {
+            let before = s.learnts.len();
+            s.reduce_db();
+            deleted.push(before - s.learnts.len());
+        }
+        deleted
+    }
+
+    #[test]
+    fn kissat_tiers_expire_through_reduce_db() {
+        // Tier 1 (LBD 2): kept for 31 reductions after its use, then half of the candidates go.
+        let tier1 = kissat_deletions_per_round(2, 8, 33);
+        assert_eq!(tier1[..31], [0; 31]);
+        assert_eq!(tier1[31..], [4, 2]);
+        // Tier 2 (LBD 6): kept for two reductions after its use.
+        assert_eq!(kissat_deletions_per_round(6, 8, 4), vec![0, 0, 4, 2]);
+        // Tier 3 (LBD 7): a candidate at once, despite the use.
+        assert_eq!(kissat_deletions_per_round(7, 8, 2), vec![4, 2]);
     }
 
     #[test]

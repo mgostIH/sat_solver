@@ -48,6 +48,9 @@ const LOCKED: u32 = 1 << 7;
 const VIVIFIED: u32 = 1 << 8;
 const LBD_SHIFT: u32 = 9;
 /// Stored LBDs saturate here; tier limits must stay below it (see `Config::validate`).
+/// Widening the use counter to kissat's five bits (2026-11-24) lowered this from 2^26 - 1
+/// to 2^23 - 1 = 8,388,607; LBDs beyond it need that many distinct decision levels in one
+/// clause, so the change does not alter the search of any formula we run.
 pub(crate) const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
 #[derive(Clone, Default)]
