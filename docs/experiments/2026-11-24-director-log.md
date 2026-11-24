@@ -406,3 +406,12 @@ Fixes on `55f938a`:
 24 sweep unit tests pass, and workspace tests are queued at priority 1. The first test job ran on a half-edited tree and failed to compile; it does not count.
 
 The accounting changes alter search, so I killed S8 three minutes into copy 11, deleted its partial output, and requeued the same three arms as S8b on `/tmp/review-bins/sat-solver-sweepenv-55f938a` (sha256 6b17a60d…). The rule is unchanged. Third review round requested.
+
+## 17:09 sweepenv review round 3: two should-fix items fixed; S8b switched to 6f4e236 before it started
+
+Third round (`55f938a`), no blockers:
+- One environment could still scan a whole index before the charge took effect. Fix: extraction now polls the round's remaining allowance.
+- The early cutoff for wide clauses could end an extraction on a clause that is root-satisfied further on. Fix: such a clause is now passed over.
+- The reviewer agrees index construction stays outside the round allowance, as in kissat (sweep.c:53–67, 140–146).
+
+Fixes are on `6f4e236`, with a test for each, 26 sweep unit tests passing and clippy clean. S8b had not started, so its jobs now run `/tmp/review-bins/sat-solver-sweepenv-6f4e236` (sha256 ad8efde4…). The queued workspace tests will build the same head. A fourth round has been requested.
