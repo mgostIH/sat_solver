@@ -2567,13 +2567,16 @@ mod tests {
         let mut s = Solver::new(Config::baseline());
         s.add_clause(&lits(&[1, 2]));
         assert_eq!(s.solve_with_assumptions(&[]), Status::Sat);
-        // Pretend the first call rephased five times and left the next rephase far away.
+        // Pretend the first call took 37 conflicts, rephased five times and left the next
+        // rephase far away.
+        s.stats.conflicts = 37;
         s.rephase_count = 5;
         s.rephases = 5;
-        s.next_rephase = s.stats.conflicts + 100 * s.config.rephase_int;
+        s.next_rephase = 37 + 100 * s.config.rephase_int;
         assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Sat);
+        assert_eq!(s.stats.conflicts, 37);
         assert_eq!(s.rephase_count, 0);
-        assert_eq!(s.next_rephase, s.stats.conflicts + s.config.rephase_int);
+        assert_eq!(s.next_rephase, 37 + s.config.rephase_int);
         // Spacing still follows the lifetime count.
         s.rephase();
         assert_eq!(s.rephase_count, 1);
