@@ -290,3 +290,26 @@ Proof lane (copy 1004, 3 s): `kred` 99 UNSAT proofs verified, 0 rejected, 4 inco
 Branch `kreddef` reset to the reduction-only default (`cb6a17a`, rebased on main): its default search equals the gate's `kred` arm (same decisions, propagations and ticks at 30,000 conflicts); workspace tests (100 unit, 34 differential), clippy and fmt pass (queue job `tests-kreddef`). Merge after the proof re-check and the IPASIR trace verification, both running.
 
 **`SatOrder` (merged, notes only): negative.** On the 37 SAT instances whose status depends on the variable order for us, kissat is not more order-robust: 108 of 148 cells solved against our 105, conflict spread lower on only 15 of 34 instances (median 5.96 times against our 4.19). The premise failed, so no ablation was run and nothing is to be ported.
+
+## 15:39 K1: kissat's elimination is worth about 16 instances to kissat, its scheduling over ours about 8: continue the port
+
+Wall clock, 20 s, copies 11 to 14, kissat 4.0.4 (`runs/screen-K1-2026-11-24-s1*.jsonl`):
+
+| Arm | s11 | s12 | s13 | s14 | pooled (+/−) | worse p | SAT / UNSAT PAR-2 |
+|---|---|---|---|---|---|---|---|
+| kissat | 265 | 268 | 266 | 263 | | | |
+| `--eliminate=0` | −4 | −6 | −6 | 0 | **−16** (29/45) | 0.040 | 1.115 / 1.220 |
+| our schedule values | −8 | −1 | −2 | +3 | **−8** (31/39) | 0.20 | 1.043 / 1.208 |
+
+By the rule fixed at 13:49 (a loss of six or more pooled), porting kissat's elimination scheduling is worth building. Families losing with our values in kissat: battleship −4, termination-analysis −4, hardware-model-checking −3. The port on `elimbudget` (`fbdf642`) still eliminates more than kissat on test-configuration; `ElimParity` goes back to find the remaining difference before the port is screened.
+
+## 15:46 kissat reduction rules merged as default; sweep flip filter merged
+
+- The four G2 proofs that were inconclusive at 120 s are verified at 3,000 s (`runs/gate-G2-proofs-recheck.jsonl`): 103 of 103 kred proofs verified, none rejected. IPASIR traces with the kred-only library `libsat_ipasir-kreddef-cb6a17a.so`: bones 200/200, essentials 200/200 verified.
+- Merged `kreddef` (`cb6a17a`, merge `3506460`): `--reduce-kissat` is the default, `--no-reduce-kissat` restores the old rule. Merged the reviewed part of `sweepbatch` (`55b2d1b`, merge `fe2b2f8`); the unreviewed `--sweep-yield-floor` commit waits for screen S5. Workspace tests queued at priority 1.
+- New tick base for screens: `/tmp/review-bins/sat-solver-kreddef-cb6a17a` (sha256 961751a3…), copies 11 to 14, queued as B2 behind ElimParity's diagnosis jobs. S1's base cells remain the base for screens of branches cut before the merge (S5).
+- K1 had another rule check: ElimParity was sent back (15:39) to find why the port eliminates 4,867 variables on test-configuration where kissat eliminates 2,931.
+
+## 15:47 My "port over-eliminates" was an unequal-horizon comparison; S6 screens the port
+
+ElimParity: on test-configuration 65138afd copy 13 at the same 120,000 conflicts the port has eliminated 2,928 variables and kissat 2,931 (50,000: 2,901 and 2,911). My 4,867 against 2,931 compared final counters at 298,624 and 154,780 conflicts, the error the rule on equal horizons exists for. With elimination counts at parity there is no missing restriction to find, so the port goes to screen S6 now (`/tmp/review-bins/sat-solver-elimbudget-fbdf642`, sha256 55a84a4b…, `--eliminate-kissat-budget`, 5.3e9 ticks, copies 11 to 14, against S1's base; forward rule: net ≥ +6 pooled with no copy below −3, and SAT and UNSAT tick ratios ≤ 1.10, as for S2). ElimParity finishes with an equal-horizon counter table (port, default, kissat; 50k and 120k conflicts; test-configuration and two K1 losers) and stops. It had queued ten single-instance five-process jobs; I asked for one 13-job invocation instead and wrote that into AGENTS.md.
