@@ -386,3 +386,23 @@ Fixes on `sweepenv` `14b3af3` (mine; solver-core):
 Four regression tests come from the reviewer's cases. The 22 sweep unit tests pass and clippy is clean; workspace tests are queued at priority 1. The second review round goes to the same reviewer.
 
 S8 had not started, so I replaced its binary with `14b3af3` (sha256 d7192ea1…) and added the fixed policy at the default floor as a third arm (`sweepenv2`, `sweepenv2-floor0`, `sweepenv2-floor100k`). The rule fixed at 16:51 applies to each arm unchanged.
+
+## 17:06 sweepenv review round 2: extraction now charged; S8 restarted as S8b on 55f938a
+
+Second round (`14b3af3`):
+- **One blocker:** seeds whose clauses exceed the literal bound were scanned in full and rejected for free. With two 100,000-literal clauses this is 1e10 inspections in one round.
+- The memory and flip fixes hold.
+- Tests to tighten: the empty-cycle test did not tell old from new, and the flip test depended on random phases.
+
+Fixes on `55f938a`:
+- a new stat `sweep_gather_ticks` charges per-environment extraction to the round budget;
+- a too-wide clause is rejected as soon as it crosses the bound;
+- empty environments skip the mini-solver;
+- the empty-cycle test now asserts the delay bump;
+- a new test checks eligibility after the sixth doubling;
+- the flip test uses fixed phases;
+- a new test covers rejected wide clauses.
+
+24 sweep unit tests pass, and workspace tests are queued at priority 1. The first test job ran on a half-edited tree and failed to compile; it does not count.
+
+The accounting changes alter search, so I killed S8 three minutes into copy 11, deleted its partial output, and requeued the same three arms as S8b on `/tmp/review-bins/sat-solver-sweepenv-55f938a` (sha256 6b17a60d…). The rule is unchanged. Third review round requested.
