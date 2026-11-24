@@ -121,6 +121,9 @@ pub struct Stats {
     /// Mini-solver construction and search work, included in sweep ticks.
     pub sweep_setup_ticks: u64,
     pub sweep_mini_ticks: u64,
+    /// Flip-pass work on first models, included in sweep ticks and charged
+    /// to the round budget like mini-solver work.
+    pub sweep_flip_ticks: u64,
     /// Occurrence-index and environment extraction work included in sweep ticks.
     pub sweep_extraction_ticks: u64,
     /// Connected rewriting and its root propagation, included in sweep ticks.
@@ -268,6 +271,7 @@ impl fmt::Display for Stats {
             ("sweep_substituted_vars", self.sweep_substituted_vars.to_string()),
             ("sweep_setup_ticks", self.sweep_setup_ticks.to_string()),
             ("sweep_mini_ticks", self.sweep_mini_ticks.to_string()),
+            ("sweep_flip_ticks", self.sweep_flip_ticks.to_string()),
             ("sweep_ticks", self.sweep_ticks.to_string()),
             ("sweep_extraction_ticks", self.sweep_extraction_ticks.to_string()),
             ("sweep_rewrite_ticks", self.sweep_rewrite_ticks.to_string()),

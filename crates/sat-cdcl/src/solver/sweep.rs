@@ -316,6 +316,20 @@ fn drop_flipped(backbone: &mut Vec<Lit>, classes: &mut Vec<Vec<Lit>>, model: &[b
     classes.retain(|class| class.len() > 1);
 }
 
+/// An environment cap doubles with every completed sweeping cycle up to `max`
+/// (Kissat sweep.c:107-135). Scheduling and extraction share it, so a seed that
+/// waits for a larger cap becomes eligible once the cap has grown.
+fn sweep_cap(base: usize, completed: u32, max: usize) -> usize {
+    let mut cap = base.min(max);
+    for _ in 0..completed {
+        if cap == 0 || cap >= max {
+            break;
+        }
+        cap = cap.saturating_mul(2).min(max);
+    }
+    cap
+}
+
 impl Solver {
     fn sweep_stopped(&self) -> bool {
         self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -324,9 +338,16 @@ impl Solver {
             || self.callback_terminated()
     }
 
+    /// Mini-solver, setup and flip work: the part of a round its budget limits.
+    fn sweep_charged(&self) -> u64 {
+        self.stats
+            .sweep_mini_ticks
+            .saturating_add(self.stats.sweep_setup_ticks)
+            .saturating_add(self.stats.sweep_flip_ticks)
+    }
+
     fn sweep_remaining(&self, start: u64, budget: u64) -> u64 {
-        let mini = self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks);
-        budget.saturating_sub(mini.saturating_sub(start))
+        budget.saturating_sub(self.sweep_charged().saturating_sub(start))
     }
 
     /// Root facts used to shorten an environment must be present in the proof.
@@ -369,15 +390,20 @@ impl Solver {
         occurs: &[Vec<usize>],
         scratch: &mut SweepScratch,
     ) -> Environment {
-        let growth = self.sweep_completed.min(5);
-        let var_limit = self.config.sweep_vars.saturating_mul(1usize << growth).min(8192);
-        let clause_limit = self.config.sweep_clauses.saturating_mul(1usize << growth).min(32768);
+        let var_limit = sweep_cap(self.config.sweep_vars, self.sweep_completed, 8192);
+        let clause_limit = sweep_cap(self.config.sweep_clauses, self.sweep_completed, 32768);
+        // Kissat lets one variable's occurrences overshoot the clause cap. A
+        // dense secondary expansion could then copy most of the formula, so
+        // clauses and literals have hard bounds as well.
+        let hard_clause_limit = clause_limit.saturating_mul(4);
+        let literal_limit = clause_limit.saturating_mul(64);
         let depth_limit = self.config.sweep_depth.saturating_add(self.sweep_completed as usize).min(3);
         scratch.epoch += 1;
         let mut vars = vec![Lit::from_code((seed * 2) as u32)];
         let mut depth = vec![0usize];
         scratch.ids[seed] = 0;
         let mut local_clauses = Vec::new();
+        let mut literals = 0usize;
         let mut head = 0;
         'expand: while head < vars.len() && local_clauses.len() < clause_limit {
             let global = vars[head].var().index();
@@ -420,6 +446,10 @@ impl Solver {
                 if skip {
                     continue;
                 }
+                if local_clauses.len() >= hard_clause_limit || literals.saturating_add(active_len) > literal_limit {
+                    break 'expand;
+                }
+                literals += active_len;
                 let mut local = Vec::with_capacity(active_len);
                 for &lit in clause {
                     self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(1);
@@ -501,7 +531,12 @@ impl Solver {
             if self.sweep_remaining(start, budget) == 0 || self.sweep_stopped() {
                 break;
             }
-            if env.flip(v, &mut model, &occurs, &mut self.stats.sweep_ticks) {
+            let before = self.stats.sweep_ticks;
+            let kept = env.flip(v, &mut model, &occurs, &mut self.stats.sweep_ticks);
+            // Flips scan whole clauses, so they count against the round budget.
+            self.stats.sweep_flip_ticks =
+                self.stats.sweep_flip_ticks.saturating_add(self.stats.sweep_ticks.saturating_sub(before));
+            if kept {
                 self.stats.sweep_flips += 1;
                 if !flipped {
                     // Charge the one compaction pass now, so later flips see it in the work limit.
@@ -716,7 +751,7 @@ impl Solver {
         let now = Instant::now();
         let main_ticks = self.stats.ticks;
         let work_start = self.stats.sweep_ticks;
-        let start = self.stats.sweep_mini_ticks.saturating_add(self.stats.sweep_setup_ticks);
+        let start = self.sweep_charged();
         let previous_equivalences = self.stats.sweep_equivalences;
         let previous_units = self.stats.sweep_units;
         let previous_extraction = self.stats.sweep_extraction_ticks;
@@ -759,8 +794,7 @@ impl Solver {
         }
         self.stats.sweep_ticks = self.stats.sweep_ticks.saturating_add(self.internal_num_vars() as u64);
         let vars = self.internal_num_vars() as usize;
-        let occurrence_limit =
-            self.config.sweep_clauses.saturating_mul(1usize << self.sweep_completed.min(5)).min(32768);
+        let occurrence_limit = sweep_cap(self.config.sweep_clauses, self.sweep_completed, 32768);
         if self.sweep_pending.is_empty() {
             let mut candidates: Vec<_> = (0..vars)
                 .filter(|&v| {
@@ -818,10 +852,11 @@ impl Solver {
         self.remove_deleted_watches();
         self.maybe_collect_garbage();
         // Kissat sweep.c:1718-1721, kimits.c:155-173: low yield bumps
-        // the delay; a productive round halves it.
+        // the delay and a productive round halves it. A round with no
+        // environment has yield zero, as in Kissat's kissat_average.
         let found = self.stats.sweep_equivalences - previous_equivalences + self.stats.sweep_units - previous_units;
         let swept = self.stats.sweep_environments - previous_environments;
-        if found.saturating_mul(1000) < swept {
+        if swept == 0 || found.saturating_mul(1000) < swept {
             self.sweep_delay = self.sweep_delay.saturating_add(1);
         } else {
             self.sweep_delay /= 2;
@@ -851,11 +886,7 @@ impl Solver {
                 environment_clauses: self.stats.sweep_environment_clauses - previous_environment_clauses,
                 equivalences: self.stats.sweep_equivalences - previous_equivalences,
                 depth,
-                mini_ticks: self
-                    .stats
-                    .sweep_mini_ticks
-                    .saturating_add(self.stats.sweep_setup_ticks)
-                    .saturating_sub(start),
+                mini_ticks: self.sweep_charged().saturating_sub(start),
                 extraction_ticks: self.stats.sweep_extraction_ticks - previous_extraction,
                 rewrite_ticks: self.stats.sweep_rewrite_ticks - previous_rewrite,
             });
@@ -1221,6 +1252,83 @@ mod tests {
         solver.add_clause(&[Lit::from_code(0), Lit::from_code(2)]);
         solver.sweep();
         assert_eq!(solver.stats.sweep_timeline[0].budget, 1);
+    }
+
+    fn signed_occurrences(clauses: &[Vec<Lit>], vars: usize) -> Vec<Vec<usize>> {
+        let mut occurs = vec![Vec::new(); 2 * vars];
+        for (id, clause) in clauses.iter().enumerate() {
+            for lit in clause {
+                occurs[lit.code()].push(id);
+            }
+        }
+        occurs
+    }
+
+    #[test]
+    fn caps_keep_doubling_up_to_their_maximum() {
+        assert_eq!(sweep_cap(1, 6, 32768), 64);
+        assert_eq!(sweep_cap(1, 40, 32768), 32768);
+        assert_eq!(sweep_cap(256, 5, 8192), 8192);
+        assert_eq!(sweep_cap(1024, 0, 32768), 1024);
+        assert_eq!(sweep_cap(100_000, 0, 32768), 32768);
+    }
+
+    #[test]
+    fn empty_cycle_grows_the_cap_until_a_seed_fits() {
+        let mut solver = solver();
+        solver.config.sweep_trace = true;
+        solver.config.sweep_clauses = 1;
+        let lits: Vec<_> = (0..5).map(|v| Lit::from_code(2 * v)).collect();
+        let x = lits[0];
+        for clause in [[x, lits[1]], [x, lits[2]], [!x, lits[3]], [!x, lits[4]]] {
+            solver.add_clause(&clause);
+        }
+        solver.sweep();
+        // Cap 1: x has two clauses of each sign and the leaves are pure.
+        assert_eq!(solver.stats.sweep_timeline[0].candidates, 0);
+        assert_eq!(solver.sweep_completed, 1);
+        solver.sweep_delay_remaining = 0;
+        solver.sweep();
+        // Cap 2: only x qualifies.
+        assert_eq!(solver.stats.sweep_timeline[1].candidates, 1);
+        assert_eq!(solver.stats.sweep_timeline[1].environments, 1);
+    }
+
+    #[test]
+    fn dense_secondary_expansion_stops_at_the_hard_clause_bound() {
+        let mut solver = solver();
+        solver.config.sweep_vars = 64;
+        solver.config.sweep_clauses = 4;
+        let vars = 32usize;
+        solver.ensure_vars(vars as u32);
+        let x = Lit::from_code(0);
+        let h = Lit::from_code(2);
+        let mut clauses = vec![vec![x, h], vec![!x, h]];
+        for v in 2..vars {
+            clauses.push(vec![h, Lit::from_code((2 * v) as u32)]);
+        }
+        let occurs = signed_occurrences(&clauses, vars);
+        let mut scratch = SweepScratch::new(vars, clauses.len());
+        let env = solver.sweep_environment(0, &clauses, &occurs, &mut scratch);
+        // The seed's two clauses fit the cap of 4, so h is expanded; its 30
+        // further clauses stop at four times the cap.
+        assert_eq!(env.clauses.len(), 16);
+    }
+
+    #[test]
+    fn wide_clause_flips_are_charged_to_the_round_budget() {
+        let mut solver = solver();
+        solver.config.sweep_min_effort = 20_000;
+        let n = 2_000;
+        let clause: Vec<_> = (0..n).map(|v| Lit::from_code(2 * v)).collect();
+        let negated: Vec<_> = clause.iter().map(|&lit| !lit).collect();
+        solver.add_clause(&clause);
+        solver.add_clause(&negated);
+        solver.sweep();
+        assert!(solver.stats.sweep_flip_ticks > 0);
+        // Unbounded, each environment's flip pass rescans the wide clause
+        // after every flip, about n * n / 2 ticks.
+        assert!(solver.stats.sweep_flip_ticks < 100_000, "flip ticks: {}", solver.stats.sweep_flip_ticks);
     }
 
     #[test]
