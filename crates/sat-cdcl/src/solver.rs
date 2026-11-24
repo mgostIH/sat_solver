@@ -15,7 +15,7 @@
 //! - Target and best phase snapshots contain only literals from conflict-free trail prefixes.
 //!   Their assigned counts are lengths of those prefixes, not counts of set phase entries.
 
-use crate::clause_db::{ClauseDb, ClauseRef, SAVED_POSITION_MIN_LEN};
+use crate::clause_db::{ClauseDb, ClauseRef, MAX_USED, SAVED_POSITION_MIN_LEN};
 use crate::config::{Config, ModePolicy, RestartPolicy, TargetPhases};
 use crate::heap::VarHeap;
 use crate::proof::{ProofFormat, ProofWriter};
@@ -290,7 +290,7 @@ impl Solver {
         if let Err(problem) = config.validate() {
             panic!("invalid solver configuration: {problem}");
         }
-        let next_reduce = config.reduce_first;
+        let next_reduce = if config.reduce_sqrt_interval { config.reduce_base } else { config.reduce_first };
         let randec_rng = config.seed;
         let rng = config.seed ^ 0x9e37_79b9_7f4a_7c15;
         let next_vivify = config.vivify_int;
@@ -1227,7 +1227,13 @@ impl Solver {
                         self.db.set_lbd(confl, lbd);
                     }
                 }
-                let used = if self.db.lbd(confl) <= self.config.tier2 { 2 } else { 1 };
+                let used = if self.config.reduce_kissat_used {
+                    MAX_USED
+                } else if self.db.lbd(confl) <= self.config.tier2 {
+                    2
+                } else {
+                    1
+                };
                 self.db.set_used(confl, used);
             }
             self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(confl) as u64 + 1);
@@ -1511,6 +1517,9 @@ impl Solver {
         } else {
             self.stats.learnt_binaries += u64::from(learnt.len() == 2);
             let cref = self.db.alloc(&learnt, true, lbd);
+            if self.config.reduce_kissat_used {
+                self.db.set_used(cref, MAX_USED);
+            }
             self.attach(cref);
             self.learnts.push(cref);
             if learnt.len() > 2 {
@@ -2251,12 +2260,18 @@ impl Solver {
     // ------------------------------------------------------------------
     // Clause database maintenance
 
-    /// Deletes about half of the reducible learnt clauses (high LBD, not
-    /// recently used, not a reason). Runs after propagation without conflict.
+    /// Deletes part of the reducible learnt clauses (high LBD, then long; not recently
+    /// used, not a reason). Runs after propagation without conflict. The `reduce_*`
+    /// switches in [`Config`] select kissat's rules one at a time.
     fn reduce_db(&mut self) {
         self.stats.reductions += 1;
-        self.reduce_interval += self.config.reduce_increment;
-        self.next_reduce = self.stats.conflicts + self.reduce_interval;
+        if self.config.reduce_sqrt_interval {
+            let interval = self.config.reduce_base as f64 * (self.stats.reductions as f64).sqrt();
+            self.next_reduce = self.stats.conflicts + interval as u64;
+        } else {
+            self.reduce_interval += self.config.reduce_increment;
+            self.next_reduce = self.stats.conflicts + self.reduce_interval;
+        }
         self.stats.work_extra = self
             .stats
             .work_extra
@@ -2274,13 +2289,19 @@ impl Solver {
             if self.db.is_deleted(cref) {
                 continue;
             }
-            if self.db.is_locked(cref) || self.db.lbd(cref) <= self.config.tier1 {
-                continue;
-            }
-            let used = self.db.used(cref);
-            if used > 0 {
-                self.db.set_used(cref, used - 1);
-                continue;
+            if self.config.reduce_kissat_used {
+                if kissat_keeps(&mut self.db, &self.config, cref) {
+                    continue;
+                }
+            } else {
+                if self.db.is_locked(cref) || self.db.lbd(cref) <= self.config.tier1 {
+                    continue;
+                }
+                let used = self.db.used(cref);
+                if used > 0 {
+                    self.db.set_used(cref, used - 1);
+                    continue;
+                }
             }
             candidates.push(cref);
         }
@@ -2291,7 +2312,14 @@ impl Solver {
             std::cmp::Reverse((self.db.lbd(c), self.db.len(c)))
         });
         self.stats.work_extra = self.stats.work_extra.saturating_add(sort_work);
-        for &cref in &candidates[..candidates.len() / 2] {
+        let removed = if self.config.reduce_fraction_growth {
+            // Kissat `reduce.c`: reducelow 50% and reducehigh 90%; `reductions` is at least 1.
+            let percent = 90.0 - 40.0 / ((self.stats.reductions + 9) as f64).log10();
+            (candidates.len() as f64 * percent / 100.0) as usize
+        } else {
+            candidates.len() / 2
+        };
+        for &cref in &candidates[..removed] {
             self.delete_clause(cref);
             self.stats.deleted_learnts += 1;
         }
@@ -2419,6 +2447,21 @@ fn count_levels(level: &[u32], stamps: &mut [u64], stamp: u64, lits: &[Lit]) -> 
     count
 }
 
+/// Kissat's retention rule (`collect_reducibles` in `reduce.c`): ages the use counter of
+/// learnt clause `cref` and reports whether the clause stays out of the reduction candidates.
+fn kissat_keeps(db: &mut ClauseDb, config: &Config, cref: ClauseRef) -> bool {
+    let used = db.used(cref);
+    if used > 0 {
+        db.set_used(cref, used - 1);
+    }
+    // Kissat keeps learnt binaries in watch lists only and never reduces them.
+    if db.is_locked(cref) || db.len(cref) == 2 {
+        return true;
+    }
+    let lbd = db.lbd(cref);
+    (lbd <= config.tier1 && used > 0) || (lbd <= config.tier2 && used >= MAX_USED - 1)
+}
+
 /// The Luby sequence 1, 1, 2, 1, 1, 2, 4, ... (0-based index).
 fn luby(index: u32) -> u64 {
     let mut i = u64::from(index) + 1;
@@ -2512,6 +2555,48 @@ mod tests {
         assert!(!s.db.is_deleted(locked));
         assert!(s.db.is_deleted(unlocked));
         assert_eq!(s.stats.eager_subsumed, 1);
+    }
+
+    #[test]
+    fn kissat_retention_ages_tiers_by_use() {
+        let config = Config::baseline();
+        let mut db = ClauseDb::default();
+        let tier1 = db.alloc(&lits(&[1, 2, 3]), true, 2);
+        let tier2 = db.alloc(&lits(&[1, 2, 4]), true, 6);
+        let tier3 = db.alloc(&lits(&[1, 2, 5]), true, 7);
+        let binary = db.alloc(&lits(&[1, 6]), true, 7);
+        for cref in [tier1, tier2, tier3] {
+            db.set_used(cref, MAX_USED);
+        }
+        // Tier 3 is a candidate even right after its use; binaries are never candidates.
+        assert!(!kissat_keeps(&mut db, &config, tier3));
+        assert!(kissat_keeps(&mut db, &config, binary));
+        // Tier 2 survives the two reductions after its last use.
+        assert!(kissat_keeps(&mut db, &config, tier2));
+        assert!(kissat_keeps(&mut db, &config, tier2));
+        assert!(!kissat_keeps(&mut db, &config, tier2));
+        // Tier 1 survives while its counter, set to 31 by the use, is nonzero.
+        for _ in 0..MAX_USED {
+            assert!(kissat_keeps(&mut db, &config, tier1));
+        }
+        assert!(!kissat_keeps(&mut db, &config, tier1));
+        // A reason clause is never a candidate.
+        let reason = db.alloc(&lits(&[1, 7, 8]), true, 9);
+        db.set_locked(reason, true);
+        assert!(kissat_keeps(&mut db, &config, reason));
+    }
+
+    #[test]
+    fn kissat_interval_grows_with_square_root_of_reductions() {
+        let mut s = Solver::new(Config { reduce_sqrt_interval: true, reduce_base: 100, ..Config::baseline() });
+        assert_eq!(s.next_reduce, 100);
+        let mut gaps = Vec::new();
+        for _ in 0..4 {
+            s.stats.conflicts = s.next_reduce;
+            s.reduce_db();
+            gaps.push(s.next_reduce - s.stats.conflicts);
+        }
+        assert_eq!(gaps, vec![100, 141, 173, 200]);
     }
 
     #[test]

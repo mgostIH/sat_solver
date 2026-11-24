@@ -82,6 +82,7 @@ fn configs() -> Vec<(&'static str, Config)> {
             },
         ),
         ("eager-subsume", Config { eager_subsume: true, ..stress.clone() }),
+        ("kissat-reduce", kissat_reduce()),
         (
             "eliminate-stress",
             Config {
@@ -714,6 +715,30 @@ fn swept_equivalence_supports_incremental_clauses_and_original_assumptions() {
     assert!(solver.failed_assumptions().contains(&!w));
     assert_eq!(solver.solve_with_assumptions(&[y]), Status::Sat);
     check_model(&cnf, &solver.model().unwrap()).unwrap();
+}
+
+fn kissat_reduce() -> Config {
+    Config {
+        reduce_kissat_used: true,
+        reduce_sqrt_interval: true,
+        reduce_base: 2,
+        reduce_fraction_growth: true,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn kissat_reduction_runs_on_small_formulas() {
+    // Guards `kissat-reduce`: the random tests must actually reduce and delete learnt clauses.
+    let mut rng = Rng::new(78);
+    let mut total = Stats::default();
+    for _ in 0..20 {
+        let cnf = generate::random_ksat(&mut rng, 40, 170, 3).unwrap();
+        let (_, stats) = solve_certified(&cnf, &kissat_reduce(), None);
+        total.reductions += stats.reductions;
+        total.deleted_learnts += stats.deleted_learnts;
+    }
+    assert!(total.reductions >= 40 && total.deleted_learnts > 0, "{total}");
 }
 
 #[test]

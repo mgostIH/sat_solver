@@ -41,10 +41,12 @@ pub(crate) const SAVED_POSITION_MIN_LEN: usize = 16;
 const LEARNT: u32 = 1 << 0;
 const DELETED: u32 = 1 << 1;
 const USED_SHIFT: u32 = 2;
-const USED_MASK: u32 = 3 << USED_SHIFT;
-const LOCKED: u32 = 1 << 4;
-const VIVIFIED: u32 = 1 << 5;
-const LBD_SHIFT: u32 = 6;
+/// Largest value of the per-clause use counter (five bits, as in kissat).
+pub(crate) const MAX_USED: u32 = 31;
+const USED_MASK: u32 = MAX_USED << USED_SHIFT;
+const LOCKED: u32 = 1 << 7;
+const VIVIFIED: u32 = 1 << 8;
+const LBD_SHIFT: u32 = 9;
 /// Stored LBDs saturate here; tier limits must stay below it (see `Config::validate`).
 pub(crate) const LBD_MAX: u32 = u32::MAX >> LBD_SHIFT;
 
@@ -201,7 +203,7 @@ impl ClauseDb {
 
     #[inline]
     pub fn set_used(&mut self, cref: ClauseRef, used: u32) {
-        debug_assert!(used <= 3);
+        debug_assert!(used <= MAX_USED);
         let meta = self.meta_mut(cref);
         *meta = (*meta & !USED_MASK) | (used << USED_SHIFT);
     }
