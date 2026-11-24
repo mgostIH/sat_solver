@@ -366,3 +366,23 @@ Families: multiplier-circuits +6, xor-chain +4, hamiltonian +4. Against the rule
 Where the tick-time cost sits (geo ratio of `sweepenv` to base by base ticks, commonly solved): SAT 2.4 to 2.5 at 1e4 to 1e5 ticks, 1.86 at 1e6, 1.21 at 1e7, 1.10 at 1e8, **0.76 at 1e9**; UNSAT 2.1 to 2.3 below 1e6, about 1.0 to 1.1 above, 0.9 at 1e8. On 68fb9e86 (231 variables, solved after 1 conflict) the preprocessing sweep at conflict 0 spends 1.60M ticks against 0.30M for the whole default run: the budget floor `sweep_min_effort` = 1M ticks, the same floor as kissat's (kimits.h `mineffort` 10M reference × 100‰), applied before any search. In wall time this is milliseconds; in a tick screen's geometric mean it is a factor of 2 to 6 on 109 of 197 commonly solved runs under 2M ticks.
 
 S8 (queued, priority 2, ahead of new diagnosis): `sweepenv` with `--sweep-min-effort 0` and `100000`, same copies and base. Rule fixed now: an arm with pooled net ≥ +6 against base and tick geo ≤ 1.10 for SAT and UNSAT goes to a review and a wall-clock gate as the new default with sweeping on. If both arms keep net ≥ +6 but miss the geo line only through runs under 1e6 ticks, the best arm gets a 20 s wall-clock screen on copies 11 to 14 before any gate. Otherwise sweeping stays opt-in and `sweepenv` is kept as the better opt-in after review.
+
+## 17:01 sweepenv review: two resource blockers fixed; S8 amended before it started
+
+SweepEnvReview (adversarial, static) found:
+1. **Blocker:** a dense secondary expansion can copy most of the formula, because the clause cap is checked only between expansions (kissat has the same overshoot). Example: `(x ∨ h)`, `(¬x ∨ h)` and 2^20 clauses with `h`.
+2. **Blocker:** flip work is not charged to the round budget. With two 100,000-literal clauses (positive and negative), the flip pass makes about 5e9 literal inspections. Kissat counts flip ticks in its kitten budget.
+3. **Should-fix:** eligibility used the cap's five-doubling limit, so small configured caps froze.
+4. **Notes:**
+   - No soundness, proof or incrementality defect: tombstoned clauses cannot enter an environment, and root-false literals are stripped using proof-visible units.
+   - Empty rounds halved our delay where kissat bumps it.
+
+Fixes on `sweepenv` `14b3af3` (mine; solver-core):
+- hard bounds per environment of four times the clause cap in clauses and 64 times it in literals, checked before a whole clause is admitted;
+- a new `sweep_flip_ticks` stat, charged to the round budget through `sweep_charged()`;
+- a shared `sweep_cap()` that keeps doubling up to the maximum (defaults unchanged);
+- empty rounds bump the delay.
+
+Four regression tests come from the reviewer's cases. The 22 sweep unit tests pass and clippy is clean; workspace tests are queued at priority 1. The second review round goes to the same reviewer.
+
+S8 had not started, so I replaced its binary with `14b3af3` (sha256 d7192ea1…) and added the fixed policy at the default floor as a third arm (`sweepenv2`, `sweepenv2-floor0`, `sweepenv2-floor100k`). The rule fixed at 16:51 applies to each arm unchanged.
