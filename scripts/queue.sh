@@ -12,10 +12,13 @@
 # 20 minutes (one copy of one set); enqueue the copies of a run as separate jobs.
 # Only one runner works at a time; `run` exits at once if another runner holds the queue.
 # The runner prints one line per finished job, "done NAME HH:MM exit N", for notification.
+# A job left in running/ by a killed runner is started again by the next runner.
+# SAT_QUEUE and SAT_MACHINE_LOCK override the queue directory and the lock (for tests).
 set -euo pipefail
 
 QUEUE="${SAT_QUEUE:-/tmp/sat-queue}"
-mkdir -p "$QUEUE/pending" "$QUEUE/done" "$QUEUE/logs"
+MACHINE_LOCK="${SAT_MACHINE_LOCK:-/tmp/sat-machine.lock}"
+mkdir -p "$QUEUE/pending" "$QUEUE/running" "$QUEUE/done" "$QUEUE/logs"
 
 usage() {
   sed -n '2,6p' "$0" >&2
@@ -45,22 +48,25 @@ case "${1:-}" in
       echo "another runner is working through $QUEUE"
       exit 0
     fi
+    # A job left in running/ belongs to a runner that was killed; it starts again.
+    find "$QUEUE/running" -name '*.job' -exec mv -t "$QUEUE/pending" {} +
     while true; do
       next="$(find "$QUEUE/pending" -name '*.job' -printf '%f\n' | sort | head -n 1)"
       [[ -n "$next" ]] || break
       name="${next#*-*-}"
       name="${name%.job}"
-      mv "$QUEUE/pending/$next" "$QUEUE/running.job"
+      mv "$QUEUE/pending/$next" "$QUEUE/running/$next"
       status=0
-      /usr/bin/flock /tmp/sat-machine.lock bash "$QUEUE/running.job" > "$QUEUE/logs/$name.log" 2>&1 || status=$?
-      mv "$QUEUE/running.job" "$QUEUE/done/$next"
+      /usr/bin/flock "$MACHINE_LOCK" bash "$QUEUE/running/$next" > "$QUEUE/logs/$name.log" 2>&1 || status=$?
+      mv "$QUEUE/running/$next" "$QUEUE/done/$next"
       echo "done $name $(date +%H:%M) exit $status"
     done
     ;;
   list)
     echo "pending:"
     find "$QUEUE/pending" -name '*.job' -printf '  %f\n' | sort
-    [[ -e "$QUEUE/running.job" ]] && echo "running:" && sed 's/^/  /' "$QUEUE/running.job"
+    echo "running:"
+    find "$QUEUE/running" -name '*.job' -printf '  %f\n'
     echo "done:"
     find "$QUEUE/done" -name '*.job' -printf '  %f\n' | sort | tail -n 20
     ;;
