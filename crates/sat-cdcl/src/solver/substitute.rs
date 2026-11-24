@@ -116,12 +116,17 @@ impl Solver {
         }
         let learnt = self.db.is_learnt(cref);
         let lbd = self.db.lbd(cref);
+        let used = self.db.used(cref);
         self.delete_clause(cref);
         if clause.len() == 1 {
             self.assign(clause[0], ClauseRef::NONE);
             None
         } else {
             let replacement = self.db.alloc(&clause, learnt, lbd);
+            if learnt && self.config.reduce_kissat_used {
+                // Kissat rewrites surviving clauses in place and keeps their use counter.
+                self.db.set_used(replacement, used);
+            }
             self.attach(replacement);
             if learnt {
                 self.learnts.push(replacement);

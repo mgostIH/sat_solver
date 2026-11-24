@@ -110,6 +110,20 @@ pub struct Config {
     pub tier1: u32,
     /// Learnt clauses at or below this LBD receive longer use protection.
     pub tier2: u32,
+    /// Kissat's use counter for learnt clauses (`reduce.c`, `deduce.c`): a clause gets
+    /// `MAX_USED` when learnt or used in analysis and loses one per reduction; tier 1 is
+    /// kept only while the counter is nonzero, tier 2 only for two reductions after its
+    /// last use, tier 3 is always a candidate, and learnt binaries are never reduced.
+    pub reduce_kissat_used: bool,
+    /// Kissat's reduction interval: first reduction after `reduce_base` conflicts, then
+    /// `reduce_base * sqrt(reductions)` conflicts apart (instead of `reduce_first` plus an
+    /// arithmetic increase).
+    pub reduce_sqrt_interval: bool,
+    /// Conflict scale of `reduce_sqrt_interval` (kissat `reduceinit` and `reduceint`).
+    pub reduce_base: u64,
+    /// Kissat's removed fraction: `90 - 40 / log10(reductions + 9)` percent of the
+    /// candidates (50% at the first reduction, growing towards 90%) instead of half.
+    pub reduce_fraction_growth: bool,
     /// Enable block-UIP learnt-clause shrinking (Fleury and Biere, 2021).
     pub shrink: bool,
     /// Resume long-clause replacement scans at their previous position (changes search trajectory).
@@ -177,7 +191,8 @@ impl RestartPolicy {
 impl Default for Config {
     /// The recommended configuration: [`Config::baseline`] plus the techniques that passed
     /// a promotion gate (`docs/experiments/2026-11-23-default-promotion.md`; congruence
-    /// closure: `docs/experiments/2026-11-23-congruence-default.md`).
+    /// closure: `docs/experiments/2026-11-23-congruence-default.md`; kissat's learnt-clause
+    /// reduction rules: `docs/experiments/2026-11-24-director-log.md`, gate G2).
     fn default() -> Config {
         Config {
             lucky: true,
@@ -189,6 +204,9 @@ impl Default for Config {
             substitute: true,
             congruence: true,
             eliminate: true,
+            reduce_kissat_used: true,
+            reduce_sqrt_interval: true,
+            reduce_fraction_growth: true,
             ..Config::baseline()
         }
     }
@@ -254,6 +272,10 @@ impl Config {
             reduce_increment: 300,
             tier1: 2,
             tier2: 6,
+            reduce_kissat_used: false,
+            reduce_sqrt_interval: false,
+            reduce_base: 1000,
+            reduce_fraction_growth: false,
             shrink: true,
             watch_saved_position: false,
             random_var_freq: 0.0,
@@ -303,6 +325,9 @@ impl Config {
         // A saturated LBD would otherwise count as within the tier.
         if self.tier2 >= crate::clause_db::LBD_MAX {
             return Err(format!("tier2 must be below {}", crate::clause_db::LBD_MAX));
+        }
+        if self.reduce_sqrt_interval && self.reduce_base == 0 {
+            return Err("reduce_base must be at least 1 conflict".into());
         }
         match self.restart {
             RestartPolicy::Luby { unit: 0 } => return Err("Luby unit must be at least 1 conflict".into()),

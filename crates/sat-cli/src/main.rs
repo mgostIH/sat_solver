@@ -253,6 +253,22 @@ struct Args {
     /// Conflicts before the first learnt-clause reduction.
     #[arg(long)]
     reduce_first: Option<u64>,
+    /// Kissat's use counter for learnt-clause reduction (tier 1 kept only while used).
+    #[arg(long)]
+    reduce_kissat_used: bool,
+    /// Kissat's reduction interval (1000 conflicts times the square root of the reductions).
+    #[arg(long)]
+    reduce_sqrt_interval: bool,
+    /// Kissat's removed fraction per reduction (50% growing towards 90%).
+    #[arg(long)]
+    reduce_fraction_growth: bool,
+    /// All three kissat reduction rules above (default).
+    #[arg(long, conflicts_with = "no_reduce_kissat")]
+    reduce_kissat: bool,
+    /// Our older reduction rules: tier 1 kept forever, first reduction at 2,000 conflicts and
+    /// gaps growing by 300, half of the candidates removed.
+    #[arg(long)]
+    no_reduce_kissat: bool,
     /// Do not print the model (`v` lines).
     #[arg(short = 'n', long)]
     no_model: bool,
@@ -343,6 +359,12 @@ fn config(args: &Args) -> Config {
         tier1: args.tier1.unwrap_or(defaults.tier1),
         tier2: args.tier2.unwrap_or(defaults.tier2),
         reduce_first: args.reduce_first.unwrap_or(defaults.reduce_first),
+        reduce_kissat_used: !args.no_reduce_kissat
+            && (defaults.reduce_kissat_used || args.reduce_kissat || args.reduce_kissat_used),
+        reduce_sqrt_interval: !args.no_reduce_kissat
+            && (defaults.reduce_sqrt_interval || args.reduce_kissat || args.reduce_sqrt_interval),
+        reduce_fraction_growth: !args.no_reduce_kissat
+            && (defaults.reduce_fraction_growth || args.reduce_kissat || args.reduce_fraction_growth),
         ..defaults
     }
 }
