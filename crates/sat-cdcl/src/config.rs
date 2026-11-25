@@ -218,6 +218,7 @@ impl Default for Config {
             probe: true,
             substitute: true,
             congruence: true,
+            cut_sweep: CutSweep::Auto,
             eliminate: true,
             reduce_kissat_used: true,
             reduce_sqrt_interval: true,

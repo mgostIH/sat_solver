@@ -65,7 +65,10 @@ fn configs() -> Vec<(&'static str, Config)> {
     };
     vec![
         ("default", Config::default()),
-        ("default-without-congruence", Config { congruence: false, ..Config::default() }),
+        (
+            "default-without-congruence",
+            Config { congruence: false, cut_sweep: CutSweep::Off, ..Config::default() },
+        ),
         (
             "default-without-kissat-reduce",
             Config {

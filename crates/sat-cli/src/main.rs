@@ -191,10 +191,10 @@ struct Args {
     /// Enable gate congruence closure (default).
     #[arg(long, conflicts_with = "no_congruence")]
     congruence: bool,
-    /// Disable gate congruence closure.
+    /// Disable gate congruence closure and the automatic cut pass.
     #[arg(long)]
     no_congruence: bool,
-    /// Sweep narrow AND cuts at root (implies gate congruence; default: off).
+    /// Sweep narrow AND cuts at root (implies gate congruence; default: auto, off with --baseline).
     #[arg(long, value_enum)]
     cut_sweep: Option<Cuts>,
     /// Enable experimental semantic SAT sweeping.
@@ -358,6 +358,7 @@ fn config(args: &Args) -> Config {
             Some(Cuts::Off) => CutSweep::Off,
             Some(Cuts::Always) => CutSweep::Always,
             Some(Cuts::Auto) => CutSweep::Auto,
+            None if args.no_congruence => CutSweep::Off,
             None => defaults.cut_sweep,
         },
         sweep: args.sweep,
