@@ -61,6 +61,8 @@ pub struct Config {
     pub substitute: bool,
     /// Enable proof-producing congruence closure over extracted gates.
     pub congruence: bool,
+    /// One root pass over two-input AND gates. Non-off modes imply congruence closure.
+    pub cut_sweep: CutSweep,
     /// Enable proof-producing semantic SAT sweeping.
     pub sweep: bool,
     /// Record per-round sweeping progress in solver statistics.
@@ -192,6 +194,15 @@ impl RestartPolicy {
     }
 }
 
+/// Policy for the bounded proof-producing AIG cut pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CutSweep {
+    #[default]
+    Off,
+    Always,
+    Auto,
+}
+
 impl Default for Config {
     /// The recommended configuration: [`Config::baseline`] plus the techniques that passed
     /// a promotion gate (`docs/experiments/2026-11-23-default-promotion.md`; congruence
@@ -251,6 +262,7 @@ impl Config {
             probe_effort_permille: 100,
             substitute: false,
             congruence: false,
+            cut_sweep: CutSweep::Off,
             sweep: false,
             sweep_trace: false,
             sweep_int: 100,

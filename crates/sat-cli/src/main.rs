@@ -6,7 +6,7 @@
 //! check is reported as an internal error, never as an answer.
 
 use clap::{Parser, ValueEnum};
-use sat_cdcl::{Config, ModePolicy, ProofFormat, RestartPolicy, Solver, TargetPhases};
+use sat_cdcl::{Config, CutSweep, ModePolicy, ProofFormat, RestartPolicy, Solver, TargetPhases};
 use sat_types::dimacs::{ParseOptions, parse_dimacs, write_dimacs, write_solution};
 use sat_types::{Status, check_model};
 use std::fs::File;
@@ -36,6 +36,13 @@ enum Target {
     Off,
     Stable,
     Always,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Cuts {
+    Off,
+    Always,
+    Auto,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -187,6 +194,9 @@ struct Args {
     /// Disable gate congruence closure.
     #[arg(long)]
     no_congruence: bool,
+    /// Sweep narrow AND cuts at root (implies gate congruence; default: off).
+    #[arg(long, value_enum)]
+    cut_sweep: Option<Cuts>,
     /// Enable experimental semantic SAT sweeping.
     #[arg(long)]
     sweep: bool,
@@ -344,6 +354,12 @@ fn config(args: &Args) -> Config {
         probe_effort_permille: args.probe_effort_permille,
         substitute: switch(args.substitute, args.no_substitute, defaults.substitute),
         congruence: switch(args.congruence, args.no_congruence, defaults.congruence),
+        cut_sweep: match args.cut_sweep {
+            Some(Cuts::Off) => CutSweep::Off,
+            Some(Cuts::Always) => CutSweep::Always,
+            Some(Cuts::Auto) => CutSweep::Auto,
+            None => defaults.cut_sweep,
+        },
         sweep: args.sweep,
         sweep_trace: args.sweep_trace,
         sweep_int: args.sweep_int,
@@ -380,6 +396,9 @@ fn config(args: &Args) -> Config {
 /// Checks arguments before anything is read or written (the proof file is truncated on creation).
 fn validate(args: &Args, start: Instant) -> Result<(Config, Option<Instant>), String> {
     let config = config(args);
+    if args.no_congruence && config.cut_sweep != CutSweep::Off {
+        return Err("--cut-sweep always/auto requires gate congruence".into());
+    }
     config.validate()?;
     let deadline = match args.time_limit {
         None => None,

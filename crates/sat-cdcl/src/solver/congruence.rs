@@ -4,9 +4,12 @@
 //! emit explicit RUP case-split lemmas before the binary implications.
 
 use super::{Lit, Solver};
+use crate::CutSweep;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+mod cuts;
 
 // Dense candidate lists make XOR and ITE recognition disproportionately costly.
 const MAX_GATE_OCCURRENCES: usize = 4096;
@@ -442,7 +445,7 @@ impl Solver {
 
     fn close_congruence(
         &mut self,
-        mut gates: Vec<Gate>,
+        gates: &mut [Gate],
         budget: &mut CongruenceBudget,
         parent: &mut [usize],
         initial_merged: bool,
@@ -703,6 +706,10 @@ impl Solver {
                 *xor_clauses.entry(vars).or_default() |= 1u32 << mask;
             }
             let mut extracted = Vec::new();
+            let vars = self.vals.len() / 2;
+            let cuts_enabled = self.config.cut_sweep != CutSweep::Off && vars <= cuts::MAX_VARS;
+            let mut binary_outputs = Vec::new();
+            let mut binary_ands = 0;
             'scan: for cref in self.db.refs() {
                 if binaries.is_empty() {
                     break;
@@ -733,11 +740,21 @@ impl Solver {
                         let mut inputs: Vec<_> =
                             clause.iter().copied().filter(|&lit| lit != output).map(|lit| !lit).collect();
                         inputs.sort_unstable();
+                        if cuts_enabled && inputs.len() == 2 {
+                            if binary_outputs.is_empty() {
+                                binary_outputs.resize(vars, false);
+                            }
+                            let seen = &mut binary_outputs[output.var().index()];
+                            binary_ands += usize::from(!*seen);
+                            *seen = true;
+                        }
                         self.stats.congruence_and_gates += 1;
                         extracted.push(Gate::new(GateKey::And(inputs), output));
                     }
                 }
             }
+            let and_end = extracted.len();
+            drop(binary_outputs);
             'xor: for (vars, present) in xor_clauses {
                 let mut required = [0u32; 2];
                 for mask in 0..(1u32 << vars.len()) {
@@ -823,8 +840,13 @@ impl Solver {
                     }
                 }
             }
-            let merged = self.close_congruence(extracted, &mut budget, &mut parent, initial_merged);
+            let mut merged = self.close_congruence(&mut extracted, &mut budget, &mut parent, initial_merged);
             self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
+            if self.ok && cuts_enabled && !budget.stopped {
+                self.stats.cut_and_gates = binary_ands as u64;
+                merged |= self.cut_sweep(&extracted[..and_end], binary_ands, &mut parent);
+            }
+            drop(extracted);
             if self.ok && merged {
                 self.substitute();
             }
@@ -899,7 +921,7 @@ mod tests {
             deadline: None,
         };
         let mut parent: Vec<_> = (0..solver.vals.len()).collect();
-        solver.close_congruence(gates, &mut budget, &mut parent, false);
+        solver.close_congruence(&mut gates, &mut budget, &mut parent, false);
         assert_eq!(calls.load(Ordering::Relaxed), 4);
         assert!(solver.work_limit_reached());
         assert!(solver.stats.congruence_merges > 0);
@@ -960,7 +982,7 @@ mod tests {
             deadline: None,
         };
         let mut parent: Vec<_> = (0..solver.vals.len()).collect();
-        solver.close_congruence(gates, &mut budget, &mut parent, false);
+        solver.close_congruence(&mut gates, &mut budget, &mut parent, false);
         assert_eq!(budget.ticks, 19);
         assert_eq!(solver.stats.congruence_merges, 1);
         solver.stats.congruence_rounds = 1;
@@ -997,7 +1019,7 @@ mod tests {
                 deadline: None,
             };
             let mut parent: Vec<_> = (0..solver.vals.len()).collect();
-            solver.close_congruence(gates, &mut budget, &mut parent, false);
+            solver.close_congruence(&mut gates, &mut budget, &mut parent, false);
             assert!(solver.stats.work_ticks() + budget.ticks <= limit);
             assert_eq!(solver.stats.congruence_merges, u64::from(extra == 22));
         }

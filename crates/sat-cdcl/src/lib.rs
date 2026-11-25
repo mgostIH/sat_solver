@@ -16,7 +16,7 @@ mod stats;
 mod vmtf;
 mod walk;
 
-pub use config::{Config, ModePolicy, RestartPolicy, TargetPhases};
+pub use config::{Config, CutSweep, ModePolicy, RestartPolicy, TargetPhases};
 pub use proof::ProofFormat;
 pub use solver::Solver;
 pub use stats::Stats;

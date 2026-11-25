@@ -16,7 +16,7 @@
 //!   Their assigned counts are lengths of those prefixes, not counts of set phase entries.
 
 use crate::clause_db::{ClauseDb, ClauseRef, MAX_USED, SAVED_POSITION_MIN_LEN};
-use crate::config::{Config, ModePolicy, RestartPolicy, TargetPhases};
+use crate::config::{Config, CutSweep, ModePolicy, RestartPolicy, TargetPhases};
 use crate::heap::VarHeap;
 use crate::proof::{ProofFormat, ProofWriter};
 use crate::stats::Stats;
@@ -694,7 +694,7 @@ impl Solver {
         if self.work_limit_reached() {
             return Some(Status::Unknown);
         }
-        if self.config.congruence && self.stats.congruence_rounds == 0 {
+        if (self.config.congruence || self.config.cut_sweep != CutSweep::Off) && self.stats.congruence_rounds == 0 {
             self.congruence();
             if !self.ok {
                 return Some(Status::Unsat);

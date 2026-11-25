@@ -1,7 +1,7 @@
 //! Differential and metamorphic tests: the solver against a brute-force oracle,
 //! an independent model checker and an independent naive DRUP checker.
 
-use sat_cdcl::{Config, ModePolicy, ProofFormat, RestartPolicy, Solver, Stats, TargetPhases};
+use sat_cdcl::{Config, CutSweep, ModePolicy, ProofFormat, RestartPolicy, Solver, Stats, TargetPhases};
 use sat_testkit::oracle::{brute_force, brute_force_under};
 use sat_testkit::rup::{check_drat, check_drup};
 use sat_testkit::transform::scramble;
@@ -80,6 +80,7 @@ fn configs() -> Vec<(&'static str, Config)> {
         ("lucky", Config { lucky: true, ..Config::baseline() }),
         ("randec", Config { randec: true, ..Config::baseline() }),
         ("congruence", Config { congruence: true, subsume: false, ..Config::baseline() }),
+        ("cut-sweep", Config { cut_sweep: CutSweep::Always, subsume: false, ..Config::baseline() }),
         ("all-passes", all_passes.clone()),
         ("all-passes-retain", Config { retain_satisfied_watch: true, ..all_passes.clone() }),
         ("all-passes-vmtf", Config { focused_vmtf: true, mode: ModePolicy::Focused, ..all_passes.clone() }),
@@ -437,6 +438,66 @@ fn restart_inprocessing_conflict_regression() {
         ..Config::baseline()
     };
     assert_eq!(solve_and_certify(&cnf, &config, Some(false)), Status::Unsat);
+}
+
+fn cut_formula(gates: &[(i32, i32, i32)], constraints: &[[i32; 2]]) -> Cnf {
+    let mut cnf = Cnf::new();
+    let lit = |n| Lit::from_dimacs(n).unwrap();
+    for &(o, a, b) in gates {
+        for clause in [[-o, a], [-o, b]] {
+            cnf.add_clause(&clause.map(lit));
+        }
+        cnf.add_clause(&[o, -a, -b].map(lit));
+    }
+    for clause in constraints {
+        cnf.add_clause(&clause.map(lit));
+    }
+    cnf
+}
+
+#[test]
+fn cut_sweep_proves_signed_support_reduction_and_equivalence() {
+    let config = Config { cut_sweep: CutSweep::Always, subsume: false, ..Config::baseline() };
+    let cases: &[(&[(i32, i32, i32)], &[[i32; 2]], bool)] = &[
+        // Three leaves, distinct associations, and a complemented output.
+        (&[(4, 1, 2), (5, 2, 3), (6, 4, 3), (-7, 1, 5)], &[[-6, 7], [6, -7]], false),
+        // Two leaves after reconvergent absorption.
+        (&[(3, 1, 2), (4, 3, 1)], &[[3, 4], [-3, -4]], false),
+        // A cut with one surviving leaf: !((a & b) | (a & !b)).
+        (&[(3, 1, 2), (4, 1, -2), (5, -3, -4)], &[[1, -5], [-1, 5]], false),
+        // Each final AND computes a & !a, with !a exposed only by cutting
+        // through its two disjoint minterms (not by binary SCCs).
+        (
+            &[(3, 1, 2), (4, 1, -2), (5, -3, -4), (6, 1, 5), (9, 7, 8), (10, 7, -8), (11, -9, -10), (12, 7, 11)],
+            &[[6, 12]],
+            true,
+        ),
+        // Low-numbered downstream gates must not be discarded to break x/y feedback.
+        (&[(5, 6, 7), (6, 5, 8), (1, 5, 9), (4, 9, 10), (2, 1, 10), (3, 5, 4)], &[[2, 3], [-2, -3]], false),
+    ];
+    for &(gates, constraints, unit) in cases {
+        let cnf = cut_formula(gates, constraints);
+        let (status, stats) = solve_certified(&cnf, &config, Some(false));
+        assert_eq!(status, Status::Unsat);
+        assert!(if unit { stats.cut_units > 0 } else { stats.cut_merges > 0 }, "{gates:?}");
+        assert!(stats.cut_proof_lines > 0, "{gates:?}");
+    }
+}
+
+#[test]
+fn cut_sweep_preserves_incremental_assumptions_and_model() {
+    let mut cnf = cut_formula(&[(4, 1, 2), (5, 2, 3), (6, 4, 3), (-7, 1, 5)], &[]);
+    let mut solver = Solver::new(Config { cut_sweep: CutSweep::Always, subsume: false, ..Config::default() });
+    let lit = |n| Lit::from_dimacs(n).unwrap();
+    solver.add_cnf(&cnf);
+    assert_eq!(solver.solve_with_assumptions(&[lit(6), lit(7)]), Status::Unsat);
+    assert!(solver.stats().cut_merges > 0);
+    solver.add_clause(&[lit(6)]);
+    cnf.add_clause(&[lit(6)]);
+    assert_eq!(solver.solve_with_assumptions(&[lit(-2)]), Status::Unsat);
+    assert_eq!(solver.solve(), Status::Sat);
+    check_model(&cnf, &solver.model().unwrap()).unwrap();
+    assert_eq!(solver.model_value(lit(7)), Some(false));
 }
 
 #[test]
