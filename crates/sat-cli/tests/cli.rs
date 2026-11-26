@@ -153,3 +153,90 @@ fn exports_after_initial_elimination() {
     let cnf = parse_dimacs(&std::fs::read(&reduced).unwrap(), ParseOptions::default()).unwrap().cnf;
     assert!(cnf.num_clauses() < 2);
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn huge_page_tunable_is_set_once_and_can_be_declined() {
+    fn line(output: &std::process::Output, prefix: &str) -> String {
+        let text = String::from_utf8(output.stdout.clone()).unwrap();
+        text.lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` in:\n{text}"))
+            .to_owned()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cnf = write_cnf(dir.path(), "php.cnf", &generate::pigeonhole(8, 7));
+    let run = |mut command: Command, tunables: Option<&str>, flags: &[&str]| {
+        command.env_remove("GLIBC_TUNABLES").env_remove("SAT_SOLVER_RESTARTED");
+        if let Some(tunables) = tunables {
+            command.env("GLIBC_TUNABLES", tunables);
+        }
+        let output = command.args(flags).arg(&cnf).output().unwrap();
+        assert_eq!(output.status.code(), Some(20), "{tunables:?} {flags:?}");
+        output
+    };
+
+    // (environment, flags, value of the tunable the solver reports to run with)
+    let off: &[&str] = &["--no-huge-pages"];
+    let cases: [(Option<&str>, &[&str], &str); 12] = [
+        // By default the process restarts itself with the tunable, whatever else the caller set.
+        (None, &[], "1"),
+        (Some("glibc.malloc.tcache_count=7"), &[], "1"),
+        (Some("glibc.malloc.hugetlbx=0"), &[], "1"),
+        // An assignment in the environment is kept; the last one counts.
+        (Some("glibc.malloc.hugetlb=0"), &[], "0"),
+        (Some("glibc.malloc.hugetlb=0x1"), &[], "1"),
+        (Some("glibc.malloc.hugetlb=1:glibc.malloc.hugetlb=0"), &[], "0"),
+        (Some("glibc.malloc.hugetlb=0:glibc.malloc.hugetlb=1"), &[], "1"),
+        // A value glibc rejects as a whole (it warns on stderr) is left as it is.
+        (Some("glibc.malloc.hugetlb=1:"), &[], "0"),
+        (Some("glibc.malloc.tcache_count=7:bare"), &[], "0"),
+        // The flag asks for none, by a restart unless the environment says so already.
+        (None, off, "0"),
+        (Some("glibc.malloc.hugetlb=0"), off, "0"),
+        (Some("glibc.malloc.tcache_count=7:glibc.malloc.hugetlb=1"), off, "0"),
+    ];
+    for (tunables, flags, expected) in cases {
+        let output = run(solver(), tunables, flags);
+        let reported = line(&output, "c malloc_hugetlb ");
+        assert_eq!(reported, format!("c malloc_hugetlb {expected}"), "{tunables:?} {flags:?}");
+    }
+
+    // The search does not depend on it.
+    let default = run(solver(), None, &[]);
+    let declined = run(solver(), None, off);
+    for counter in ["c conflicts ", "c decisions ", "c propagations ", "c work-ticks "] {
+        assert_eq!(line(&default, counter), line(&declined, counter));
+    }
+
+    // Only this process's own marker stops a restart: one left by another process does not.
+    let mut marked = solver();
+    marked.env("SAT_SOLVER_RESTARTED", "1");
+    let marked = marked.env_remove("GLIBC_TUNABLES").arg(&cnf).output().unwrap();
+    assert_eq!(marked.status.code(), Some(20));
+    assert_eq!(line(&marked, "c malloc_hugetlb "), "c malloc_hugetlb 1");
+
+    // Started through the dynamic loader, `/proc/self/exe` is the loader: executing that again
+    // would not run the solver, so there is no restart and the run is unharmed.
+    let loader = Path::new("/lib64/ld-linux-x86-64.so.2");
+    if cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) && loader.exists() {
+        let mut command = Command::new(loader);
+        command.arg(env!("CARGO_BIN_EXE_sat-solver"));
+        let output = run(command, None, &[]);
+        assert_eq!(line(&output, "c malloc_hugetlb "), "c malloc_hugetlb 0");
+    }
+
+    // Standard input still reaches the restarted process.
+    let mut child = solver()
+        .env_remove("GLIBC_TUNABLES")
+        .env_remove("SAT_SOLVER_RESTARTED")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), &std::fs::read(&cnf).unwrap()).unwrap();
+    let piped = child.wait_with_output().unwrap();
+    assert_eq!(piped.status.code(), Some(20));
+    assert_eq!(line(&piped, "c malloc_hugetlb "), "c malloc_hugetlb 1");
+}

@@ -4,6 +4,13 @@
 //! and exits with 10 (SAT), 20 (UNSAT), 0 (UNKNOWN) or 1 (error). Every model is
 //! checked against the parsed input formula before it is printed; a failing
 //! check is reported as an internal error, never as an answer.
+//!
+//! On Linux with glibc the process restarts itself once with
+//! `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so that `malloc` asks for transparent huge pages
+//! (module `huge_pages`). `--no-huge-pages` asks for none; without the flag an assignment of
+//! the tunable in the environment is kept.
+
+mod huge_pages;
 
 use clap::{Parser, ValueEnum};
 use sat_cdcl::{Config, CutSweep, ModePolicy, ProofFormat, RestartPolicy, Solver, TargetPhases};
@@ -291,10 +298,17 @@ struct Args {
     /// Suppress `c` statistics lines.
     #[arg(short, long)]
     quiet: bool,
+    /// Do not ask glibc's `malloc` for transparent huge pages. By default the solver restarts
+    /// itself once with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` unless the environment assigns
+    /// the tunable; with this flag it restarts with 0 unless the environment says 0. The
+    /// statistics report the request (`malloc_hugetlb`).
+    #[arg(long)]
+    no_huge_pages: bool,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    huge_pages::restart(args.no_huge_pages);
     match run(&args) {
         Ok(status) => ExitCode::from(status.exit_code() as u8),
         Err(message) => {
@@ -541,6 +555,7 @@ fn run(args: &Args) -> Result<Status, String> {
             writeln!(out, "c {line}").map_err(io_err)?;
         }
         writeln!(out, "c total_seconds {:.3}", start.elapsed().as_secs_f64()).map_err(io_err)?;
+        writeln!(out, "c malloc_hugetlb {}", huge_pages::requested()).map_err(io_err)?;
     }
     writeln!(out, "c work-ticks {}", solver.stats().work_ticks()).map_err(io_err)?;
     let printed_model = if args.no_model { None } else { model.as_ref() };

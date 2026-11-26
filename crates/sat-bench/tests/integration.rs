@@ -242,3 +242,65 @@ fn checker_timeout_is_inconclusive_not_wrong() {
     let record: Value = serde_json::from_str(fs::read_to_string(results).unwrap().trim()).unwrap();
     assert_eq!(record["verdict"], "unsat_proof_inconclusive");
 }
+
+#[test]
+fn solvers_run_with_the_huge_page_tunable_unless_switched_off() {
+    let temp = TempDir::new();
+    let input = temp.0.join("input.cnf");
+    fs::write(&input, "p cnf 1 1\n1 0\n").unwrap();
+    let seen = temp.0.join("seen");
+    let script = temp.0.join("solver.sh");
+    fs::write(&script, format!("printf '%s' \"$GLIBC_TUNABLES\" > {}\nprintf 's UNKNOWN\\n'\n", quote(&seen))).unwrap();
+    let solver = format!("fake=/bin/sh {} {{input}}", quote(&script));
+    // (flags, the harness's own environment, what the solver command is started with)
+    let cases: [(&[&str], Option<&str>, &str); 4] = [
+        (&[], None, "glibc.malloc.hugetlb=1"),
+        (&["--no-huge-pages"], None, "glibc.malloc.hugetlb=0"),
+        // An assignment in the harness's environment is passed on with the other tunables,
+        (
+            &[],
+            Some("glibc.malloc.hugetlb=0:glibc.malloc.tcache_count=7"),
+            "glibc.malloc.hugetlb=0:glibc.malloc.tcache_count=7",
+        ),
+        // unless the flag says otherwise.
+        (
+            &["--no-huge-pages"],
+            Some("glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=7"),
+            "glibc.malloc.tcache_count=7:glibc.malloc.hugetlb=0",
+        ),
+    ];
+    for (index, (flags, inherited, expected)) in cases.into_iter().enumerate() {
+        let results = temp.0.join(format!("results-{index}.jsonl"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sat-bench"));
+        command
+            .args(["run", "--solver", &solver, "--instances"])
+            .arg(&input)
+            .args(["--timeout", "5", "--out"])
+            .arg(&results);
+        command.args(flags);
+        match inherited {
+            Some(value) => command.env("GLIBC_TUNABLES", value),
+            None => command.env_remove("GLIBC_TUNABLES"),
+        };
+        let run = command.output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        // What the solver process saw, and what the record says it saw.
+        assert_eq!(fs::read_to_string(&seen).unwrap(), expected);
+        let record: Value = serde_json::from_str(fs::read_to_string(&results).unwrap().trim()).unwrap();
+        assert_eq!(record["launch_glibc_tunables"], expected, "{record}");
+    }
+
+    // A value glibc ignores as a whole cannot be extended without changing what it means.
+    let results = temp.0.join("results-rejected.jsonl");
+    let rejected = Command::new(env!("CARGO_BIN_EXE_sat-bench"))
+        .args(["run", "--solver", &solver, "--instances"])
+        .arg(&input)
+        .args(["--timeout", "5", "--out"])
+        .arg(&results)
+        .env("GLIBC_TUNABLES", "glibc.malloc.tcache_count=7:")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("glibc ignores this GLIBC_TUNABLES"));
+    assert!(!results.exists());
+}

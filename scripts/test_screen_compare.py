@@ -141,6 +141,32 @@ class GateTests(unittest.TestCase):
         rows.extend(record(arm, "race/s2", A) for arm in ARMS)
         self.assert_invalid(self.compare(rows, unlabeled), "UNSAT contradicts SAT from base")
 
+    def test_wall_comparison_needs_the_same_launch_environment(self):
+        on, off = "glibc.malloc.hugetlb=1", "glibc.malloc.hugetlb=0"
+        for base, candidate in ((on, off), (None, on)):
+            with self.subTest(base=base, candidate=candidate):
+                rows = cohort()
+                for r in rows:
+                    value = candidate if r["solver"]["name"] == "candidate" else base
+                    if value is not None:
+                        r["launch_glibc_tunables"] = value
+                self.assert_invalid(self.compare(rows), "started under different GLIBC_TUNABLES")
+                proc = self.compare(rows, gate=False, extra=("--arm", "candidate"))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                for r in rows:
+                    r["work_ticks"] = 20
+                    r["solver"]["command"] += " --tick-limit 100"
+                proc = self.compare(rows, gate=False, wall=False, extra=("--arm", "candidate"))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("pair left out", proc.stdout + proc.stderr)
+                rows[-1].update(verdict="timeout", claimed_status="UNKNOWN", exit_code=None)
+                proc = self.compare(rows, gate=False, wall=False, extra=("--arm", "candidate"))
+                self.assertIn("under different GLIBC_TUNABLES; pair left out", proc.stdout + proc.stderr)
+        rows = cohort()
+        for r in rows:
+            r["launch_glibc_tunables"] = on
+        self.assert_pass(self.compare(rows))
+
     def test_twins_must_use_same_binary_and_command(self):
         for field, value in (("sha256", digest("wrong binary")), ("command", "/tmp/incumbent --other {input}")):
             with self.subTest(field=field):

@@ -15,7 +15,10 @@ set (from the `--set` TSVs) and copy, the name of the directory holding the CNF 
 live in .../s<seed>/<gbd-hash>.cnf). Incumbent cells may come from an earlier screen: the
 script refuses to run unless every record of an arm shares one solver sha256 and one
 command, and paired cells share their limit (`--tick-limit`, or the wall timeout with
-`--wall`). Reports per set and copy the solved counts, a two-sided sign test and the
+`--wall`). With `--wall` paired cells must also have been started under the same
+`GLIBC_TUNABLES` (`launch_glibc_tunables` in the record; records from before 2026-11-26
+lack the field): wall times with and without huge pages are not comparable. Tick
+comparisons are not affected. Reports per set and copy the solved counts, a two-sided sign test and the
 one-sided test that the arm is worse, the geometric-mean cost ratio on commonly solved
 instances for SAT and UNSAT, pooled PAR-2 per status (unsolved count as twice the limit;
 instances neither arm solves are left out), families whose count moves by three or
@@ -289,6 +292,11 @@ def compare(cells, arm, base, membership, wall, cohorts):
         limit = limit_of(b, wall)
         if limit is None or limit_of(a, wall) != limit:
             raise ValueError(f"{arm} and {base} differ in their limit on {a['instance']['path']}")
+        if wall and a.get("launch_glibc_tunables") != b.get("launch_glibc_tunables"):
+            raise ValueError(
+                f"{arm} and {base} were started under different GLIBC_TUNABLES on {a['instance']['path']}: "
+                f"{a.get('launch_glibc_tunables')!r} and {b.get('launch_glibc_tunables')!r}"
+            )
         bad_proof = False
         for name, r in ((arm, a), (base, b)):
             if r["verdict"] not in BENIGN:
@@ -301,6 +309,17 @@ def compare(cells, arm, base, membership, wall, cohorts):
                 )
                 bad_proof = True
         if bad_proof:
+            continue
+        if (
+            not wall
+            and a.get("launch_glibc_tunables") != b.get("launch_glibc_tunables")
+            and "timeout" in (a["verdict"], b["verdict"])
+        ):
+            # A wall limit hit under another launch environment says nothing about the tick budget.
+            problems.append(
+                f"{arm} or {base} hit the wall limit on {a['instance']['path']} "
+                "under different GLIBC_TUNABLES; pair left out"
+            )
             continue
         a_status, b_status = COMPLETED.get(a["verdict"]), COMPLETED.get(b["verdict"])
         if a_status and b_status and a_status != b_status:

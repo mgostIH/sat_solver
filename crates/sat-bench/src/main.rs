@@ -3,6 +3,8 @@
 //! Exit status alone is not evidence of correctness: contradictory statuses,
 //! invalid models, and failed proofs are reported as wrong rather than solved.
 //! Wall times are observed with a 1 ms wait4 polling interval, plus scheduler delay.
+//! Solver commands are started with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` (`--no-huge-pages`
+//! for 0); each record holds the variable as the harness set it (`launch_glibc_tunables`).
 
 mod confirm;
 mod race;
@@ -122,6 +124,11 @@ struct RunArgs {
     /// Directory for decompressed instances (default: repository .cache/sat-bench).
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Start the solver commands with `glibc.malloc.hugetlb=0` in `GLIBC_TUNABLES`, whatever
+    /// this process's environment says. Without the flag an assignment of that tunable in the
+    /// environment is passed on, and 1 (transparent huge pages for `malloc`) is the default.
+    #[arg(long)]
+    no_huge_pages: bool,
 }
 #[derive(Clone)]
 struct Solver {
@@ -394,6 +401,62 @@ fn solver_command(solver: &Solver, instance: &Instance, proof: &Path, seed: usiz
     command
 }
 
+/// The glibc tunable that makes `malloc` ask the kernel for transparent huge pages.
+const HUGE_PAGES_TUNABLE: &str = "glibc.malloc.hugetlb";
+
+/// Whether glibc (2.44) ignores this value of `GLIBC_TUNABLES` as a whole: its last entry
+/// has no `=`, or some entry has two.
+fn glibc_rejects(tunables: &str) -> bool {
+    if tunables.is_empty() {
+        return false;
+    }
+    let mut last_assigns = false;
+    for item in tunables.split(':') {
+        let signs = item.matches('=').count();
+        if signs > 1 {
+            return true;
+        }
+        last_assigns = signs == 1;
+    }
+    !last_assigns
+}
+
+/// Refuses a `GLIBC_TUNABLES` in the harness's own environment that cannot be passed on with
+/// a known meaning: one that is not text, or one glibc ignores as a whole (changing an entry
+/// of it could switch on what glibc was ignoring).
+fn check_tunables() -> Result<()> {
+    match std::env::var("GLIBC_TUNABLES") {
+        Err(std::env::VarError::NotUnicode(_)) => Err("GLIBC_TUNABLES is not valid UTF-8".into()),
+        Ok(tunables) if glibc_rejects(&tunables) => {
+            Err("glibc ignores this GLIBC_TUNABLES (malformed entry): correct or unset it".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `GLIBC_TUNABLES` for the commands the harness starts, from the harness's own environment
+/// (see [`check_tunables`]). With the huge-page tunable at 1 every solver we run takes less
+/// wall time while its search stays the same (`docs/experiments/2026-11-26-spectral-uses.md`,
+/// section M). `no_huge_pages` sets it to 0 whatever that environment says; otherwise a
+/// value that assigns the tunable is passed on unchanged, and 1 is added to one that does
+/// not. Other entries are kept.
+///
+/// The result is what the started command finds in its environment and what the record's
+/// `launch_glibc_tunables` holds. A solver template can still change it for the solver
+/// (`env GLIBC_TUNABLES=... solver`, or our solver's `--no-huge-pages`); the record's command
+/// then says so.
+fn launch_tunables(no_huge_pages: bool) -> String {
+    let inherited = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+    let ours = |item: &&str| item.split_once('=').is_some_and(|(name, _)| name == HUGE_PAGES_TUNABLE);
+    if !no_huge_pages && inherited.split(':').any(|item| ours(&item)) {
+        return inherited;
+    }
+    let mut items: Vec<&str> = inherited.split(':').filter(|item| !item.is_empty() && !ours(item)).collect();
+    let assignment = format!("{HUGE_PAGES_TUNABLE}={}", u8::from(!no_huge_pages));
+    items.push(&assignment);
+    items.join(":")
+}
+
 #[derive(Default)]
 struct CheckedOutput {
     claimed: Option<Status>,
@@ -579,6 +642,7 @@ fn build_record(
         "repeat": index % args.repeat,
         "timeout_seconds": args.timeout,
         "tick_limit": args.tick_limit,
+        "launch_glibc_tunables": launch_tunables(args.no_huge_pages),
         "wall_seconds": p.wall,
         "user_seconds": p.user,
         "sys_seconds": p.sys,
@@ -610,6 +674,7 @@ fn build_record(
 fn run_one(args: &RunArgs, solver: &Solver, instance: &Instance, index: usize, temp: &Path, meta: &Value) -> Value {
     let proof = temp.join(format!("proof-{index}.drat"));
     let mut command = solver_command(solver, instance, &proof, index % args.repeat, args.tick_limit);
+    command.env("GLIBC_TUNABLES", launch_tunables(args.no_huge_pages));
     let result = match process(&mut command, args.timeout) {
         Err(error) => RunResult {
             process: Process::default(),
@@ -666,6 +731,7 @@ fn metadata() -> Value {
 fn run(mut args: RunArgs) -> Result<()> {
     args.stat.sort_unstable();
     args.stat.dedup();
+    check_tunables()?;
     if args.jobs == 0 || args.repeat == 0 || !args.timeout.is_finite() || args.timeout <= 0.0 || args.proof_timeout == 0
     {
         return Err("jobs, repeat and timeouts must be positive".into());

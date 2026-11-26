@@ -481,6 +481,9 @@ fn simulate_replay(args: &RaceArgs, family_map: &HashMap<String, String>) -> Res
                 continue;
             }
             let original = block.records.get(name).ok_or("replay block missing challenger")?;
+            if args.tick_limit.is_none() && original["launch_glibc_tunables"] != original_inc["launch_glibc_tunables"] {
+                return Err("replay pairs wall times recorded under different GLIBC_TUNABLES".into());
+            }
             let (mut arm, spent) =
                 if args.tick_limit.is_some() { truncate_ticks(original, limit)? } else { truncate(original, limit)? };
             if args.tick_limit.is_some() && original["tick_limit"].as_u64().is_some_and(|n| n as f64 != limit) {
@@ -555,6 +558,7 @@ fn live_block(args: &RaceArgs, solvers: &[Solver], work: Work, meta: &Value) -> 
         tag: Some("race".into()),
         stat: Vec::new(),
         cache_dir: Some(args.cache_dir.clone()),
+        no_huge_pages: false,
     };
     let mut inc = work
         .cached
@@ -586,13 +590,33 @@ fn live_block(args: &RaceArgs, solvers: &[Solver], work: Work, meta: &Value) -> 
     Ok(Completed { work, inc, arms })
 }
 
+/// Identifies an incumbent run for reuse. A race starts its solvers with the default launch
+/// environment, and wall times under different `GLIBC_TUNABLES` are not comparable, so the
+/// environment is part of the key.
 fn cache_key(solver: &Solver, sha: &str, seed: usize, timeout: f64, jobs: usize, ticks: Option<u64>) -> String {
-    format!("{}\n{}\n{}\n{}\n{}\n{}\n{:?}", solver.hash, solver.template, sha, seed, timeout, jobs, ticks)
+    let tunables = launch_tunables(false);
+    format!("{}\n{}\n{}\n{}\n{}\n{}\n{:?}\n{}", solver.hash, solver.template, sha, seed, timeout, jobs, ticks, tunables)
+}
+
+/// The key under which a cached record can be reused, in the format of [`cache_key`]. Records
+/// that do not say how their solver was started (written before `launch_glibc_tunables`
+/// existed) have none.
+fn recorded_cache_key(record: &Value) -> Option<String> {
+    let hash = text(record, "/solver/sha256").ok()?;
+    let template = text(record, "/solver/command").ok()?;
+    let sha = text(record, "/instance/sha256").ok()?;
+    let seed = record["repeat"].as_u64()?;
+    let timeout = record["timeout_seconds"].as_f64()?;
+    let jobs = record["jobs"].as_u64()?;
+    let ticks = record["tick_limit"].as_u64();
+    let tunables = record["launch_glibc_tunables"].as_str()?;
+    Some(format!("{hash}\n{template}\n{sha}\n{seed}\n{timeout}\n{jobs}\n{ticks:?}\n{tunables}"))
 }
 fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()> {
     if args.instances.is_empty() || args.out.is_none() {
         return Err("live races require --instances and --out".into());
     }
+    check_tunables()?;
     let mut solvers = solvers(&args.arm)?;
     let pos = solvers.iter().position(|s| s.name == args.incumbent).ok_or("incumbent must be an arm")?;
     solvers.swap(0, pos);
@@ -627,18 +651,9 @@ fn run_live(args: &RaceArgs, family_map: &HashMap<String, String>) -> Result<()>
         && path.exists()
     {
         for r in records(std::slice::from_ref(path))? {
-            let (Ok(hash), Ok(template), Ok(sha), Some(seed), Some(timeout), Some(jobs)) = (
-                text(&r, "/solver/sha256"),
-                text(&r, "/solver/command"),
-                text(&r, "/instance/sha256"),
-                r["repeat"].as_u64(),
-                r["timeout_seconds"].as_f64(),
-                r["jobs"].as_u64(),
-            ) else {
-                continue;
-            };
-            let key = format!("{hash}\n{template}\n{sha}\n{seed}\n{timeout}\n{jobs}\n{:?}", r["tick_limit"].as_u64());
-            cache.insert(key, r);
+            if let Some(key) = recorded_cache_key(&r) {
+                cache.insert(key, r);
+            }
         }
     }
     let mut cache_file =
@@ -960,5 +975,40 @@ mod tests {
         let stats = simulate_replay(&args, &HashMap::new()).unwrap();
         assert_eq!(stats["same"].decision, None);
         assert_eq!(stats["same"].blocks, 40);
+    }
+    #[test]
+    fn cache_reuses_only_records_from_the_same_launch_environment() {
+        let solver = &solvers(&["base=/bin/sh {input}".to_owned()]).unwrap()[0];
+        let key = cache_key(solver, "abc", 3, 20.0, 13, None);
+        let mut record = json!({
+            "solver": {"sha256": solver.hash, "command": solver.template},
+            "instance": {"sha256": "abc"},
+            "repeat": 3, "timeout_seconds": 20.0, "jobs": 13, "tick_limit": null,
+            "launch_glibc_tunables": launch_tunables(false),
+        });
+        assert_eq!(recorded_cache_key(&record), Some(key.clone()));
+        record["launch_glibc_tunables"] = json!("another environment");
+        assert_ne!(recorded_cache_key(&record), Some(key));
+        // A record of the harness before the field existed ran without the tunable.
+        record.as_object_mut().unwrap().remove("launch_glibc_tunables");
+        assert_eq!(recorded_cache_key(&record), None);
+    }
+    #[test]
+    fn wall_replay_rejects_pairs_from_different_launch_environments() {
+        let write = |challenger: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            for (name, tunables) in [("base", "glibc.malloc.hugetlb=1"), ("new", challenger)] {
+                writeln!(file, "{}", json!({"solver":{"name":name},"instance":{"sha256":"x"},"repeat":0,"verdict":"sat_verified","wall_seconds":1,"timeout_seconds":20,"launch_glibc_tunables":tunables})).unwrap();
+            }
+            file
+        };
+        let replay = |file: &tempfile::NamedTempFile| {
+            let path = file.path().to_str().unwrap();
+            let args =
+                RaceArgs::try_parse_from(["race", "--incumbent", "base", "--replay", path, "--timeout", "20"]).unwrap();
+            simulate_replay(&args, &HashMap::new())
+        };
+        assert!(replay(&write("glibc.malloc.hugetlb=1")).is_ok());
+        assert!(replay(&write("glibc.malloc.hugetlb=0")).is_err());
     }
 }

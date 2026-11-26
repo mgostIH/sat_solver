@@ -219,6 +219,8 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
     let mut issues = Vec::new();
     let mut records: BTreeMap<(String, u64, usize), Value> = BTreeMap::new();
     let repeats: BTreeSet<u64> = (0..args.repeat).collect();
+    // Every record must come from the same launch environment (absent in old records).
+    let mut launch_tunables: Option<Value> = None;
     for path in &args.files {
         for (line_no, line) in BufReader::new(fs::File::open(path)?).lines().enumerate() {
             let line = line?;
@@ -283,6 +285,10 @@ pub fn confirm(args: ConfirmArgs) -> Result<bool> {
                 || v.pointer("/race/capped").and_then(Value::as_bool) == Some(true)
             {
                 issues.push(format!("{hash} repeat {repeat} {name}: unequal or invalid resources"));
+            }
+            let tunables = &v["launch_glibc_tunables"];
+            if launch_tunables.get_or_insert_with(|| tunables.clone()) != tunables {
+                issues.push(format!("{hash} repeat {repeat} {name}: GLIBC_TUNABLES differs between records"));
             }
             for error in check_record(&v, info) {
                 issues.push(format!("{hash} repeat {repeat} {name}: {error}"));
@@ -474,7 +480,8 @@ mod tests {
             json!({
                 "instance": {"path": format!("{hash}.cnf.xz"), "sha256": hash}, "solver": {"name": arm, "command": arm, "sha256": arm},
                 "repeat": 0, "verdict": "sat_verified", "claimed_status": "SAT",
-                "wall_seconds": 1.0, "timeout_seconds":100, "jobs":1, "error": null
+                "wall_seconds": 1.0, "timeout_seconds":100, "jobs":1, "error": null,
+                "launch_glibc_tunables": "glibc.malloc.hugetlb=1"
             })
         };
         let args = || ConfirmArgs {
@@ -518,6 +525,14 @@ mod tests {
         fs::write(&file, format!("{a}\n{ac}\n{b}\n{c}\n{cc}\n")).unwrap();
         assert!(confirm(args()).unwrap());
         fs::write(&file, format!("{a}\n{a}\n{ac}\n{b}\n{bc}\n{c}\n{cc}\n")).unwrap();
+        assert!(confirm(args()).unwrap());
+        // One run without huge pages among runs with them: wall times are not comparable.
+        let mut other_environment = cc.clone();
+        other_environment["launch_glibc_tunables"] = json!("glibc.malloc.hugetlb=0");
+        fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n{c}\n{other_environment}\n")).unwrap();
+        assert!(confirm(args()).unwrap());
+        other_environment.as_object_mut().unwrap().remove("launch_glibc_tunables");
+        fs::write(&file, format!("{a}\n{ac}\n{b}\n{bc}\n{c}\n{other_environment}\n")).unwrap();
         assert!(confirm(args()).unwrap());
     }
     #[test]
