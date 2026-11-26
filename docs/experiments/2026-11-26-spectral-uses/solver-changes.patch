@@ -1,0 +1,1110 @@
+diff --git a/crates/sat-cdcl/src/config.rs b/crates/sat-cdcl/src/config.rs
+index 0c377a0..4c72829 100644
+--- a/crates/sat-cdcl/src/config.rs
++++ b/crates/sat-cdcl/src/config.rs
+@@ -31,6 +31,17 @@ pub struct Config {
+     /// Start the walk from the decision phases (target, then saved) and import its result
+     /// only when it improved on that start (Kissat's behaviour).
+     pub walk_from_decision_phases: bool,
++    /// Kissat's decision reordering (`reorder.c`): at decision level 0, once `reorder_init`
++    /// conflicts have passed and then `reorder_int * k` conflicts after the k-th reordering,
++    /// rebuild the decision order from occurrence weights of the irredundant clauses.
++    pub reorder: bool,
++    /// Conflicts before the first reordering (kissat `reorderinit`).
++    pub reorder_init: u64,
++    /// Conflict scale of the later intervals (kissat `reorderint`).
++    pub reorder_int: u64,
++    /// Clauses with more unassigned literals than this are weighted as this size
++    /// (kissat `reordermaxsize`).
++    pub reorder_max_size: u32,
+     /// Enable local search during rephasing.
+     pub walk_enabled: bool,
+     /// Minimum local-search effort.
+@@ -248,6 +259,10 @@ impl Config {
+             rephase_stable_only: false,
+             focused_phase_cycle: false,
+             walk_from_decision_phases: false,
++            reorder: false,
++            reorder_init: 10_000,
++            reorder_int: 10_000,
++            reorder_max_size: 100,
+             walk_enabled: true,
+             walk_min_effort: 1000,
+             walk_effort_permille: 50,
+@@ -320,6 +335,12 @@ impl Config {
+         if self.stable_restart_unit == 0 {
+             return Err("stable_restart_unit must be at least 1 conflict".into());
+         }
++        if self.reorder && self.reorder_int == 0 {
++            return Err("reorder_int must be at least 1 conflict".into());
++        }
++        if !(2..=256).contains(&self.reorder_max_size) {
++            return Err(format!("reorder_max_size must be in 2..=256, got {}", self.reorder_max_size));
++        }
+         if self.subsume && self.subsume_min_effort == 0 && self.subsume_effort_permille == 0 {
+             return Err("subsume effort must be nonzero when enabled".into());
+         }
+diff --git a/crates/sat-cdcl/src/lib.rs b/crates/sat-cdcl/src/lib.rs
+index cbb6f92..b3b9527 100644
+--- a/crates/sat-cdcl/src/lib.rs
++++ b/crates/sat-cdcl/src/lib.rs
+@@ -13,6 +13,7 @@ mod heap;
+ mod proof;
+ mod solver;
+ mod stats;
++mod trace;
+ mod vmtf;
+ mod walk;
+ 
+diff --git a/crates/sat-cdcl/src/solver.rs b/crates/sat-cdcl/src/solver.rs
+index d4c37c6..61f2d04 100644
+--- a/crates/sat-cdcl/src/solver.rs
++++ b/crates/sat-cdcl/src/solver.rs
+@@ -20,6 +20,7 @@ use crate::config::{Config, CutSweep, ModePolicy, RestartPolicy, TargetPhases};
+ use crate::heap::VarHeap;
+ use crate::proof::{ProofFormat, ProofWriter};
+ use crate::stats::Stats;
++use crate::trace::ConflictTrace;
+ use crate::vmtf::Vmtf;
+ use crate::walk::Walker;
+ use sat_types::{Cnf, Lit, Model, Status, Var};
+@@ -34,6 +35,7 @@ mod factor;
+ mod kitten;
+ mod lucky;
+ mod probe;
++mod reorder;
+ mod substitute;
+ mod subsume;
+ mod sweep;
+@@ -214,6 +216,8 @@ pub struct Solver {
+     /// Tick budget of the current mode phase; 0 during the initial focused phase.
+     mode_budget: u64,
+     next_rephase: u64,
++    /// Conflict count at which the next decision reordering is due.
++    next_reorder: u64,
+     /// Position in the rephase cycle; restarts at every incremental call.
+     rephase_count: u64,
+     /// Rephases over the solver's lifetime; spaces them.
+@@ -275,6 +279,19 @@ pub struct Solver {
+     terminate_callback: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+     callback_latch: Option<Arc<AtomicBool>>,
+     learn_callback: Option<LearnCallback>,
++    /// Research instrumentation, see `trace.rs`.
++    trace: Option<Box<ConflictTrace>>,
++    /// Research (branch `spectral`): per-variable phases that replace `initial_phase`; empty if unset.
++    phase_hint: Vec<bool>,
++    /// Research: the hint is an extra rephasing target instead of replacing the constant ones.
++    phase_hint_extra: bool,
++    /// Research (branch `spectral`): which decisions still follow an order prior. An ordering
++    /// event is the initial order or a reordering, counted per mode; `bump_epoch[mode][v]` is
++    /// that count at the last bump of `v` in the mode's decision structure (default
++    /// configuration only: the queue in focused mode, the scores in stable mode).
++    order_epoch: [u32; 2],
++    order_epoch_conflicts: [u64; 2],
++    bump_epoch: [Vec<u32>; 2],
+ }
+ 
+ impl Default for Solver {
+@@ -297,6 +314,7 @@ impl Solver {
+         let next_probe = config.probe_int;
+         let stable = matches!(config.mode, ModePolicy::Stable);
+         let next_rephase = config.rephase_int;
++        let next_reorder = config.reorder_init;
+         let next_inprocess = config.inprocess_int;
+         let next_eliminate = config.eliminate_int;
+         let saved_positions = config.watch_saved_position;
+@@ -364,6 +382,7 @@ impl Solver {
+             mode_start_ticks: 0,
+             mode_budget: 0,
+             next_rephase,
++            next_reorder,
+             next_vivify,
+             vivify_interval: next_vivify,
+             last_vivify_search_ticks: 0,
+@@ -412,6 +431,12 @@ impl Solver {
+             terminate_callback: None,
+             callback_latch: None,
+             learn_callback: None,
++            trace: None,
++            phase_hint: Vec::new(),
++            phase_hint_extra: false,
++            order_epoch: [1; 2],
++            order_epoch_conflicts: [0; 2],
++            bump_epoch: [Vec::new(), Vec::new()],
+         }
+     }
+ 
+@@ -442,6 +467,55 @@ impl Solver {
+         }
+     }
+ 
++    /// Research instrumentation: writes one record per learnt clause to `file` (see `trace.rs`).
++    pub fn set_conflict_trace(&mut self, file: std::fs::File) {
++        self.trace = Some(Box::new(ConflictTrace::new(file)));
++    }
++
++    pub fn finish_conflict_trace(&mut self) {
++        if let Some(trace) = &mut self.trace {
++            trace.finish();
++        }
++    }
++
++    /// Research (branch `spectral`): initial saved phases per user variable, also used by the
++    /// `Original` rephase and, inverted, by the `Inverted` one. Call after the clauses are added.
++    pub fn set_initial_phases(&mut self, phases: &[bool]) {
++        self.set_phase_hint(phases, true, false);
++    }
++
++    /// Research (branch `spectral`): a phase hint per user variable. `start` makes it the initial
++    /// saved phases. With `extra` the constant `Original` target stays and the hint takes the
++    /// place of the `Inverted` one; without, the hint replaces `Original` and its negation
++    /// `Inverted`. Call after the clauses are added.
++    pub fn set_phase_hint(&mut self, phases: &[bool], start: bool, extra: bool) {
++        assert!(self.external_to_internal.is_none(), "phase hints need identity variable numbering");
++        let n = phases.len().min(self.phase.len());
++        if start {
++            self.phase[..n].copy_from_slice(&phases[..n]);
++        }
++        self.phase_hint = phases[..n].to_vec();
++        self.phase_hint_extra = extra;
++    }
++
++    /// Research (branch `spectral`): initial decision order. `order` lists variables from the
++    /// lowest to the highest priority: the last one is the first focused-mode decision (newest
++    /// in the move-to-front queue) and wins activity ties in stable mode. Call after the clauses
++    /// are added and before the first `solve`.
++    pub fn set_initial_order(&mut self, order: &[u32]) {
++        assert!(self.external_to_internal.is_none(), "order hints need identity variable numbering");
++        let step = 1e-6 / order.len().max(1) as f64;
++        for (rank, &v) in order.iter().enumerate() {
++            let v = v as usize;
++            if self.config.focused_vmtf {
++                self.vmtf.bump(v, self.vals[2 * v] == 0);
++            }
++            // Far below one bump (`var_inc` starts at 1), so this only orders unbumped variables.
++            self.activity[v] = (rank + 1) as f64 * step;
++            self.heap.increased(v as u32, &self.activity);
++        }
++    }
++
+     /// Cooperative interruption: `solve` returns `Unknown` soon after the flag is set.
+     pub fn set_terminate_flag(&mut self, flag: Arc<AtomicBool>) {
+         self.terminate = Some(flag);
+@@ -554,6 +628,8 @@ impl Solver {
+             self.level_stamp.resize(n + 1, 0);
+         }
+         self.heap.grow(n);
++        self.bump_epoch[0].resize(n, 0);
++        self.bump_epoch[1].resize(n, 0);
+         for v in old..n {
+             self.heap.insert(v as u32, &self.activity);
+         }
+@@ -1173,6 +1249,7 @@ impl Solver {
+     // Kissat analyze.c:130-212: one reason edge from each learnt literal,
+     // abandoning additions when they exceed ten times the analyzed set.
+     fn bump_analyzed(&mut self, learnt: &[Lit]) {
++        let analyzed = self.bumped.len();
+         let mode = usize::from(self.stable);
+         if self.config.bump_reasons {
+             let decisions = self.stats.decisions - self.decision_rate_saved[mode];
+@@ -1223,6 +1300,9 @@ impl Solver {
+                 self.reason_delay_count = self.reason_delay;
+             }
+         }
++        if let Some(trace) = &mut self.trace {
++            trace.bumped(&self.bumped, analyzed);
++        }
+         if self.config.focused_vmtf && !self.stable {
+             self.bumped.sort_unstable_by_key(|&v| self.vmtf.stamp(v));
+             for &v in &self.bumped {
+@@ -1235,7 +1315,9 @@ impl Solver {
+                 Self::bump_var(v, &mut self.activity, &mut self.var_inc, &mut self.heap);
+             }
+         }
++        let epoch = self.order_epoch[mode];
+         for v in self.bumped.drain(..) {
++            self.bump_epoch[mode][v] = epoch;
+             self.bumped_mark[v] = false;
+         }
+     }
+@@ -1270,6 +1352,9 @@ impl Solver {
+                     1
+                 };
+                 self.db.set_used(confl, used);
++                if let Some(trace) = &mut self.trace {
++                    trace.antecedent(self.db.lits(confl));
++                }
+             }
+             self.stats.work_extra = self.stats.work_extra.saturating_add(self.db.len(confl) as u64 + 1);
+             for &q in self.db.lits(confl) {
+@@ -1577,6 +1662,9 @@ impl Solver {
+         if let Some(p) = &mut self.proof {
+             p.add(&learnt);
+         }
++        if let Some(trace) = &mut self.trace {
++            trace.learnt(&learnt, lbd, self.stable);
++        }
+         let mut long_ref = ClauseRef::NONE;
+         if learnt.len() == 1 {
+             debug_assert_eq!(self.decision_level(), 0);
+@@ -1702,6 +1790,9 @@ impl Solver {
+             self.stats.mode_propagations[mode] += self.stats.propagations - propagations;
+             if let Some(confl) = conflict {
+                 self.stats.conflicts += 1;
++                if !self.phase_hint.is_empty() && matches!(self.stats.conflicts, 10 | 100 | 1000 | 10_000) {
++                    self.note_hint_agreement();
++                }
+                 self.stats.conflict_trail_literals += self.trail.len() as u64;
+                 self.randec_remaining = self.randec_remaining.saturating_sub(1);
+                 self.stats.mode_conflicts[mode] += 1;
+@@ -1792,6 +1883,15 @@ impl Solver {
+             if self.limit_reached(start_conflicts, check_clock) {
+                 return Episode::Done(Status::Unknown);
+             }
++            // Kissat reorders whenever it is at the root with the limit passed and a variable
++            // left to decide (`search.c`), not only after a restart: a learnt unit or the start
++            // of a search gets there too. The pass is charged before anything else happens.
++            if self.decision_level() == 0 && self.reorder_due() && self.reorder_has_candidate() {
++                self.reorder();
++                if self.work_limit_reached() {
++                    return Episode::Done(Status::Unknown);
++                }
++            }
+ 
+             let mut next = None;
+             while (self.decision_level() as usize) < self.assumptions.len() {
+@@ -1864,6 +1964,45 @@ impl Solver {
+         self.randec_next = self.stats.conflicts.saturating_add((500.0 * scale) as u64);
+     }
+ 
++    /// Research (branch `spectral`): the share of variables, in permille, whose current value
++    /// (or saved phase, if unassigned) still equals the phase hint.
++    fn note_hint_agreement(&mut self) {
++        let mut same = 0u64;
++        let mut counted = 0u64;
++        for v in 0..self.phase_hint.len() {
++            if self.eliminated[v] {
++                continue;
++            }
++            let value = if self.vals[2 * v] != 0 { self.vals[2 * v] > 0 } else { self.phase[v] };
++            counted += 1;
++            same += u64::from(value == self.phase_hint[v]);
++        }
++        let slot = match self.stats.conflicts {
++            10 => 0,
++            100 => 1,
++            1000 => 2,
++            _ => 3,
++        };
++        self.stats.hint_agreement_permille[slot] = 1000 * same / counted.max(1);
++    }
++
++    /// Research (branch `spectral`): counts a queue or score decision, and whether its variable
++    /// has not been bumped since the last ordering event, by conflicts of this mode since then.
++    fn note_ordered_decision(&mut self, v: usize) {
++        let mode = usize::from(self.stable);
++        let since = self.stats.mode_conflicts[mode] - self.order_epoch_conflicts[mode];
++        let bucket = match since {
++            0..=99 => 0,
++            100..=999 => 1,
++            1000..=9999 => 2,
++            _ => 3,
++        };
++        self.stats.epoch_decisions[bucket] += 1;
++        if self.bump_epoch[mode][v] < self.order_epoch[mode] {
++            self.stats.prior_decisions[bucket] += 1;
++        }
++    }
++
+     fn pick_branch_lit(&mut self) -> Option<Lit> {
+         if self.config.randec
+             && !self.stable
+@@ -1913,12 +2052,14 @@ impl Solver {
+             );
+             let v = candidate?;
+             self.stats.decisions += 1;
++            self.note_ordered_decision(v);
+             return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
+         }
+         while let Some(v) = self.heap.pop_max(&self.activity) {
+             let v = v as usize;
+             if self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v {
+                 self.stats.decisions += 1;
++                self.note_ordered_decision(v);
+                 return Some(Var::from_index(v as u32).lit(self.branch_phase(v)));
+             }
+         }
+@@ -1999,6 +2140,10 @@ impl Solver {
+                 return;
+             }
+         }
++        // Kissat's order (`search.c`): mode switch, reordering, rephasing.
++        if self.reorder_due() && !self.work_limit_reached() && self.reorder_has_candidate() {
++            self.reorder();
++        }
+         if self.rephase_due() {
+             self.rephase();
+             if !self.ok || self.work_limit_reached() {
+@@ -2133,7 +2278,13 @@ impl Solver {
+         };
+         match kind {
+             Rephase::Original => {
+-                if self.config.eliminate {
++                if !self.phase_hint.is_empty() && !self.phase_hint_extra {
++                    for v in 0..self.phase_hint.len() {
++                        if !self.eliminated[v] {
++                            self.phase[v] = self.phase_hint[v];
++                        }
++                    }
++                } else if self.config.eliminate {
+                     for (phase, &eliminated) in self.phase.iter_mut().zip(&self.eliminated) {
+                         if !eliminated {
+                             *phase = self.config.initial_phase;
+@@ -2145,7 +2296,14 @@ impl Solver {
+                 self.stats.rephase_original += 1;
+             }
+             Rephase::Inverted => {
+-                if self.config.eliminate {
++                if !self.phase_hint.is_empty() {
++                    let invert = !self.phase_hint_extra;
++                    for v in 0..self.phase_hint.len() {
++                        if !self.eliminated[v] {
++                            self.phase[v] = self.phase_hint[v] != invert;
++                        }
++                    }
++                } else if self.config.eliminate {
+                     for (phase, &eliminated) in self.phase.iter_mut().zip(&self.eliminated) {
+                         if !eliminated {
+                             *phase = !self.config.initial_phase;
+@@ -2454,6 +2612,11 @@ impl Solver {
+         if let Some(p) = &mut self.proof {
+             p.delete(self.db.lits(cref));
+         }
++        if let Some(trace) = &mut self.trace
++            && self.db.is_learnt(cref)
++        {
++            trace.deleted(self.db.lits(cref));
++        }
+         self.dirty_watches.push(self.db.lit(cref, 0).code());
+         self.dirty_watches.push(self.db.lit(cref, 1).code());
+         self.db.delete(cref);
+diff --git a/crates/sat-cdcl/src/solver/reorder.rs b/crates/sat-cdcl/src/solver/reorder.rs
+new file mode 100644
+index 0000000..790fa3a
+--- /dev/null
++++ b/crates/sat-cdcl/src/solver/reorder.rs
+@@ -0,0 +1,368 @@
++//! Kissat's periodic decision reordering (`reorder.c`, kissat 4.0.4).
++//!
++//! Conflict analysis orders the variables by what the search has just touched. At growing
++//! intervals this pass puts a static prior back: each variable is weighted by the clauses it
++//! occurs in, short clauses counting more, and the decision order is rebuilt from the weights.
++//! In focused mode the whole move-to-front queue is sorted by weight (the previous queue order
++//! only breaks ties); in stable mode the scores are rescaled to at most one and the weight is
++//! added to them, which a few hundred conflicts of bumping outgrow again.
++//!
++//! The pass derives nothing: no clause, no assignment. It only changes which variable is
++//! decided next, so proofs, models and assumptions are unaffected.
++
++use super::Solver;
++
++/// Floor of the score increment after rescaling. Reordering divides the increment by the
++/// largest score each time; with a decay close to one and reorderings a few conflicts apart
++/// it would otherwise underflow to zero, after which no bump could change a score again.
++const MIN_INCREMENT: f64 = 1e-150;
++
++impl Solver {
++    pub(super) fn reorder_due(&self) -> bool {
++        self.config.reorder && self.stats.conflicts >= self.next_reorder
++    }
++
++    fn reorder_active(&self, v: usize) -> bool {
++        self.vals[2 * v] == 0 && !self.eliminated[v] && self.representatives[2 * v].var().index() == v
++    }
++
++    /// Whether any variable is left to decide. Kissat answers before it would reorder a fully
++    /// assigned formula; a pass there would only use up an interval of the schedule. The scan is
++    /// charged, so a formula without candidates cannot be rescanned for free at every call.
++    pub(super) fn reorder_has_candidate(&mut self) -> bool {
++        let found = (0..self.level.len()).position(|v| self.reorder_active(v));
++        let scanned = found.map_or(self.level.len(), |v| v + 1);
++        self.stats.work_extra = self.stats.work_extra.saturating_add(scanned as u64);
++        found.is_some()
++    }
++
++    /// Kissat's `compute_weights`: every irredundant clause of three or more literals that is
++    /// not satisfied adds `2^-(k - 2)` to each of its literals, where `k` is its number of
++    /// unassigned literals (at most `reorder_max_size`), and every binary clause between two
++    /// active variables adds 1 to both of its literals. A variable gets the larger of its two
++    /// literal sums plus twice the smaller: occurrences in both polarities count more than
++    /// one-sided ones.
++    ///
++    /// The long clauses are summed before the binaries, as in kissat: with the sums in one
++    /// pass a small long-clause weight added after a binary's 1 would be rounded away.
++    pub(super) fn reorder_weights(&mut self) -> Vec<f64> {
++        let max_size = self.config.reorder_max_size as usize;
++        let mut table = vec![0.0; max_size + 1];
++        let mut weight = 1.0;
++        for entry in table.iter_mut().skip(2) {
++            *entry = weight;
++            weight /= 2.0;
++        }
++        let mut literal = vec![0.0f64; self.vals.len()];
++        for cref in self.db.refs() {
++            if self.db.is_deleted(cref) || self.db.is_learnt(cref) || self.db.len(cref) == 2 {
++                continue;
++            }
++            let lits = self.db.lits(cref);
++            let mut size = 0;
++            let mut satisfied = false;
++            for &lit in lits {
++                let value = self.vals[lit.code()];
++                if value > 0 {
++                    satisfied = true;
++                    break;
++                }
++                if value == 0 {
++                    size += 1;
++                    // Like kissat, stop scanning here: a later true literal is not seen.
++                    if size == max_size {
++                        break;
++                    }
++                }
++            }
++            // After root propagation an unsatisfied clause has two unassigned literals.
++            if satisfied || size < 2 {
++                continue;
++            }
++            for &lit in lits {
++                literal[lit.code()] += table[size];
++            }
++        }
++        for cref in self.db.refs() {
++            if self.db.is_deleted(cref) || self.db.len(cref) != 2 {
++                continue;
++            }
++            // Kissat keeps learnt binaries with the irredundant ones and counts them too.
++            let lits = self.db.lits(cref);
++            if self.reorder_active(lits[0].var().index()) && self.reorder_active(lits[1].var().index()) {
++                literal[lits[0].code()] += 1.0;
++                literal[lits[1].code()] += 1.0;
++            }
++        }
++        // Two arena scans, and the per-literal and per-variable arrays of this pass.
++        let work = (2 * self.db.arena_words() + 2 * self.vals.len()) as u64;
++        self.stats.work_extra = self.stats.work_extra.saturating_add(work);
++        let mut weights = vec![0.0; self.level.len()];
++        for (v, weight) in weights.iter_mut().enumerate() {
++            let positive = literal[2 * v];
++            let negative = literal[2 * v + 1];
++            *weight = positive.max(negative) + 2.0 * positive.min(negative);
++        }
++        weights
++    }
++
++    /// Runs at decision level 0 with propagation complete.
++    pub(super) fn reorder(&mut self) {
++        debug_assert_eq!(self.decision_level(), 0);
++        debug_assert_eq!(self.qhead, self.trail.len());
++        self.stats.reorders += 1;
++        self.next_reorder =
++            self.stats.conflicts.saturating_add(self.config.reorder_int.saturating_mul(self.stats.reorders));
++        // Research instrumentation (branch `spectral`, not for main): a new ordering event.
++        let mode = usize::from(self.stable);
++        self.order_epoch[mode] += 1;
++        self.order_epoch_conflicts[mode] = self.stats.mode_conflicts[mode];
++        let weights = self.reorder_weights();
++        let mut active: Vec<usize> = (0..self.level.len()).filter(|&v| self.reorder_active(v)).collect();
++        let sort_work = (active.len() as u64).saturating_mul(u64::from(usize::BITS - active.len().leading_zeros()));
++        self.stats.work_extra = self.stats.work_extra.saturating_add(sort_work);
++        if self.config.focused_vmtf && !self.stable {
++            // Ascending by weight, older queue entries first among equals; moving each to the
++            // front in that order leaves the heaviest variable as the next decision.
++            active.sort_unstable_by(|&a, &b| {
++                weights[a].total_cmp(&weights[b]).then(self.vmtf.stamp(a).cmp(&self.vmtf.stamp(b)))
++            });
++            for &v in &active {
++                self.vmtf.bump(v, true);
++            }
++            return;
++        }
++        self.stats.reorders_stable += 1;
++        // `kissat_rescale_scores`: the largest stored score, or the increment if that is larger,
++        // becomes one. Kissat takes the maximum over all variables, in the heap or not.
++        let top = self.activity.iter().copied().fold(0.0, f64::max);
++        let rescale = top.max(self.var_inc);
++        // A zero maximum has nothing to scale; an infinite one (scores overflowed elsewhere)
++        // would turn every score into zero or NaN.
++        if rescale > 0.0 && rescale.is_finite() {
++            let factor = 1.0 / rescale;
++            for activity in &mut self.activity {
++                *activity *= factor;
++            }
++            self.var_inc *= factor;
++        }
++        self.var_inc = self.var_inc.max(MIN_INCREMENT);
++        // Heaviest first, as kissat pops them; the order only matters among equal new scores.
++        active.sort_unstable_by(|&a, &b| {
++            weights[b].total_cmp(&weights[a]).then(self.activity[b].total_cmp(&self.activity[a])).then(a.cmp(&b))
++        });
++        for &v in &active {
++            self.activity[v] += weights[v];
++            self.heap.increased(v as u32, &self.activity);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::MIN_INCREMENT;
++    use crate::{Config, ModePolicy, RestartPolicy, Solver};
++    use sat_types::Lit;
++    use sat_types::Status;
++
++    fn lits(ns: &[i32]) -> Vec<Lit> {
++        ns.iter().map(|&n| Lit::from_dimacs(n).unwrap()).collect()
++    }
++
++    /// Variables 1..=5. Variable 1: binaries (1 2) and (-1 3): positive 1, negative 1 -> 3.
++    /// Variable 2: binary (1 2) and ternary (2 4 5): positive 1.5 -> 1.5.
++    /// Variable 3: binary (-1 3): 1. Variables 4 and 5: ternary only: 0.5.
++    fn formula(config: Config) -> Solver {
++        let mut solver = Solver::new(config);
++        for clause in [&[1, 2][..], &[-1, 3], &[2, 4, 5]] {
++            solver.add_clause(&lits(clause));
++        }
++        solver
++    }
++
++    #[test]
++    fn weights_follow_kissat_formula() {
++        let mut solver = formula(Config::baseline());
++        assert_eq!(solver.reorder_weights(), vec![3.0, 1.5, 1.0, 0.5, 0.5]);
++    }
++
++    #[test]
++    fn satisfied_clauses_and_binaries_of_assigned_variables_have_no_weight() {
++        let mut solver = formula(Config::baseline());
++        // Root unit 5: the ternary is satisfied. Root unit -3: the binary (-1 3) forces -1,
++        // which forces 2 through (1 2), so every clause is satisfied and nothing has weight.
++        solver.add_clause(&lits(&[5]));
++        assert!(solver.propagate().is_none());
++        assert_eq!(solver.reorder_weights(), vec![3.0, 1.0, 1.0, 0.0, 0.0]);
++        solver.add_clause(&lits(&[-3]));
++        assert!(solver.propagate().is_none());
++        assert_eq!(solver.reorder_weights(), vec![0.0; 5]);
++    }
++
++    #[test]
++    fn a_clause_shortened_at_the_root_is_weighted_by_its_remaining_size() {
++        let mut solver = formula(Config::baseline());
++        // Root unit -5 leaves two unassigned literals in (2 4 5): it now weighs 1, not 1/2.
++        // The false literal 5 receives the weight too, as in kissat; its variable is inactive.
++        solver.add_clause(&lits(&[-5]));
++        assert!(solver.propagate().is_none());
++        assert_eq!(solver.reorder_weights(), vec![3.0, 2.0, 1.0, 1.0, 1.0]);
++    }
++
++    #[test]
++    fn long_clause_weights_are_summed_before_binaries() {
++        let mut solver = Solver::new(Config::baseline());
++        solver.add_clause(&lits(&[1, 2]));
++        let first: Vec<i32> = std::iter::once(1).chain(3..=56).collect();
++        let second: Vec<i32> = std::iter::once(1).chain(57..=110).collect();
++        solver.add_clause(&lits(&first));
++        solver.add_clause(&lits(&second));
++        // Two clauses of 55 literals weigh 2^-53 each. Added to each other first they are
++        // 2^-52, the gap after 1; added one by one to the binary's 1 both would round away.
++        assert_eq!(solver.reorder_weights()[0], 1.0 + f64::EPSILON);
++    }
++
++    #[test]
++    fn long_clauses_count_at_most_the_size_limit() {
++        let mut solver = Solver::new(Config { reorder_max_size: 3, ..Config::baseline() });
++        solver.add_clause(&lits(&[1, 2, 3, 4, 5]));
++        // Five unassigned literals count as three: 2^-(3 - 2).
++        assert_eq!(solver.reorder_weights(), vec![0.5; 5]);
++    }
++
++    #[test]
++    fn focused_queue_is_sorted_by_weight() {
++        let config = Config { focused_vmtf: true, mode: ModePolicy::Focused, reorder: true, ..Config::baseline() };
++        let mut solver = formula(config);
++        // Make variable 4 the newest queue entry, so that queue order and index order differ.
++        solver.vmtf.bump(3, true);
++        solver.reorder();
++        assert_eq!(solver.stats().reorders, 1);
++        assert_eq!(solver.stats().reorders_stable, 0);
++        // Decisions come heaviest first; the equal variables 4 and 5 keep their queue order.
++        let mut order = Vec::new();
++        while let Some(lit) = solver.pick_branch_lit() {
++            order.push(lit.var().index() + 1);
++            solver.new_decision_level();
++            solver.assign(lit, crate::clause_db::ClauseRef::NONE);
++        }
++        assert_eq!(order, vec![1, 2, 3, 4, 5]);
++    }
++
++    #[test]
++    fn stable_scores_are_rescaled_before_the_weights_are_added() {
++        let config = Config { mode: ModePolicy::Stable, reorder: true, ..Config::baseline() };
++        let mut solver = formula(config);
++        // Variable 5 (weight 0.5) has by far the largest score; rescaled to one it only ties
++        // variable 2 (weight 1.5) and stays behind variable 1 (weight 3).
++        solver.activity[4] = 1024.0;
++        solver.heap.increased(4, &solver.activity);
++        let increment = solver.var_inc;
++        solver.reorder();
++        assert_eq!(solver.stats().reorders_stable, 1);
++        assert_eq!(solver.activity, vec![3.0, 1.5, 1.0, 0.5, 1.5]);
++        assert_eq!(solver.var_inc, increment / 1024.0);
++        assert_eq!(solver.pick_branch_lit().map(|lit| lit.var().index()), Some(0));
++    }
++
++    #[test]
++    fn rescaling_uses_the_scores_of_variables_outside_the_heap() {
++        let config = Config { mode: ModePolicy::Stable, reorder: true, ..Config::baseline() };
++        let mut solver = formula(config);
++        // Variable 5 leaves the heap with a score of 16, as a decided variable does. Scaled by
++        // that score, variable 3 (score 1, weight 1) stays behind variable 2 (score 0, weight
++        // 1.5); scaled by the largest score still in the heap it would overtake it.
++        solver.activity[4] = 16.0;
++        solver.heap.increased(4, &solver.activity);
++        assert_eq!(solver.heap.pop_max(&solver.activity), Some(4));
++        solver.activity[2] = 1.0;
++        solver.heap.increased(2, &solver.activity);
++        solver.reorder();
++        assert_eq!(solver.activity, vec![3.0, 1.5, 1.0625, 0.5, 1.5]);
++        assert_eq!(solver.var_inc, 1.0 / 16.0);
++    }
++
++    #[test]
++    fn the_increment_stays_positive_and_scores_finite() {
++        let config = Config { mode: ModePolicy::Stable, reorder: true, ..Config::baseline() };
++        let mut solver = formula(config.clone());
++        solver.var_inc = 1e-200;
++        solver.activity[4] = 1e100;
++        solver.heap.increased(4, &solver.activity);
++        solver.reorder();
++        assert_eq!(solver.var_inc, MIN_INCREMENT);
++        assert!(solver.activity.iter().all(|score| score.is_finite()));
++        // Nothing to rescale by: scores and increment all zero.
++        let mut solver = formula(config);
++        solver.var_inc = 0.0;
++        solver.reorder();
++        assert_eq!(solver.var_inc, MIN_INCREMENT);
++        assert_eq!(solver.activity, vec![3.0, 1.5, 1.0, 0.5, 0.5]);
++    }
++
++    #[test]
++    fn schedule_is_linear_in_the_number_of_reorderings() {
++        let config = Config { reorder: true, reorder_init: 7, reorder_int: 10, ..Config::baseline() };
++        let mut solver = formula(config);
++        assert!(!solver.reorder_due());
++        solver.stats.conflicts = 7;
++        assert!(solver.reorder_due());
++        solver.reorder();
++        assert_eq!(solver.next_reorder, 17);
++        solver.stats.conflicts = 20;
++        solver.reorder();
++        assert_eq!(solver.next_reorder, 40);
++    }
++
++    #[test]
++    fn a_due_reordering_needs_no_restart_and_its_work_is_seen_before_the_next_decision() {
++        // No restarts and no root simplification: only the search loop's own dispatch can run
++        // the pass, here before the first decision.
++        let config = Config {
++            reorder: true,
++            reorder_init: 0,
++            restart: RestartPolicy::Never,
++            subsume: false,
++            ..Config::baseline()
++        };
++        let mut solver = formula(config.clone());
++        assert_eq!(solver.solve(), Status::Sat);
++        assert_eq!(solver.stats().reorders, 1);
++        // At the smallest budget that lets the pass start, the work check that follows it stops
++        // the search before a decision is made.
++        let stopped = (1..1000).find_map(|budget| {
++            let mut solver = formula(config.clone());
++            solver.set_tick_limit(Some(budget));
++            let status = solver.solve();
++            (solver.stats().reorders == 1).then(|| (status, solver.stats().decisions))
++        });
++        assert_eq!(stopped, Some((Status::Unknown, 0)));
++    }
++
++    #[test]
++    fn a_formula_decided_at_the_root_does_not_use_up_a_reordering() {
++        let config = Config {
++            reorder: true,
++            reorder_init: 0,
++            restart: RestartPolicy::Never,
++            subsume: false,
++            ..Config::baseline()
++        };
++        let mut solver = Solver::new(config.clone());
++        let mut plain = Solver::new(Config { reorder: false, ..config });
++        for clause in [&[1][..], &[-1, 2]] {
++            solver.add_clause(&lits(clause));
++            plain.add_clause(&lits(clause));
++        }
++        assert_eq!(solver.solve(), Status::Sat);
++        assert_eq!(plain.solve(), Status::Sat);
++        assert_eq!(solver.stats().reorders, 0);
++        // The scan that found no candidate among the two variables is charged.
++        assert_eq!(solver.stats().work_ticks(), plain.stats().work_ticks() + 2);
++        // The pass is still due when a later call has something to decide.
++        solver.add_clause(&lits(&[3, 4]));
++        solver.add_clause(&lits(&[4, 5]));
++        assert_eq!(solver.solve(), Status::Sat);
++        assert_eq!(solver.stats().reorders, 1);
++    }
++}
+diff --git a/crates/sat-cdcl/src/stats.rs b/crates/sat-cdcl/src/stats.rs
+index cc16c33..2f7edb9 100644
+--- a/crates/sat-cdcl/src/stats.rs
++++ b/crates/sat-cdcl/src/stats.rs
+@@ -64,6 +64,18 @@ pub struct Stats {
+     pub work_extra: u64,
+     /// Transitions between focused and stable search.
+     pub mode_switches: u64,
++    /// Decision reorderings by occurrence weight (kissat's `reorder`).
++    pub reorders: u64,
++    /// Those that added the weights to the activity scores instead of sorting the queue.
++    pub reorders_stable: u64,
++    /// Research (branch `spectral`): queue and score decisions by conflicts since the last
++    /// ordering event (under 100, under 1,000, under 10,000, more), and those among them whose
++    /// variable had not been bumped since that event.
++    pub epoch_decisions: [u64; 4],
++    pub prior_decisions: [u64; 4],
++    /// Research (branch `spectral`): permille of variables still at their phase hint after 10,
++    /// 100, 1,000 and 10,000 conflicts.
++    pub hint_agreement_permille: [u64; 4],
+     /// Rephasings to the original phase.
+     pub rephase_original: u64,
+     /// Rephasings to the inverted original phase.
+@@ -241,6 +253,20 @@ impl fmt::Display for Stats {
+             ("factor_clauses_removed", self.factor_clauses_removed.to_string()),
+             ("factor_literals_removed", self.factor_literals_removed.to_string()),
+             ("mode_switches", self.mode_switches.to_string()),
++            ("reorders", self.reorders.to_string()),
++            ("reorders_stable", self.reorders_stable.to_string()),
++            ("epoch_decisions_0", self.epoch_decisions[0].to_string()),
++            ("epoch_decisions_1", self.epoch_decisions[1].to_string()),
++            ("epoch_decisions_2", self.epoch_decisions[2].to_string()),
++            ("epoch_decisions_3", self.epoch_decisions[3].to_string()),
++            ("prior_decisions_0", self.prior_decisions[0].to_string()),
++            ("prior_decisions_1", self.prior_decisions[1].to_string()),
++            ("prior_decisions_2", self.prior_decisions[2].to_string()),
++            ("prior_decisions_3", self.prior_decisions[3].to_string()),
++            ("hint_agreement_10", self.hint_agreement_permille[0].to_string()),
++            ("hint_agreement_100", self.hint_agreement_permille[1].to_string()),
++            ("hint_agreement_1000", self.hint_agreement_permille[2].to_string()),
++            ("hint_agreement_10000", self.hint_agreement_permille[3].to_string()),
+             ("rephase_original", self.rephase_original.to_string()),
+             ("rephase_inverted", self.rephase_inverted.to_string()),
+             ("rephase_best", self.rephase_best.to_string()),
+diff --git a/crates/sat-cdcl/src/trace.rs b/crates/sat-cdcl/src/trace.rs
+new file mode 100644
+index 0000000..46b5627
+--- /dev/null
++++ b/crates/sat-cdcl/src/trace.rs
+@@ -0,0 +1,115 @@
++//! Research instrumentation (branch `spectral`, not for main): one record per learnt clause.
++//!
++//! The stream is little-endian `u32` words: the two words [`MAGIC`] and [`VERSION`], then per
++//! conflict that learns a clause:
++//!
++//! ```text
++//! antecedents  A, then A clause hashes (two words each): learnt clauses resolved on
++//! bumped       B, analyzed, then B variable indices in the order they were collected: the
++//!              first `analyzed` by conflict analysis (first-UIP derivation and clause
++//!              shrinking), the rest are reason-side additions
++//! learnt       len, lbd, flags (bit 0: stable mode), hash (two words), then len literal codes
++//! deleted      D, then D clause hashes: learnt clauses deleted since the previous record
++//! ```
++//!
++//! A clause hash is order-independent, so offline analysis can match an antecedent or a
++//! deletion to the record that learnt the clause. A clause that inprocessing rewrites is
++//! deleted and added under a new hash, without a record of its own.
++
++use sat_types::Lit;
++use std::fs::File;
++use std::io::{BufWriter, Write};
++
++/// "SATT": lets a reader reject a file that is not a conflict trace.
++const MAGIC: u32 = 0x5454_4153;
++/// 2: bumps in collection order, `deleted` block per record.
++const VERSION: u32 = 2;
++
++pub(crate) struct ConflictTrace {
++    out: BufWriter<File>,
++    antecedents: Vec<u64>,
++    bumped: Vec<u32>,
++    analyzed: u32,
++    deleted: Vec<u64>,
++}
++
++fn mix(code: u32) -> u64 {
++    // splitmix64 finalizer
++    let mut z = u64::from(code).wrapping_add(0x9e37_79b9_7f4a_7c15);
++    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++    z ^ (z >> 31)
++}
++
++fn clause_hash(lits: &[Lit]) -> u64 {
++    lits.iter().fold(0u64, |acc, lit| acc.wrapping_add(mix(lit.code() as u32)))
++}
++
++impl ConflictTrace {
++    pub fn new(file: File) -> ConflictTrace {
++        let mut trace = ConflictTrace {
++            out: BufWriter::with_capacity(1 << 20, file),
++            antecedents: Vec::new(),
++            bumped: Vec::new(),
++            analyzed: 0,
++            deleted: Vec::new(),
++        };
++        trace.word(MAGIC);
++        trace.word(VERSION);
++        trace
++    }
++
++    pub fn antecedent(&mut self, lits: &[Lit]) {
++        self.antecedents.push(clause_hash(lits));
++    }
++
++    pub fn bumped(&mut self, vars: &[usize], analyzed: usize) {
++        self.bumped.clear();
++        self.bumped.extend(vars.iter().map(|&v| v as u32));
++        self.analyzed = analyzed as u32;
++    }
++
++    pub fn deleted(&mut self, lits: &[Lit]) {
++        self.deleted.push(clause_hash(lits));
++    }
++
++    fn word(&mut self, word: u32) {
++        // A failed write only truncates a research trace; the reader stops at the last whole record.
++        let _ = self.out.write_all(&word.to_le_bytes());
++    }
++
++    fn long(&mut self, value: u64) {
++        self.word(value as u32);
++        self.word((value >> 32) as u32);
++    }
++
++    pub fn learnt(&mut self, lits: &[Lit], lbd: u32, stable: bool) {
++        self.word(self.antecedents.len() as u32);
++        for i in 0..self.antecedents.len() {
++            self.long(self.antecedents[i]);
++        }
++        self.antecedents.clear();
++        self.word(self.bumped.len() as u32);
++        self.word(self.analyzed);
++        for i in 0..self.bumped.len() {
++            self.word(self.bumped[i]);
++        }
++        self.bumped.clear();
++        self.word(lits.len() as u32);
++        self.word(lbd);
++        self.word(u32::from(stable));
++        self.long(clause_hash(lits));
++        for lit in lits {
++            self.word(lit.code() as u32);
++        }
++        self.word(self.deleted.len() as u32);
++        for i in 0..self.deleted.len() {
++            self.long(self.deleted[i]);
++        }
++        self.deleted.clear();
++    }
++
++    pub fn finish(&mut self) {
++        let _ = self.out.flush();
++    }
++}
+diff --git a/crates/sat-cdcl/tests/differential.rs b/crates/sat-cdcl/tests/differential.rs
+index 7384468..e68c9d9 100644
+--- a/crates/sat-cdcl/tests/differential.rs
++++ b/crates/sat-cdcl/tests/differential.rs
+@@ -65,10 +65,7 @@ fn configs() -> Vec<(&'static str, Config)> {
+     };
+     vec![
+         ("default", Config::default()),
+-        (
+-            "default-without-congruence",
+-            Config { congruence: false, cut_sweep: CutSweep::Off, ..Config::default() },
+-        ),
++        ("default-without-congruence", Config { congruence: false, cut_sweep: CutSweep::Off, ..Config::default() }),
+         (
+             "default-without-kissat-reduce",
+             Config {
+@@ -98,6 +95,8 @@ fn configs() -> Vec<(&'static str, Config)> {
+         ),
+         ("eager-subsume", Config { eager_subsume: true, ..stress.clone() }),
+         ("kissat-reduce", kissat_reduce()),
++        ("reorder-queue-and-scores", reorder_stress()),
++        ("reorder-scores-only", Config { focused_vmtf: false, kissat_restarts: false, ..reorder_stress() }),
+         (
+             "eliminate-stress",
+             Config {
+@@ -250,6 +249,20 @@ fn switch_walk() -> Config {
+     }
+ }
+ 
++/// Decision reordering as early and as often as the schedule allows (at the root, 1, 2, 3, ...
++/// conflicts after the previous one): the queue variant in focused mode, the score variant in
++/// stable mode.
++fn reorder_stress() -> Config {
++    Config {
++        reorder: true,
++        reorder_init: 1,
++        reorder_int: 1,
++        focused_vmtf: true,
++        kissat_restarts: true,
++        ..switch_walk()
++    }
++}
++
+ fn vivify_stress() -> Config {
+     Config {
+         vivify_int: 1,
+@@ -901,6 +914,29 @@ fn kissat_phase_rules_run_on_small_formulas() {
+     assert!(total.rephase_walk > total.walks_skipped && total.walk_flips > 0, "{total}");
+     assert!(total.walk_improvements > 0, "{total}");
+ }
++
++#[test]
++fn reordering_runs_on_small_formulas() {
++    // Guards the two reorder configurations: the queue variant and the score variant must
++    // really run in the first, and only the score variant in the second.
++    let scores_only = Config { focused_vmtf: false, kissat_restarts: false, ..reorder_stress() };
++    let mut rng = Rng::new(79);
++    let mut total = Stats::default();
++    let mut scores = Stats::default();
++    for _ in 0..20 {
++        let cnf = generate::random_ksat(&mut rng, 60, 256, 3).unwrap();
++        let (_, stats) = solve_certified(&cnf, &reorder_stress(), None);
++        total.reorders += stats.reorders;
++        total.reorders_stable += stats.reorders_stable;
++        let (_, stats) = solve_certified(&cnf, &scores_only, None);
++        scores.reorders += stats.reorders;
++        scores.reorders_stable += stats.reorders_stable;
++    }
++    assert!(total.reorders_stable > 0, "{total}");
++    assert!(total.reorders > total.reorders_stable, "{total}");
++    assert!(scores.reorders > 0 && scores.reorders == scores.reorders_stable, "{scores}");
++}
++
+ #[test]
+ fn subsumption_runs_on_generated_redundancy() {
+     let mut rng = Rng::new(1701);
+diff --git a/crates/sat-cli/src/main.rs b/crates/sat-cli/src/main.rs
+index 3ca6cb2..49caa29 100644
+--- a/crates/sat-cli/src/main.rs
++++ b/crates/sat-cli/src/main.rs
+@@ -140,6 +140,15 @@ struct Args {
+     /// Experimental: start the walk from decision phases and import only improvements.
+     #[arg(long)]
+     walk_from_decision_phases: bool,
++    /// Experimental: Kissat's periodic decision reordering by clause-occurrence weight.
++    #[arg(long)]
++    reorder: bool,
++    /// Conflicts before the first decision reordering.
++    #[arg(long, default_value_t = 10_000)]
++    reorder_init: u64,
++    /// Conflict scale of the later reordering intervals.
++    #[arg(long, default_value_t = 10_000)]
++    reorder_int: u64,
+     /// Disable local search during rephasing.
+     #[arg(long)]
+     no_walk: bool,
+@@ -203,6 +212,20 @@ struct Args {
+     /// Record sweeping progress at each round.
+     #[arg(long)]
+     sweep_trace: bool,
++    /// Research instrumentation: write one binary record per learnt clause (`sat-cdcl/src/trace.rs`).
++    #[arg(long)]
++    conflict_trace: Option<PathBuf>,
++    /// Research: initial phases, as whitespace-separated DIMACS literals (unlisted variables false).
++    #[arg(long)]
++    phase_file: Option<PathBuf>,
++    /// Research: use of the phase file. `replace`: initial phases, and the hint and its negation
++    /// replace the constant rephasing targets. `start`: initial phases, constant target kept, the
++    /// hint replaces the inverted target. `rephase`: as `start` without changing the initial phases.
++    #[arg(long, default_value = "replace")]
++    phase_hint_mode: String,
++    /// Research: initial decision order, DIMACS variable numbers from lowest to highest priority.
++    #[arg(long)]
++    order_file: Option<PathBuf>,
+     /// Initial sweeping interval in conflicts; zero disables later rounds.
+     #[arg(long, default_value_t = 100)]
+     sweep_int: u64,
+@@ -339,6 +362,10 @@ fn config(args: &Args) -> Config {
+         rephase_stable_only: args.rephase_stable_only,
+         focused_phase_cycle: args.focused_phase_cycle,
+         walk_from_decision_phases: args.walk_from_decision_phases,
++        reorder: args.reorder,
++        reorder_init: args.reorder_init,
++        reorder_int: args.reorder_int,
++        reorder_max_size: defaults.reorder_max_size,
+         walk_enabled: !args.no_walk,
+         walk_min_effort: args.walk_min_effort,
+         walk_effort_permille: args.walk_effort_permille,
+@@ -504,8 +531,44 @@ fn run(args: &Args) -> Result<Status, String> {
+     solver.set_deadline(deadline);
+     solver.set_conflict_limit(args.conflicts);
+     solver.set_tick_limit(args.tick_limit);
++    if let Some(path) = &args.conflict_trace {
++        let file = File::create(path).map_err(|e| format!("creating conflict trace: {e}"))?;
++        solver.set_conflict_trace(file);
++    }
+ 
+     solver.add_cnf(&cnf);
++    if let Some(path) = &args.phase_file {
++        let text = std::fs::read_to_string(path).map_err(|e| format!("reading phase file: {e}"))?;
++        let mut phases = vec![false; cnf.num_vars() as usize];
++        for token in text.split_whitespace() {
++            let lit: i64 = token.parse().map_err(|_| format!("bad literal in phase file: {token:?}"))?;
++            let index = lit.unsigned_abs() as usize;
++            if index == 0 || index > phases.len() {
++                return Err(format!("phase file literal {lit} is outside the formula"));
++            }
++            phases[index - 1] = lit > 0;
++        }
++        match args.phase_hint_mode.as_str() {
++            "replace" => solver.set_initial_phases(&phases),
++            "start" => solver.set_phase_hint(&phases, true, true),
++            "rephase" => solver.set_phase_hint(&phases, false, true),
++            other => return Err(format!("unknown --phase-hint-mode {other:?}")),
++        }
++    }
++    if let Some(path) = &args.order_file {
++        let text = std::fs::read_to_string(path).map_err(|e| format!("reading order file: {e}"))?;
++        let mut order = Vec::new();
++        let mut listed = vec![false; cnf.num_vars() as usize];
++        for token in text.split_whitespace() {
++            let index: usize = token.parse().map_err(|_| format!("bad variable in order file: {token:?}"))?;
++            if index == 0 || index > listed.len() || listed[index - 1] {
++                return Err(format!("order file variable {index} is outside the formula or repeated"));
++            }
++            listed[index - 1] = true;
++            order.push(index as u32 - 1);
++        }
++        solver.set_initial_order(&order);
++    }
+     if let Some(path) = &args.write_simplified {
+         let status = solver.preprocess();
+         if status == Some(Status::Unknown) {
+@@ -527,6 +590,7 @@ fn run(args: &Args) -> Result<Status, String> {
+     }
+     let status = solver.solve();
+     solver.finish_proof().map_err(|e| format!("writing proof: {e}"))?;
++    solver.finish_conflict_trace();
+ 
+     let model = match status {
+         Status::Sat => {
