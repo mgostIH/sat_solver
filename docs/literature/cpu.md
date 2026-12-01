@@ -23,6 +23,9 @@ PDFs reside in `papers/`, detailed core notes in `papers/notes/`, and citations 
 | 2012-jarvisalo-inprocessing | Inprocessing Rules | IJCAR 2012 | core | ✓ | inprocessing, RAT, reconstruction |
 | 2023-haberlandt-sbva | Effective Auxiliary Variables via Structured Reencoding | SAT 2023 | core | ✓ | SBVA, reencoding |
 | 2024-biere-congruence | Clausal Congruence Closure | SAT 2024 | core | ✓ | gates, congruence, proofs |
+| 2024-biere-sweeping | Clausal Equivalence Sweeping | FMCAD 2024 | core | ✓ | sweeping, kitten, environments; the algorithm behind `--sweep` |
+| 2007-een-cut-sweeping | Cut Sweeping | Cadence TR 2007 | core | ✓ | cuts, truth tables, hashing; [census](../experiments/2026-11-25-cut-sweep-census.md) |
+| 2026-rigi-luperti-parallel-sweeping | Parallel SAT Sweeping on CNFs | FMCAD 2026 | background | ✓ | distributed sweeping; miters need environment depth 7 to 9 |
 | 2012-manthey-bva | Automated Reencoding of Boolean Formulas | HVC 2012, proceedings 2013 | background | ✓ | BVA, reencoding |
 | 2014-biere-cardinality | Detecting Cardinality Constraints in CNF | SAT 2014 | background | ✓ | cardinality, extraction |
 | 2012-han-jiang-gaussian | When Boolean Satisfiability Meets Gaussian Elimination in a Simplex Way | CAV 2012 | background | ✓ | XOR, Gauss–Jordan |

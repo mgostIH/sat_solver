@@ -1,0 +1,61 @@
+# SAT 2026 learned-clause factoring: checked reproduction and native trial
+
+**Decision:** keep the Rust XOR pass experimental. Learned eligibility genuinely helped the authors’ FX binary on the public Crux28 parent, but ordinary **AND-only factoring** already benefited from learned parents on all five fresh 22-bit adder orders. The next native experiment should therefore extend the existing bounded variable addition pass to learned clauses and matched restart checkpoints before widening the XOR scanner. No default gate. Do not port artifact ER: its default emitted rejected proofs that reproduce without our instrumentation.
+
+Research hour planned from 23:04:09 to 00:04:09 CET. Ryzen 9 9950X, base `205400c4299fc0a0f911118b409436d137731c33`, `/tmp/learned-fx.cDHNOO`; solver changes only in detached scratch. One worker (CPU 11) except the labelled 13-worker proof-production replay under the machine queue; CPU and checker costs are separate in the receipts. No GPU, held-out inputs or default changes. [Paper](https://doi.org/10.4230/LIPIcs.SAT.2026.28) · [author sources/logs](https://doi.org/10.5281/zenodo.20154935) · [replay data and source](2026-11-27-learned-factoring-data.tar.xz), SHA-256 `463abd110fd0b68cfd74f1624cd3bef7bcddb9bf7ef1bc987e647fb23f7051f8`, 2,870,256 bytes. `PLAN.txt` and the amendments in the archive preserve the ordering of tests and decisions.
+
+## Same-binary author FX, clause-eligibility ablation
+
+The exact archived 3.0.0-0e-fx source was built unchanged. `--factorredundant=0` vs `=2` is the eligibility contrast; factoring schedule, seed and XOR/ITE settings match. The published ZIP contains study logs and source but no Cruxmiter CNF bytes; the four public cases are exactly the GBD inputs whose names appear in the logs, not a claim of byte identity to the absent archive inputs. At the short cap, both eligibility arms, AND-only and disabled checked 6/18 each. The later stock CaDiCaL 3.1.0 comparison on the separate GBD development panel checked 2/16 per arm, both easy SAT controls; this short screen was not the Cruxmiter reproduction.
+
+On `cruxmiter28seed8`, in the serial 82 s run, disabled timed out on both orders; FX original-only returned one UNSAT claim, and FX including learned clauses returned two. All three DRAT checks were **inconclusive** at 30 s. A separate 97 s production/220 s checking replay kept its proof files, ran the same orig/learn comparison on the source, previous signed and four new signed orders, and independently **verified 4/6 vs 2/6**, both originals-only successes also in the learned arm. These are six orders of **one parent**, and queued timings are not isolated speed ratios. The six verified large proof files remain under `/tmp/sat-bench-2DVs6C`, checksummed in the bundle.
+
+At the serial 50k-conflict checkpoint FX with learned eligibility removed **504/448 redundant clauses** on the original/signed Crux28, versus zero without it; factored XOR counts **18/17 vs 13/9**. By the final 200k request on the other three public Crux parents, all six orders remained unanswered, but the learned arm removed **263–1,452 redundant clauses** per order and increased the XOR count on all six. This establishes actual mechanism exposure, not additional solves. Learned eligibility also changes AND-gate yield; the full FX toggle does not isolate XOR from ITE or ordinary BVA.
+
+Fresh serial-accumulator vs tree-adder topology control: 14/18/22 bits, one source and one signed order per width. Both author FX arms checked all six. Total producer + checker **13.58/26.07 s** (learned/orig), driven by the two 22-bit orders; paired median ratio **1.002**, not a broad 2× effect. On five further signs of the 22-bit parent, learned verified **5/5 vs 4/5**; jointly verified paired end-to-end median ratio **0.998**, a coverage effect at this cap, not a general common-case speed win.
+
+**Final discriminator, AND-only:** reran the exact same five signed 22-bit inputs on the author binary with XOR and ITE disabled (`--factorxor=0`), changing only `--factorredundant=0/2`. All **10 proofs verified**. Learned eligibility won **5/5** paired end-to-end comparisons: median ratio **0.732**, total producer + checker **33.82 vs 48.74 s**. Across the five orders the learned arm introduced 877 vs 123 AND extensions, with zero XOR/ITE extensions in both. These one-worker comparisons are within the AND-only run; do not compare timings across the earlier full-FX invocation as if interleaved. This rules out XOR/ITE as a prerequisite for the benefit on this parent. It does not isolate the operative gate type on the public Cruxmiter. [Final raw arm records](2026-11-27-learned-factoring-and.jsonl), SHA-256 `3c55abc015a37e768b51816a5063382fa9a5a966f50457f768fd1b675b5b992b`.
+
+## Native XOR factoring and retention
+
+`--xor-factor off|original|learned`, plus `learned-reducible` in v3, indexes complement heads with identical signed tails of width 3–6 at an unassumed root. Each fresh XOR definition is RAT on the output. A proof-only RUP intermediate justifies the quotient before old parent deletion. At least five disjoint pairs pay for four gate clauses. Both eligibility arms use the same startup/2,048-conflict restart policy; off is an end-to-end baseline, not an identical forced-root control. v2 reserves a learned index lane, records its exposure, and charges distinct watch cleanup and first extension-map setup. v3 retains a quotient as learned only if both parents were learned, preserving conservative importance; definitions and mixed quotients stay irredundant. Actual reducer tests drop one long quotient while the binary is retained, then verify the original model. Configs are confined to the first unassumed solve; no incremental promotion.
+
+- **Main v2:** off/original/learned each checked **6/18** on the paper-style cases (all six on independent adder orders), and **2/16** on GBD controls. The learner used **906 learned-bearing pairs** across 16/18 paper-style orders, including four independently checked UNSATs. No coverage gain. The archive retains but excludes 12 duplicate arm-cells from `.cnf` / `.cnf.xz` source files whose decompressed bytes matched.
+- **V3 fresh adder transfer:** off/learned/retention/sparse each verified **6/6**. Total solver + checker **19.38 / 16.44 / 19.78 / 21.87 s**, respectively. In five fresh signed orders of the same 22-bit parent retention won **4/5** with median end-to-end ratio **0.828** against off, and all arms solved all five. This reverses the pooled order in the preceding six-cell panel; it is one parent, not a robust superiority claim. At exactly 50k conflicts, median wall vs off on eight paired cases was **1.093× learned, 1.112× retention, 1.044× sparse**; fewer scans reduced overhead without confirming solve benefit.
+- **Serial/tree topology transfer:** native off/learned checked all six, total **10.62/11.04 s** including checking; learned won three paired cases. This is the same new population on which the author FX eligibility change gained budgeted coverage, not evidence of equal implementations.
+
+## ER and pure-parity controls
+
+Added scratch `--er=0/1/2` to the author’s **different** CaDiCaL-ER 2.1.3 artifact: off, full ER, observe matching tails without installing extensions. On the 12 board/control inputs these checked **5/12, 2/12, 5/12** respectively. Full ER emitted **two rejected proofs**. Rebuilt untouched ER and reproduced both **byte-identical** failures, with canonical forward and backward rejection of the saved n10 proof. The failures concern certificates; the inputs are separately refuted, so this is not an assertion that their mathematical status is SAT. Freeze-all verified all **20** targeted n10/n12 original and signed / n9/n11 proof-stress orders. BVE-off verified **17/20** and still failed three; therefore the evidence implicates definition lifetime but does not establish a general repair or isolate a precise faulty step. The existing `GF(3)` exact-cover route verified **11/11** boards in the main ER panel (4.58 s combined producer + checker), while its separate Hall wrapper declined all 11. This narrow control is why an ER port is not the next move.
+
+Bundled-generator pure parity: author PP verified **8/8**, versus **2/8** for default FX, **0/8** for PP without XOR and **2/8** for PP without BVE. The fresh retained 11×11 donut proof has **0 CDCL conflicts, 5,096 factored XORs**, checked by original-CNF DRAT. This is useful support for split-and-merge, not a comparison with GF(2) elimination.
+
+## Integrity
+
+`cargo test --offline -p sat-cdcl --lib --test differential -- --test-threads=1`: **117 unit + 38 differential** in v3 and in a fresh replay of its archived source. Six signed/root exercise proofs checked with both output signs; archive extraction verified all **211** checksums, reproduced the scorecard byte-for-byte, checked three portable positive certificates and rejected the saved bad ER certificate. Raw author timer output uses `c UNKNOWN` and exit 0; only timer-shaped missing-status receipts matching the checked alarm mode were relabelled as timeouts for scoring. The first modern-CaDiCaL `-s` attempt and the parity `--eliminate=0` flag attempt were invalid launches, not performance or inference evidence. The corrected flag is `--elim=0`. All baseline and candidate results reported as verified were independently checked; no solution was credited on an unresolved proof.
+
+## Native AND follow-up: implementation smoke
+
+Implemented in the isolated `sat_solver-learned-and` checkout from base `205400c`. `--factor-inprocess off|original|learned` leaves the ordinary startup pass independent. The two active modes use the same natural-root restart policy (`--factor-int` starts at 2,048 and intervals grow linearly), capped work, exact AND definitions and separate learned indexing. A quotient is reducible only if every parent in its row was learned; mixed rows stay permanent. The pass installs proof additions before deleting parents and reserves the work to clean watches outside the partial index before committing.
+
+**Hypothesis:** the native shared-tail pass can consume live learned clauses without relying on XOR/ITE or pinning every quotient. **Stop criterion for this smoke:** independent proof acceptance after a live rewrite, a mixed incremental matrix with oracle/fresh-solve agreement, and reduction/arena compaction without proof failure. This is not a timing or default-promotion experiment.
+
+`cargo test --offline -p sat-cdcl -p sat-cli -p sat-ipasir --lib --test differential --test cli --test abi --test learn -- --test-threads=1`: 165 passed. The incremental regression learns five cells in assumption queries, performs a due stable restart at the next query's unassumed root, and checks the failed core and later models after adding a user variable. The proof regression refutes a complementary-divisor matrix after ordinary reduction and garbage collection.
+
+Serial smoke, Ryzen 9 9950X, optimized test-profile solver and pinned `drat-trim`, with the three inputs from the archive's `topology-orig` and `topology-signed` folders (`topology-inputs.sha256`):
+
+```sh
+target/debug/sat-solver --factor-inprocess "$mode" --factor-int 64 \
+  --restart luby --luby-unit 16 --conflicts 25000 "$input" "$proof"
+target/debug/sat-bench check-proof "$input" "$proof" --timeout 10  # for exit 20
+```
+
+| Input | Off / original / learned | Learned parents deleted | Reducible quotients |
+|---|---|---:|---:|
+| Original serial/tree 14-bit | Verified / verified / verified | 10 | 5 |
+| Original serial/tree 18-bit | Unknown / unknown / unknown | 29 | 14 |
+| Signed serial/tree 18-bit | Unknown / unknown / unknown | 24 | 11 |
+
+The 14-bit learned arm took 5,328 conflicts and 8.06M work ticks, versus 5,648 and 7.75M in the scheduled original-only arm. Neither 18-bit order finished within 25,000 conflicts. No speedup or coverage claim; keep off by default. Raw outputs and proof receipts: `/tmp/sat-learned-and.hn5MMl/final.tsv` and the corresponding `*-final.out`, `*-final.check`, and `*-final.drat` files.
+
+The 14-bit learned proof also passed `sat-bench check-proof --forward`; `drat-trim` reported six RAT lemmas in the core. Proof SHA-256: `255f7b35e05644b958c56275ee93bda86703dd5809dafc0a158f7ff97cf9ea81`.

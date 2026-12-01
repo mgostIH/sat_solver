@@ -16,6 +16,8 @@ The PDF marker refers to an archived paper in `papers/`; core notes are in `pape
 | 2025-dai-turbosat | TurboSAT: Gradient-Guided Boolean Satisfiability Accelerated on GPU-CPU Hybrid System | arXiv 2025 | core | ✓ | GPU, differentiable, CDCL |
 | 2021-prevot-gpusharesat | Leveraging GPUs for Effective Clause Sharing in Parallel SAT Solving | SAT 2021 | core | ✓ | portfolio, bitsets, sharing |
 | 2024-osama-parafrost | Certified SAT Solving with GPU Accelerated Inprocessing | FMSD 2024, online 2023 | core | ✓ | GPU, BVE, proof, reconstruction |
+| 2025-liu-simulation-sweeping | Simulation-based Parallel Sweeping: A New Perspective on Combinational Equivalence Checking | DAC 2025 | background | ✓ | GPU exhaustive simulation over common cuts of AIG node pairs; 48 GB GPU, circuits of 10^7 nodes; cut-selection ideas transfer to a CPU pass |
+| 2026-sun-heterogeneous-cec | Heterogeneous Synergy: Fusing SAT Solvers and GPU Simulation for CEC | ICCAD 2026 | background | ✓ | cut simulation first, SAT only for pairs without a usable cut, rising conflict limits; 16 threads plus an 80 GB GPU against one-thread baselines |
 | 2015-dalpalu-cudasat | CUD@SAT: SAT Solving on GPUs | JETAI 2015 (author draft) | background | ✓ (supplied by the user) | GPU BCP. About 15× against the authors' sequential scan-based CPU prototype on a replicated-clause stress test (§5.1, Table 1); not compared with watched-literal propagation. |
 | 2012-balint-probsat | Choosing Probability Distributions for Stochastic Local Search and the Role of Make versus Break | SAT 2012 | core | ✓ | SLS, break counts |
 | 2022-cai-deepcooperation | Deep Cooperation of CDCL and Local Search for SAT | IJCAI 2022 extended abstract of SAT 2021 | core | ✓ | phases, conflict frequency |

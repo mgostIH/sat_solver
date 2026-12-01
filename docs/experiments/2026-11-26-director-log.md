@@ -54,3 +54,29 @@ For the next screen of this kind: fix the trace format before the first census, 
 - Established by runs here: the order results at equal work and the lottery between orders; the rate loss from renaming in three solvers; the huge-page gain and its identical search.
 - Measured, with a narrower meaning than the summary words suggest: the three signals add little to the solver's own in trace metrics on 37 instances (no solver outcome was tested with them); the plain polarity hint as an added target shows no confirmed gain in solved instances, and its in-solver version needs 1.115 (1.005 to 1.236) times the ticks on satisfiable instances both solve.
 - Claimed with thin evidence: the size of the spread hint's gain; that the original order's lead is a fine-grained tie-breaking effect (a hypothesis the variants are compatible with); every `perf stat` figure (single runs on one instance).
+
+## Evening: local circuit consequences instead of balanced cuts
+
+- [Frozen seven-parent screen](2026-11-26-local-cone-boundaries.md): six nonempty checked hint sets, three matched orders, two strong reference solvers. The 12 s producer cap was enough to decide the first gate: zero of five non-control parents qualified with discovery free. Stopped without a charged transfer run or a solver port.
+- Established: a known crafted CEC went from 0/3 to 3/3 original-CNF checked refutations with the preload in each reference and in Rust with automatic three-leaf cuts. On a different large miter 1,008 checked clauses barely changed the fastest solve. Clause count is not a sufficient investment trigger.
+- The reference jobs took 88 s elapsed, 656 solver CPU s; 526 s ended at the cap. One 62 s serial Rust diagnosis distinguished an actual gap in our default from the failed broader transfer. Next spend: a proof-checked contract from original design semantics, not another graph/ordering screen.
+
+
+## Follow-up: actual arithmetic contracts and live CDCL
+
+- [Closed the three follow-up decisions](2026-11-26-structural-contracts.md). The original-source weighted proof verified three of six public designs and closed the 128-bit Kojevnikov reference pair where every Boolean host timed out. AMulet checked the same pair faster and covered more; the prototype's measured prize was 30–58× smaller certificates, not a new general solver route.
+- The proof-producing live CDCL prototype avoided 87% of local queries versus upfront but gained no checked decisions over unmodified CaDiCaL in two fresh orders. No port. On those same orders the archived dependency-aware miner, fully charged, did go 0/2 → 2/2 in Rust on the known CEC; it roughly doubled checked cost on the large negative control. No generic enablement from one parent.
+- Measurements concluded at 18:56, about 21 minutes after start, with 0.22 core-hours accounted. Reused the plain CaDiCaL controls, checked original evidence before claiming a win, diagnosed one failed shape rather than screening more parameters. Next bet: a caller that supplies a verified arithmetic or module boundary, not another heuristic screen.
+
+## Late evening: floating-point proof contracts and BF16 accuracy
+
+- [One-hour report](2026-11-26-float-hour.md): the finite nearest-even FP32 FMA result-bit proof closed on both pinned HardFloat synthesis topologies. Proved product, zero/far cases, 74 exponent gaps and their guard composition; then proved the default fused gate network has the same result and flag bits as the protected network. The proof of IEEE results does not extend to nonfinite inputs, all flags, or other rounding modes.
+- On an actual RX 9070 XT, strict HIP softmax reproduced both prior BF16 misses. One was final double rounding and one was already in the denominator. The all-finite software-model bound, exact widening-rewrite guard, and LLVM reduced polynomial studies separate real accuracy, rounded bits, and approximate/FTZ device behavior.
+- No engine port, defaults or throughput claim. The next solver experiment is an independent design with a source-bound arithmetic contract at equal fully checked cost, not another broad timeout screen.
+
+## Raw CNF recovery on the hard FP32 FMA queries
+
+- [Raw-CNF experiment](2026-11-26-raw-float-cnf.md): recover the asserted mismatch and its scope, sample inside the scope, and retain learned clauses across proofs of related signals. No wire map passed to the miner. Recovered all 49 nonconstant aligned magnitude relations on the two compact gap23 parents. Plain Rust 0/10 checked versus 10/10 with discovery, proof production and independent checking charged on five signed orders of each.
+- Output-reach filtering lowered median paired checked cost by 27–31% without losing a case. On a separate signed order of both parents, filtered proofs checked in 13.55 s each and plain Rust had no answer at 25 s. `close-gap25` added three checked orders; `close-gap0` was mixed. Keep opt-in scratch only; independent FPU or lowering not yet shown.
+- The 24×24 product frontiers also matched without names on the original monolithic instance, but that cut alone did not decide it. A post-hoc wire audit found no direct partner for 48/49 useful aligned magnitude bits in the wide reference. Next ask whether CNF recovery can **construct and check** the missing relative-shift word on `wide-close23`, not whether more aliases or branching hints find it.
+- The main worker receipts account for 1,334 core-s, 40.4% in capped cells; not a whole-machine measure. No production code, defaults, or commit.
