@@ -458,10 +458,13 @@ fn cut_formula(gates: &[(i32, i32, i32)], constraints: &[[i32; 2]]) -> Cnf {
     cnf
 }
 
+/// AND gates `(output, left, right)`, extra binary clauses, and whether the pass proves a unit (else merges).
+type CutCase<'a> = (&'a [(i32, i32, i32)], &'a [[i32; 2]], bool);
+
 #[test]
 fn cut_sweep_proves_signed_support_reduction_and_equivalence() {
     let config = Config { cut_sweep: CutSweep::Always, subsume: false, ..Config::baseline() };
-    let cases: &[(&[(i32, i32, i32)], &[[i32; 2]], bool)] = &[
+    let cases: &[CutCase] = &[
         // Three leaves, distinct associations, and a complemented output.
         (&[(4, 1, 2), (5, 2, 3), (6, 4, 3), (-7, 1, 5)], &[[-6, 7], [6, -7]], false),
         // Two leaves after reconvergent absorption.
