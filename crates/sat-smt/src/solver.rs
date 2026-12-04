@@ -825,8 +825,8 @@ impl Solver {
     // Certified (eager) encoding
 
     /// The assertions as one CNF with every theory lemma instantiated eagerly, for a
-    /// fresh proof-producing SAT solve. ROM reads must have address domains of at most
-    /// `rom_limit` values.
+    /// fresh proof-producing SAT solve. Each ROM read needs an address domain of at most
+    /// `rom_limit` values, or at most `rom_limit` addresses at which it touches the table.
     pub fn certified_cnf(&mut self, rom_limit: u64) -> Result<CertifiedCnf, Reason> {
         let roots = self.assertions.clone();
         let mut blaster = Blaster::new(CnfSink::default(), self.config.gate_limit, self.config.rom_inline_limit);
