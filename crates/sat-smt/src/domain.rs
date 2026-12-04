@@ -1,0 +1,410 @@
+//! Known-bits and unsigned-interval abstraction of terms up to 64 bits wide.
+//!
+//! A `Domain` over-approximates the values a term can take: every value `v` it can take
+//! satisfies `v & zeros == 0`, `v & ones == ones` and `lo <= v <= hi`. Booleans are
+//! one-bit values. Wider terms get the top domain of their width's low 64 bits, which
+//! the rewriter never uses (it checks the width first).
+
+use crate::bv::mask64;
+#[cfg(test)]
+use crate::bv::narrow;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Domain {
+    pub zeros: u64,
+    pub ones: u64,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl Domain {
+    pub fn top(width: u32) -> Domain {
+        Domain { zeros: 0, ones: 0, lo: 0, hi: mask64(width) }
+    }
+
+    pub fn constant(value: u64) -> Domain {
+        Domain { zeros: !value, ones: value, lo: value, hi: value }
+    }
+
+    pub fn boolean(value: Option<bool>) -> Domain {
+        match value {
+            Some(b) => Domain::constant(u64::from(b)).masked(1),
+            None => Domain::top(1),
+        }
+    }
+
+    /// Restricts the masks to `width` bits (bits above the width are known zero).
+    fn masked(mut self, width: u32) -> Domain {
+        let m = mask64(width);
+        self.zeros = (self.zeros & m) | !m;
+        self.ones &= m;
+        self.hi = self.hi.min(m);
+        self
+    }
+
+    /// No value satisfies the domain (only possible under contradictory assumptions).
+    pub fn is_empty(&self) -> bool {
+        self.lo > self.hi || self.zeros & self.ones != 0
+    }
+
+    /// The single value, when the domain has exactly one.
+    pub fn value(&self) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
+        if self.lo == self.hi {
+            return Some(self.lo);
+        }
+        (self.zeros | self.ones == u64::MAX).then_some(self.ones)
+    }
+
+    pub fn contains(&self, v: u64) -> bool {
+        v & self.zeros == 0 && v & self.ones == self.ones && self.lo <= v && v <= self.hi
+    }
+
+    /// Intersects two sound abstractions of the same term.
+    pub fn meet(self, other: Domain, width: u32) -> Domain {
+        Domain {
+            zeros: self.zeros | other.zeros,
+            ones: self.ones | other.ones,
+            lo: self.lo.max(other.lo),
+            hi: self.hi.min(other.hi),
+        }
+        .normalize(width)
+    }
+
+    /// Exchanges information between the bit and interval views.
+    pub fn normalize(mut self, width: u32) -> Domain {
+        self = self.masked(width);
+        if self.is_empty() {
+            return self;
+        }
+        let m = mask64(width);
+        self.lo = self.lo.max(self.ones);
+        self.hi = self.hi.min(!self.zeros & m);
+        if self.lo > self.hi {
+            return self;
+        }
+        // Bits above the highest bit where lo and hi differ are fixed.
+        let differ = self.lo ^ self.hi;
+        let fixed = if differ == 0 { u64::MAX } else { !(u64::MAX >> differ.leading_zeros()) };
+        self.ones |= self.lo & fixed & m;
+        self.zeros |= !self.lo & fixed;
+        self.zeros |= !m;
+        self
+    }
+
+    /// Number of values: the smaller of the interval length and `2^unknown bits`.
+    pub fn count(&self, width: u32) -> u128 {
+        if self.is_empty() {
+            return 0;
+        }
+        let unknown = (!(self.zeros | self.ones) & mask64(width)).count_ones();
+        let by_bits = 1u128 << unknown;
+        let by_range = u128::from(self.hi - self.lo) + 1;
+        by_bits.min(by_range)
+    }
+
+    /// Every value of the domain in increasing order, if there are at most `limit`.
+    pub fn values(&self, width: u32, limit: u64) -> Option<Vec<u64>> {
+        let count = self.count(width);
+        if count > u128::from(limit) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        let unknown = !(self.zeros | self.ones) & mask64(width);
+        if u128::from(unknown.count_ones()) <= 63
+            && (1u128 << unknown.count_ones()) <= u128::from(self.hi - self.lo) + 1
+        {
+            // Enumerate the unknown bits (subsets of `unknown`, increasing).
+            let mut sub = 0u64;
+            loop {
+                let v = self.ones | sub;
+                if self.lo <= v && v <= self.hi {
+                    out.push(v);
+                }
+                sub = sub.wrapping_sub(unknown) & unknown;
+                if sub == 0 {
+                    break;
+                }
+            }
+        } else {
+            let mut v = self.lo;
+            loop {
+                if self.contains(v) {
+                    out.push(v);
+                }
+                if v == self.hi {
+                    break;
+                }
+                v += 1;
+            }
+        }
+        Some(out)
+    }
+}
+
+fn known(d: &Domain, width: u32) -> u64 {
+    (d.zeros | d.ones) & mask64(width)
+}
+
+/// Known bits of `a + b + carry` (LLVM's `KnownBits::computeForAddCarry`).
+fn add_known(a: &Domain, b: &Domain, carry_zero: bool, carry_one: bool, width: u32) -> (u64, u64) {
+    let m = mask64(width);
+    let possible_sum_zero = (!a.zeros & m).wrapping_add(!b.zeros & m).wrapping_add(u64::from(!carry_zero)) & m;
+    let possible_sum_one = a.ones.wrapping_add(b.ones).wrapping_add(u64::from(carry_one)) & m;
+    let carry_known_zero = !(possible_sum_zero ^ a.zeros ^ b.zeros) & m;
+    let carry_known_one = (possible_sum_one ^ a.ones ^ b.ones) & m;
+    let known_all = known(a, width) & known(b, width) & (carry_known_zero | carry_known_one);
+    (!possible_sum_one & known_all, possible_sum_one & known_all)
+}
+
+fn from_bits(zeros: u64, ones: u64, width: u32) -> Domain {
+    Domain { zeros, ones, lo: 0, hi: mask64(width) }.normalize(width)
+}
+
+fn interval(lo: u64, hi: u64, width: u32) -> Domain {
+    Domain { zeros: 0, ones: 0, lo, hi }.normalize(width)
+}
+
+pub fn not(a: &Domain, width: u32) -> Domain {
+    let m = mask64(width);
+    Domain { zeros: a.ones, ones: a.zeros & m, lo: m - a.hi, hi: m - a.lo }.normalize(width)
+}
+
+pub fn and(a: &Domain, b: &Domain, width: u32) -> Domain {
+    from_bits(a.zeros | b.zeros, a.ones & b.ones, width).meet(interval(0, a.hi.min(b.hi), width), width)
+}
+
+pub fn or(a: &Domain, b: &Domain, width: u32) -> Domain {
+    from_bits(a.zeros & b.zeros, a.ones | b.ones, width).meet(interval(a.lo.max(b.lo), mask64(width), width), width)
+}
+
+pub fn xor(a: &Domain, b: &Domain, width: u32) -> Domain {
+    let zeros = (a.zeros & b.zeros) | (a.ones & b.ones);
+    let ones = (a.ones & b.zeros) | (a.zeros & b.ones);
+    from_bits(zeros, ones, width)
+}
+
+pub fn add(a: &Domain, b: &Domain, width: u32) -> Domain {
+    let (zeros, ones) = add_known(a, b, true, false, width);
+    let mut d = from_bits(zeros, ones, width);
+    let (lo, hi) = (u128::from(a.lo) + u128::from(b.lo), u128::from(a.hi) + u128::from(b.hi));
+    if hi <= u128::from(mask64(width)) {
+        d = d.meet(interval(lo as u64, hi as u64, width), width);
+    }
+    d
+}
+
+pub fn sub(a: &Domain, b: &Domain, width: u32) -> Domain {
+    let nb = not(b, width);
+    let (zeros, ones) = add_known(a, &nb, false, true, width);
+    let mut d = from_bits(zeros, ones, width);
+    if a.lo >= b.hi {
+        d = d.meet(interval(a.lo - b.hi, a.hi - b.lo, width), width);
+    }
+    d
+}
+
+pub fn neg(a: &Domain, width: u32) -> Domain {
+    sub(&Domain::constant(0).normalize(width), a, width)
+}
+
+pub fn mul(a: &Domain, b: &Domain, width: u32) -> Domain {
+    let tz = |d: &Domain| (d.zeros | !mask64(width)).trailing_ones().min(width);
+    let low_zeros = (tz(a) + tz(b)).min(64);
+    let zeros = if low_zeros >= 64 { u64::MAX } else { (1u64 << low_zeros) - 1 };
+    let mut d = from_bits(zeros, 0, width);
+    let hi = u128::from(a.hi) * u128::from(b.hi);
+    if hi <= u128::from(mask64(width)) {
+        d = d.meet(interval(a.lo.wrapping_mul(b.lo), hi as u64, width), width);
+    }
+    d
+}
+
+pub fn udiv(a: &Domain, b: &Domain, width: u32) -> Domain {
+    match a.hi.checked_div(b.lo) {
+        // A nonzero divisor: the quotient lies between the extreme ratios.
+        Some(hi) => interval(a.lo / b.hi, hi, width),
+        // The divisor may be zero, which yields all ones.
+        None => interval(a.lo.checked_div(b.hi).unwrap_or(mask64(width)), mask64(width), width),
+    }
+}
+
+pub fn urem(a: &Domain, b: &Domain, width: u32) -> Domain {
+    let hi = if b.lo > 0 { a.hi.min(b.hi - 1) } else { a.hi };
+    interval(0, hi, width)
+}
+
+pub fn lshr(a: &Domain, b: &Domain, width: u32) -> Domain {
+    let w = u64::from(width);
+    let lo = if b.hi >= w { 0 } else { a.lo >> b.hi };
+    let hi = if b.lo >= w { 0 } else { a.hi >> b.lo };
+    interval(lo, hi, width)
+}
+
+pub fn ite(c: &Domain, t: &Domain, e: &Domain, width: u32) -> Domain {
+    match c.value() {
+        Some(1) => *t,
+        Some(_) => *e,
+        None => Domain { zeros: t.zeros & e.zeros, ones: t.ones & e.ones, lo: t.lo.min(e.lo), hi: t.hi.max(e.hi) }
+            .normalize(width),
+    }
+}
+
+pub fn extract(a: &Domain, hi: u32, lo: u32) -> Domain {
+    let width = hi - lo + 1;
+    let d = from_bits(a.zeros >> lo, a.ones >> lo, width);
+    if lo == 0 && a.hi <= mask64(width) { d.meet(interval(a.lo, a.hi, width), width) } else { d }
+}
+
+pub fn concat(high: &Domain, low: &Domain, low_width: u32, width: u32) -> Domain {
+    let zeros = (high.zeros << low_width) | (low.zeros & mask64(low_width));
+    let ones = (high.ones << low_width) | low.ones;
+    let d = from_bits(zeros, ones, width);
+    let lo = high.lo << low_width;
+    let hi = (high.hi << low_width) | mask64(low_width);
+    d.meet(interval(lo, hi, width), width)
+}
+
+pub fn sign_extend(a: &Domain, from: u32, to: u32) -> Domain {
+    let sign = 1u64 << (from - 1);
+    let ext = mask64(to) & !mask64(from);
+    let (mut zeros, mut ones) = (a.zeros & mask64(from), a.ones & mask64(from));
+    if a.zeros & sign != 0 {
+        zeros |= ext;
+    } else if a.ones & sign != 0 {
+        ones |= ext;
+    }
+    let mut d = from_bits(zeros, ones, to);
+    if a.hi < sign {
+        d = d.meet(interval(a.lo, a.hi, to), to);
+    }
+    d
+}
+
+/// Decides `a <u b` when the domains allow it.
+pub fn ult(a: &Domain, b: &Domain) -> Option<bool> {
+    if a.hi < b.lo {
+        Some(true)
+    } else if a.lo >= b.hi {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Decides `a <s b` for `width`-bit values when the domains allow it.
+pub fn slt(a: &Domain, b: &Domain, width: u32) -> Option<bool> {
+    // Flipping the sign bit maps the signed order onto the unsigned one. An interval
+    // stays contiguous under the flip only when it lies within one sign half.
+    let sign = 1u64 << (width - 1);
+    let flip = |d: &Domain| (d.hi < sign || d.lo >= sign).then_some((d.lo ^ sign, d.hi ^ sign));
+    let ((alo, ahi), (blo, bhi)) = (flip(a)?, flip(b)?);
+    if ahi < blo {
+        Some(true)
+    } else if alo >= bhi {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Decides `a = b` when the domains allow it.
+pub fn eq(a: &Domain, b: &Domain) -> Option<bool> {
+    if let (Some(x), Some(y)) = (a.value(), b.value()) {
+        return Some(x == y);
+    }
+    if (a.zeros & b.ones) != 0 || (a.ones & b.zeros) != 0 || a.hi < b.lo || b.hi < a.lo {
+        return Some(false);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn domains(width: u32) -> Vec<(Domain, Vec<u64>)> {
+        // Small explicit sets abstracted exactly, so transfer soundness can be checked by brute force.
+        let m = mask64(width);
+        let sets: Vec<Vec<u64>> = vec![
+            vec![0],
+            vec![1, 3],
+            vec![2, 6, 7],
+            vec![m, m - 1],
+            vec![0, m],
+            (0..=m.min(15)).collect(),
+            vec![5, 9, 12],
+        ];
+        sets.into_iter()
+            .map(|set| {
+                let set: Vec<u64> = set.into_iter().map(|v| v & m).collect();
+                let ones = set.iter().fold(m, |acc, v| acc & v);
+                let zeros = set.iter().fold(m, |acc, v| acc & !v) | !m;
+                let lo = *set.iter().min().unwrap_or(&0);
+                let hi = *set.iter().max().unwrap_or(&0);
+                (Domain { zeros, ones, lo, hi }.normalize(width), set)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transfer_functions_are_sound_on_small_sets() {
+        for width in [1, 3, 4, 8] {
+            let m = mask64(width);
+            let ds = domains(width);
+            for (da, sa) in &ds {
+                for &x in sa {
+                    assert!(da.contains(x), "abstraction of {sa:?} misses {x}");
+                    assert!(not(da, width).contains(!x & m));
+                    assert!(neg(da, width).contains(x.wrapping_neg() & m));
+                    assert!(extract(da, width - 1, 0).contains(x));
+                    assert!(
+                        sign_extend(da, width, width + 3).contains((narrow::sext(x, width) as u64) & mask64(width + 3))
+                    );
+                }
+                for (db, sb) in &ds {
+                    for &x in sa {
+                        for &y in sb {
+                            let checks = [
+                                (and(da, db, width), x & y),
+                                (or(da, db, width), x | y),
+                                (xor(da, db, width), x ^ y),
+                                (add(da, db, width), x.wrapping_add(y) & m),
+                                (sub(da, db, width), x.wrapping_sub(y) & m),
+                                (mul(da, db, width), x.wrapping_mul(y) & m),
+                                (udiv(da, db, width), narrow::udiv(x, y, width)),
+                                (urem(da, db, width), narrow::urem(x, y)),
+                                (lshr(da, db, width), narrow::lshr(x, y, width)),
+                            ];
+                            for (i, (d, v)) in checks.iter().enumerate() {
+                                assert!(d.contains(*v), "op {i} width {width}: {x} {y} -> {v} not in {d:?}");
+                            }
+                            let cat = concat(da, db, width, 2 * width);
+                            assert!(cat.contains((x << width) | y));
+                            if let Some(r) = ult(da, db) {
+                                assert_eq!(r, x < y);
+                            }
+                            if let Some(r) = slt(da, db, width) {
+                                assert_eq!(r, narrow::slt(x, y, width));
+                            }
+                            if let Some(r) = eq(da, db) {
+                                assert_eq!(r, x == y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn values_enumerate_exactly_the_members() {
+        let d = Domain { zeros: 0b1000_0011, ones: 0b0100_0000, lo: 70, hi: 120 }.normalize(8);
+        let vals = d.values(8, 1000).unwrap();
+        let brute: Vec<u64> = (0..256).filter(|&v| d.contains(v)).collect();
+        assert_eq!(vals, brute);
+        assert!(d.count(8) >= vals.len() as u128);
+    }
+}

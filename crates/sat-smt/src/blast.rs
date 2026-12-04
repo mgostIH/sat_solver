@@ -1,0 +1,737 @@
+//! Bit-blasting of Bool and bit-vector terms into CNF.
+//!
+//! Every gate is one of AND (three clauses), XOR (four) or ITE (four), the clause shapes
+//! that `sat-cdcl`'s congruence closure, cut sweeping and SAT sweeping extract as gates.
+//! Gates are structurally hashed after normalisation (constants folded, negations pushed
+//! to the output), so equal subcircuits share variables.
+//!
+//! Terms that the theories handle lazily (array reads, function applications, large ROM
+//! reads, array equalities) get fresh variables and are recorded for the refinement loop.
+
+use crate::bv::BvVal;
+use crate::rom::Endian;
+use crate::term::{FxMap, Kind, Sort, Term, Terms};
+use sat_types::{Cnf, Lit, Var};
+
+/// Where clauses go: the incremental CDCL solver or a CNF for certified solving.
+pub(crate) trait Sink {
+    fn new_var(&mut self) -> Var;
+    fn add_clause(&mut self, lits: &[Lit]);
+}
+
+/// Incremental sink over `sat-cdcl`.
+pub(crate) struct CdclSink {
+    pub solver: sat_cdcl::Solver,
+    next: u32,
+}
+
+impl CdclSink {
+    pub fn new(solver: sat_cdcl::Solver) -> CdclSink {
+        CdclSink { solver, next: 0 }
+    }
+}
+
+impl Sink for CdclSink {
+    fn new_var(&mut self) -> Var {
+        let v = Var::from_index(self.next);
+        self.next += 1;
+        self.solver.ensure_vars(self.next);
+        v
+    }
+
+    fn add_clause(&mut self, lits: &[Lit]) {
+        self.solver.add_clause(lits);
+    }
+}
+
+/// Collects the exact clauses handed to a proof-producing solve.
+#[derive(Default)]
+pub(crate) struct CnfSink {
+    pub cnf: Cnf,
+    next: u32,
+}
+
+impl Sink for CnfSink {
+    fn new_var(&mut self) -> Var {
+        let v = Var::from_index(self.next);
+        self.next += 1;
+        self.cnf.ensure_vars(self.next);
+        v
+    }
+
+    fn add_clause(&mut self, lits: &[Lit]) {
+        self.cnf.add_clause(lits);
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum Gate {
+    And(Lit, Lit),
+    Xor(Lit, Lit),
+    Ite(Lit, Lit, Lit),
+}
+
+/// Budget exhaustion while blasting: too many gates for the configured limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GateLimit;
+
+const NONE: u32 = u32::MAX;
+
+pub(crate) struct Blaster<S> {
+    pub sink: S,
+    t: Lit,
+    gates: FxMap<Gate, Lit>,
+    pub gate_count: u64,
+    pub gate_limit: u64,
+    slots: Vec<u32>,
+    arena: Vec<Lit>,
+    words: Vec<(u32, u32)>,
+    /// `select` terms with fresh value bits.
+    pub selects: Vec<Term>,
+    /// `apply` terms with fresh result bits.
+    pub applies: Vec<Term>,
+    /// ROM reads left to lazy refinement.
+    pub lazy_roms: Vec<Term>,
+    /// Array equalities with a fresh literal.
+    pub array_eqs: Vec<Term>,
+    /// ROM reads with at most this many possible addresses become muxes.
+    pub rom_inline_limit: u64,
+    /// Index terms of every store below a blasted read or array equality.
+    pub store_indices: Vec<Term>,
+    arrays_seen: FxMap<Term, ()>,
+}
+
+impl<S: Sink> Blaster<S> {
+    pub fn new(mut sink: S, gate_limit: u64, rom_inline_limit: u64) -> Blaster<S> {
+        let v = sink.new_var();
+        let t = v.positive();
+        sink.add_clause(&[t]);
+        Blaster {
+            sink,
+            t,
+            gates: FxMap::default(),
+            gate_count: 0,
+            gate_limit,
+            slots: Vec::new(),
+            arena: Vec::new(),
+            words: Vec::new(),
+            selects: Vec::new(),
+            store_indices: Vec::new(),
+            arrays_seen: FxMap::default(),
+            applies: Vec::new(),
+            lazy_roms: Vec::new(),
+            array_eqs: Vec::new(),
+            rom_inline_limit,
+        }
+    }
+
+    pub fn constant(&self, b: bool) -> Lit {
+        if b { self.t } else { !self.t }
+    }
+
+    fn as_const(&self, l: Lit) -> Option<bool> {
+        if l == self.t {
+            Some(true)
+        } else if l == !self.t {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_blasted(&self, t: Term) -> bool {
+        self.slots.get(t.index()).is_some_and(|&s| s != NONE)
+    }
+
+    pub fn bits(&self, t: Term) -> &[Lit] {
+        let (start, len) = self.words[self.slots[t.index()] as usize];
+        &self.arena[start as usize..(start + len) as usize]
+    }
+
+    pub fn lit(&self, t: Term) -> Lit {
+        self.bits(t)[0]
+    }
+
+    fn word(&self, t: Term) -> Vec<Lit> {
+        self.bits(t).to_vec()
+    }
+
+    fn set_bits(&mut self, t: Term, bits: &[Lit]) {
+        if self.slots.len() <= t.index() {
+            self.slots.resize(t.index() + 1, NONE);
+        }
+        let start = self.arena.len() as u32;
+        self.arena.extend_from_slice(bits);
+        self.slots[t.index()] = self.words.len() as u32;
+        self.words.push((start, bits.len() as u32));
+    }
+
+    fn fresh(&mut self) -> Lit {
+        self.sink.new_var().positive()
+    }
+
+    // ------------------------------------------------------------------
+    // Gates
+
+    fn gate(&mut self, g: Gate) -> Lit {
+        if let Some(&l) = self.gates.get(&g) {
+            return l;
+        }
+        let z = self.fresh();
+        self.gate_count += 1;
+        match g {
+            Gate::And(a, b) => {
+                self.sink.add_clause(&[!z, a]);
+                self.sink.add_clause(&[!z, b]);
+                self.sink.add_clause(&[z, !a, !b]);
+            }
+            Gate::Xor(a, b) => {
+                self.sink.add_clause(&[!z, a, b]);
+                self.sink.add_clause(&[!z, !a, !b]);
+                self.sink.add_clause(&[z, !a, b]);
+                self.sink.add_clause(&[z, a, !b]);
+            }
+            Gate::Ite(c, t, e) => {
+                self.sink.add_clause(&[!c, !t, z]);
+                self.sink.add_clause(&[!c, t, !z]);
+                self.sink.add_clause(&[c, !e, z]);
+                self.sink.add_clause(&[c, e, !z]);
+            }
+        }
+        self.gates.insert(g, z);
+        z
+    }
+
+    pub fn and(&mut self, a: Lit, b: Lit) -> Lit {
+        match (self.as_const(a), self.as_const(b)) {
+            (Some(false), _) | (_, Some(false)) => return !self.t,
+            (Some(true), _) => return b,
+            (_, Some(true)) => return a,
+            _ => {}
+        }
+        if a == b {
+            return a;
+        }
+        if a == !b {
+            return !self.t;
+        }
+        let (x, y) = if a < b { (a, b) } else { (b, a) };
+        self.gate(Gate::And(x, y))
+    }
+
+    pub fn or(&mut self, a: Lit, b: Lit) -> Lit {
+        !self.and(!a, !b)
+    }
+
+    pub fn xor(&mut self, a: Lit, b: Lit) -> Lit {
+        match (self.as_const(a), self.as_const(b)) {
+            (Some(x), Some(y)) => return self.constant(x != y),
+            (Some(false), _) => return b,
+            (_, Some(false)) => return a,
+            (Some(true), _) => return !b,
+            (_, Some(true)) => return !a,
+            _ => {}
+        }
+        if a == b {
+            return !self.t;
+        }
+        if a == !b {
+            return self.t;
+        }
+        let flip = a.is_negative() != b.is_negative();
+        let (x, y) = (a.var().positive(), b.var().positive());
+        let (x, y) = if x < y { (x, y) } else { (y, x) };
+        let z = self.gate(Gate::Xor(x, y));
+        if flip { !z } else { z }
+    }
+
+    pub fn xnor(&mut self, a: Lit, b: Lit) -> Lit {
+        !self.xor(a, b)
+    }
+
+    pub fn ite(&mut self, c: Lit, t: Lit, e: Lit) -> Lit {
+        if let Some(v) = self.as_const(c) {
+            return if v { t } else { e };
+        }
+        if t == e {
+            return t;
+        }
+        if c.is_negative() {
+            return self.ite(!c, e, t);
+        }
+        match (self.as_const(t), self.as_const(e)) {
+            (Some(true), _) => return self.or(c, e),
+            (Some(false), _) => return self.and(!c, e),
+            (_, Some(true)) => return self.or(!c, t),
+            (_, Some(false)) => return self.and(c, t),
+            _ => {}
+        }
+        if t == !e {
+            return self.xnor(c, t);
+        }
+        if t == c {
+            return self.or(c, e);
+        }
+        if e == c {
+            return self.and(c, t);
+        }
+        if t == !c {
+            return self.and(!c, e);
+        }
+        if e == !c {
+            return self.or(!c, t);
+        }
+        if t.is_negative() {
+            return !self.gate(Gate::Ite(c, !t, !e));
+        }
+        self.gate(Gate::Ite(c, t, e))
+    }
+
+    fn and_all(&mut self, lits: &[Lit]) -> Lit {
+        // Balanced to keep the depth logarithmic.
+        match lits {
+            [] => self.t,
+            [x] => *x,
+            _ => {
+                let (l, r) = lits.split_at(lits.len() / 2);
+                let a = self.and_all(l);
+                let b = self.and_all(r);
+                self.and(a, b)
+            }
+        }
+    }
+
+    fn or_all(&mut self, lits: &[Lit]) -> Lit {
+        let negated: Vec<Lit> = lits.iter().map(|&l| !l).collect();
+        !self.and_all(&negated)
+    }
+
+    // ------------------------------------------------------------------
+    // Words (bit 0 first)
+
+    pub fn const_bits(&self, v: &BvVal) -> Vec<Lit> {
+        (0..v.width()).map(|i| self.constant(v.bit(i))).collect()
+    }
+
+    pub fn equal(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+        let bits: Vec<Lit> = a.iter().zip(b).map(|(&x, &y)| self.xnor(x, y)).collect();
+        self.and_all(&bits)
+    }
+
+    pub fn equal_const(&mut self, a: &[Lit], value: u64) -> Lit {
+        let bits: Vec<Lit> =
+            a.iter().enumerate().map(|(i, &x)| if i < 64 && value >> i & 1 == 1 { x } else { !x }).collect();
+        self.and_all(&bits)
+    }
+
+    /// `a <u b` (or `<=` when `inclusive`), signed when `signed`.
+    fn less(&mut self, a: &[Lit], b: &[Lit], signed: bool, inclusive: bool) -> Lit {
+        let mut less = self.constant(inclusive);
+        let n = a.len();
+        for i in 0..n {
+            let (x, y) = if signed && i + 1 == n { (!a[i], !b[i]) } else { (a[i], b[i]) };
+            let differ = self.xor(x, y);
+            less = self.ite(differ, y, less);
+        }
+        less
+    }
+
+    fn add_into(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit, out: &mut Vec<Lit>) -> Lit {
+        for (&x, &y) in a.iter().zip(b) {
+            let d = self.xor(x, y);
+            out.push(self.xor(d, carry));
+            carry = self.ite(d, carry, x);
+        }
+        carry
+    }
+
+    fn add(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        let mut out = Vec::with_capacity(a.len());
+        let f = !self.t;
+        self.add_into(a, b, f, &mut out);
+        out
+    }
+
+    fn sub(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        let nb: Vec<Lit> = b.iter().map(|&l| !l).collect();
+        let mut out = Vec::with_capacity(a.len());
+        let t = self.t;
+        self.add_into(a, &nb, t, &mut out);
+        out
+    }
+
+    fn neg(&mut self, a: &[Lit]) -> Vec<Lit> {
+        let zero = vec![!self.t; a.len()];
+        self.sub(&zero, a)
+    }
+
+    /// Two's-complement negation when `cond` holds.
+    fn negate_if(&mut self, value: &[Lit], cond: Lit) -> Vec<Lit> {
+        if self.as_const(cond) == Some(false) {
+            return value.to_vec();
+        }
+        // Flip every bit above the lowest set bit.
+        let mut out = Vec::with_capacity(value.len());
+        let mut lower_nonzero = !self.t;
+        for &bit in value {
+            let flip = self.and(cond, lower_nonzero);
+            out.push(self.xor(bit, flip));
+            lower_nonzero = self.or(lower_nonzero, bit);
+        }
+        out
+    }
+
+    fn mul(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        let n = a.len();
+        let mut acc = vec![!self.t; n];
+        for (j, &bj) in b.iter().enumerate() {
+            if self.as_const(bj) == Some(false) {
+                continue;
+            }
+            let row: Vec<Lit> = a[..n - j].iter().map(|&x| self.and(x, bj)).collect();
+            let mut sum = Vec::with_capacity(n - j);
+            let f = !self.t;
+            let high = acc[j..].to_vec();
+            self.add_into(&high, &row, f, &mut sum);
+            acc[j..].copy_from_slice(&sum);
+        }
+        acc
+    }
+
+    /// Restoring division: `(quotient, remainder)`, with `(~0, a)` for a zero divisor.
+    fn udivrem(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let n = a.len();
+        let mut quotient = vec![!self.t; n];
+        let mut rem = a.to_vec();
+        // upper_nonzero[k]: some divisor bit at index >= n - k is set.
+        let mut upper = vec![!self.t; n + 1];
+        for k in 1..=n {
+            upper[k] = self.or(upper[k - 1], d[n - k]);
+        }
+        for i in (0..n).rev() {
+            // The partial remainder is rem[i..]; the divisor fits only if its bits at and
+            // above n - i are zero.
+            let high = upper[i];
+            if self.as_const(high) == Some(true) {
+                continue;
+            }
+            let width = n - i;
+            let mut borrow = !self.t;
+            let mut diff = Vec::with_capacity(width);
+            for j in 0..width {
+                let (x, y) = (rem[i + j], d[j]);
+                let dxy = self.xor(x, y);
+                diff.push(self.xor(dxy, borrow));
+                borrow = self.ite(dxy, y, borrow);
+            }
+            let take = !self.or(borrow, high);
+            quotient[i] = take;
+            for j in 0..width {
+                rem[i + j] = self.ite(take, diff[j], rem[i + j]);
+            }
+        }
+        (quotient, rem)
+    }
+
+    fn signed_divrem(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>, Lit, Lit) {
+        let n = a.len();
+        let (sa, sb) = (a[n - 1], b[n - 1]);
+        let abs_a = self.negate_if(a, sa);
+        let abs_b = self.negate_if(b, sb);
+        let (q, r) = self.udivrem(&abs_a, &abs_b);
+        (q, r, sa, sb)
+    }
+
+    fn shift(&mut self, a: &[Lit], amount: &[Lit], left: bool, fill: Lit) -> Vec<Lit> {
+        let n = a.len();
+        let stages = bits_for(n);
+        let (low, high) = amount.split_at(stages.min(amount.len()));
+        let overflow = self.or_all(high);
+        let mut value = a.to_vec();
+        for (i, &sel) in low.iter().enumerate() {
+            if self.as_const(sel) == Some(false) {
+                continue;
+            }
+            let step = 1usize << i;
+            let mut next = Vec::with_capacity(n);
+            for j in 0..n {
+                let src = if left { j.checked_sub(step) } else { j.checked_add(step).filter(|&k| k < n) };
+                let shifted = src.map_or(fill, |k| value[k]);
+                next.push(self.ite(sel, shifted, value[j]));
+            }
+            value = next;
+        }
+        value.into_iter().map(|bit| self.ite(overflow, fill, bit)).collect()
+    }
+
+    /// `amount mod n` in `bits_for(n)` bits.
+    fn amount_mod(&mut self, amount: &[Lit], n: usize) -> Vec<Lit> {
+        let stages = bits_for(n);
+        if n.is_power_of_two() {
+            let mut out = amount[..stages.min(amount.len())].to_vec();
+            out.resize(stages, !self.t);
+            return out;
+        }
+        let wide = amount.len().max(stages + 1);
+        let mut x = amount.to_vec();
+        x.resize(wide, !self.t);
+        let modulus = self.const_bits(&BvVal::from_u64(n as u64, wide as u32));
+        let (_, r) = self.udivrem(&x, &modulus);
+        r[..stages].to_vec()
+    }
+
+    fn rotate(&mut self, a: &[Lit], amount: &[Lit], left: bool) -> Vec<Lit> {
+        let n = a.len();
+        if n == 1 {
+            return a.to_vec();
+        }
+        let k = self.amount_mod(amount, n);
+        let mut value = a.to_vec();
+        for (i, &sel) in k.iter().enumerate() {
+            if self.as_const(sel) == Some(false) {
+                continue;
+            }
+            let step = (1usize << i) % n;
+            let mut next = Vec::with_capacity(n);
+            for j in 0..n {
+                let src = if left { (j + n - step) % n } else { (j + step) % n };
+                next.push(self.ite(sel, value[src], value[j]));
+            }
+            value = next;
+        }
+        value
+    }
+
+    // ------------------------------------------------------------------
+    // Terms
+
+    /// Blasts `root` and everything below it. Array-sorted subterms get no bits; their
+    /// Boolean and bit-vector operands (store indices and values, `ite` conditions,
+    /// constant-array values) are blasted so the theories can read their values.
+    pub fn blast(&mut self, terms: &Terms, root: Term) -> Result<(), GateLimit> {
+        let mut stack = vec![(root, false)];
+        while let Some((t, ready)) = stack.pop() {
+            if self.is_blasted(t) {
+                continue;
+            }
+            if !ready {
+                stack.push((t, true));
+                for &a in terms.args(t).iter().rev() {
+                    if terms.sort(a).is_array() {
+                        self.array_operands(terms, a, &mut stack);
+                    } else if !self.is_blasted(a) {
+                        stack.push((a, false));
+                    }
+                }
+                continue;
+            }
+            let bits = self.encode(terms, t);
+            self.set_bits(t, &bits);
+            if self.gate_count > self.gate_limit {
+                return Err(GateLimit);
+            }
+        }
+        Ok(())
+    }
+
+    fn array_operands(&mut self, terms: &Terms, array: Term, stack: &mut Vec<(Term, bool)>) {
+        let mut work = vec![array];
+        while let Some(a) = work.pop() {
+            if self.arrays_seen.insert(a, ()).is_some() {
+                continue;
+            }
+            if terms.kind(a) == Kind::Store {
+                self.store_indices.push(terms.arg(a, 1));
+            }
+            for &x in terms.args(a) {
+                if terms.sort(x).is_array() {
+                    work.push(x);
+                } else if !self.is_blasted(x) {
+                    stack.push((x, false));
+                }
+            }
+        }
+    }
+
+    fn encode(&mut self, terms: &Terms, t: Term) -> Vec<Lit> {
+        let args = terms.args(t);
+        let w = terms.width(t) as usize;
+        match terms.kind(t) {
+            Kind::Bool(b) => vec![self.constant(b)],
+            Kind::Const(_) => terms.bv_value(t).map_or_else(Vec::new, |v| self.const_bits(v)),
+            Kind::Var(_) => match terms.sort(t) {
+                Sort::Bool | Sort::BitVec(_) => (0..w).map(|_| self.fresh()).collect(),
+                Sort::Array { .. } => Vec::new(),
+            },
+            Kind::Not => vec![!self.word(args[0])[0]],
+            Kind::And => {
+                let lits: Vec<Lit> = args.iter().map(|&a| self.lit(a)).collect();
+                vec![self.and_all(&lits)]
+            }
+            Kind::Or => {
+                let lits: Vec<Lit> = args.iter().map(|&a| self.lit(a)).collect();
+                vec![self.or_all(&lits)]
+            }
+            Kind::Xor => {
+                let (a, b) = (self.word(args[0])[0], self.word(args[1])[0]);
+                vec![self.xor(a, b)]
+            }
+            Kind::Ite => {
+                let c = self.word(args[0])[0];
+                let (x, y) = (self.word(args[1]), self.word(args[2]));
+                x.iter().zip(&y).map(|(&a, &b)| self.ite(c, a, b)).collect()
+            }
+            Kind::Eq => {
+                if terms.sort(args[0]).is_array() {
+                    self.array_eqs.push(t);
+                    vec![self.fresh()]
+                } else {
+                    let (x, y) = (self.word(args[0]), self.word(args[1]));
+                    vec![self.equal(&x, &y)]
+                }
+            }
+            Kind::BvNot => self.word(args[0]).iter().map(|&l| !l).collect(),
+            Kind::BvNeg => {
+                let x = self.word(args[0]);
+                self.neg(&x)
+            }
+            Kind::BvAnd | Kind::BvOr | Kind::BvXor => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                let kind = terms.kind(t);
+                x.iter()
+                    .zip(&y)
+                    .map(|(&a, &b)| match kind {
+                        Kind::BvAnd => self.and(a, b),
+                        Kind::BvOr => self.or(a, b),
+                        _ => self.xor(a, b),
+                    })
+                    .collect()
+            }
+            Kind::BvAdd => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                self.add(&x, &y)
+            }
+            Kind::BvSub => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                self.sub(&x, &y)
+            }
+            Kind::BvMul => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                self.mul(&x, &y)
+            }
+            Kind::BvUdiv => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                self.udivrem(&x, &y).0
+            }
+            Kind::BvUrem => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                self.udivrem(&x, &y).1
+            }
+            Kind::BvSdiv => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                let (q, _, sa, sb) = self.signed_divrem(&x, &y);
+                let sign = self.xor(sa, sb);
+                self.negate_if(&q, sign)
+            }
+            Kind::BvSrem => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                let (_, r, sa, _) = self.signed_divrem(&x, &y);
+                self.negate_if(&r, sa)
+            }
+            Kind::BvSmod => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                let (_, u, sa, sb) = self.signed_divrem(&x, &y);
+                let signed_u = self.negate_if(&u, sa);
+                let differ = self.xor(sa, sb);
+                let addend: Vec<Lit> = y.iter().map(|&b| self.and(differ, b)).collect();
+                let adjusted = self.add(&signed_u, &addend);
+                let zero = vec![!self.t; w];
+                let is_zero = self.equal(&u, &zero);
+                adjusted.iter().map(|&b| self.and(!is_zero, b)).collect()
+            }
+            Kind::BvShl | Kind::BvLshr | Kind::BvAshr => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                let kind = terms.kind(t);
+                let fill = if kind == Kind::BvAshr { x[w - 1] } else { !self.t };
+                self.shift(&x, &y, kind == Kind::BvShl, fill)
+            }
+            Kind::BvRol | Kind::BvRor => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                self.rotate(&x, &y, terms.kind(t) == Kind::BvRol)
+            }
+            Kind::BvUlt => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                vec![self.less(&x, &y, false, false)]
+            }
+            Kind::BvSlt => {
+                let (x, y) = (self.word(args[0]), self.word(args[1]));
+                vec![self.less(&x, &y, true, false)]
+            }
+            Kind::Extract { hi, lo } => self.word(args[0])[lo as usize..=hi as usize].to_vec(),
+            Kind::Concat => {
+                let (h, l) = (self.word(args[0]), self.word(args[1]));
+                l.into_iter().chain(h).collect()
+            }
+            Kind::SignExt(_) => {
+                let mut x = self.word(args[0]);
+                let sign = x[x.len() - 1];
+                x.resize(w, sign);
+                x
+            }
+            Kind::Select => {
+                self.selects.push(t);
+                (0..w).map(|_| self.fresh()).collect()
+            }
+            Kind::Apply(_) => {
+                self.applies.push(t);
+                (0..w).map(|_| self.fresh()).collect()
+            }
+            Kind::RomRead { rom, bytes, endian } => self.rom_read(terms, t, rom, bytes, endian),
+            Kind::Store | Kind::ConstArray | Kind::RomArray { .. } => Vec::new(),
+        }
+    }
+
+    fn rom_read(&mut self, terms: &Terms, t: Term, rom: crate::rom::RomId, bytes: u32, endian: Endian) -> Vec<Lit> {
+        let addr = terms.arg(t, 0);
+        let aw = terms.width(addr);
+        let w = 8 * bytes as usize;
+        let candidates = terms.raw_domain(addr).values(aw, self.rom_inline_limit);
+        let Some(candidates) = candidates.filter(|c| !c.is_empty()) else {
+            self.lazy_roms.push(t);
+            return (0..w).map(|_| self.fresh()).collect();
+        };
+        // The domain covers every possible address, so the last candidate needs no test.
+        let table = terms.rom(rom);
+        let address = self.bits(addr).to_vec();
+        let values: Vec<u64> = candidates.iter().map(|&a| table.read_u64(a, bytes, endian, aw)).collect();
+        let (last, rest) = values.split_last().unwrap_or((&0, &[]));
+        let mut out: Vec<Lit> = (0..w).map(|i| self.constant(last >> i & 1 == 1)).collect();
+        for (&a, &v) in candidates.iter().zip(rest) {
+            let hit = self.equal_const(&address, a);
+            for (i, bit) in out.iter_mut().enumerate() {
+                let value = self.constant(v >> i & 1 == 1);
+                *bit = self.ite(hit, value, *bit);
+            }
+        }
+        out
+    }
+}
+
+/// Bits needed to count `0..n` shift stages: the least `k` with `2^k >= n`.
+fn bits_for(n: usize) -> usize {
+    if n <= 1 { 0 } else { (usize::BITS - (n - 1).leading_zeros()) as usize }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_counts() {
+        assert_eq!(bits_for(1), 0);
+        assert_eq!(bits_for(2), 1);
+        assert_eq!(bits_for(7), 3);
+        assert_eq!(bits_for(8), 3);
+        assert_eq!(bits_for(9), 4);
+    }
+}

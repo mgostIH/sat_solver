@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 sat-types = { path = "crates/sat-types" }
 sat-cdcl = { path = "crates/sat-cdcl" }
+sat-smt = { path = "crates/sat-smt" }
 sat-testkit = { path = "crates/sat-testkit" }
 ctrlc = { version = "3", features = ["termination"] }
 clap = { version = "4", features = ["derive"] }

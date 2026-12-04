@@ -1,0 +1,524 @@
+//! Lazy theory refinement: arrays (read-over-write, functional consistency,
+//! extensionality), uninterpreted functions (Ackermann) and ROM tables.
+//!
+//! Every lemma is a valid formula of the theory, independent of the assertions, so it
+//! is added as a permanent clause and stays sound across checks, scopes and
+//! assumptions. A lemma is produced only when the current propositional model violates
+//! it (or, for extensionality, when an equality is assumed true), and each lemma term
+//! is added at most once, so refinement terminates on every finite index set.
+
+use crate::blast::{Blaster, Sink};
+use crate::bv::BvVal;
+use crate::term::{FxMap, Kind, Sort, Term, Terms};
+use sat_types::Lit;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Values of the current propositional model.
+pub(crate) trait Assignment {
+    fn lit_value(&self, l: Lit) -> bool;
+}
+
+impl Assignment for sat_cdcl::Solver {
+    fn lit_value(&self, l: Lit) -> bool {
+        self.model_value(l).unwrap_or(false)
+    }
+}
+
+impl Assignment for [bool] {
+    fn lit_value(&self, l: Lit) -> bool {
+        self.get(l.var().index()).is_some_and(|&b| b != l.is_negative())
+    }
+}
+
+pub(crate) fn word_value<S: Sink>(blaster: &Blaster<S>, assignment: &(impl Assignment + ?Sized), t: Term) -> BvVal {
+    let bits = blaster.bits(t);
+    let mut limbs = vec![0u64; bits.len().div_ceil(64)];
+    for (i, &l) in bits.iter().enumerate() {
+        if assignment.lit_value(l) {
+            limbs[i / 64] |= 1 << (i % 64);
+        }
+    }
+    BvVal::from_limbs(bits.len() as u32, &limbs)
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct TheoryStats {
+    pub row_lemmas: u64,
+    pub congruence_lemmas: u64,
+    pub extensionality_lemmas: u64,
+    pub ackermann_lemmas: u64,
+    pub rom_lemmas: u64,
+    pub rom_grouped: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Theory {
+    asserted: FxMap<Term, ()>,
+    skolems: FxMap<Term, Term>,
+    rom_refinements: FxMap<Term, u32>,
+    rom_grouped: FxMap<Term, ()>,
+    /// The generic index of each index width (see `equalities`).
+    generic: FxMap<u32, Term>,
+    /// Set when no complete instantiation exists; the check must answer `Unknown`.
+    pub incomplete: Option<String>,
+    pub stats: TheoryStats,
+    pub rom_group_after: u32,
+    pub rom_group_domain: u64,
+}
+
+/// One instantiated lemma: the Boolean term to assert.
+pub(crate) type Lemma = Term;
+
+impl Theory {
+    pub fn new(rom_group_after: u32, rom_group_domain: u64) -> Theory {
+        Theory { rom_group_after, rom_group_domain, ..Theory::default() }
+    }
+
+    fn push(&mut self, out: &mut Vec<Lemma>, lemma: Term, terms: &Terms) -> bool {
+        if terms.bool_value(lemma) == Some(true) || self.asserted.contains_key(&lemma) {
+            return false;
+        }
+        self.asserted.insert(lemma, ());
+        out.push(lemma);
+        true
+    }
+
+    /// Lemmas that are eager by nature: the extensionality witness of each array equality.
+    pub fn eager<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>) -> Vec<Lemma> {
+        let mut out = Vec::new();
+        for &e in &blaster.array_eqs {
+            if self.skolems.contains_key(&e) {
+                continue;
+            }
+            let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
+            let Sort::Array { index, .. } = terms.sort(a) else { continue };
+            let k = terms.declare_bv(&format!("ext!{}", e.index()), index);
+            self.skolems.insert(e, k);
+            let (ra, rb) = (terms.select(a, k), terms.select(b, k));
+            let same = terms.eq(ra, rb);
+            let differ = terms.not(same);
+            let lemma = terms.or2(e, differ);
+            self.stats.extensionality_lemmas += u64::from(self.push(&mut out, lemma, terms));
+        }
+        out
+    }
+
+    /// Lemmas the current model violates (empty: the model is theory-consistent).
+    pub fn check<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        assignment: &(impl Assignment + ?Sized),
+    ) -> Vec<Lemma> {
+        let mut out = Vec::new();
+        let val = |t: Term| word_value(blaster, assignment, t);
+        self.read_over_write(terms, blaster, assignment, &mut out);
+        self.congruence(terms, blaster, assignment, &mut out);
+        self.extensionality(terms, blaster, assignment, &mut out);
+        self.ackermann(terms, blaster, &val, &mut out);
+        self.rom(terms, blaster, &val, &mut out);
+        out
+    }
+
+    fn read_over_write<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        assignment: &(impl Assignment + ?Sized),
+        out: &mut Vec<Lemma>,
+    ) {
+        let val = |t: Term| word_value(blaster, assignment, t);
+        let lit = |t: Term| assignment.lit_value(blaster.lit(t));
+        for &s in &blaster.selects {
+            let (array, i) = (terms.arg(s, 0), terms.arg(s, 1));
+            if terms.kind(array) != Kind::Store && terms.kind(array) != Kind::Ite {
+                continue;
+            }
+            let iv = val(i);
+            let sv = val(s);
+            let mut premises = Vec::new();
+            let mut cur = array;
+            let (target, consistent) = loop {
+                match terms.kind(cur) {
+                    Kind::Store => {
+                        let (base, j, v) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
+                        if val(j) == iv {
+                            premises.push(terms.eq(i, j));
+                            break (v, val(v) == sv);
+                        }
+                        let e = terms.eq(i, j);
+                        premises.push(terms.not(e));
+                        cur = base;
+                    }
+                    Kind::Ite => {
+                        let (c, t, e) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
+                        if lit(c) {
+                            premises.push(c);
+                            cur = t;
+                        } else {
+                            premises.push(terms.not(c));
+                            cur = e;
+                        }
+                    }
+                    _ => {
+                        // A declared, constant or ROM-backed array: its read at `i`.
+                        let read = terms.select(cur, i);
+                        let consistent = blaster.is_blasted(read) && val(read) == sv;
+                        break (read, consistent);
+                    }
+                }
+            };
+            if consistent {
+                continue;
+            }
+            let premise = terms.and(&premises);
+            let conclusion = terms.eq(s, target);
+            let lemma = terms.implies(premise, conclusion);
+            self.stats.row_lemmas += u64::from(self.push(out, lemma, terms));
+        }
+    }
+
+    fn congruence<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        assignment: &(impl Assignment + ?Sized),
+        out: &mut Vec<Lemma>,
+    ) {
+        let val = |t: Term| word_value(blaster, assignment, t);
+        let mut seen: BTreeMap<(Term, BvVal), Term> = BTreeMap::new();
+        for &s in &blaster.selects {
+            let (base, i) = (terms.arg(s, 0), terms.arg(s, 1));
+            if !terms.is_var(base) {
+                continue;
+            }
+            match seen.get(&(base, val(i))) {
+                None => {
+                    seen.insert((base, val(i)), s);
+                }
+                Some(&other) => {
+                    if val(other) != val(s) {
+                        let j = terms.arg(other, 1);
+                        let same_index = terms.eq(i, j);
+                        let same_value = terms.eq(s, other);
+                        let lemma = terms.implies(same_index, same_value);
+                        self.stats.congruence_lemmas += u64::from(self.push(out, lemma, terms));
+                    }
+                }
+            }
+        }
+    }
+
+    fn extensionality<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        assignment: &(impl Assignment + ?Sized),
+        out: &mut Vec<Lemma>,
+    ) {
+        let true_eqs: Vec<Term> =
+            blaster.array_eqs.iter().copied().filter(|&e| assignment.lit_value(blaster.lit(e))).collect();
+        self.equalities(terms, blaster, &true_eqs, out);
+    }
+
+    /// Instantiates `e -> a[i] = b[i]` for each equality `e` at enough indices that a
+    /// model satisfying the lemmas makes the arrays equal everywhere:
+    /// - index sorts of at most 8 bits: every constant index;
+    /// - wider sorts: every index term of the problem and one generic index `u`, kept
+    ///   distinct from all of them. Since there are fewer index terms than index values,
+    ///   such a `u` exists in every model, so constraining it is satisfiability-preserving;
+    ///   both arrays read their background at `u`, so the lemma there equates the
+    ///   backgrounds (the arrays' values at every unmentioned index).
+    fn equalities<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>, eqs: &[Term], out: &mut Vec<Lemma>) {
+        if eqs.is_empty() {
+            return;
+        }
+        let mut indices: BTreeMap<u32, BTreeSet<Term>> = BTreeMap::new();
+        for &s in &blaster.selects {
+            let i = terms.arg(s, 1);
+            indices.entry(terms.width(i)).or_default().insert(i);
+        }
+        for &i in &blaster.store_indices {
+            indices.entry(terms.width(i)).or_default().insert(i);
+        }
+        for &k in self.skolems.values() {
+            indices.entry(terms.width(k)).or_default().insert(k);
+        }
+        for &e in eqs {
+            let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
+            let Sort::Array { index, .. } = terms.sort(a) else { continue };
+            let set: Vec<Term> = if index <= 8 {
+                (0..1u64 << index).map(|c| terms.bv_u64(c, index)).collect()
+            } else {
+                let mut set: Vec<Term> = indices.get(&index).map(|s| s.iter().copied().collect()).unwrap_or_default();
+                let u =
+                    *self.generic.entry(index).or_insert_with(|| terms.declare_bv(&format!("generic!{index}"), index));
+                set.retain(|&i| i != u);
+                if index < 64 && set.len() as u64 + 1 >= 1u64 << index {
+                    self.incomplete = Some(format!("too many {index}-bit index terms for the generic array index"));
+                    return;
+                }
+                for &i in &set {
+                    let same = terms.eq(u, i);
+                    let apart = terms.not(same);
+                    self.push(out, apart, terms);
+                }
+                set.push(u);
+                set
+            };
+            for i in set {
+                let (ra, rb) = (terms.select(a, i), terms.select(b, i));
+                let same = terms.eq(ra, rb);
+                let lemma = terms.implies(e, same);
+                self.stats.extensionality_lemmas += u64::from(self.push(out, lemma, terms));
+            }
+        }
+    }
+
+    fn ackermann<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        val: &impl Fn(Term) -> BvVal,
+        out: &mut Vec<Lemma>,
+    ) {
+        let mut seen: BTreeMap<(crate::term::FunId, Vec<BvVal>), Term> = BTreeMap::new();
+        for &app in &blaster.applies {
+            let Kind::Apply(f) = terms.kind(app) else { continue };
+            let key: Vec<BvVal> = terms.args(app).iter().map(|&a| val(a)).collect();
+            match seen.get(&(f, key.clone())) {
+                None => {
+                    seen.insert((f, key), app);
+                }
+                Some(&other) => {
+                    if val(other) != val(app) {
+                        let pairs: Vec<(Term, Term)> =
+                            terms.args(app).iter().copied().zip(terms.args(other).iter().copied()).collect();
+                        let eqs: Vec<Term> = pairs.into_iter().map(|(x, y)| terms.eq(x, y)).collect();
+                        let premise = terms.and(&eqs);
+                        let conclusion = terms.eq(app, other);
+                        let lemma = terms.implies(premise, conclusion);
+                        self.stats.ackermann_lemmas += u64::from(self.push(out, lemma, terms));
+                    }
+                }
+            }
+        }
+    }
+
+    fn rom<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        val: &impl Fn(Term) -> BvVal,
+        out: &mut Vec<Lemma>,
+    ) {
+        for &r in &blaster.lazy_roms {
+            if self.rom_grouped.contains_key(&r) {
+                continue;
+            }
+            let Kind::RomRead { rom, bytes, endian } = terms.kind(r) else { continue };
+            let addr = terms.arg(r, 0);
+            let aw = terms.width(addr);
+            let a = val(addr).low_u64();
+            let table = terms.rom(rom).clone();
+            let expected = table.read_u64(a, bytes, endian, aw);
+            if val(r).low_u64() == expected {
+                continue;
+            }
+            let count = self.rom_refinements.entry(r).or_insert(0);
+            *count += 1;
+            let count = *count;
+            let dom = terms.raw_domain(addr);
+            if count > self.rom_group_after
+                && let Some(addrs) = dom.values(aw, self.rom_group_domain)
+            {
+                // Group the whole address domain by value: one lemma per distinct value.
+                let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+                for x in addrs {
+                    groups.entry(table.read_u64(x, bytes, endian, aw)).or_default().push(x);
+                }
+                for (value, members) in groups {
+                    let hits: Vec<Term> = members
+                        .iter()
+                        .map(|&x| {
+                            let c = terms.bv_u64(x, aw);
+                            terms.eq(addr, c)
+                        })
+                        .collect();
+                    let premise = terms.or(&hits);
+                    let v = terms.bv_u64(value, 8 * bytes);
+                    let conclusion = terms.eq(r, v);
+                    let lemma = terms.implies(premise, conclusion);
+                    self.stats.rom_lemmas += u64::from(self.push(out, lemma, terms));
+                }
+                self.rom_grouped.insert(r, ());
+                self.stats.rom_grouped += 1;
+                continue;
+            }
+            // Generalise to the run of addresses around `a` that read the same value.
+            const RUN: u64 = 4096;
+            let (lo_bound, hi_bound) = (dom.lo, dom.hi);
+            let mut lo = a;
+            while lo > lo_bound && a - lo < RUN && table.read_u64(lo - 1, bytes, endian, aw) == expected {
+                lo -= 1;
+            }
+            let mut hi = a;
+            while hi < hi_bound && hi - a < RUN && table.read_u64(hi + 1, bytes, endian, aw) == expected {
+                hi += 1;
+            }
+            let premise = if lo == hi {
+                let c = terms.bv_u64(a, aw);
+                terms.eq(addr, c)
+            } else {
+                let (l, h) = (terms.bv_u64(lo, aw), terms.bv_u64(hi, aw));
+                let above = terms.bvule(l, addr);
+                let below = terms.bvule(addr, h);
+                terms.and2(above, below)
+            };
+            let v = terms.bv_u64(expected, 8 * bytes);
+            let conclusion = terms.eq(r, v);
+            let lemma = terms.implies(premise, conclusion);
+            self.stats.rom_lemmas += u64::from(self.push(out, lemma, terms));
+        }
+    }
+
+    /// The complete (eager) instantiation used for proof-producing solving: every lemma
+    /// the lazy procedure could ever need, for the terms blasted so far. Repeat until
+    /// no new lemma appears. Returns `None` when a ROM read's address domain exceeds
+    /// `rom_limit` values (no bounded eager encoding exists).
+    pub fn saturate<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>, rom_limit: u64) -> Option<Vec<Lemma>> {
+        let mut out = self.eager(terms, blaster);
+        // Read-over-write: one case lemma per store along each read's chain.
+        for &s in &blaster.selects {
+            let (array, i) = (terms.arg(s, 0), terms.arg(s, 1));
+            let mut stack = vec![(array, Vec::<Term>::new())];
+            while let Some((cur, premises)) = stack.pop() {
+                match terms.kind(cur) {
+                    Kind::Store => {
+                        let (base, j, v) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
+                        let hit = terms.eq(i, j);
+                        let mut p = premises.clone();
+                        p.push(hit);
+                        let premise = terms.and(&p);
+                        let conclusion = terms.eq(s, v);
+                        let lemma = terms.implies(premise, conclusion);
+                        self.stats.row_lemmas += u64::from(self.push(&mut out, lemma, terms));
+                        let mut q = premises;
+                        q.push(terms.not(hit));
+                        stack.push((base, q));
+                    }
+                    Kind::Ite => {
+                        let (c, t, e) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
+                        let mut p = premises.clone();
+                        p.push(c);
+                        stack.push((t, p));
+                        let mut q = premises;
+                        q.push(terms.not(c));
+                        stack.push((e, q));
+                    }
+                    _ => {
+                        if cur == array && !matches!(terms.kind(array), Kind::Store | Kind::Ite) {
+                            continue;
+                        }
+                        let read = terms.select(cur, i);
+                        let premise = terms.and(&premises);
+                        let conclusion = terms.eq(s, read);
+                        let lemma = terms.implies(premise, conclusion);
+                        self.stats.row_lemmas += u64::from(self.push(&mut out, lemma, terms));
+                    }
+                }
+            }
+        }
+        // Functional consistency of reads on each declared array, pairwise.
+        let mut by_base: BTreeMap<Term, Vec<Term>> = BTreeMap::new();
+        for &s in &blaster.selects {
+            let base = terms.arg(s, 0);
+            if terms.is_var(base) {
+                by_base.entry(base).or_default().push(s);
+            }
+        }
+        for reads in by_base.values() {
+            for (x, &s1) in reads.iter().enumerate() {
+                for &s2 in &reads[x + 1..] {
+                    let (i1, i2) = (terms.arg(s1, 1), terms.arg(s2, 1));
+                    let same_index = terms.eq(i1, i2);
+                    let same_value = terms.eq(s1, s2);
+                    let lemma = terms.implies(same_index, same_value);
+                    self.stats.congruence_lemmas += u64::from(self.push(&mut out, lemma, terms));
+                }
+            }
+        }
+        // Extensionality for every array equality, whatever its polarity.
+        let eqs = blaster.array_eqs.clone();
+        self.equalities(terms, blaster, &eqs, &mut out);
+        // Ackermann, pairwise per function.
+        let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
+        for &app in &blaster.applies {
+            if let Kind::Apply(f) = terms.kind(app) {
+                by_fun.entry(f).or_default().push(app);
+            }
+        }
+        for apps in by_fun.values() {
+            for (x, &a1) in apps.iter().enumerate() {
+                for &a2 in &apps[x + 1..] {
+                    let pairs: Vec<(Term, Term)> =
+                        terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
+                    let eqs: Vec<Term> = pairs.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
+                    let premise = terms.and(&eqs);
+                    let conclusion = terms.eq(a1, a2);
+                    let lemma = terms.implies(premise, conclusion);
+                    self.stats.ackermann_lemmas += u64::from(self.push(&mut out, lemma, terms));
+                }
+            }
+        }
+        // ROM reads: the whole address domain, grouped by value.
+        for &r in &blaster.lazy_roms {
+            if self.rom_grouped.contains_key(&r) {
+                continue;
+            }
+            let Kind::RomRead { rom, bytes, endian } = terms.kind(r) else { continue };
+            let addr = terms.arg(r, 0);
+            let aw = terms.width(addr);
+            let addrs = terms.raw_domain(addr).values(aw, rom_limit)?;
+            let table = terms.rom(rom).clone();
+            let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for x in addrs {
+                groups.entry(table.read_u64(x, bytes, endian, aw)).or_default().push(x);
+            }
+            for (value, members) in groups {
+                let hits: Vec<Term> = members
+                    .iter()
+                    .map(|&x| {
+                        let c = terms.bv_u64(x, aw);
+                        terms.eq(addr, c)
+                    })
+                    .collect();
+                let premise = terms.or(&hits);
+                let v = terms.bv_u64(value, 8 * bytes);
+                let conclusion = terms.eq(r, v);
+                let lemma = terms.implies(premise, conclusion);
+                self.stats.rom_lemmas += u64::from(self.push(&mut out, lemma, terms));
+            }
+            self.rom_grouped.insert(r, ());
+        }
+        Some(out)
+    }
+
+    /// The background value of each declared array: its read at the generic index of
+    /// its index sort (see [`Theory::equalities`]), where one was instantiated.
+    pub fn array_defaults<S: Sink>(
+        &self,
+        terms: &Terms,
+        blaster: &Blaster<S>,
+        assignment: &(impl Assignment + ?Sized),
+    ) -> FxMap<Term, BvVal> {
+        let mut out = FxMap::default();
+        for &s in &blaster.selects {
+            let (base, i) = (terms.arg(s, 0), terms.arg(s, 1));
+            if terms.is_var(base) && self.generic.get(&terms.width(i)) == Some(&i) {
+                out.insert(base, word_value(blaster, assignment, s));
+            }
+        }
+        out
+    }
+}

@@ -1,0 +1,919 @@
+//! The incremental solver: assertion stack, word-level preprocessing, the exhaustive
+//! fast path, bit-blasting with lazy theory refinement, and model validation.
+//!
+//! Soundness contract:
+//! - `Unsat` comes from the rewriter folding an assertion to false, from an exhaustive
+//!   search of a sound over-approximation of the input domain, or from CDCL UNSAT on
+//!   a definitional encoding plus valid theory lemmas.
+//! - `Sat` is reported only after the model satisfies every original assertion and
+//!   assumption under the reference evaluator ([`Model::eval`]).
+//! - Any exhausted budget (ticks, refinements, gates) is `Unknown`.
+
+use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
+use crate::bv::{BvVal, mask64};
+use crate::domain::{self, Domain};
+use crate::model::{ArrayModel, Model, Value};
+use crate::term::{FxMap, Kind, Sort, Term, Terms};
+use crate::theory::{Assignment, Theory, TheoryStats, word_value};
+use crate::word_eval::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
+use sat_types::{Cnf, Status};
+use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+
+/// Solver parameters. All limits are deterministic.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Work per `check_sat` call: CDCL ticks plus four ticks per new gate.
+    pub tick_limit: Option<u64>,
+    /// Theory refinement rounds per `check_sat` call.
+    pub max_refinements: u64,
+    /// Gates over the solver's lifetime.
+    pub gate_limit: u64,
+    /// Largest input-domain product the exhaustive evaluator may search; 0 disables it.
+    pub exhaustive_limit: u128,
+    /// ROM reads with at most this many possible addresses are encoded as muxes.
+    pub rom_inline_limit: u64,
+    /// Lazy refinements of one ROM read before it switches to a value-grouped encoding.
+    pub rom_group_after: u32,
+    /// Largest address domain for the value-grouped encoding.
+    pub rom_group_domain: u64,
+    /// Replace operations with a single-use, otherwise unconstrained operand by fresh
+    /// variables (models are reconstructed).
+    pub eliminate_unconstrained: bool,
+    /// Configuration of the CDCL core.
+    pub cdcl: sat_cdcl::Config,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            tick_limit: None,
+            max_refinements: 10_000,
+            gate_limit: 50_000_000,
+            exhaustive_limit: 65_536,
+            rom_inline_limit: 16,
+            rom_group_after: 32,
+            rom_group_domain: 512,
+            eliminate_unconstrained: true,
+            cdcl: sat_cdcl::Config::default(),
+        }
+    }
+}
+
+/// How an UNSAT answer was established.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsatCert {
+    /// Word-level rewriting, then CDCL over the bit-blasted formula and theory lemmas.
+    SmtUnsat,
+    /// Every point of a sound over-approximation of the input domain was evaluated.
+    Exhaustive { domain_size: u128 },
+}
+
+/// Why a check returned `Unknown`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    TickLimit,
+    RefinementLimit,
+    GateLimit,
+    /// The procedure cannot decide this input (the message says why).
+    Incomplete(String),
+    /// A candidate model failed validation: an internal error, never an answer.
+    Internal(String),
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reason::TickLimit => f.write_str("tick limit"),
+            Reason::RefinementLimit => f.write_str("refinement limit"),
+            Reason::GateLimit => f.write_str("gate limit"),
+            Reason::Incomplete(why) => write!(f, "incomplete: {why}"),
+            Reason::Internal(why) => write!(f, "internal error: {why}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SolveResult {
+    Sat(Model),
+    Unsat(UnsatCert),
+    Unknown(Reason),
+}
+
+impl SolveResult {
+    pub fn status(&self) -> Status {
+        match self {
+            SolveResult::Sat(_) => Status::Sat,
+            SolveResult::Unsat(_) => Status::Unsat,
+            SolveResult::Unknown(_) => Status::Unknown,
+        }
+    }
+
+    pub fn model(&self) -> Option<&Model> {
+        match self {
+            SolveResult::Sat(m) => Some(m),
+            SolveResult::Unsat(_) | SolveResult::Unknown(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub checks: u64,
+    pub rewriter_unsat: u64,
+    pub exhaustive_checks: u64,
+    pub exhaustive_points: u128,
+    pub sat_calls: u64,
+    pub refinements: u64,
+    pub gates: u64,
+    pub cdcl_ticks: u64,
+    pub conflicts: u64,
+    pub eliminated: u64,
+    pub theory: TheoryStats,
+}
+
+struct Engine {
+    blaster: Blaster<CdclSink>,
+    theory: Theory,
+}
+
+/// One eliminated variable: `var` is recovered from the fresh `fresh` and the model.
+#[derive(Clone, Copy)]
+enum Recover {
+    /// `fresh = var + other`.
+    Add { var: Term, fresh: Term, other: Term },
+    /// `fresh = var - other` (`var_first`) or `other - var`.
+    Sub { var: Term, fresh: Term, other: Term, var_first: bool },
+    /// `fresh = var ^ other`.
+    Xor { var: Term, fresh: Term, other: Term },
+    /// `fresh = ~var`.
+    Not { var: Term, fresh: Term },
+    /// `fresh = -var`.
+    Neg { var: Term, fresh: Term },
+    /// `fresh = (var = other)` (a Boolean).
+    Eq { var: Term, fresh: Term, other: Term },
+}
+
+/// The prepared form of one check.
+struct Prepared {
+    /// Equivalent to the original roots; this is what gets encoded.
+    roots: Vec<Term>,
+    /// Domains of declared constants implied by the roots.
+    domains: FxMap<Term, Domain>,
+    /// Roots that the exhaustive evaluator must still evaluate (the rest are exactly
+    /// captured by `domains`).
+    evaluate: Vec<Term>,
+    /// Eliminations per round, in the order they were found.
+    recover: Vec<Vec<Recover>>,
+}
+
+pub struct Solver {
+    terms: Terms,
+    config: Config,
+    assertions: Vec<Term>,
+    scopes: Vec<usize>,
+    engine: Option<Engine>,
+    evaluator: Box<dyn WordEvaluator>,
+    stats: Stats,
+    fresh_counter: u64,
+}
+
+impl Default for Solver {
+    fn default() -> Solver {
+        Solver::new()
+    }
+}
+
+impl Deref for Solver {
+    type Target = Terms;
+
+    fn deref(&self) -> &Terms {
+        &self.terms
+    }
+}
+
+impl DerefMut for Solver {
+    fn deref_mut(&mut self) -> &mut Terms {
+        &mut self.terms
+    }
+}
+
+impl Solver {
+    pub fn new() -> Solver {
+        Solver::with_config(Config::default())
+    }
+
+    pub fn with_config(config: Config) -> Solver {
+        Solver {
+            terms: Terms::new(),
+            config,
+            assertions: Vec::new(),
+            scopes: Vec::new(),
+            engine: None,
+            evaluator: Box::new(CpuWordEvaluator),
+            stats: Stats::default(),
+            fresh_counter: 0,
+        }
+    }
+
+    pub fn terms(&self) -> &Terms {
+        &self.terms
+    }
+
+    pub fn terms_mut(&mut self) -> &mut Terms {
+        &mut self.terms
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut Config {
+        &mut self.config
+    }
+
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// Work per `check_sat` call; `None` is unlimited.
+    pub fn set_tick_limit(&mut self, limit: Option<u64>) {
+        self.config.tick_limit = limit;
+    }
+
+    pub fn set_max_refinements(&mut self, limit: u64) {
+        self.config.max_refinements = limit;
+    }
+
+    pub fn set_exhaustive_limit(&mut self, limit: u128) {
+        self.config.exhaustive_limit = limit;
+    }
+
+    /// Replaces the exhaustive back end (the CPU evaluator by default).
+    pub fn set_word_evaluator(&mut self, evaluator: Box<dyn WordEvaluator>) {
+        self.evaluator = evaluator;
+    }
+
+    pub fn assert(&mut self, t: Term) {
+        assert!(self.terms.sort(t).is_bool(), "assertions are Boolean");
+        self.assertions.push(t);
+    }
+
+    pub fn assertions(&self) -> &[Term] {
+        &self.assertions
+    }
+
+    pub fn push(&mut self) {
+        self.scopes.push(self.assertions.len());
+    }
+
+    /// Drops the assertions of the innermost `n` scopes.
+    pub fn pop(&mut self, n: usize) {
+        for _ in 0..n {
+            if let Some(len) = self.scopes.pop() {
+                self.assertions.truncate(len);
+            }
+        }
+    }
+
+    pub fn scope_depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Removes every assertion and scope (terms and learnt lemmas stay valid).
+    pub fn reset_assertions(&mut self) {
+        self.assertions.clear();
+        self.scopes.clear();
+    }
+
+    pub fn check_sat(&mut self) -> SolveResult {
+        self.check_sat_assuming(&[])
+    }
+
+    /// Checks the assertions together with `assumptions`, which hold for this call only.
+    pub fn check_sat_assuming(&mut self, assumptions: &[Term]) -> SolveResult {
+        self.stats.checks += 1;
+        let mut original = self.assertions.clone();
+        for &a in assumptions {
+            assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
+            original.push(a);
+        }
+        let prepared = match self.prepare(&original) {
+            Ok(p) => p,
+            Err(result) => return result,
+        };
+        if let Some(result) = self.try_exhaustive(&original, &prepared) {
+            return result;
+        }
+        self.solve_engine(&original, &prepared)
+    }
+
+    // ------------------------------------------------------------------
+    // Preprocessing
+
+    fn conjuncts(&self, roots: &[Term]) -> Vec<Term> {
+        let mut out = Vec::new();
+        let mut stack: Vec<Term> = roots.iter().rev().copied().collect();
+        while let Some(t) = stack.pop() {
+            if self.terms.kind(t) == Kind::And {
+                stack.extend(self.terms.args(t).iter().rev().copied());
+            } else {
+                out.push(t);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// A declared bit-vector constant of at most 64 bits, possibly zero-extended.
+    fn small_var(&self, t: Term) -> Option<Term> {
+        let t = match self.terms.kind(t) {
+            Kind::Concat if self.terms.bv_value(self.terms.arg(t, 0)).is_some_and(BvVal::is_zero) => {
+                self.terms.arg(t, 1)
+            }
+            _ => t,
+        };
+        (self.terms.is_var(t) && self.terms.sort(t).is_bv() && self.terms.width(t) <= 64).then_some(t)
+    }
+
+    /// The domain a conjunct exactly imposes on one declared constant, if it has that shape.
+    fn defining(&self, c: Term) -> Option<(Term, Domain)> {
+        let terms = &self.terms;
+        let k = |t: Term| terms.bv_value(t).and_then(BvVal::to_u64);
+        let (atom, positive) = if terms.kind(c) == Kind::Not { (terms.arg(c, 0), false) } else { (c, true) };
+        match terms.kind(atom) {
+            Kind::Var(_) if terms.sort(atom).is_bool() => {
+                Some((atom, Domain::constant(u64::from(positive)).meet(Domain::top(1), 1)))
+            }
+            Kind::Eq if positive => {
+                let (a, b) = (terms.arg(atom, 0), terms.arg(atom, 1));
+                let value = k(b)?;
+                if let Some(x) = self.small_var(a)
+                    && terms.width(a) <= 64
+                {
+                    let w = terms.width(x);
+                    return (value <= mask64(w)).then(|| (x, Domain::constant(value).meet(Domain::top(w), w)));
+                }
+                match terms.kind(a) {
+                    Kind::Extract { hi, lo } => {
+                        let x = terms.arg(a, 0);
+                        let w = terms.width(x);
+                        if !terms.is_var(x) || w > 64 {
+                            return None;
+                        }
+                        let mask = mask64(hi - lo + 1) << lo;
+                        let bits = value << lo;
+                        let d = Domain { zeros: mask & !bits, ones: bits & mask, lo: 0, hi: mask64(w) };
+                        Some((x, d.normalize(w)))
+                    }
+                    Kind::BvAnd => {
+                        let (x, m) = (terms.arg(a, 0), terms.arg(a, 1));
+                        let m = k(m)?;
+                        let w = terms.width(x);
+                        if !terms.is_var(x) || w > 64 || value & !m != 0 {
+                            return None;
+                        }
+                        let d = Domain { zeros: m & !value, ones: value, lo: 0, hi: mask64(w) };
+                        Some((x, d.normalize(w)))
+                    }
+                    _ => None,
+                }
+            }
+            Kind::BvUlt => {
+                let (a, b) = (terms.arg(atom, 0), terms.arg(atom, 1));
+                if let (Some(x), Some(c)) = (self.small_var(a), k(b)) {
+                    // x < c, or x >= c when negated.
+                    let w = terms.width(x);
+                    let m = mask64(w);
+                    return Some(if positive {
+                        (x, Domain { zeros: 0, ones: 0, lo: 0, hi: c.checked_sub(1)?.min(m) }.normalize(w))
+                    } else {
+                        if c > m {
+                            return Some((x, Domain { zeros: 0, ones: 0, lo: 1, hi: 0 }));
+                        }
+                        (x, Domain { zeros: 0, ones: 0, lo: c, hi: m }.normalize(w))
+                    });
+                }
+                if let (Some(c), Some(x)) = (k(a), self.small_var(b)) {
+                    // c < x, or x <= c when negated.
+                    let w = terms.width(x);
+                    let m = mask64(w);
+                    return Some(if positive {
+                        let lo = c.checked_add(1)?;
+                        if lo > m {
+                            return Some((x, Domain { zeros: 0, ones: 0, lo: 1, hi: 0 }));
+                        }
+                        (x, Domain { zeros: 0, ones: 0, lo, hi: m }.normalize(w))
+                    } else {
+                        (x, Domain { zeros: 0, ones: 0, lo: 0, hi: c.min(m) }.normalize(w))
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn prepare(&mut self, original: &[Term]) -> Result<Prepared, SolveResult> {
+        let conjuncts = self.conjuncts(original);
+        if conjuncts.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
+        let mut domains: FxMap<Term, Domain> = FxMap::default();
+        let mut defining = Vec::new();
+        let mut rest = Vec::new();
+        for c in conjuncts {
+            if self.terms.bool_value(c) == Some(true) {
+                continue;
+            }
+            match self.defining(c) {
+                Some((x, d)) => {
+                    let w = self.terms.width(x);
+                    let entry = domains.entry(x).or_insert_with(|| Domain::top(w));
+                    *entry = entry.meet(d, w);
+                    defining.push(c);
+                }
+                None => rest.push(c),
+            }
+        }
+        if domains.values().any(Domain::is_empty) {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
+        // Constants with a single possible value are substituted into the other roots.
+        let mut subst: FxMap<Term, Term> = FxMap::default();
+        for (&x, d) in &domains {
+            if let Some(v) = d.value() {
+                let w = self.terms.width(x);
+                let c =
+                    if self.terms.sort(x).is_bool() { self.terms.bool_val(v == 1) } else { self.terms.bv_u64(v, w) };
+                subst.insert(x, c);
+            }
+        }
+        let mut rest = if subst.is_empty() { rest } else { self.terms.substitute(&rest, &subst) };
+        if !domains.is_empty() {
+            rest = self.simplify_in_context(&rest, &domains);
+        }
+        let mut evaluate = Vec::new();
+        for t in rest {
+            match self.terms.bool_value(t) {
+                Some(true) => {}
+                Some(false) => {
+                    self.stats.rewriter_unsat += 1;
+                    return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+                }
+                None => evaluate.extend(self.conjuncts(&[t])),
+            }
+        }
+        let mut recover = Vec::new();
+        if self.config.eliminate_unconstrained {
+            let protected: Vec<Term> = domains.keys().copied().collect();
+            evaluate = self.eliminate_unconstrained(&evaluate, &protected, &mut recover);
+        }
+        let mut roots = defining;
+        roots.extend(evaluate.iter().copied());
+        Ok(Prepared { roots, domains, evaluate, recover })
+    }
+
+    /// Domains of every term below `roots` given the constants' domains.
+    fn context_domain(&self, t: Term, vars: &FxMap<Term, Domain>, memo: &mut FxMap<Term, Domain>) -> Domain {
+        let mut stack = vec![(t, false)];
+        while let Some((u, ready)) = stack.pop() {
+            if memo.contains_key(&u) {
+                continue;
+            }
+            let sort = self.terms.sort(u);
+            let small = sort.is_bool() || (sort.is_bv() && sort.width() <= 64);
+            if !small {
+                memo.insert(u, self.terms.raw_domain(u));
+                continue;
+            }
+            if let Some(d) = vars.get(&u) {
+                memo.insert(u, *d);
+                continue;
+            }
+            if !ready {
+                stack.push((u, true));
+                for &a in self.terms.args(u) {
+                    stack.push((a, false));
+                }
+                continue;
+            }
+            let d = self.terms.transfer(u, |a| memo.get(&a).copied().unwrap_or_else(|| self.terms.raw_domain(a)));
+            let w = sort.width();
+            memo.insert(u, d.meet(self.terms.raw_domain(u), w));
+        }
+        memo[&t]
+    }
+
+    /// Folds comparisons the constants' domains decide.
+    fn simplify_in_context(&mut self, roots: &[Term], vars: &FxMap<Term, Domain>) -> Vec<Term> {
+        let mut memo: FxMap<Term, Term> = FxMap::default();
+        let mut doms: FxMap<Term, Domain> = FxMap::default();
+        let order = self.terms.topological(roots);
+        for t in order {
+            let args: Vec<Term> = self.terms.args(t).iter().map(|a| memo[a]).collect();
+            let mut new = if args.as_slice() == self.terms.args(t) { t } else { self.terms.rebuild(t, &args) };
+            if let Some(decided) = self.decide(new, vars, &mut doms) {
+                new = self.terms.bool_val(decided);
+            }
+            memo.insert(t, new);
+        }
+        roots.iter().map(|r| memo[r]).collect()
+    }
+
+    fn decide(&self, t: Term, vars: &FxMap<Term, Domain>, doms: &mut FxMap<Term, Domain>) -> Option<bool> {
+        let kind = self.terms.kind(t);
+        if !matches!(kind, Kind::BvUlt | Kind::BvSlt | Kind::Eq) {
+            return None;
+        }
+        let (a, b) = (self.terms.arg(t, 0), self.terms.arg(t, 1));
+        if !self.terms.sort(a).is_bv() || self.terms.width(a) > 64 {
+            return None;
+        }
+        let da = self.context_domain(a, vars, doms);
+        let db = self.context_domain(b, vars, doms);
+        match kind {
+            Kind::BvUlt => domain::ult(&da, &db),
+            Kind::BvSlt => domain::slt(&da, &db, self.terms.width(a)),
+            _ => domain::eq(&da, &db),
+        }
+    }
+
+    fn fresh_var(&mut self, sort: Sort) -> Term {
+        self.fresh_counter += 1;
+        let name = format!("unconstrained!{}", self.fresh_counter);
+        self.terms.declare(&name, sort)
+    }
+
+    /// Replaces `op(x, t)` by a fresh variable when `x` is a declared bit-vector constant
+    /// used exactly once and the operation can produce every value of its sort for
+    /// some `x`. Each replacement is recorded for model reconstruction.
+    fn eliminate_unconstrained(
+        &mut self,
+        roots: &[Term],
+        protected: &[Term],
+        recover: &mut Vec<Vec<Recover>>,
+    ) -> Vec<Term> {
+        let mut roots = roots.to_vec();
+        for _ in 0..4 {
+            let mut round = Vec::new();
+            let order = self.terms.topological(&roots);
+            let mut uses: FxMap<Term, u32> = FxMap::default();
+            for &t in &order {
+                for &a in self.terms.args(t) {
+                    *uses.entry(a).or_insert(0) += 1;
+                }
+            }
+            for &r in &roots {
+                *uses.entry(r).or_insert(0) += 1;
+            }
+            let free = |s: &Solver, x: Term| {
+                s.terms.is_var(x) && s.terms.sort(x).is_bv() && uses.get(&x) == Some(&1) && !protected.contains(&x)
+            };
+            let mut map: FxMap<Term, Term> = FxMap::default();
+            let mut taken: FxMap<Term, ()> = FxMap::default();
+            for &t in &order {
+                let kind = self.terms.kind(t);
+                let args = self.terms.args(t).to_vec();
+                let pick = |s: &Solver| -> Option<(usize, Term)> {
+                    args.iter().enumerate().find(|&(_, &a)| free(s, a)).map(|(i, &a)| (i, a))
+                };
+                let Some((pos, var)) = (match kind {
+                    Kind::BvAdd | Kind::BvSub | Kind::BvXor | Kind::BvNot | Kind::BvNeg => pick(self),
+                    Kind::Eq if self.terms.sort(args[0]).is_bv() => pick(self),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                if taken.contains_key(&var) || args.iter().filter(|&&a| a == var).count() != 1 {
+                    continue;
+                }
+                taken.insert(var, ());
+                let other = args.get(1 - pos.min(1)).copied().filter(|_| args.len() == 2);
+                let fresh = self.fresh_var(self.terms.sort(t));
+                let rec = match (kind, other) {
+                    (Kind::BvAdd, Some(other)) => Recover::Add { var, fresh, other },
+                    (Kind::BvSub, Some(other)) => Recover::Sub { var, fresh, other, var_first: pos == 0 },
+                    (Kind::BvXor, Some(other)) => Recover::Xor { var, fresh, other },
+                    (Kind::BvNot, None) => Recover::Not { var, fresh },
+                    (Kind::BvNeg, None) => Recover::Neg { var, fresh },
+                    (Kind::Eq, Some(other)) => Recover::Eq { var, fresh, other },
+                    _ => continue,
+                };
+                round.push(rec);
+                map.insert(t, fresh);
+                self.stats.eliminated += 1;
+            }
+            if map.is_empty() {
+                break;
+            }
+            recover.push(round);
+            roots = self.terms.substitute(&roots, &map);
+        }
+        roots
+    }
+
+    // ------------------------------------------------------------------
+    // Exhaustive evaluation
+
+    fn try_exhaustive(&mut self, original: &[Term], prepared: &Prepared) -> Option<SolveResult> {
+        if self.config.exhaustive_limit == 0 {
+            return None;
+        }
+        let program = Program::compile(&self.terms, &prepared.evaluate)?;
+        let mut domains = Vec::with_capacity(program.inputs.len());
+        let mut size: u128 = 1;
+        for &x in &program.inputs {
+            let w = self.terms.width(x);
+            let d = prepared.domains.get(&x).copied().unwrap_or_else(|| Domain::top(w));
+            let count = d.count(w);
+            size = size.checked_mul(count)?;
+            if size > self.config.exhaustive_limit {
+                return None;
+            }
+            domains.push(d.values(w, u64::try_from(count).ok()?)?);
+        }
+        self.stats.exhaustive_checks += 1;
+        self.stats.exhaustive_points += size;
+        match self.evaluator.search(&program, &domains) {
+            WordSearch::Exhausted { .. } => Some(SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: size })),
+            WordSearch::Found(values) => {
+                let mut model = Model::default();
+                for (&x, &v) in program.inputs.iter().zip(&values) {
+                    model.vars.insert(x, scalar(self.terms.sort(x), v));
+                }
+                // Constants that only defining roots mention take a value of their domain.
+                for (&x, d) in &prepared.domains {
+                    let w = self.terms.width(x);
+                    let sort = self.terms.sort(x);
+                    model.vars.entry(x).or_insert_with(|| {
+                        let v = d.values(w, 1).and_then(|v| v.first().copied()).unwrap_or(d.lo);
+                        scalar(sort, v)
+                    });
+                }
+                Some(self.finish_model(model, original, &prepared.recover))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Bit-blasting and refinement
+
+    fn engine(&mut self) -> &mut Engine {
+        let config = &self.config;
+        self.engine.get_or_insert_with(|| Engine {
+            blaster: Blaster::new(
+                CdclSink::new(sat_cdcl::Solver::new(config.cdcl.clone())),
+                config.gate_limit,
+                config.rom_inline_limit,
+            ),
+            theory: Theory::new(config.rom_group_after, config.rom_group_domain),
+        })
+    }
+
+    fn solve_engine(&mut self, original: &[Term], prepared: &Prepared) -> SolveResult {
+        let budget = self.config.tick_limit;
+        let max_refinements = self.config.max_refinements;
+        self.engine();
+        let Some(engine) = self.engine.as_mut() else {
+            return SolveResult::Unknown(Reason::Internal("no engine".into()));
+        };
+        let terms = &mut self.terms;
+        let start_ticks = engine.blaster.sink.solver.stats().work_ticks();
+        let start_gates = engine.blaster.gate_count;
+        let spent = |e: &Engine| {
+            e.blaster.sink.solver.stats().work_ticks().saturating_sub(start_ticks)
+                + 4 * e.blaster.gate_count.saturating_sub(start_gates)
+        };
+        // Roots hold only under this check's activation literal.
+        let act = engine.blaster.sink.new_var().positive();
+        for &r in &prepared.roots {
+            if engine.blaster.blast(terms, r).is_err() {
+                return finish_unknown(&mut self.stats, engine, Reason::GateLimit);
+            }
+            let l = engine.blaster.lit(r);
+            engine.blaster.sink.add_clause(&[!act, l]);
+        }
+        let mut refinements = 0u64;
+        let result = loop {
+            let lemmas = engine.theory.eager(terms, &engine.blaster);
+            if let Err(reason) = add_lemmas(terms, engine, &lemmas) {
+                break SolveResult::Unknown(reason);
+            }
+            let used = spent(engine);
+            if budget.is_some_and(|b| used >= b) {
+                break SolveResult::Unknown(Reason::TickLimit);
+            }
+            let cdcl = &mut engine.blaster.sink.solver;
+            let now = cdcl.stats().work_ticks();
+            cdcl.set_tick_limit(budget.map(|b| now + (b - used)));
+            self.stats.sat_calls += 1;
+            match cdcl.solve_with_assumptions(&[act]) {
+                Status::Unsat => break SolveResult::Unsat(UnsatCert::SmtUnsat),
+                Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
+                Status::Sat => {}
+            }
+            let lemmas = engine.theory.check(terms, &engine.blaster, &engine.blaster.sink.solver);
+            if let Some(why) = engine.theory.incomplete.take() {
+                break SolveResult::Unknown(Reason::Incomplete(why));
+            }
+            if lemmas.is_empty() {
+                let model = build_model(terms, &engine.blaster, &engine.blaster.sink.solver, &engine.theory);
+                break SolveResult::Sat(model);
+            }
+            refinements += 1;
+            self.stats.refinements += 1;
+            if refinements > max_refinements {
+                break SolveResult::Unknown(Reason::RefinementLimit);
+            }
+            if let Err(reason) = add_lemmas(terms, engine, &lemmas) {
+                break SolveResult::Unknown(reason);
+            }
+        };
+        // Retire this check's roots.
+        engine.blaster.sink.add_clause(&[!act]);
+        self.stats.gates = engine.blaster.gate_count;
+        self.stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
+        self.stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
+        self.stats.theory = engine.theory.stats;
+        match result {
+            SolveResult::Sat(model) => self.finish_model(model, original, &prepared.recover),
+            other => other,
+        }
+    }
+
+    /// Reconstructs eliminated constants and validates the model against the original
+    /// roots; a failing model is an internal error, never an answer.
+    fn finish_model(&mut self, mut model: Model, original: &[Term], recover: &[Vec<Recover>]) -> SolveResult {
+        // A later round eliminated fresh variables of earlier rounds, so rounds go in
+        // reverse. Within a round an elimination can sit below another one (in its other
+        // operand), never above, so rounds go forward.
+        for rec in recover.iter().rev().flatten() {
+            let (var, value) = match *rec {
+                Recover::Add { var, fresh, other } => {
+                    let (f, o) = (bv(&model, &self.terms, fresh), bv(&model, &self.terms, other));
+                    (var, f.sub(&o))
+                }
+                Recover::Sub { var, fresh, other, var_first } => {
+                    let (f, o) = (bv(&model, &self.terms, fresh), bv(&model, &self.terms, other));
+                    (var, if var_first { f.add(&o) } else { o.sub(&f) })
+                }
+                Recover::Xor { var, fresh, other } => {
+                    let (f, o) = (bv(&model, &self.terms, fresh), bv(&model, &self.terms, other));
+                    (var, f.xor(&o))
+                }
+                Recover::Not { var, fresh } => (var, bv(&model, &self.terms, fresh).not()),
+                Recover::Neg { var, fresh } => (var, bv(&model, &self.terms, fresh).neg()),
+                Recover::Eq { var, fresh, other } => {
+                    let o = bv(&model, &self.terms, other);
+                    let equal = model.eval_bool(&self.terms, fresh).unwrap_or(false);
+                    (var, if equal { o } else { o.add(&BvVal::from_u64(1, o.width())) })
+                }
+            };
+            model.vars.insert(var, Value::Bv(value));
+        }
+        let mut memo = FxMap::default();
+        for &r in original {
+            if model.eval_memo(&self.terms, r, &mut memo).as_bool() != Some(true) {
+                return SolveResult::Unknown(Reason::Internal(format!("model violates assertion {}", r.index())));
+            }
+        }
+        SolveResult::Sat(model)
+    }
+
+    // ------------------------------------------------------------------
+    // Certified (eager) encoding
+
+    /// The assertions as one CNF with every theory lemma instantiated eagerly, for a
+    /// fresh proof-producing SAT solve. ROM reads must have address domains of at most
+    /// `rom_limit` values.
+    pub fn certified_cnf(&mut self, rom_limit: u64) -> Result<CertifiedCnf, Reason> {
+        let roots = self.assertions.clone();
+        let mut blaster = Blaster::new(CnfSink::default(), self.config.gate_limit, self.config.rom_inline_limit);
+        let mut theory = Theory::new(u32::MAX, 0);
+        let mut units = Vec::new();
+        for &r in &roots {
+            blaster.blast(&self.terms, r).map_err(|GateLimit| Reason::GateLimit)?;
+            units.push(r);
+        }
+        loop {
+            let lemmas = theory
+                .saturate(&mut self.terms, &blaster, rom_limit)
+                .ok_or_else(|| Reason::Incomplete("ROM read address domain too large for an eager encoding".into()))?;
+            if let Some(why) = theory.incomplete.take() {
+                return Err(Reason::Incomplete(why));
+            }
+            if lemmas.is_empty() {
+                break;
+            }
+            for &l in &lemmas {
+                blaster.blast(&self.terms, l).map_err(|GateLimit| Reason::GateLimit)?;
+                units.push(l);
+            }
+        }
+        for r in units {
+            let l = blaster.lit(r);
+            blaster.sink.add_clause(&[l]);
+        }
+        Ok(CertifiedCnf { blaster, theory, roots })
+    }
+
+    /// The model of a satisfying assignment of [`CertifiedCnf::cnf`] (indexed by
+    /// variable), validated against the assertions the CNF was built from.
+    pub fn certified_model(&self, cnf: &CertifiedCnf, assignment: &[bool]) -> Result<Model, Reason> {
+        let model = build_model(&self.terms, &cnf.blaster, assignment, &cnf.theory);
+        let mut memo = FxMap::default();
+        for &r in &cnf.roots {
+            if model.eval_memo(&self.terms, r, &mut memo).as_bool() != Some(true) {
+                return Err(Reason::Internal(format!("certified model violates assertion {}", r.index())));
+            }
+        }
+        Ok(model)
+    }
+}
+
+/// An eagerly instantiated CNF of the assertions (see [`Solver::certified_cnf`]).
+pub struct CertifiedCnf {
+    blaster: Blaster<CnfSink>,
+    theory: Theory,
+    roots: Vec<Term>,
+}
+
+impl CertifiedCnf {
+    /// Exactly the clauses to hand to the proof-producing solver.
+    pub fn cnf(&self) -> &Cnf {
+        &self.blaster.sink.cnf
+    }
+}
+
+fn scalar(sort: Sort, v: u64) -> Value {
+    match sort {
+        Sort::Bool => Value::Bool(v == 1),
+        Sort::BitVec(w) => Value::Bv(BvVal::from_u64(v, w)),
+        Sort::Array { value, .. } => Value::Bv(BvVal::zero(value)),
+    }
+}
+
+fn bv(model: &Model, terms: &Terms, t: Term) -> BvVal {
+    model.eval_bv(terms, t).unwrap_or_else(|| BvVal::zero(terms.width(t).max(1)))
+}
+
+fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveResult {
+    stats.gates = engine.blaster.gate_count;
+    SolveResult::Unknown(reason)
+}
+
+fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(), Reason> {
+    for &l in lemmas {
+        engine.blaster.blast(terms, l).map_err(|GateLimit| Reason::GateLimit)?;
+        let lit = engine.blaster.lit(l);
+        engine.blaster.sink.add_clause(&[lit]);
+    }
+    Ok(())
+}
+
+/// The model of the blasted terms under a propositional assignment.
+fn build_model<S: Sink>(
+    terms: &Terms,
+    blaster: &Blaster<S>,
+    assignment: &(impl Assignment + ?Sized),
+    theory: &Theory,
+) -> Model {
+    let mut model = Model::default();
+    for i in 0..terms.len() {
+        let t = Term(i as u32);
+        if !terms.is_var(t) || !blaster.is_blasted(t) {
+            continue;
+        }
+        let v = match terms.sort(t) {
+            Sort::Bool => Value::Bool(assignment.lit_value(blaster.lit(t))),
+            Sort::BitVec(_) => Value::Bv(word_value(blaster, assignment, t)),
+            Sort::Array { .. } => continue,
+        };
+        model.vars.insert(t, v);
+    }
+    for &s in &blaster.selects {
+        let (base, i) = (terms.arg(s, 0), terms.arg(s, 1));
+        if !terms.is_var(base) {
+            continue;
+        }
+        let entry = model.arrays.entry(base).or_insert_with(ArrayModel::default);
+        entry.entries.insert(word_value(blaster, assignment, i), word_value(blaster, assignment, s));
+    }
+    for (array, default) in theory.array_defaults(terms, blaster, assignment) {
+        model.arrays.entry(array).or_default().default = Some(default);
+    }
+    for &app in &blaster.applies {
+        let Kind::Apply(f) = terms.kind(app) else { continue };
+        let key: Vec<BvVal> = terms.args(app).iter().map(|&a| word_value(blaster, assignment, a)).collect();
+        let value = match terms.sort(app) {
+            Sort::Bool => Value::Bool(assignment.lit_value(blaster.lit(app))),
+            _ => Value::Bv(word_value(blaster, assignment, app)),
+        };
+        model.funs.entry(f).or_insert_with(BTreeMap::new).insert(key, value);
+    }
+    model
+}
