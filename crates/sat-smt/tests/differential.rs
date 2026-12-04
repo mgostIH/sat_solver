@@ -1302,6 +1302,30 @@ fn full_rom_array_equalities_stay_tractable() {
         s.assert(same);
         assert!(matches!(s.check_sat(), SolveResult::Sat(_)), "equality {k}");
     }
+    // A table alternating 1, 2 over a 15-bit sort has runs of one address: reading an
+    // even index as 2 contradicts it at 16,384 addresses, more than the refinement
+    // budget would rule out one at a time.
+    for contradiction in [false, true] {
+        let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+        let table: Vec<u8> = (0..1u32 << 15).map(|i| 1 + (i % 2) as u8).collect();
+        let rom = s.add_rom(RomTable::new(0, table));
+        let r = s.rom_array(rom, 15, None);
+        let a = s.declare_array("A", 15, 8);
+        let same = s.eq(a, r);
+        s.assert(same);
+        if contradiction {
+            let x = s.declare_bv("x", 14);
+            let zero = s.bv_u64(0, 1);
+            let even = s.concat(x, zero);
+            let read = s.select(a, even);
+            let two = s.bv_u64(2, 8);
+            let bad = s.eq(read, two);
+            s.assert(bad);
+        }
+        let result = s.check_sat();
+        assert_eq!(matches!(result, SolveResult::Unsat(_)), contradiction, "{contradiction}");
+        assert!(!matches!(result, SolveResult::Unknown(_)), "{contradiction}");
+    }
 }
 
 #[test]

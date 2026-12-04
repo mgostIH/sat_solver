@@ -112,6 +112,10 @@ pub(crate) struct Theory {
     generic: FxMap<u32, Term>,
     /// The ROM spans each generic index has been asserted to avoid: sorted, disjoint.
     generic_spans: FxMap<u32, Vec<(u64, u64)>>,
+    /// ROM reads at symbolic indices of array equalities: grouped by value on their
+    /// first refinement, over up to `ROM_EXTENSIONALITY_LIMIT` addresses, since a table
+    /// with short runs would otherwise take one refinement per address.
+    eager_groups: FxMap<Term, ()>,
     /// Set when no complete instantiation exists; the check must answer `Unknown`.
     pub incomplete: Option<String>,
     pub stats: TheoryStats,
@@ -359,6 +363,13 @@ impl Theory {
             };
             for i in set {
                 let (ra, rb) = (terms.select(a, i), terms.select(b, i));
+                if terms.bv_value(i).is_none() {
+                    for r in [ra, rb] {
+                        if matches!(terms.kind(r), Kind::RomRead { .. }) {
+                            self.eager_groups.insert(r, ());
+                        }
+                    }
+                }
                 let same = terms.eq(ra, rb);
                 let lemma = terms.implies(e, same);
                 self.stats.extensionality_lemmas += u64::from(self.push(out, lemma, terms));
@@ -420,8 +431,10 @@ impl Theory {
             *count += 1;
             let count = *count;
             let dom = terms.raw_domain(addr);
-            if count > self.rom_group_after
-                && let Some(addrs) = dom.values(aw, self.rom_group_domain)
+            let eager = self.eager_groups.contains_key(&r);
+            let limit = if eager { self.rom_group_domain.max(ROM_EXTENSIONALITY_LIMIT) } else { self.rom_group_domain };
+            if (eager || count > self.rom_group_after)
+                && let Some(addrs) = dom.values(aw, limit)
             {
                 // Group the whole address domain by value: one lemma per distinct value.
                 let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
