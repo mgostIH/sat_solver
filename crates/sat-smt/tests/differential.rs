@@ -1382,3 +1382,39 @@ fn random_qf_aufbv_agrees_with_z3() {
     eprintln!("sat-smt agrees with z3 on {decided}/{} random QF_AUFBV scripts", scripts.len());
     assert!(decided >= scripts.len() * 9 / 10);
 }
+
+/// Static index disequalities (which skip read-over-write lemmas) hold at every point.
+#[test]
+fn static_index_disequalities_hold_concretely() {
+    let mut t = sat_smt::Terms::new();
+    let y = t.declare_bv("y", 4);
+    // `y + inner` (4 bits), or `zext(y + inner) + outer` (8 bits) for `Some(outer)`.
+    let mut shapes: Vec<(Term, u64, Option<u64>)> = Vec::new();
+    for inner in [0u64, 1, 3, 8, 15] {
+        let c = t.bv_u64(inner, 4);
+        let sum = t.bvadd(y, c);
+        shapes.push((sum, inner, None));
+        let wide = t.zext(sum, 4);
+        for outer in [0u64, 1, 2, 15, 16, 17, 255] {
+            let d = t.bv_u64(outer, 8);
+            shapes.push((t.bvadd(wide, d), inner, Some(outer)));
+        }
+    }
+    let value = |inner: u64, outer: Option<u64>, y: u64| match outer {
+        None => (y + inner) % 16,
+        Some(outer) => ((y + inner) % 16 + outer) % 256,
+    };
+    let mut proved = 0;
+    for &(a, ia, oa) in &shapes {
+        for &(b, ib, ob) in &shapes {
+            if oa.is_some() != ob.is_some() || !t.indices_differ(a, b) {
+                continue;
+            }
+            proved += 1;
+            for v in 0..16 {
+                assert_ne!(value(ia, oa, v), value(ib, ob, v), "claimed distinct indices coincide at y = {v}");
+            }
+        }
+    }
+    assert!(proved > 100, "only {proved} pairs decided");
+}

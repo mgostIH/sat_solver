@@ -1473,7 +1473,43 @@ impl Terms {
         {
             return c1 != c2;
         }
+        // zext(y + c1) + d1 against zext(y + c2) + d2, whichever way the inner sums wrap.
+        let width = self.width(i);
+        if width <= 64 {
+            let (b1, w1, i1, o1) = self.offset_form(i);
+            let (b2, w2, i2, o2) = self.offset_form(j);
+            if b1 == b2 && w1 == w2 {
+                let diff = i128::from(i1) - i128::from(i2) + i128::from(o1) - i128::from(o2);
+                let wraps: &[i128] = if w1 < width { &[-1, 0, 1] } else { &[0] };
+                let modulus = 1i128 << width;
+                return wraps.iter().all(|m| (diff + m * (1i128 << w1)).rem_euclid(modulus) != 0);
+            }
+        }
+        // Concatenations split alike (zero extensions included) differ if a part does.
+        if self.kind(i) == Kind::Concat
+            && self.kind(j) == Kind::Concat
+            && self.width(self.arg(i, 1)) == self.width(self.arg(j, 1))
+        {
+            return self.indices_differ(self.arg(i, 0), self.arg(j, 0))
+                || self.indices_differ(self.arg(i, 1), self.arg(j, 1));
+        }
         false
+    }
+
+    /// `t` (at most 64 bits) as `zext(base + inner) + outer`: `(base, width of base, inner,
+    /// outer)`, with zero constants and no extension where the shape is absent.
+    fn offset_form(&self, t: Term) -> (Term, u32, u64, u64) {
+        let split = |x: Term| match self.kind(x) {
+            Kind::BvAdd => self.bv_value(self.arg(x, 1)).map(|c| (self.arg(x, 0), c.low_u64())),
+            _ => None,
+        };
+        let (u, outer) = split(t).unwrap_or((t, 0));
+        if self.kind(u) == Kind::Concat && self.bv_value(self.arg(u, 0)).is_some_and(BvVal::is_zero) {
+            let v = self.arg(u, 1);
+            let (base, inner) = split(v).unwrap_or((v, 0));
+            return (base, self.width(v), inner, outer);
+        }
+        (u, self.width(u), 0, outer)
     }
 
     pub fn select(&mut self, array: Term, index: Term) -> Term {
