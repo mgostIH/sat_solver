@@ -550,6 +550,26 @@ fn differences_of_offsets_from_one_base_are_constant() {
             assert_eq!(s.bv_value(d), Some(&big(want & mask(w), w)), "width {w}");
         }
     }
+    // Branch by branch through ite operands.
+    let (c, v, w) = (s.declare_bool("c"), s.declare_bv("v", 8), s.declare_bv("w", 8));
+    let [one, two, three] = [1, 2, 3].map(|k| s.bv_u64(k, 8));
+    let (v1, w1) = (s.bvadd(v, one), s.bvadd(w, one));
+    let (high, low) = (s.ite(c, v1, w1), s.ite(c, v, w));
+    let gap = s.bvsub(high, low);
+    assert_eq!(s.bv_value(gap), Some(&big(1, 8)));
+    let (v2, v3) = (s.bvsub(v, two), s.bvsub(v, three));
+    let lowered = s.ite(c, v2, v3);
+    let offset = s.bvsub(lowered, v);
+    let expected = {
+        let (m2, m3) = (s.bv(big(neg(2, 8), 8)), s.bv(big(neg(3, 8), 8)));
+        s.ite(c, m2, m3)
+    };
+    assert_eq!(offset, expected);
+    // Branches that do not cancel leave the difference alone.
+    let (w2, other) = (s.bvsub(w, two), s.ite(c, v2, w));
+    let mixed = s.bvsub(other, w2);
+    assert_eq!(s.bv_value(mixed), None);
+    assert_ne!(mixed, expected);
 }
 
 #[test]

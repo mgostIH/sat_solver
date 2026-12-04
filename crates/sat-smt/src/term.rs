@@ -1010,12 +1010,31 @@ impl Terms {
             let neg = self.bv(c.neg());
             return self.bvadd(a, neg);
         }
-        // (x + c1) - (x + c2) = c1 - c2, where a missing offset is zero.
-        let ((x, c1), (y, c2)) = (self.base_offset(a), self.base_offset(b));
-        if x == y {
-            return self.bv(c1.sub(&c2));
+        let mut leaves = LIFT_LEAVES;
+        if let Some(t) = self.offset_difference(a, b, &mut leaves) {
+            return t;
         }
         self.intern(Kind::BvSub, Sort::BitVec(w), &[a, b])
+    }
+
+    /// `(x + c1) - (x + c2) = c1 - c2`, where a missing offset is zero; through ite
+    /// operands branch by branch (as [`Terms::lift2`] does) when every pair of branches
+    /// cancels, within `leaves` constants.
+    fn offset_difference(&mut self, a: Term, b: Term, leaves: &mut usize) -> Option<Term> {
+        let ((x, c1), (y, c2)) = (self.base_offset(a), self.base_offset(b));
+        if x == y {
+            *leaves = leaves.checked_sub(1)?;
+            return Some(self.bv(c1.sub(&c2)));
+        }
+        let c = match (self.kind(a), self.kind(b)) {
+            (Kind::Ite, _) => self.arg(a, 0),
+            (_, Kind::Ite) => self.arg(b, 0),
+            _ => return None,
+        };
+        let ((a_then, a_else), (b_then, b_else)) = (self.cofactors(a, c), self.cofactors(b, c));
+        let then = self.offset_difference(a_then, b_then, leaves)?;
+        let other = self.offset_difference(a_else, b_else, leaves)?;
+        Some(self.ite(c, then, other))
     }
 
     /// `t` as `x + c` for a constant `c` (zero when `t` is no such sum).
