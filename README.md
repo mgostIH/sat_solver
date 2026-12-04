@@ -27,7 +27,8 @@ Raw drat-trim on the original input is not accepted as evidence: it can parse a 
 |---|---|
 | `crates/sat-types` | Literals, CNF, DIMACS I/O, solver-output parser, independent model checker |
 | `crates/sat-cdcl` | CDCL solver library. Search: 2WL with blocking literals, binary watches, 1UIP + block-UIP shrinking + recursive minimisation, VMTF in focused mode and VSIDS in stable mode, reason-side bumping, mode switching, target/best phases, rephasing with a ProbSAT walk, Kissat-style focused restarts with trail reuse and reluctant doubling in stable mode, three-tier LBD reduction, lucky phases before search. Inprocessing: subsumption/strengthening, eager subsumption of recent learnt clauses, learnt-clause vivification, failed-literal probing, equivalent-literal substitution, gate congruence closure for AND/XOR/ITE, bounded variable elimination, structured bounded variable addition (factoring). DRAT, assumptions, terminate and learnt-clause callbacks. Opt-in: SAT sweeping, saved-position watch scans, random decision sequences (`--randec`) |
-| `crates/sat-cli` | `sat-solver` binary |
+| `crates/sat-cli` | `sat-solver` binary; `sat-solver smt` runs SMT-LIB2 scripts on `sat-smt` |
+| `crates/sat-smt` | Word-level `QF_AUFBV` solver over `sat-cdcl`: hash-consed terms with simplifying constructors (SMT-LIB2 total semantics, known bits and intervals, static read-over-write), first-class ROM tables, gate-level bit-blasting with lazy arrays, extensionality and uninterpreted functions, an exhaustive CPU word evaluator for small input domains, validated models, UNSAT certificates by kind, deterministic tick and gate limits that answer `unknown`, and an SMT-LIB2 front end. Used by the sibling `custom_ir` workspace in place of Z3 |
 | `crates/sat-ipasir` | IPASIR v1 C ABI (`ipasir.h`, static/dynamic library) over `sat-cdcl`, and `ipasir-replay` for incremental `.icnf` query streams |
 | `crates/sat-testkit` | `sat-gen` generators, brute-force oracle, naive DRUP checker, metamorphic transforms |
 | `crates/sat-bench` | `sat-bench` harness: supervised runs, paired races, model/proof verification, JSONL, PAR-2 summaries |
@@ -50,6 +51,7 @@ Raw drat-trim on the original input is not accepted as evidence: it can parse a 
 - `--cut-sweep off|always|auto` controls the bounded, proof-producing three-leaf pass over signed two-input AND gates before variable elimination. The default `auto` admits circuits by recognized output density; `always` skips that density check. `--cut-sweep off` restores the previous default without disabling ordinary gate congruence; `--baseline` and `--no-congruence` disable automatic cuts. [Promotion evidence](docs/experiments/2026-11-25-three-first-cuts.md).
 - Library: `sat_cdcl::Solver` provides `add_clause`, `solve_with_assumptions`, `model`, `failed_assumptions`, plus limits and a terminate flag. These follow IPASIR semantics.
   Rust configurations that disable gate congruence must also set `cut_sweep: CutSweep::Off`.
+- `sat-solver smt [FILE]` reads an SMT-LIB2 script (`QF_AUFBV` and its sub-logics; stdin without `FILE`) and prints responses as the script asks; `--tick-limit` bounds each `check-sat` and answers `unknown` when reached. Exit status 0 when the script ran to completion, 1 on parse, sort or I/O errors. Its UNSAT answers carry no checked proof. [Corpus comparison with Z3](docs/experiments/2026-12-04-sat-smt-custom-ir-corpus.md).
 
 ### Optional direct-CNF counting
 
