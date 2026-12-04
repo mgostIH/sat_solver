@@ -418,3 +418,27 @@ fn shared_ite_array_reads_stay_linear() {
         }
     }
 }
+
+/// A division from an earlier check still keys a function entry of the model, so its
+/// value is refined even though no current assertion mentions it.
+#[test]
+fn retired_lazy_divisions_keep_model_entries_consistent() {
+    let config = Config { cdcl: sat_cdcl::Config::baseline(), ..engine(2) };
+    let mut s = Solver::with_config(config);
+    let f = s.declare_fun("f", &[sat_smt::Sort::BitVec(2)], sat_smt::Sort::Bool);
+    let y = s.declare_bv("y", 2);
+    let (zero, three) = (s.bv_zero(2), s.bv_u64(3, 2));
+    let d = s.bvudiv(three, y);
+    let at_zero = s.apply(f, &[zero]);
+    let at_d = s.apply(f, &[d]);
+    s.push();
+    s.assert(at_zero);
+    s.assert(at_d);
+    s.set_tick_limit(Some(0));
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(_)));
+    s.pop(1);
+    s.set_tick_limit(None);
+    s.assert(at_zero);
+    let r = s.check_sat();
+    assert!(matches!(r, SolveResult::Sat(_)), "{r:?}");
+}

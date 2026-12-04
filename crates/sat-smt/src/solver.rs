@@ -732,15 +732,17 @@ impl Solver {
             }
             match refine_divisions(terms, engine, &prepared.roots, &mut cone, &mut self.stats) {
                 Err(reason) => break SolveResult::Unknown(reason),
-                Ok(true) => {
-                    refinements += 1;
-                    self.stats.refinements += 1;
-                    if refinements > max_refinements {
-                        break SolveResult::Unknown(Reason::RefinementLimit);
+                Ok(Some(charged)) => {
+                    if charged {
+                        refinements += 1;
+                        self.stats.refinements += 1;
+                        if refinements > max_refinements {
+                            break SolveResult::Unknown(Reason::RefinementLimit);
+                        }
                     }
                     continue;
                 }
-                Ok(false) => {}
+                Ok(None) => {}
             }
             let lemmas = engine.theory.check(terms, &engine.blaster, &engine.blaster.sink.solver);
             let incomplete = engine.theory.incomplete.take();
@@ -904,29 +906,30 @@ fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(),
     Ok(())
 }
 
-/// Lazy division terms below `roots` that the current assignment contradicts (terms of
-/// earlier checks only matter again when a check uses them). Equal operations on equal
+/// Lazy division terms the current assignment contradicts. Equal operations on equal
 /// operand values with different results get congruence lemmas first, which settle
 /// queries whose sides divide equal values without encoding a divider; otherwise every
-/// term with a wrong value gets its divider. Returns whether anything was added; each
-/// addition excludes the current assignment.
+/// term with a wrong value gets its divider. Terms of earlier checks are refined too:
+/// their values still key array and function entries of the model. Returns `None` when
+/// nothing was added, otherwise whether a term below `roots` was involved (only those
+/// rounds count against the refinement limit); each addition excludes the current
+/// assignment.
 fn refine_divisions(
     terms: &mut Terms,
     engine: &mut Engine,
     roots: &[Term],
     cone: &mut Option<FxMap<Term, ()>>,
     stats: &mut Stats,
-) -> Result<bool, Reason> {
+) -> Result<Option<bool>, Reason> {
     if engine.blaster.lazy_divs.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    let cone = cone.get_or_insert_with(|| terms.topological(roots).into_iter().map(|t| (t, ())).collect());
     let blaster = &engine.blaster;
     let assignment = &blaster.sink.solver;
     let mut first: FxMap<(Kind, BvVal, BvVal), (Term, BvVal)> = FxMap::default();
     let mut congruent = Vec::new();
     let mut wrong = Vec::new();
-    for &t in blaster.lazy_divs.iter().filter(|t| cone.contains_key(t)) {
+    for &t in &blaster.lazy_divs {
         let x = word_value(blaster, assignment, terms.arg(t, 0));
         let y = word_value(blaster, assignment, terms.arg(t, 1));
         let value = word_value(blaster, assignment, t);
@@ -952,7 +955,13 @@ fn refine_divisions(
             }
         }
     }
+    if congruent.is_empty() && wrong.is_empty() {
+        return Ok(None);
+    }
+    let cone = cone.get_or_insert_with(|| terms.topological(roots).into_iter().map(|t| (t, ())).collect());
+    let current = |t: &Term| cone.contains_key(t);
     if !congruent.is_empty() {
+        let charged = congruent.iter().any(|(u, t)| current(u) || current(t));
         let mut lemmas = Vec::with_capacity(congruent.len());
         for (u, t) in congruent {
             let (ua, ub, ta, tb) = (terms.arg(u, 0), terms.arg(u, 1), terms.arg(t, 0), terms.arg(t, 1));
@@ -964,16 +973,14 @@ fn refine_divisions(
         }
         stats.div_congruence_lemmas += lemmas.len() as u64;
         add_lemmas(terms, engine, &lemmas)?;
-        return Ok(true);
+        return Ok(Some(charged));
     }
-    if wrong.is_empty() {
-        return Ok(false);
-    }
+    let charged = wrong.iter().any(current);
     stats.div_refinements += wrong.len() as u64;
     for t in wrong {
         engine.blaster.refine_division(terms, t).map_err(|GateLimit| Reason::GateLimit)?;
     }
-    Ok(true)
+    Ok(Some(charged))
 }
 
 /// The model of the blasted terms under a propositional assignment.
