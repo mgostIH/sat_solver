@@ -135,7 +135,12 @@ fn push_atom(stack: &mut [Vec<SExpr>], atom: SExpr) -> Result<(), String> {
 enum Binding {
     Term(Term),
     Fun(FunId),
-    Macro { params: Vec<(String, Sort)>, result: Sort, body: SExpr },
+    /// A `define-fun` with parameters: its body elaborated over one placeholder
+    /// constant per parameter, substituted by the arguments at each application.
+    Macro {
+        params: Vec<Term>,
+        body: Term,
+    },
 }
 
 /// What the script asked for after a command.
@@ -208,11 +213,16 @@ impl Driver {
         Ok(Flow::Continue)
     }
 
-    fn bind(&mut self, name: &str, b: Binding) {
+    /// Binds `name` in the current scope; a symbol in scope cannot be declared again.
+    fn bind(&mut self, name: &str, b: Binding) -> Result<(), String> {
+        if matches!(name, "true" | "false") || self.symbols.get(name).is_some_and(|s| !s.is_empty()) {
+            return Err(format!("symbol {name} is already declared"));
+        }
         self.symbols.entry(name.to_owned()).or_default().push(b);
         if let Some(scope) = self.declared.last_mut() {
             scope.push(name.to_owned());
         }
+        Ok(())
     }
 
     fn success(&self, out: &mut dyn Write) -> Result<(), String> {
@@ -230,10 +240,14 @@ impl Driver {
         match name {
             "set-logic" | "set-info" => self.success(out)?,
             "set-option" => {
-                if let (Some(SExpr::Keyword(k)), Some(v)) = (items.get(1), items.get(2))
-                    && k == "print-success"
-                {
-                    self.print_success = v.symbol() == Some("true");
+                if let (Some(SExpr::Keyword(k)), Some(v)) = (items.get(1), items.get(2)) {
+                    match k.as_str() {
+                        "print-success" => self.print_success = v.symbol() == Some("true"),
+                        "global-declarations" if v.symbol() == Some("true") => {
+                            return Err("unsupported option :global-declarations true".into());
+                        }
+                        _ => {}
+                    }
                 }
                 self.success(out)?;
             }
@@ -243,7 +257,7 @@ impl Driver {
                 };
                 let sort = parse_sort(s)?;
                 let t = self.solver.declare(n, sort);
-                self.bind(n, Binding::Term(t));
+                self.bind(n, Binding::Term(t))?;
                 self.success(out)?;
             }
             "declare-fun" => {
@@ -255,14 +269,14 @@ impl Driver {
                 let range = parse_sort(range)?;
                 if dom.is_empty() {
                     let t = self.solver.declare(n, range);
-                    self.bind(n, Binding::Term(t));
+                    self.bind(n, Binding::Term(t))?;
                 } else {
                     let domain: Vec<Sort> = dom.iter().map(parse_sort).collect::<Result<_, _>>()?;
                     if domain.iter().chain([&range]).any(|s| s.is_array()) {
                         return Err(format!("function {n}: array-sorted arguments or results are not supported"));
                     }
                     let f = self.solver.declare_fun(n, &domain, range);
-                    self.bind(n, Binding::Fun(f));
+                    self.bind(n, Binding::Fun(f))?;
                 }
                 self.success(out)?;
             }
@@ -273,22 +287,25 @@ impl Driver {
                     return Err("define-fun expects a name, parameters, a sort and a body".into());
                 };
                 let result = parse_sort(result)?;
-                if params.is_empty() {
-                    let t = self.term(body, &mut Vec::new())?;
-                    if self.solver.sort(t) != result {
-                        return Err(format!("define-fun {n}: body sort differs from the declared sort"));
-                    }
-                    self.bind(n, Binding::Term(t));
+                // The body is elaborated here, so its symbols resolve where it is defined
+                // and it cannot mention the function itself.
+                let mut env = Vec::with_capacity(params.len());
+                for p in params {
+                    let SExpr::List(pair) = p else { return Err("bad define-fun parameter".into()) };
+                    let (Some(pn), Some(ps)) = (pair.first().and_then(SExpr::symbol), pair.get(1)) else {
+                        return Err("bad define-fun parameter".into());
+                    };
+                    let placeholder = self.solver.declare(&format!("{n}!{pn}"), parse_sort(ps)?);
+                    env.push((pn.to_owned(), placeholder));
+                }
+                let t = self.term(body, &mut env)?;
+                if self.solver.sort(t) != result {
+                    return Err(format!("define-fun {n}: body sort differs from the declared sort"));
+                }
+                if env.is_empty() {
+                    self.bind(n, Binding::Term(t))?;
                 } else {
-                    let mut ps = Vec::new();
-                    for p in params {
-                        let SExpr::List(pair) = p else { return Err("bad define-fun parameter".into()) };
-                        let (Some(pn), Some(ps_)) = (pair.first().and_then(SExpr::symbol), pair.get(1)) else {
-                            return Err("bad define-fun parameter".into());
-                        };
-                        ps.push((pn.to_owned(), parse_sort(ps_)?));
-                    }
-                    self.bind(n, Binding::Macro { params: ps, result, body: body.clone() });
+                    self.bind(n, Binding::Macro { params: env.into_iter().map(|(_, p)| p).collect(), body: t })?;
                 }
                 self.success(out)?;
             }
@@ -437,9 +454,6 @@ impl Driver {
                 "false" => Ok(self.solver.ff()),
                 _ => match self.lookup(s, env) {
                     Some(Binding::Term(t)) => Ok(t),
-                    Some(Binding::Macro { params, result, body }) if params.is_empty() => {
-                        self.expand(&[], &params, result, &body)
-                    }
                     Some(_) => Err(format!("{s} needs arguments")),
                     None => Err(format!("unknown symbol {s}")),
                 },
@@ -450,22 +464,15 @@ impl Driver {
         }
     }
 
-    fn expand(&mut self, args: &[Term], params: &[(String, Sort)], result: Sort, body: &SExpr) -> Result<Term, String> {
+    fn expand(&mut self, name: &str, args: &[Term], params: &[Term], body: Term) -> Result<Term, String> {
         if args.len() != params.len() {
-            return Err("wrong number of macro arguments".into());
+            return Err(format!("{name} expects {} arguments, got {}", params.len(), args.len()));
         }
-        let mut local = Vec::new();
-        for ((name, sort), &a) in params.iter().zip(args) {
-            if self.solver.sort(a) != *sort {
-                return Err(format!("argument {name} has the wrong sort"));
-            }
-            local.push((name.clone(), a));
+        if params.iter().zip(args).any(|(&p, &a)| self.solver.sort(p) != self.solver.sort(a)) {
+            return Err(format!("{name}: argument sorts differ from its definition"));
         }
-        let t = self.term(body, &mut local)?;
-        if self.solver.sort(t) != result {
-            return Err("macro body sort differs from its declared sort".into());
-        }
-        Ok(t)
+        let pairs: Vec<(Term, Term)> = params.iter().copied().zip(args.iter().copied()).collect();
+        Ok(self.solver.terms_mut().substitute_pairs(&[body], &pairs)[0])
     }
 
     fn application(&mut self, items: &[SExpr], env: &mut Vec<(String, Term)>) -> Result<Term, String> {
@@ -518,6 +525,7 @@ impl Driver {
                 return body;
             }
             "!" => return self.term(items.get(1).ok_or("empty annotation")?, env),
+            _ if env.iter().any(|(n, _)| n == op) => return Err(format!("{op} is a bound variable, not a function")),
             _ => {}
         }
         let args = self.args(&items[1..], env)?;
@@ -714,7 +722,7 @@ impl Driver {
                     }
                     Ok(self.solver.apply(f, a))
                 }
-                Some(Binding::Macro { params, result, body }) => self.expand(a, &params, result, &body),
+                Some(Binding::Macro { params, body }) => self.expand(name, a, &params, body),
                 Some(Binding::Term(_)) => Err(format!("{name} is not a function")),
                 None => Err(format!("unknown function {name}")),
             },
@@ -763,11 +771,12 @@ impl Driver {
         }
     }
 
+    /// Every declared constant in scope, in declaration order.
     fn print_model(&self, model: &Model) -> String {
         let mut text = String::from("(\n");
-        for t in model.assigned() {
-            let Some(name) = self.solver.var_name(t) else { continue };
-            if name.contains('!') {
+        for name in self.declared.iter().flatten() {
+            let Some(&Binding::Term(t)) = self.symbols.get(name).and_then(|s| s.last()) else { continue };
+            if self.solver.var_name(t) != Some(name.as_str()) {
                 continue;
             }
             let sort = self.solver.sort(t);

@@ -52,10 +52,46 @@ impl Domain {
         if self.is_empty() {
             return None;
         }
-        if self.lo == self.hi {
-            return Some(self.lo);
+        let v = if self.lo == self.hi {
+            self.lo
+        } else if self.zeros | self.ones == u64::MAX {
+            self.ones
+        } else {
+            return None;
+        };
+        self.contains(v).then_some(v)
+    }
+
+    /// The smallest member, or `None` if no value satisfies both the bits and the interval.
+    pub fn min_member(&self, width: u32) -> Option<u64> {
+        if self.is_empty() {
+            return None;
         }
-        (self.zeros | self.ones == u64::MAX).then_some(self.ones)
+        let free = !(self.zeros | self.ones) & mask64(width);
+        let lo = self.lo;
+        // Agree with `lo` on every free bit; fixed bits come from `ones`.
+        let candidate = self.ones | (lo & free);
+        let v = if candidate == lo {
+            lo
+        } else {
+            // The highest bit where they differ is fixed.
+            let i = 63 - (candidate ^ lo).leading_zeros();
+            let below_i = (1u64 << i) - 1;
+            if candidate >> i & 1 == 1 {
+                // Already above `lo`: keep the prefix and clear the free bits below `i`.
+                (candidate & !below_i) | (self.ones & below_i)
+            } else {
+                // Below `lo`: set the lowest free bit above `i` that `lo` has clear.
+                let raise = free & !lo & !((2u64 << i).wrapping_sub(1));
+                if raise == 0 {
+                    return None;
+                }
+                let j = raise.trailing_zeros();
+                let below_j = (1u64 << j) - 1;
+                (lo & !below_j & !(1u64 << j)) | (1u64 << j) | (self.ones & below_j)
+            }
+        };
+        self.contains(v).then_some(v)
     }
 
     pub fn contains(&self, v: u64) -> bool {
@@ -406,5 +442,27 @@ mod tests {
         let brute: Vec<u64> = (0..256).filter(|&v| d.contains(v)).collect();
         assert_eq!(vals, brute);
         assert!(d.count(8) >= vals.len() as u128);
+    }
+
+    #[test]
+    fn min_member_is_the_least_member() {
+        for width in [1u32, 3, 5] {
+            let m = mask64(width);
+            for zeros in 0..=m {
+                for ones in (0..=m).filter(|o| o & zeros == 0) {
+                    for lo in 0..=m {
+                        for hi in lo..=m {
+                            let d = Domain { zeros: zeros | !m, ones, lo, hi };
+                            let brute = (lo..=hi).find(|&v| d.contains(v));
+                            assert_eq!(d.min_member(width), brute, "{d:?}");
+                            let single = (lo..=hi).filter(|&v| d.contains(v)).count() == 1;
+                            if let Some(v) = d.value() {
+                                assert!(single && brute == Some(v), "{d:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -645,14 +645,14 @@ impl Solver {
                 for (&x, &v) in program.inputs.iter().zip(&values) {
                     model.vars.insert(x, scalar(self.terms.sort(x), v));
                 }
-                // Constants that only defining roots mention take a value of their domain.
+                // Constants that only defining roots mention take a value of their domain;
+                // a domain without members leaves the query to the engine.
                 for (&x, d) in &prepared.domains {
-                    let w = self.terms.width(x);
-                    let sort = self.terms.sort(x);
-                    model.vars.entry(x).or_insert_with(|| {
-                        let v = d.values(w, 1).and_then(|v| v.first().copied()).unwrap_or(d.lo);
-                        scalar(sort, v)
-                    });
+                    if model.vars.contains_key(&x) {
+                        continue;
+                    }
+                    let v = d.min_member(self.terms.width(x))?;
+                    model.vars.insert(x, scalar(self.terms.sort(x), v));
                 }
                 Some(self.finish_model(model, original, &prepared.recover))
             }
@@ -717,20 +717,23 @@ impl Solver {
                 Status::Sat => {}
             }
             let lemmas = engine.theory.check(terms, &engine.blaster, &engine.blaster.sink.solver);
-            if let Some(why) = engine.theory.incomplete.take() {
-                break SolveResult::Unknown(Reason::Incomplete(why));
-            }
-            if lemmas.is_empty() {
+            let incomplete = engine.theory.incomplete.take();
+            if lemmas.is_empty() && incomplete.is_none() {
                 let model = build_model(terms, &engine.blaster, &engine.blaster.sink.solver, &engine.theory);
                 break SolveResult::Sat(model);
+            }
+            // The theory records lemmas as asserted when it generates them, so they are
+            // added even when this check stops here; a later check relies on them.
+            if let Err(reason) = add_lemmas(terms, engine, &lemmas) {
+                break SolveResult::Unknown(reason);
+            }
+            if let Some(why) = incomplete {
+                break SolveResult::Unknown(Reason::Incomplete(why));
             }
             refinements += 1;
             self.stats.refinements += 1;
             if refinements > max_refinements {
                 break SolveResult::Unknown(Reason::RefinementLimit);
-            }
-            if let Err(reason) = add_lemmas(terms, engine, &lemmas) {
-                break SolveResult::Unknown(reason);
             }
         };
         // Retire this check's roots.

@@ -1622,10 +1622,12 @@ impl Terms {
         let aw = self.expect_bv(address);
         let table = &self.roms[rom.index()];
         let (base, len) = (table.base, table.len() as u64);
-        if len < u64::from(bytes) || base > mask64(aw) {
+        // A read wider than the address space always wraps around.
+        let span = u64::from(bytes) - 1;
+        if len < u64::from(bytes) || base > mask64(aw) || span > mask64(aw) {
             return self.ff();
         }
-        let last = (base + (len - u64::from(bytes))).min(mask64(aw).saturating_sub(u64::from(bytes) - 1));
+        let last = base.saturating_add(len - u64::from(bytes)).min(mask64(aw) - span);
         if last < base {
             return self.ff();
         }

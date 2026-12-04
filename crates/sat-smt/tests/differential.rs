@@ -1014,6 +1014,28 @@ fn rom_reads_agree_with_brute_force_in_every_mode() {
 }
 
 #[test]
+fn rom_bounds_exclude_reads_that_wrap_the_address_space() {
+    // Reads wider than, or running past the top of, a narrow address space wrap.
+    for aw in [1u32, 2, 3, 8] {
+        let top = (1u64 << aw) - 1;
+        for base in [0, top.saturating_sub(2), top] {
+            let table = RomTable::new(base, vec![7u8; 12]);
+            for size in 1..=8u32 {
+                let mut s = Solver::new();
+                let rom = s.add_rom(table.clone());
+                for a in 0..=top {
+                    let at = s.bv_u64(a, aw);
+                    let inside = s.rom_in_bounds(rom, at, size);
+                    let end = a + u64::from(size) - 1;
+                    let want = a >= base && end <= top && end < base + 12;
+                    assert_eq!(s.bool_value(inside), Some(want), "aw {aw} base {base} size {size} at {a}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_table_reads_resolve_lazily() {
     // A 4 KiB table read at a 16-bit index: no mux, a handful of refinements.
     let bytes: Vec<u8> = (0..4096u32).map(|i| ((i * 37) >> 3) as u8).collect();

@@ -110,6 +110,15 @@ fn errors_are_reported_not_answered() {
         "(get-model)",
         "(assert ((_ extract 8 0) #x01))",
         "(declare-fun f ((Array (_ BitVec 8) (_ BitVec 8))) Bool)",
+        // Definitions are elaborated and sort-checked where they are defined.
+        "(define-fun f ((p Bool)) Bool (f p)) (assert (f true))",
+        "(define-fun f ((p Bool)) Bool (not #b0))",
+        // A symbol in scope is never redeclared or shadowed.
+        "(declare-const x Bool) (push 1) (declare-const x Bool)",
+        "(declare-const x Bool) (define-fun x () Bool true)",
+        "(declare-const |true| Bool)",
+        "(declare-fun f (Bool) Bool) (assert (let ((f false)) (f false)))",
+        "(set-option :global-declarations true)",
     ] {
         let mut d = Driver::new(Config::default());
         let mut out = Vec::new();
@@ -130,6 +139,53 @@ fn get_model_prints_declared_constants() {
     ");
     assert!(out.contains("(define-fun x () (_ BitVec 6) #b000101)"), "{out}");
     assert!(out.contains("(define-fun p () Bool true)"), "{out}");
+    // Unconstrained constants still get a value.
+    let out = run("(declare-const p Bool) (declare-const q (_ BitVec 4)) (check-sat) (get-model)");
+    assert!(out.contains("(define-fun p () Bool ") && out.contains("(define-fun q () (_ BitVec 4) "), "{out}");
+}
+
+#[test]
+fn definitions_bind_their_symbols_where_they_are_defined() {
+    let out = run(r"
+        (declare-const x Bool)
+        (define-fun f ((u Bool)) Bool (and u x))
+        (declare-const y Bool)
+        (define-fun g ((y Bool)) Bool (not y))
+        (push 1)
+        (assert (f true))
+        (assert (not x))
+        (check-sat)
+        (pop 1)
+        (assert y)
+        (assert (g false))
+        (check-sat)
+    ");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["unsat", "sat"], "{out}");
+}
+
+#[test]
+fn domain_only_constants_take_a_member_of_their_domain() {
+    // Odd and at least 2: the interval's low end (2) is not a member.
+    let out = run(r"
+        (declare-const x (_ BitVec 3))
+        (assert (= (bvand x #b001) #b001))
+        (assert (bvuge x #b010))
+        (check-sat)
+        (get-value (x))
+    ");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["sat", "((x #b011))"], "{out}");
+}
+
+#[test]
+fn lemmas_found_at_the_refinement_limit_serve_later_checks() {
+    let config = Config { max_refinements: 0, exhaustive_limit: 0, ..Config::default() };
+    let script = "(declare-fun f ((_ BitVec 2)) Bool) (declare-const x (_ BitVec 2)) (declare-const y (_ BitVec 2))
+        (assert (f x)) (assert (not (f y))) (assert (= x y)) (check-sat) (check-sat)";
+    let (_, results) = run_script(script, config).expect("runs");
+    assert!(
+        matches!(results[..], [SolveResult::Unknown(sat_smt::Reason::RefinementLimit), SolveResult::Unsat(_)]),
+        "{results:?}"
+    );
 }
 
 #[test]

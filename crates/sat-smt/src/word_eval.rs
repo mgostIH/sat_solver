@@ -309,7 +309,7 @@ impl WordEvaluator for CpuWordEvaluator {
     }
 
     fn search(&mut self, program: &Program, domains: &[Vec<u64>]) -> WordSearch {
-        let points: u128 = domains.iter().map(|d| d.len() as u128).product();
+        let points = domains.iter().fold(1u128, |p, d| p.saturating_mul(d.len() as u128));
         if domains.iter().any(Vec::is_empty) {
             return WordSearch::Exhausted { points: 0 };
         }
