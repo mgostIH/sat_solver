@@ -1,6 +1,7 @@
 //! Immutable byte-backed tables (`RomTable`) for first-class read-only memory.
 
 use crate::bv::{BvVal, mask64};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Byte order of a multi-byte table read.
@@ -63,6 +64,23 @@ impl RomTable {
                 .checked_sub(self.base)
                 .and_then(|offset| offset.checked_add(u64::from(size)))
                 .is_some_and(|end| end <= self.bytes.len() as u64)
+    }
+
+    /// The `addr_width`-bit addresses at which a `size`-byte read covers a table byte,
+    /// in increasing order; every other address reads zero. `None` when there are more
+    /// than `limit`.
+    pub fn touching(&self, size: u32, addr_width: u32, limit: u64) -> Option<Vec<u64>> {
+        let mask = mask64(addr_width);
+        let mut out = BTreeSet::new();
+        for offset in 0..self.bytes.len() as u64 {
+            // Table bytes past the end of the address space are never read.
+            let Some(at) = self.base.checked_add(offset).filter(|&at| at <= mask) else { break };
+            out.extend((0..u64::from(size)).map(|k| at.wrapping_sub(k) & mask));
+            if out.len() as u64 > limit {
+                return None;
+            }
+        }
+        Some(out.into_iter().collect())
     }
 
     /// A read of at most 8 bytes, following the type-level read semantics.

@@ -442,3 +442,28 @@ fn retired_lazy_divisions_keep_model_entries_consistent() {
     let r = s.check_sat();
     assert!(matches!(r, SolveResult::Sat(_)), "{r:?}");
 }
+
+#[test]
+fn congruence_lemmas_that_simplify_away_still_make_progress() {
+    // The first candidate gives the remainder `d` the raw value 3, which no remainder by
+    // 2 or 3 takes, so the congruence lemma between `d / v` and `3 / v` simplifies to true.
+    let cdcl = sat_cdcl::Config { initial_phase: true, ..sat_cdcl::Config::baseline() };
+    let mut s = Solver::with_config(Config { cdcl, max_refinements: 0, ..engine(2) });
+    let (x, v) = (s.declare_bv("x", 2), s.declare_bv("v", 2));
+    let c = s.declare_bool("c");
+    let (zero, two, three) = (s.bv_zero(2), s.bv_u64(2, 2), s.bv_u64(3, 2));
+    let divisor = s.ite(c, two, three);
+    let d = s.bvurem(x, divisor);
+    let u = s.bvudiv(d, v);
+    let t = s.bvudiv(three, v);
+    let (u0, t3) = (s.eq(u, zero), s.eq(t, three));
+    s.push();
+    s.assert(u0);
+    s.assert(t3);
+    let r = s.check_sat();
+    assert!(!matches!(r, SolveResult::Unsat(_)), "{r:?}");
+    // The same candidate again, now outside the current roots.
+    s.pop(1);
+    let r = s.check_sat();
+    assert!(matches!(r, SolveResult::Sat(_)), "{r:?}");
+}

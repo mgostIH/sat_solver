@@ -146,6 +146,8 @@ pub struct Stats {
 struct Engine {
     blaster: Blaster<CdclSink>,
     theory: Theory,
+    /// Lazy division pairs that already have a congruence lemma (see [`refine_divisions`]).
+    congruent: FxMap<(Term, Term), ()>,
 }
 
 /// One eliminated variable: `var` is recovered from the fresh `fresh` and the model.
@@ -682,7 +684,11 @@ impl Solver {
                 config.rom_inline_limit,
             );
             blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
-            Engine { blaster, theory: Theory::new(config.rom_group_after, config.rom_group_domain) }
+            Engine {
+                blaster,
+                theory: Theory::new(config.rom_group_after, config.rom_group_domain),
+                congruent: FxMap::default(),
+            }
         })
     }
 
@@ -912,8 +918,10 @@ fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(),
 /// term with a wrong value gets its divider. Terms of earlier checks are refined too:
 /// their values still key array and function entries of the model. Returns `None` when
 /// nothing was added, otherwise whether a term below `roots` was involved (only those
-/// rounds count against the refinement limit); each addition excludes the current
-/// assignment.
+/// rounds count against the refinement limit). Each pair gets at most one lemma, and a
+/// round without a new one encodes dividers (a lemma that simplifies to true, or one
+/// the raw values of other lazy terms satisfy, need not exclude the assignment), so
+/// every round adds a pair or a divider and the refinement loop ends.
 fn refine_divisions(
     terms: &mut Terms,
     engine: &mut Engine,
@@ -960,17 +968,23 @@ fn refine_divisions(
     }
     let cone = cone.get_or_insert_with(|| terms.topological(roots).into_iter().map(|t| (t, ())).collect());
     let current = |t: &Term| cone.contains_key(t);
-    if !congruent.is_empty() {
-        let charged = congruent.iter().any(|(u, t)| current(u) || current(t));
-        let mut lemmas = Vec::with_capacity(congruent.len());
-        for (u, t) in congruent {
-            let (ua, ub, ta, tb) = (terms.arg(u, 0), terms.arg(u, 1), terms.arg(t, 0), terms.arg(t, 1));
-            let same_a = terms.eq(ua, ta);
-            let same_b = terms.eq(ub, tb);
-            let same_args = terms.and2(same_a, same_b);
-            let same = terms.eq(u, t);
-            lemmas.push(terms.implies(same_args, same));
+    let fresh: Vec<(Term, Term)> =
+        congruent.into_iter().filter(|&pair| engine.congruent.insert(pair, ()).is_none()).collect();
+    let mut lemmas = Vec::with_capacity(fresh.len());
+    let mut charged = false;
+    for &(u, t) in &fresh {
+        let (ua, ub, ta, tb) = (terms.arg(u, 0), terms.arg(u, 1), terms.arg(t, 0), terms.arg(t, 1));
+        let same_a = terms.eq(ua, ta);
+        let same_b = terms.eq(ub, tb);
+        let same_args = terms.and2(same_a, same_b);
+        let same = terms.eq(u, t);
+        let lemma = terms.implies(same_args, same);
+        if terms.bool_value(lemma) != Some(true) {
+            charged |= current(&u) || current(&t);
+            lemmas.push(lemma);
         }
+    }
+    if !lemmas.is_empty() {
         stats.div_congruence_lemmas += lemmas.len() as u64;
         add_lemmas(terms, engine, &lemmas)?;
         return Ok(Some(charged));

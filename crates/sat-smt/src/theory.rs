@@ -579,7 +579,8 @@ impl Theory {
                 }
             }
         }
-        // ROM reads: the whole address domain, grouped by value.
+        // ROM reads: the whole address domain grouped by value, or, for a larger domain,
+        // the addresses whose bytes touch the table (all other addresses read zero).
         for &r in &blaster.lazy_roms {
             if self.rom_grouped.contains_key(&r) {
                 continue;
@@ -587,12 +588,19 @@ impl Theory {
             let Kind::RomRead { rom, bytes, endian } = terms.kind(r) else { continue };
             let addr = terms.arg(r, 0);
             let aw = terms.width(addr);
-            let addrs = terms.raw_domain(addr).values(aw, rom_limit)?;
             let table = terms.rom(rom).clone();
+            let (addrs, rest_zero) = match terms.raw_domain(addr).values(aw, rom_limit) {
+                Some(addrs) => (addrs, false),
+                None => (table.touching(bytes, aw, rom_limit)?, true),
+            };
             let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for x in addrs {
                 groups.entry(table.read_u64(x, bytes, endian, aw)).or_default().push(x);
             }
+            if rest_zero {
+                groups.remove(&0);
+            }
+            let mut nonzero = Vec::new();
             for (value, members) in groups {
                 let hits: Vec<Term> = members
                     .iter()
@@ -602,8 +610,19 @@ impl Theory {
                     })
                     .collect();
                 let premise = terms.or(&hits);
+                if rest_zero {
+                    nonzero.push(premise);
+                }
                 let v = terms.bv_u64(value, 8 * bytes);
                 let conclusion = terms.eq(r, v);
+                let lemma = terms.implies(premise, conclusion);
+                self.stats.rom_lemmas += u64::from(self.push(&mut out, lemma, terms));
+            }
+            if rest_zero {
+                let any = terms.or(&nonzero);
+                let premise = terms.not(any);
+                let zero = terms.bv_u64(0, 8 * bytes);
+                let conclusion = terms.eq(r, zero);
                 let lemma = terms.implies(premise, conclusion);
                 self.stats.rom_lemmas += u64::from(self.push(&mut out, lemma, terms));
             }

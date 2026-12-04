@@ -1672,3 +1672,49 @@ fn static_index_disequalities_hold_concretely() {
     }
     assert!(proved > 100, "only {proved} pairs decided");
 }
+
+#[test]
+fn offset_differences_through_deep_ite_chains_give_up_early() {
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", 8);
+    let one = s.bv_u64(1, 8);
+    let mut a = s.bvadd(x, one);
+    for k in 0..100_000 {
+        let c = s.declare_bool(&format!("c{k}"));
+        a = s.ite(c, a, x);
+    }
+    let gap = s.bvsub(a, x);
+    assert!(s.bv_value(gap).is_none());
+}
+
+#[test]
+fn certified_rom_reads_beyond_the_domain_limit_cover_the_table() {
+    // A one-byte table at the top of the address space read at a 64-bit address whose
+    // domain is unbounded: the eager encoding needs only the table's addresses.
+    let build = |expected: u64| {
+        let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+        let rom = s.add_rom(RomTable::new(u64::MAX, vec![1u8]));
+        let a = s.declare_bv("a", 64);
+        let read = s.rom_read(rom, a, 1, Endian::Little);
+        let want = s.bv_u64(expected, 8);
+        let same = s.eq(read, want);
+        s.assert(same);
+        (s, a)
+    };
+    for (expected, sat) in [(1, true), (0, true), (2, false)] {
+        let (mut s, a) = build(expected);
+        let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+        let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+        cdcl.add_cnf(cert.cnf());
+        let status = cdcl.solve();
+        assert_eq!(status == sat_types::Status::Sat, sat, "{expected}: {status:?}");
+        if sat {
+            let bits: Vec<bool> = (0..cert.cnf().num_vars())
+                .map(|k| cdcl.model_value(sat_types::Var::from_index(k).positive()) == Some(true))
+                .collect();
+            let model = s.certified_model(&cert, &bits).expect("validated model");
+            let at = model.eval_bv(&s, a).expect("address value");
+            assert_eq!(at.to_u64() == Some(u64::MAX), expected == 1, "{at:?}");
+        }
+    }
+}
