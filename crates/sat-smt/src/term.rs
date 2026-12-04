@@ -182,6 +182,10 @@ enum Slot {
 /// Largest address domain whose table values are scanned for a read's known bits.
 const ROM_SCAN_LIMIT: u64 = 4096;
 
+/// Most leaf combinations an operation over ite trees of constants is folded into
+/// (see `Terms::lift2`).
+const LIFT_LEAVES: usize = 16;
+
 /// The term store and builder.
 #[derive(Default)]
 pub struct Terms {
@@ -683,6 +687,9 @@ impl Terms {
             let r = x == y;
             return self.bool_val(r);
         }
+        if let Some(t) = self.lift2(a, b, &|s, x, y| s.bool_val(x == y)) {
+            return t;
+        }
         if w <= 64
             && let Some(r) = domain::eq(&self.domains[a.index()], &self.domains[b.index()])
         {
@@ -716,18 +723,6 @@ impl Terms {
                     let eh = self.bv_eq(hi, ch, w - lw);
                     let el = self.bv_eq(lo, cl, lw);
                     return self.and2(eh, el);
-                }
-                Kind::Ite => {
-                    let (cond, t, e) = (self.arg(a, 0), self.arg(a, 1), self.arg(a, 2));
-                    if let (Some(tv), Some(ev)) = (self.bv_value(t), self.bv_value(e)) {
-                        let (tm, em) = (*tv == c, *ev == c);
-                        return match (tm, em) {
-                            (true, true) => self.tt(),
-                            (false, false) => self.ff(),
-                            (true, false) => cond,
-                            (false, true) => self.not(cond),
-                        };
-                    }
                 }
                 _ => {}
             }
@@ -765,9 +760,75 @@ impl Terms {
     }
 
     fn fold2(&mut self, a: Term, b: Term, f: impl Fn(&BvVal, &BvVal) -> BvVal) -> Option<Term> {
-        let (x, y) = (self.bv_value(a)?, self.bv_value(b)?);
-        let v = f(x, y);
-        Some(self.bv(v))
+        if let (Some(x), Some(y)) = (self.bv_value(a), self.bv_value(b)) {
+            let v = f(x, y);
+            return Some(self.bv(v));
+        }
+        self.lift2(a, b, &|s, x, y| s.bv(f(x, y)))
+    }
+
+    /// Leaves of `t` as an ite tree over bit-vector constants (a constant is one leaf),
+    /// if there are at most `limit`.
+    fn const_tree_leaves(&self, t: Term, limit: usize) -> Option<usize> {
+        if self.bv_value(t).is_some() {
+            return Some(1);
+        }
+        if self.kind(t) != Kind::Ite || limit < 2 {
+            return None;
+        }
+        let then = self.const_tree_leaves(self.arg(t, 1), limit - 1)?;
+        let other = self.const_tree_leaves(self.arg(t, 2), limit - then)?;
+        Some(then + other)
+    }
+
+    /// `f` applied leaf by leaf to operands that are constants or ite trees of constants,
+    /// at least one a tree: the ite tree of the results. Folds per branch what folds on
+    /// each branch alone, e.g. `ite(c, 5, 7) * ite(c, 9, 11)` to `ite(c, 45, 77)`.
+    fn lift2(&mut self, a: Term, b: Term, f: &dyn Fn(&mut Terms, &BvVal, &BvVal) -> Term) -> Option<Term> {
+        if self.kind(a) != Kind::Ite && self.kind(b) != Kind::Ite {
+            return None;
+        }
+        let leaves = self.const_tree_leaves(a, LIFT_LEAVES)?;
+        self.const_tree_leaves(b, LIFT_LEAVES / leaves)?;
+        Some(self.lift2_tree(a, b, f))
+    }
+
+    fn lift2_tree(&mut self, a: Term, b: Term, f: &dyn Fn(&mut Terms, &BvVal, &BvVal) -> Term) -> Term {
+        if let (Some(x), Some(y)) = (self.bv_value(a), self.bv_value(b)) {
+            let (x, y) = (x.clone(), y.clone());
+            return f(self, &x, &y);
+        }
+        let c = if self.kind(a) == Kind::Ite { self.arg(a, 0) } else { self.arg(b, 0) };
+        let (a_then, a_else) = self.cofactors(a, c);
+        let (b_then, b_else) = self.cofactors(b, c);
+        let then = self.lift2_tree(a_then, b_then, f);
+        let other = self.lift2_tree(a_else, b_else, f);
+        self.ite(c, then, other)
+    }
+
+    /// `t` when `c` holds and when it does not, as far as `t` branches on `c` itself.
+    fn cofactors(&self, t: Term, c: Term) -> (Term, Term) {
+        if self.kind(t) == Kind::Ite && self.arg(t, 0) == c { (self.arg(t, 1), self.arg(t, 2)) } else { (t, t) }
+    }
+
+    /// `f` applied to each leaf of an ite tree of constants (see [`Terms::lift2`]).
+    fn lift1(&mut self, a: Term, f: &dyn Fn(&mut Terms, &BvVal) -> Term) -> Option<Term> {
+        if self.kind(a) != Kind::Ite {
+            return None;
+        }
+        self.const_tree_leaves(a, LIFT_LEAVES)?;
+        Some(self.lift1_tree(a, f))
+    }
+
+    fn lift1_tree(&mut self, a: Term, f: &dyn Fn(&mut Terms, &BvVal) -> Term) -> Term {
+        if let Some(x) = self.bv_value(a) {
+            let x = x.clone();
+            return f(self, &x);
+        }
+        let (c, t, e) = (self.arg(a, 0), self.arg(a, 1), self.arg(a, 2));
+        let then = self.lift1_tree(t, f);
+        let other = self.lift1_tree(e, f);
+        self.ite(c, then, other)
     }
 
     /// Commutative operands: constants second, otherwise by id.
@@ -785,6 +846,9 @@ impl Terms {
         if let Some(v) = self.konst(a) {
             return self.bv(v.not());
         }
+        if let Some(t) = self.lift1(a, &|s, x| s.bv(x.not())) {
+            return t;
+        }
         if self.kind(a) == Kind::BvNot {
             return self.arg(a, 0);
         }
@@ -795,6 +859,9 @@ impl Terms {
         let w = self.expect_bv(a);
         if let Some(v) = self.konst(a) {
             return self.bv(v.neg());
+        }
+        if let Some(t) = self.lift1(a, &|s, x| s.bv(x.neg())) {
+            return t;
         }
         if self.kind(a) == Kind::BvNeg {
             return self.arg(a, 0);
@@ -1284,6 +1351,9 @@ impl Terms {
             let r = x.ult(y);
             return self.bool_val(r);
         }
+        if let Some(t) = self.lift2(a, b, &|s, x, y| s.bool_val(x.ult(y))) {
+            return t;
+        }
         if a == b {
             return self.ff();
         }
@@ -1324,6 +1394,9 @@ impl Terms {
             let r = x.slt(y);
             return self.bool_val(r);
         }
+        if let Some(t) = self.lift2(a, b, &|s, x, y| s.bool_val(x.slt(y))) {
+            return t;
+        }
         if a == b {
             return self.ff();
         }
@@ -1361,6 +1434,9 @@ impl Terms {
         }
         if let Some(v) = self.konst(a) {
             return self.bv(v.extract(hi, lo));
+        }
+        if let Some(t) = self.lift1(a, &|s, x| s.bv(x.extract(hi, lo))) {
+            return t;
         }
         let width = hi - lo + 1;
         match self.kind(a) {
@@ -1451,6 +1527,9 @@ impl Terms {
             let v = x.concat(y);
             return self.bv(v);
         }
+        if let Some(t) = self.lift2(high, low, &|s, x, y| s.bv(x.concat(y))) {
+            return t;
+        }
         // Adjacent slices of one term rejoin.
         if let (Kind::Extract { hi: h1, lo: l1 }, Kind::Extract { hi: h2, lo: l2 }) = (self.kind(high), self.kind(low))
             && self.arg(high, 0) == self.arg(low, 0)
@@ -1529,6 +1608,9 @@ impl Terms {
         }
         if let Some(v) = self.konst(a) {
             return self.bv(v.sign_extend(extra));
+        }
+        if let Some(t) = self.lift1(a, &|s, x| s.bv(x.sign_extend(extra))) {
+            return t;
         }
         if let Kind::SignExt(k) = self.kind(a) {
             let x = self.arg(a, 0);

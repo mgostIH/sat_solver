@@ -483,6 +483,58 @@ fn every_operation_agrees_with_the_reference_on_fixed_inputs() {
     }
 }
 
+/// Operands that are ite trees of constants fold per branch: each branch of the result
+/// is the reference value of the expression on that branch's constants.
+#[test]
+fn operations_over_ite_trees_of_constants_fold_per_branch() {
+    let mut rng = Rng::new(0x17e_f01d);
+    for &w in &[1u32, 8, 32, 128] {
+        let widths = vec![w, w, 8];
+        let mut s = Solver::with_config(blasting());
+        let (c0, c1) = (s.declare_bool("c0"), s.declare_bool("c1"));
+        for _ in 0..60 {
+            let e = {
+                let mut g = Gen { rng: &mut rng, widths: widths.clone(), bools: 0 };
+                g.expr(w, 3)
+            };
+            // Leaves of `ite(c0, k0, ite(c1, k1, k2))` per variable.
+            let leaves: Vec<[u128; 3]> = widths
+                .iter()
+                .map(|&vw| {
+                    let mut g = Gen { rng: &mut rng, widths: widths.clone(), bools: 0 };
+                    [g.corner(vw), g.corner(vw), g.corner(vw)]
+                })
+                .collect();
+            let trees: Vec<Term> = leaves
+                .iter()
+                .zip(&widths)
+                .map(|(k, &vw)| {
+                    let [k0, k1, k2] = k.map(|v| s.bv(big(v, vw)));
+                    let inner = s.ite(c1, k1, k2);
+                    s.ite(c0, k0, inner)
+                })
+                .collect();
+            let t = term(&mut s, &e, &trees, &[]);
+            for (b0, b1, leaf) in [(true, true, 0), (true, false, 0), (false, true, 1), (false, false, 2)] {
+                let values: Vec<u128> = leaves.iter().map(|k| k[leaf]).collect();
+                let expected = eval(&e, &Env { bv: &values, widths: &widths, bools: &[] });
+                let (v0, v1) = (s.bool_val(b0), s.bool_val(b1));
+                let branch = s.substitute_pairs(&[t], &[(c0, v0), (c1, v1)])[0];
+                assert_eq!(s.bv_value(branch), Some(&big(expected, w)), "{e:?} on {values:?}");
+            }
+        }
+    }
+    // A guard that holds on every branch is decided without search.
+    let mut s = Solver::new();
+    let c = s.declare_bool("c");
+    let [five, seven, nine, eleven, target] = [5, 7, 9, 11, 55].map(|v| s.bv_u64(v, 8));
+    let (a, b) = (s.ite(c, five, seven), s.ite(c, nine, eleven));
+    let product = s.bvmul(a, b);
+    let hit = s.eq(product, target);
+    assert_eq!(s.bool_value(hit), Some(false));
+    assert_eq!(s.bv_value(product), None);
+}
+
 #[test]
 fn corner_cases_at_every_width_including_129_bits() {
     for &w in &[1u32, 7, 8, 16, 32, 64, 128, 129] {
