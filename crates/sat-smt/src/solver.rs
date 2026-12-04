@@ -18,6 +18,7 @@ use crate::theory::{Assignment, Theory, TheoryStats, word_value};
 use crate::word_eval::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
 use sat_types::{Cnf, Status};
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::ops::{Deref, DerefMut};
 
 /// Solver parameters. All limits are deterministic.
@@ -40,6 +41,11 @@ pub struct Config {
     /// Replace operations with a single-use, otherwise unconstrained operand by fresh
     /// variables (models are reconstructed).
     pub eliminate_unconstrained: bool,
+    /// Division and remainder terms at least this wide with a non-constant divisor start
+    /// as fresh bits in the incremental engine: congruent pairs get lemmas and the
+    /// divider is encoded only once a candidate model contradicts the term. The
+    /// certified CNF always encodes dividers eagerly. `u32::MAX` disables it.
+    pub lazy_division_width: u32,
     /// Configuration of the CDCL core.
     pub cdcl: sat_cdcl::Config,
 }
@@ -55,6 +61,7 @@ impl Default for Config {
             rom_group_after: 32,
             rom_group_domain: 512,
             eliminate_unconstrained: true,
+            lazy_division_width: 32,
             cdcl: sat_cdcl::Config::default(),
         }
     }
@@ -129,6 +136,10 @@ pub struct Stats {
     pub cdcl_ticks: u64,
     pub conflicts: u64,
     pub eliminated: u64,
+    /// Lazy division terms whose divider was encoded after a contradicting model.
+    pub div_refinements: u64,
+    /// Congruence lemmas between lazy division terms.
+    pub div_congruence_lemmas: u64,
     pub theory: TheoryStats,
 }
 
@@ -664,13 +675,14 @@ impl Solver {
 
     fn engine(&mut self) -> &mut Engine {
         let config = &self.config;
-        self.engine.get_or_insert_with(|| Engine {
-            blaster: Blaster::new(
+        self.engine.get_or_insert_with(|| {
+            let mut blaster = Blaster::new(
                 CdclSink::new(sat_cdcl::Solver::new(config.cdcl.clone())),
                 config.gate_limit,
                 config.rom_inline_limit,
-            ),
-            theory: Theory::new(config.rom_group_after, config.rom_group_domain),
+            );
+            blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
+            Engine { blaster, theory: Theory::new(config.rom_group_after, config.rom_group_domain) }
         })
     }
 
@@ -715,6 +727,18 @@ impl Solver {
                 Status::Unsat => break SolveResult::Unsat(UnsatCert::SmtUnsat),
                 Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
                 Status::Sat => {}
+            }
+            match refine_divisions(terms, engine, &mut self.stats) {
+                Err(reason) => break SolveResult::Unknown(reason),
+                Ok(true) => {
+                    refinements += 1;
+                    self.stats.refinements += 1;
+                    if refinements > max_refinements {
+                        break SolveResult::Unknown(Reason::RefinementLimit);
+                    }
+                    continue;
+                }
+                Ok(false) => {}
             }
             let lemmas = engine.theory.check(terms, &engine.blaster, &engine.blaster.sink.solver);
             let incomplete = engine.theory.incomplete.take();
@@ -876,6 +900,70 @@ fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(),
         engine.blaster.sink.add_clause(&[lit]);
     }
     Ok(())
+}
+
+/// Lazy division terms the current assignment contradicts. Equal operations on equal
+/// operand values with different results get congruence lemmas first, which settle
+/// queries whose sides divide equal values without encoding a divider; otherwise every
+/// term with a wrong value gets its divider. Returns whether anything was added; each
+/// addition excludes the current assignment.
+fn refine_divisions(terms: &mut Terms, engine: &mut Engine, stats: &mut Stats) -> Result<bool, Reason> {
+    if engine.blaster.lazy_divs.is_empty() {
+        return Ok(false);
+    }
+    let blaster = &engine.blaster;
+    let assignment = &blaster.sink.solver;
+    let mut first: FxMap<(Kind, BvVal, BvVal), (Term, BvVal)> = FxMap::default();
+    let mut congruent = Vec::new();
+    let mut wrong = Vec::new();
+    for &t in &blaster.lazy_divs {
+        let x = word_value(blaster, assignment, terms.arg(t, 0));
+        let y = word_value(blaster, assignment, terms.arg(t, 1));
+        let value = word_value(blaster, assignment, t);
+        let kind = terms.kind(t);
+        let exact = match kind {
+            Kind::BvUdiv => x.udiv(&y),
+            Kind::BvUrem => x.urem(&y),
+            Kind::BvSdiv => x.sdiv(&y),
+            Kind::BvSrem => x.srem(&y),
+            _ => x.smod(&y),
+        };
+        if exact != value {
+            wrong.push(t);
+        }
+        match first.entry((kind, x, y)) {
+            Entry::Occupied(seen) => {
+                if seen.get().1 != value {
+                    congruent.push((seen.get().0, t));
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert((t, value));
+            }
+        }
+    }
+    if !congruent.is_empty() {
+        let mut lemmas = Vec::with_capacity(congruent.len());
+        for (u, t) in congruent {
+            let (ua, ub, ta, tb) = (terms.arg(u, 0), terms.arg(u, 1), terms.arg(t, 0), terms.arg(t, 1));
+            let same_a = terms.eq(ua, ta);
+            let same_b = terms.eq(ub, tb);
+            let same_args = terms.and2(same_a, same_b);
+            let same = terms.eq(u, t);
+            lemmas.push(terms.implies(same_args, same));
+        }
+        stats.div_congruence_lemmas += lemmas.len() as u64;
+        add_lemmas(terms, engine, &lemmas)?;
+        return Ok(true);
+    }
+    if wrong.is_empty() {
+        return Ok(false);
+    }
+    stats.div_refinements += wrong.len() as u64;
+    for t in wrong {
+        engine.blaster.refine_division(terms, t).map_err(|GateLimit| Reason::GateLimit)?;
+    }
+    Ok(true)
 }
 
 /// The model of the blasted terms under a propositional assignment.

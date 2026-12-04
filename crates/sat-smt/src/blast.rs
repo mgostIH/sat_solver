@@ -77,6 +77,9 @@ pub(crate) struct GateLimit;
 
 const NONE: u32 = u32::MAX;
 
+/// Two words: a divider's operands or its quotient and remainder.
+type WordPair = (Vec<Lit>, Vec<Lit>);
+
 pub(crate) struct Blaster<S> {
     pub sink: S,
     t: Lit,
@@ -99,6 +102,14 @@ pub(crate) struct Blaster<S> {
     /// Index terms of every store below a blasted read or array equality.
     pub store_indices: Vec<Term>,
     arrays_seen: FxMap<Term, ()>,
+    /// Divider outputs by operand bits: `bvudiv` and `bvurem` (and the signed operations,
+    /// through their absolute values) on equal operands share one divider.
+    divs: FxMap<WordPair, WordPair>,
+    /// Division terms at least this wide with a non-constant divisor get fresh result
+    /// bits; [`Blaster::refine_division`] adds the divider when a model contradicts them.
+    pub lazy_div_width: usize,
+    /// Division terms with fresh result bits whose divider is not encoded yet.
+    pub lazy_divs: Vec<Term>,
 }
 
 impl<S: Sink> Blaster<S> {
@@ -122,6 +133,9 @@ impl<S: Sink> Blaster<S> {
             lazy_roms: Vec::new(),
             array_eqs: Vec::new(),
             rom_inline_limit,
+            divs: FxMap::default(),
+            lazy_div_width: usize::MAX,
+            lazy_divs: Vec::new(),
         }
     }
 
@@ -398,24 +412,106 @@ impl<S: Sink> Blaster<S> {
         acc
     }
 
-    /// Restoring division: `(quotient, remainder)`, with `(~0, a)` for a zero divisor.
+    /// Leading bits of `v` that are the constant `false`.
+    fn leading_zeros(&self, v: &[Lit]) -> usize {
+        v.iter().rev().take_while(|&&l| self.as_const(l) == Some(false)).count()
+    }
+
+    fn is_zero(&mut self, v: &[Lit]) -> Lit {
+        let negated: Vec<Lit> = v.iter().map(|&l| !l).collect();
+        self.and_all(&negated)
+    }
+
+    /// Quotient and remainder, with `(~0, a)` for a zero divisor.
     fn udivrem(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let key = (a.to_vec(), d.to_vec());
+        if let Some(done) = self.divs.get(&key) {
+            return done.clone();
+        }
+        let done = self.udivrem_significant(a, d);
+        self.divs.insert(key, done.clone());
+        done
+    }
+
+    /// Divides on the dividend's significant bits: with `a < 2^m`, a divisor with a set
+    /// bit at or above `m` exceeds `a` (quotient 0, remainder `a`); otherwise both fit in
+    /// `m` bits. The quotient's bits from `m` up are set exactly for a zero divisor.
+    fn udivrem_significant(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
         let n = a.len();
+        let m = n - self.leading_zeros(a);
+        if m == n {
+            return self.udivrem_low(a, d);
+        }
+        let above = self.or_all(&d[m..]);
+        if self.as_const(above) == Some(true) {
+            return (vec![!self.t; n], a.to_vec());
+        }
+        let zero = self.is_zero(d);
+        let (q_low, r_low) = self.udivrem_low(&a[..m], &d[..m]);
+        let mut q: Vec<Lit> = q_low.iter().map(|&l| self.and(!above, l)).collect();
+        q.resize(n, zero);
+        let mut r: Vec<Lit> = (0..m).map(|j| self.ite(above, a[j], r_low[j])).collect();
+        r.resize(n, !self.t);
+        (q, r)
+    }
+
+    /// A constant divisor with at least two set bits gets the relational encoding, any
+    /// other divisor the restoring rows.
+    fn udivrem_low(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let constant = d.iter().all(|&l| self.as_const(l).is_some());
+        if constant && d.iter().filter(|&&l| self.as_const(l) == Some(true)).count() >= 2 {
+            self.udivrem_by_constant(a, d)
+        } else {
+            self.udivrem_rows(a, d)
+        }
+    }
+
+    /// Fresh `q` and `r` constrained by `q * d + r = a` and `r < d`, which have exactly
+    /// one solution for a constant `d > 1`. With `d < 2^s`, `r` has `s` bits and `q`
+    /// `n - s + 1`; the sum is formed in `n + 2` bits, where it cannot wrap around.
+    fn udivrem_by_constant(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let n = a.len();
+        let s = n - self.leading_zeros(d);
+        let mut q: Vec<Lit> = (0..n - s + 1).map(|_| self.fresh()).collect();
+        q.resize(n, !self.t);
+        let mut r: Vec<Lit> = (0..s).map(|_| self.fresh()).collect();
+        r.resize(n, !self.t);
+        let zero = !self.t;
+        let wide = |v: &[Lit]| -> Vec<Lit> { v.iter().copied().chain(std::iter::repeat(zero)).take(n + 2).collect() };
+        let product = self.mul(&wide(&q), &wide(d));
+        let sum = self.add(&product, &wide(&r));
+        let exact = self.equal(&sum, &wide(a));
+        let below = self.less(&r[..s], &d[..s], false, false);
+        self.sink.add_clause(&[exact]);
+        self.sink.add_clause(&[below]);
+        (q, r)
+    }
+
+    /// Restoring division whose rows are at most `s + 1` bits wide, where `d < 2^s`:
+    /// after a row the partial remainder is below a nonzero divisor, so its bits from `s`
+    /// up are zero. A zero divisor takes every row (quotient `~0`) and leaves the
+    /// dividend in place, except the bits from `s` up, which are restored at the end.
+    fn udivrem_rows(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let n = a.len();
+        let s = n - self.leading_zeros(d);
+        if s == 0 {
+            return (vec![self.t; n], a.to_vec());
+        }
         let mut quotient = vec![!self.t; n];
         let mut rem = a.to_vec();
-        // upper_nonzero[k]: some divisor bit at index >= n - k is set.
-        let mut upper = vec![!self.t; n + 1];
-        for k in 1..=n {
-            upper[k] = self.or(upper[k - 1], d[n - k]);
+        // upper[k]: some divisor bit at index k or above is set.
+        let mut upper = vec![!self.t; s + 1];
+        for k in (0..s).rev() {
+            upper[k] = self.or(upper[k + 1], d[k]);
         }
         for i in (0..n).rev() {
-            // The partial remainder is rem[i..]; the divisor fits only if its bits at and
-            // above n - i are zero.
-            let high = upper[i];
+            // The partial remainder is rem[i..i + width]; the bits above are zero. The
+            // divisor fits only if its bits from `width` up are zero.
+            let width = (n - i).min(s + 1);
+            let high = upper[width.min(s)];
             if self.as_const(high) == Some(true) {
                 continue;
             }
-            let width = n - i;
             let mut borrow = !self.t;
             let mut diff = Vec::with_capacity(width);
             for j in 0..width {
@@ -429,17 +525,77 @@ impl<S: Sink> Blaster<S> {
             for j in 0..width {
                 rem[i + j] = self.ite(take, diff[j], rem[i + j]);
             }
+            if width > s {
+                rem[i + s] = !self.t;
+            }
+        }
+        if s < n && !d.iter().any(|&l| self.as_const(l) == Some(true)) {
+            let zero = self.is_zero(&d[..s]);
+            for (bit, &x) in rem[s..].iter_mut().zip(&a[s..]) {
+                *bit = self.and(zero, x);
+            }
         }
         (quotient, rem)
+    }
+
+    /// `|v|` of a two's-complement word. When the top `k` bits all repeat the sign bit,
+    /// `|v| <= 2^(n - k)`: the negation runs on the low `n - k + 1` bits and the rest is 0.
+    fn abs_word(&mut self, v: &[Lit]) -> Vec<Lit> {
+        let n = v.len();
+        let sign = v[n - 1];
+        let run = v.iter().rev().take_while(|&&l| l == sign).count();
+        let mut out = self.negate_if(&v[..n - run + 1], sign);
+        out.resize(n, !self.t);
+        out
     }
 
     fn signed_divrem(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>, Lit, Lit) {
         let n = a.len();
         let (sa, sb) = (a[n - 1], b[n - 1]);
-        let abs_a = self.negate_if(a, sa);
-        let abs_b = self.negate_if(b, sb);
+        let abs_a = self.abs_word(a);
+        let abs_b = self.abs_word(b);
         let (q, r) = self.udivrem(&abs_a, &abs_b);
         (q, r, sa, sb)
+    }
+
+    /// The divider of a `bvudiv`, `bvurem`, `bvsdiv`, `bvsrem` or `bvsmod` (any other
+    /// kind is taken as `bvsmod`).
+    fn divide(&mut self, kind: Kind, x: &[Lit], y: &[Lit]) -> Vec<Lit> {
+        match kind {
+            Kind::BvUdiv => self.udivrem(x, y).0,
+            Kind::BvUrem => self.udivrem(x, y).1,
+            Kind::BvSdiv => {
+                let (q, _, sa, sb) = self.signed_divrem(x, y);
+                let sign = self.xor(sa, sb);
+                self.negate_if(&q, sign)
+            }
+            Kind::BvSrem => {
+                let (_, r, sa, _) = self.signed_divrem(x, y);
+                self.negate_if(&r, sa)
+            }
+            _ => {
+                let (_, u, sa, sb) = self.signed_divrem(x, y);
+                let signed_u = self.negate_if(&u, sa);
+                let differ = self.xor(sa, sb);
+                let addend: Vec<Lit> = y.iter().map(|&b| self.and(differ, b)).collect();
+                let adjusted = self.add(&signed_u, &addend);
+                let is_zero = self.is_zero(&u);
+                adjusted.iter().map(|&b| self.and(!is_zero, b)).collect()
+            }
+        }
+    }
+
+    /// Constrains the fresh bits of the lazy division term `t` to its divider.
+    pub fn refine_division(&mut self, terms: &Terms, t: Term) -> Result<(), GateLimit> {
+        let args = terms.args(t);
+        let (x, y) = (self.word(args[0]), self.word(args[1]));
+        let exact = self.divide(terms.kind(t), &x, &y);
+        for (f, e) in self.word(t).into_iter().zip(exact) {
+            self.sink.add_clause(&[!f, e]);
+            self.sink.add_clause(&[f, !e]);
+        }
+        self.lazy_divs.retain(|&u| u != t);
+        if self.gate_count > self.gate_limit { Err(GateLimit) } else { Ok(()) }
     }
 
     fn shift(&mut self, a: &[Lit], amount: &[Lit], left: bool, fill: Lit) -> Vec<Lit> {
@@ -619,35 +775,14 @@ impl<S: Sink> Blaster<S> {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
                 self.mul(&x, &y)
             }
-            Kind::BvUdiv => {
+            Kind::BvUdiv | Kind::BvUrem | Kind::BvSdiv | Kind::BvSrem | Kind::BvSmod => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
-                self.udivrem(&x, &y).0
-            }
-            Kind::BvUrem => {
-                let (x, y) = (self.word(args[0]), self.word(args[1]));
-                self.udivrem(&x, &y).1
-            }
-            Kind::BvSdiv => {
-                let (x, y) = (self.word(args[0]), self.word(args[1]));
-                let (q, _, sa, sb) = self.signed_divrem(&x, &y);
-                let sign = self.xor(sa, sb);
-                self.negate_if(&q, sign)
-            }
-            Kind::BvSrem => {
-                let (x, y) = (self.word(args[0]), self.word(args[1]));
-                let (_, r, sa, _) = self.signed_divrem(&x, &y);
-                self.negate_if(&r, sa)
-            }
-            Kind::BvSmod => {
-                let (x, y) = (self.word(args[0]), self.word(args[1]));
-                let (_, u, sa, sb) = self.signed_divrem(&x, &y);
-                let signed_u = self.negate_if(&u, sa);
-                let differ = self.xor(sa, sb);
-                let addend: Vec<Lit> = y.iter().map(|&b| self.and(differ, b)).collect();
-                let adjusted = self.add(&signed_u, &addend);
-                let zero = vec![!self.t; w];
-                let is_zero = self.equal(&u, &zero);
-                adjusted.iter().map(|&b| self.and(!is_zero, b)).collect()
+                if w >= self.lazy_div_width && y.iter().any(|&l| self.as_const(l).is_none()) {
+                    self.lazy_divs.push(t);
+                    (0..w).map(|_| self.fresh()).collect()
+                } else {
+                    self.divide(terms.kind(t), &x, &y)
+                }
             }
             Kind::BvShl | Kind::BvLshr | Kind::BvAshr => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));

@@ -185,7 +185,6 @@ impl Theory {
         out: &mut Vec<Lemma>,
     ) {
         let val = |t: Term| word_value(blaster, assignment, t);
-        let lit = |t: Term| assignment.lit_value(blaster.lit(t));
         for &s in &blaster.selects {
             let (array, i) = (terms.arg(s, 0), terms.arg(s, 1));
             if terms.kind(array) != Kind::Store && terms.kind(array) != Kind::Ite {
@@ -208,14 +207,12 @@ impl Theory {
                         cur = base;
                     }
                     Kind::Ite => {
-                        let (c, t, e) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
-                        if lit(c) {
-                            premises.push(c);
-                            cur = t;
-                        } else {
-                            premises.push(terms.not(c));
-                            cur = e;
-                        }
+                        // The read of an ite array is the ite of its branches' reads, terms
+                        // shared by every read that reaches this node: one lemma per node
+                        // instead of one per path through nested ites.
+                        let read = terms.select(cur, i);
+                        let consistent = blaster.is_blasted(read) && val(read) == sv;
+                        break (read, consistent);
                     }
                     _ => {
                         // A declared, constant or ROM-backed array: its read at `i`.
@@ -324,18 +321,22 @@ impl Theory {
                 let mut excluded = self.generic_spans.get(&index).cloned().unwrap_or_default();
                 excluded.extend_from_slice(&spans);
                 let excluded = merge_spans(excluded);
-                // Constant index terms inside the spans are counted there already.
+                // Constant index terms inside the spans are excluded by the span lemmas:
+                // they are counted once and need no lemma of their own.
                 let in_spans = |c: u64| {
                     let k = excluded.partition_point(|&(lo, _)| lo <= c);
                     k > 0 && c <= excluded[k - 1].1
                 };
-                let outside =
-                    set.iter().filter(|&&i| !terms.bv_value(i).and_then(|v| v.to_u64()).is_some_and(in_spans)).count();
-                let blocked = (outside as u64).saturating_add(span_len(&excluded));
+                let outside: Vec<Term> = set
+                    .iter()
+                    .copied()
+                    .filter(|&i| !terms.bv_value(i).and_then(|v| v.to_u64()).is_some_and(in_spans))
+                    .collect();
+                let blocked = (outside.len() as u64).saturating_add(span_len(&excluded));
                 let room = index == 64 || blocked.saturating_add(1) < 1u64 << index;
                 if room && span_len(&spans) <= ROM_EXTENSIONALITY_LIMIT {
                     self.generic_spans.insert(index, excluded);
-                    for &i in &set {
+                    for i in outside {
                         let same = terms.eq(u, i);
                         let apart = terms.not(same);
                         self.push(out, apart, terms);
@@ -512,13 +513,13 @@ impl Theory {
                         stack.push((base, q));
                     }
                     Kind::Ite => {
-                        let (c, t, e) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
-                        let mut p = premises.clone();
-                        p.push(c);
-                        stack.push((t, p));
-                        let mut q = premises;
-                        q.push(terms.not(c));
-                        stack.push((e, q));
+                        // As in the lazy procedure: the branches' reads are new selects,
+                        // saturated in the next round.
+                        let read = terms.select(cur, i);
+                        let premise = terms.and(&premises);
+                        let conclusion = terms.eq(s, read);
+                        let lemma = terms.implies(premise, conclusion);
+                        self.stats.row_lemmas += u64::from(self.push(&mut out, lemma, terms));
                     }
                     _ => {
                         if cur == array && !matches!(terms.kind(array), Kind::Store | Kind::Ite) {

@@ -966,6 +966,43 @@ impl Terms {
         self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b])
     }
 
+    /// Whether the sign bit of `t` is known to be zero.
+    fn sign_clear(&self, mut t: Term) -> bool {
+        loop {
+            let w = self.width(t);
+            if w <= 64 {
+                let d = self.domains[t.index()];
+                return d.zeros >> (w - 1) & 1 == 1 || d.hi >> (w - 1) == 0;
+            }
+            match self.kind(t) {
+                Kind::Concat => t = self.arg(t, 0),
+                Kind::Const(_) => return self.bv_value(t).is_some_and(|v| !v.msb()),
+                _ => return false,
+            }
+        }
+    }
+
+    /// `ite(y = 0, ~0, other)`: the quotient of a zero divisor.
+    fn unless_zero_divisor(&mut self, y: Term, other: Term) -> Term {
+        let w = self.width(y);
+        let zero = self.bv_zero(w);
+        let is_zero = self.eq(y, zero);
+        let ones = self.bv_ones(w);
+        self.ite(is_zero, ones, other)
+    }
+
+    fn is_negative(&mut self, a: Term) -> Term {
+        let zero = self.bv_zero(self.width(a));
+        self.bvslt(a, zero)
+    }
+
+    /// `a mod 2^k` for `0 < k < width`: the low `k` bits.
+    fn low_bits(&mut self, a: Term, k: u32) -> Term {
+        let w = self.width(a);
+        let low = self.extract(a, k - 1, 0);
+        self.zext(low, w - k)
+    }
+
     pub fn bvudiv(&mut self, a: Term, b: Term) -> Term {
         let w = self.expect_same_bv(a, b);
         if let Some(t) = self.fold2(a, b, BvVal::udiv) {
@@ -979,6 +1016,20 @@ impl Terms {
                 return self.lshr_const(a, k);
             }
         }
+        if a == b {
+            let one = self.bv_u64(1, w);
+            return self.unless_zero_divisor(b, one);
+        }
+        if self.konst(a).is_some_and(|c| c.is_zero()) {
+            return self.unless_zero_divisor(b, a);
+        }
+        if w <= 64 {
+            let (da, db) = (self.domains[a.index()], self.domains[b.index()]);
+            // a < b: b is nonzero and the quotient is 0.
+            if domain::ult(&da, &db) == Some(true) {
+                return self.bv_zero(w);
+            }
+        }
         self.intern(Kind::BvUdiv, Sort::BitVec(w), &[a, b])
     }
 
@@ -987,7 +1038,7 @@ impl Terms {
         if let Some(t) = self.fold2(a, b, BvVal::urem) {
             return t;
         }
-        if a == b {
+        if a == b || self.konst(a).is_some_and(|c| c.is_zero()) {
             return self.bv_zero(w);
         }
         if let Some(c) = self.konst(b) {
@@ -998,8 +1049,7 @@ impl Terms {
                 if k == 0 {
                     return self.bv_zero(w);
                 }
-                let low = self.extract(a, k - 1, 0);
-                return self.zext(low, w - k);
+                return self.low_bits(a, k);
             }
         }
         if w <= 64 {
@@ -1016,8 +1066,35 @@ impl Terms {
         if let Some(t) = self.fold2(a, b, BvVal::sdiv) {
             return t;
         }
-        if self.konst(b).is_some_and(|c| c.is_one()) {
-            return a;
+        if let Some(c) = self.konst(b) {
+            // At one bit, 1 is -1 and -a = a.
+            if c.is_one() {
+                return a;
+            }
+            // Exact for INT_MIN too: -INT_MIN = INT_MIN.
+            if c.is_ones() {
+                return self.bvneg(a);
+            }
+            // A positive power of two: truncation toward zero shifts the magnitude.
+            if let Some(k) = c.power_of_two().filter(|&k| k + 1 < w) {
+                let negative = self.is_negative(a);
+                let magnitude = self.bvneg(a);
+                let shifted = self.lshr_const(magnitude, k);
+                let below = self.bvneg(shifted);
+                let above = self.lshr_const(a, k);
+                return self.ite(negative, below, above);
+            }
+        }
+        // x / x is 1 (INT_MIN included) and 0 / y is 0, except with a zero divisor.
+        if a == b {
+            let one = self.bv_u64(1, w);
+            return self.unless_zero_divisor(b, one);
+        }
+        if self.konst(a).is_some_and(|c| c.is_zero()) {
+            return self.unless_zero_divisor(b, a);
+        }
+        if self.sign_clear(a) && self.sign_clear(b) {
+            return self.bvudiv(a, b);
         }
         self.intern(Kind::BvSdiv, Sort::BitVec(w), &[a, b])
     }
@@ -1027,13 +1104,28 @@ impl Terms {
         if let Some(t) = self.fold2(a, b, BvVal::srem) {
             return t;
         }
+        if a == b || self.konst(a).is_some_and(|c| c.is_zero()) {
+            return self.bv_zero(w);
+        }
         if let Some(c) = self.konst(b) {
             if c.is_zero() {
                 return a;
             }
-            if c.is_one() {
+            if c.is_one() || c.is_ones() {
                 return self.bv_zero(w);
             }
+            // A positive power of two: the low bits of the magnitude, with a's sign.
+            if let Some(k) = c.power_of_two().filter(|&k| k + 1 < w) {
+                let negative = self.is_negative(a);
+                let magnitude = self.bvneg(a);
+                let low = self.low_bits(magnitude, k);
+                let below = self.bvneg(low);
+                let above = self.low_bits(a, k);
+                return self.ite(negative, below, above);
+            }
+        }
+        if self.sign_clear(a) && self.sign_clear(b) {
+            return self.bvurem(a, b);
         }
         self.intern(Kind::BvSrem, Sort::BitVec(w), &[a, b])
     }
@@ -1043,13 +1135,23 @@ impl Terms {
         if let Some(t) = self.fold2(a, b, BvVal::smod) {
             return t;
         }
+        if a == b || self.konst(a).is_some_and(|c| c.is_zero()) {
+            return self.bv_zero(w);
+        }
         if let Some(c) = self.konst(b) {
             if c.is_zero() {
                 return a;
             }
-            if c.is_one() {
+            if c.is_one() || c.is_ones() {
                 return self.bv_zero(w);
             }
+            // A positive power of two: the result is in [0, 2^k), the low bits of a.
+            if let Some(k) = c.power_of_two().filter(|&k| k + 1 < w) {
+                return self.low_bits(a, k);
+            }
+        }
+        if self.sign_clear(a) && self.sign_clear(b) {
+            return self.bvurem(a, b);
         }
         self.intern(Kind::BvSmod, Sort::BitVec(w), &[a, b])
     }
