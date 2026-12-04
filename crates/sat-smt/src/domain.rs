@@ -69,10 +69,11 @@ impl Domain {
 
     /// The smallest member, or `None` if no value satisfies both the bits and the interval.
     pub fn min_member(&self, width: u32) -> Option<u64> {
-        if self.is_empty() {
+        let m = mask64(width);
+        if self.is_empty() || self.lo > m || self.ones & !m != 0 {
             return None;
         }
-        let free = !(self.zeros | self.ones) & mask64(width);
+        let free = !(self.zeros | self.ones) & m;
         let lo = self.lo;
         // Agree with `lo` on every free bit; fixed bits come from `ones`.
         let candidate = self.ones | (lo & free);
@@ -102,7 +103,7 @@ impl Domain {
     /// The largest member, or `None` if no value satisfies both the bits and the interval.
     pub fn max_member(&self, width: u32) -> Option<u64> {
         let m = mask64(width);
-        if self.is_empty() || self.lo > m {
+        if self.is_empty() || self.lo > m || self.ones & !m != 0 {
             return None;
         }
         // `v` is a member exactly when `m - v` (its complement) is a member of the
@@ -148,54 +149,56 @@ impl Domain {
         self
     }
 
-    /// Number of values: the smaller of the interval length and `2^unknown bits`.
+    /// Number of members.
     pub fn count(&self, width: u32) -> u128 {
         if self.is_empty() {
             return 0;
         }
-        let unknown = (!(self.zeros | self.ones) & mask64(width)).count_ones();
-        let by_bits = 1u128 << unknown;
-        let by_range = u128::from(self.hi - self.lo) + 1;
-        by_bits.min(by_range)
+        let below_lo = self.lo.checked_sub(1).map_or(0, |x| self.fitting_up_to(x, width));
+        self.fitting_up_to(self.hi, width).saturating_sub(below_lo)
+    }
+
+    /// Number of `width`-bit values `v <= x` that agree with the known bits.
+    fn fitting_up_to(&self, x: u64, width: u32) -> u128 {
+        let m = mask64(width);
+        if self.ones & !m != 0 {
+            return 0;
+        }
+        let free = !(self.zeros | self.ones) & m;
+        let x = x.min(m);
+        let mut n = 0u128;
+        // Walk `x` from the top bit, counting the values that first drop below it at
+        // each set bit of `x`; stop once no value can follow `x`'s prefix.
+        for i in (0..width).rev() {
+            let bit = 1u64 << i;
+            if x & bit != 0 {
+                if self.ones & bit == 0 {
+                    n += 1u128 << (free & (bit - 1)).count_ones();
+                }
+                if self.zeros & bit != 0 {
+                    return n;
+                }
+            } else if self.ones & bit != 0 {
+                return n;
+            }
+        }
+        n + 1
     }
 
     /// Every value of the domain in increasing order, if there are at most `limit`.
     pub fn values(&self, width: u32, limit: u64) -> Option<Vec<u64>> {
-        if self.is_empty() {
-            return Some(Vec::new());
-        }
         let count = self.count(width);
         if count > u128::from(limit) {
             return None;
         }
         let mut out = Vec::with_capacity(count as usize);
-        let unknown = !(self.zeros | self.ones) & mask64(width);
-        if u128::from(unknown.count_ones()) <= 63
-            && (1u128 << unknown.count_ones()) <= u128::from(self.hi - self.lo) + 1
-        {
-            // Enumerate the unknown bits (subsets of `unknown`, increasing).
-            let mut sub = 0u64;
-            loop {
-                let v = self.ones | sub;
-                if self.lo <= v && v <= self.hi {
-                    out.push(v);
-                }
-                sub = sub.wrapping_sub(unknown) & unknown;
-                if sub == 0 {
-                    break;
-                }
-            }
-        } else {
-            let mut v = self.lo;
-            loop {
-                if self.contains(v) {
-                    out.push(v);
-                }
-                if v == self.hi {
-                    break;
-                }
-                v += 1;
-            }
+        let mut next = self.min_member(width);
+        while let Some(v) = next {
+            out.push(v);
+            next = match v.checked_add(1) {
+                Some(lo) if v < self.hi => Domain { lo, ..*self }.min_member(width),
+                _ => None,
+            };
         }
         Some(out)
     }
@@ -519,7 +522,7 @@ mod tests {
         let vals = d.values(8, 1000).unwrap();
         let brute: Vec<u64> = (0..256).filter(|&v| d.contains(v)).collect();
         assert_eq!(vals, brute);
-        assert!(d.count(8) >= vals.len() as u128);
+        assert_eq!(d.count(8), vals.len() as u128);
     }
 
     /// Every domain of `width` bits, normalized and deduplicated (including inconsistent
@@ -606,19 +609,26 @@ mod tests {
     }
 
     #[test]
-    fn min_member_is_the_least_member() {
-        for width in [1u32, 3, 5] {
+    fn membership_queries_agree_with_the_members() {
+        for width in [1u32, 2, 3, 4] {
             let m = mask64(width);
-            for zeros in 0..=m {
-                for ones in (0..=m).filter(|o| o & zeros == 0) {
-                    for lo in 0..=m {
-                        for hi in lo..=m {
-                            let d = Domain { zeros: zeros | !m, ones, lo, hi };
-                            let brute = (lo..=hi).find(|&v| d.contains(v));
-                            assert_eq!(d.min_member(width), brute, "{d:?}");
-                            let single = (lo..=hi).filter(|&v| d.contains(v)).count() == 1;
-                            if let Some(v) = d.value() {
-                                assert!(single && brute == Some(v), "{d:?}");
+            // Masks and bounds may also reach one bit beyond the width.
+            let wide = 2 * m + 1;
+            for zeros in 0..=wide {
+                for ones in 0..=wide {
+                    for lo in 0..=wide {
+                        for hi in 0..=wide {
+                            let d = Domain { zeros: zeros | !wide, ones, lo, hi };
+                            let members: Vec<u64> = (0..=m).filter(|&v| d.contains(v)).collect();
+                            assert_eq!(d.min_member(width), members.first().copied(), "{d:?}");
+                            assert_eq!(d.max_member(width), members.last().copied(), "{d:?}");
+                            assert_eq!(d.count(width), members.len() as u128, "{d:?}");
+                            assert_eq!(d.values(width, members.len() as u64).as_ref(), Some(&members), "{d:?}");
+                            if let Some(fewer) = (members.len() as u64).checked_sub(1) {
+                                assert_eq!(d.values(width, fewer), None, "{d:?}");
+                            }
+                            if let Some(v) = d.value().filter(|_| d.hi <= m) {
+                                assert_eq!(members, [v], "{d:?}");
                             }
                         }
                     }

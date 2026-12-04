@@ -16,6 +16,24 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Most indices an array equality instantiates for the ROM tables under it.
 const ROM_EXTENSIONALITY_LIMIT: u64 = 1 << 16;
 
+/// Sorts inclusive spans and joins overlapping or adjacent ones.
+fn merge_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (lo, hi) in spans {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Number of indices in disjoint inclusive spans.
+fn span_len(spans: &[(u64, u64)]) -> u64 {
+    spans.iter().fold(0u64, |n, &(lo, hi)| n.saturating_add(hi - lo).saturating_add(1))
+}
+
 /// Inclusive index spans (within `index`-bit indices) of the ROM tables an array
 /// term reads through stores, `ite`s and overlays: the indices where it need not
 /// equal its uniform background.
@@ -92,6 +110,8 @@ pub(crate) struct Theory {
     rom_grouped: FxMap<Term, ()>,
     /// The generic index of each index width (see `equalities`).
     generic: FxMap<u32, Term>,
+    /// The ROM spans each generic index has been asserted to avoid: sorted, disjoint.
+    generic_spans: FxMap<u32, Vec<(u64, u64)>>,
     /// Set when no complete instantiation exists; the check must answer `Unknown`.
     pub incomplete: Option<String>,
     pub stats: TheoryStats,
@@ -259,10 +279,13 @@ impl Theory {
     /// - index sorts of at most 8 bits: every constant index;
     /// - wider sorts: every index term of the problem, every index a ROM table under
     ///   either side covers (where a ROM array is not uniform), and one generic index
-    ///   `u` kept distinct from all of them. Since they leave some index value free,
-    ///   such a `u` exists in every model, so constraining it is satisfiability-preserving;
-    ///   both arrays read their uniform background at `u`, so the lemma there equates
-    ///   the backgrounds (the arrays' values at every unmentioned index).
+    ///   `u` per width, kept distinct from all index terms and from every ROM span of
+    ///   every equality so far. While those leave some index value free, such a `u`
+    ///   exists in every model, so constraining it is satisfiability-preserving; both
+    ///   arrays read their uniform background at `u`, so the lemma there equates the
+    ///   backgrounds (the arrays' values at every unmentioned index). When no value is
+    ///   guaranteed to stay free, every index is instantiated if the sort is small
+    ///   enough, else the check is incomplete.
     fn equalities<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>, eqs: &[Term], out: &mut Vec<Lemma>) {
         if eqs.is_empty() {
             return;
@@ -287,35 +310,41 @@ impl Theory {
                 let mut spans = Vec::new();
                 rom_spans(terms, a, index, &mut spans);
                 rom_spans(terms, b, index, &mut spans);
-                let total = spans.iter().fold(0u64, |n, &(lo, hi)| n.saturating_add(hi - lo + 1));
-                if total > ROM_EXTENSIONALITY_LIMIT {
-                    self.incomplete = Some(format!("ROM-backed {index}-bit array equality covers too many indices"));
-                    return;
-                }
-                let covered: BTreeSet<u64> = spans.iter().flat_map(|&(lo, hi)| lo..=hi).collect();
+                let spans = merge_spans(spans);
                 let mut set: Vec<Term> = indices.get(&index).map(|s| s.iter().copied().collect()).unwrap_or_default();
                 let u =
                     *self.generic.entry(index).or_insert_with(|| terms.declare_bv(&format!("generic!{index}"), index));
                 set.retain(|&i| i != u);
-                if index < 64 && (set.len() + covered.len()) as u64 + 1 >= 1u64 << index {
-                    self.incomplete = Some(format!("too many {index}-bit index terms for the generic array index"));
+                // `u` must avoid the index terms and the spans of all equalities, not
+                // just this one's: they share it.
+                let mut excluded = self.generic_spans.get(&index).cloned().unwrap_or_default();
+                excluded.extend_from_slice(&spans);
+                let excluded = merge_spans(excluded);
+                let blocked = (set.len() as u64).saturating_add(span_len(&excluded));
+                let room = index == 64 || blocked.saturating_add(1) < 1u64 << index;
+                if room && span_len(&spans) <= ROM_EXTENSIONALITY_LIMIT {
+                    self.generic_spans.insert(index, excluded);
+                    for &i in &set {
+                        let same = terms.eq(u, i);
+                        let apart = terms.not(same);
+                        self.push(out, apart, terms);
+                    }
+                    for &(lo, hi) in &spans {
+                        let (lo_t, hi_t) = (terms.bv_u64(lo, index), terms.bv_u64(hi, index));
+                        let below = terms.bvult(u, lo_t);
+                        let above = terms.bvult(hi_t, u);
+                        let outside = terms.or2(below, above);
+                        self.push(out, outside, terms);
+                    }
+                    set.extend(spans.iter().flat_map(|&(lo, hi)| lo..=hi).map(|c| terms.bv_u64(c, index)));
+                    set.push(u);
+                    set
+                } else if 1u64 << index.min(63) <= ROM_EXTENSIONALITY_LIMIT {
+                    (0..1u64 << index).map(|c| terms.bv_u64(c, index)).collect()
+                } else {
+                    self.incomplete = Some(format!("no free {index}-bit index for the generic array index"));
                     return;
                 }
-                for &i in &set {
-                    let same = terms.eq(u, i);
-                    let apart = terms.not(same);
-                    self.push(out, apart, terms);
-                }
-                for &(lo, hi) in &spans {
-                    let (lo_t, hi_t) = (terms.bv_u64(lo, index), terms.bv_u64(hi, index));
-                    let below = terms.bvult(u, lo_t);
-                    let above = terms.bvult(hi_t, u);
-                    let outside = terms.or2(below, above);
-                    self.push(out, outside, terms);
-                }
-                set.extend(covered.into_iter().map(|c| terms.bv_u64(c, index)));
-                set.push(u);
-                set
             };
             for i in set {
                 let (ra, rb) = (terms.select(a, i), terms.select(b, i));

@@ -1247,6 +1247,31 @@ fn wide_array_equalities_see_rom_contents() {
 }
 
 #[test]
+fn rom_array_equalities_share_their_generic_index_safely() {
+    // Two true equalities whose ROM spans, [0, 256) and [256, 512), cover the whole 9-bit
+    // index sort: the shared generic index cannot avoid both, which must not turn a
+    // satisfiable query unsat (in the lazy engine or the eager certified CNF).
+    let build = || {
+        let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+        for base in [0u64, 256] {
+            let rom = s.add_rom(RomTable::new(base, vec![7u8; 256]));
+            let a = s.rom_array(rom, 9, None);
+            let (at, seven) = (s.bv_u64(base, 9), s.bv_u64(7, 8));
+            let rewritten = s.store(a, at, seven);
+            let same = s.eq(a, rewritten);
+            s.assert(same);
+        }
+        s
+    };
+    assert!(matches!(build().check_sat(), SolveResult::Sat(_)));
+    let mut s = build();
+    let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+    cdcl.add_cnf(cert.cnf());
+    assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+}
+
+#[test]
 fn adjacent_table_reads_through_different_address_widths_stay_separate() {
     let mut s = Solver::new();
     let rom = s.add_rom(RomTable::new(0, vec![1u8, 2, 3, 4]));
