@@ -710,6 +710,8 @@ impl Solver {
             engine.blaster.sink.add_clause(&[!act, l]);
         }
         let mut refinements = 0u64;
+        // Terms below this check's roots, once a lazy division needs checking.
+        let mut cone: Option<FxMap<Term, ()>> = None;
         let result = loop {
             let lemmas = engine.theory.eager(terms, &engine.blaster);
             if let Err(reason) = add_lemmas(terms, engine, &lemmas) {
@@ -728,7 +730,7 @@ impl Solver {
                 Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
                 Status::Sat => {}
             }
-            match refine_divisions(terms, engine, &mut self.stats) {
+            match refine_divisions(terms, engine, &prepared.roots, &mut cone, &mut self.stats) {
                 Err(reason) => break SolveResult::Unknown(reason),
                 Ok(true) => {
                     refinements += 1;
@@ -902,21 +904,29 @@ fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(),
     Ok(())
 }
 
-/// Lazy division terms the current assignment contradicts. Equal operations on equal
+/// Lazy division terms below `roots` that the current assignment contradicts (terms of
+/// earlier checks only matter again when a check uses them). Equal operations on equal
 /// operand values with different results get congruence lemmas first, which settle
 /// queries whose sides divide equal values without encoding a divider; otherwise every
 /// term with a wrong value gets its divider. Returns whether anything was added; each
 /// addition excludes the current assignment.
-fn refine_divisions(terms: &mut Terms, engine: &mut Engine, stats: &mut Stats) -> Result<bool, Reason> {
+fn refine_divisions(
+    terms: &mut Terms,
+    engine: &mut Engine,
+    roots: &[Term],
+    cone: &mut Option<FxMap<Term, ()>>,
+    stats: &mut Stats,
+) -> Result<bool, Reason> {
     if engine.blaster.lazy_divs.is_empty() {
         return Ok(false);
     }
+    let cone = cone.get_or_insert_with(|| terms.topological(roots).into_iter().map(|t| (t, ())).collect());
     let blaster = &engine.blaster;
     let assignment = &blaster.sink.solver;
     let mut first: FxMap<(Kind, BvVal, BvVal), (Term, BvVal)> = FxMap::default();
     let mut congruent = Vec::new();
     let mut wrong = Vec::new();
-    for &t in &blaster.lazy_divs {
+    for &t in blaster.lazy_divs.iter().filter(|t| cone.contains_key(t)) {
         let x = word_value(blaster, assignment, terms.arg(t, 0));
         let y = word_value(blaster, assignment, terms.arg(t, 1));
         let value = word_value(blaster, assignment, t);

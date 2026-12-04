@@ -194,6 +194,9 @@ pub struct Terms {
     vars: Vec<(String, Sort)>,
     funs: Vec<FunDecl>,
     roms: Vec<RomTable>,
+    /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
+    /// one shared array, which would otherwise be read once per path.
+    ite_reads: FxMap<(Term, Term), Term>,
 }
 
 impl Terms {
@@ -1652,10 +1655,15 @@ impl Terms {
                     return self.bvor(fixed, overlay);
                 }
                 Kind::Ite => {
+                    if let Some(&read) = self.ite_reads.get(&(a, index)) {
+                        return read;
+                    }
                     let (c, t, e) = (self.arg(a, 0), self.arg(a, 1), self.arg(a, 2));
                     let t = self.select(t, index);
                     let e = self.select(e, index);
-                    return self.ite(c, t, e);
+                    let read = self.ite(c, t, e);
+                    self.ite_reads.insert((a, index), read);
+                    return read;
                 }
                 _ => break,
             }

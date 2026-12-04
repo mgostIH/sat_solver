@@ -357,3 +357,64 @@ fn lazy_dividers_are_congruent_and_refined_on_demand() {
         assert_eq!(xv.srem(&zv), BvVal::ones(w));
     }
 }
+
+/// Divisions from an earlier check stay encoded but do not take this check's refinements.
+#[test]
+fn retired_lazy_divisions_do_not_consume_later_refinements() {
+    let config = Config { max_refinements: 0, cdcl: sat_cdcl::Config::baseline(), ..engine(32) };
+    let mut s = Solver::with_config(config);
+    let (x, y) = (s.declare_bv("x", 65), s.declare_bv("y", 65));
+    let zero = s.bv_zero(65);
+    let y_zero = s.eq(y, zero);
+    s.assert(y_zero);
+    s.push();
+    let x_zero = s.eq(x, zero);
+    let rem = s.bvurem(x, y);
+    let rem_zero = s.eq(rem, zero);
+    s.assert(x_zero);
+    s.assert(rem_zero);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+    s.pop(1);
+    let one = s.bv_u64(1, 65);
+    let x_one = s.eq(x, one);
+    s.assert(x_one);
+    let r = s.check_sat();
+    assert!(matches!(r, SolveResult::Sat(_)), "{r:?}");
+}
+
+/// Reads of nested ite arrays whose branches share one array stay linear in the depth.
+#[test]
+fn shared_ite_array_reads_stay_linear() {
+    for certified in [false, true] {
+        let mut s = Solver::with_config(engine(32));
+        let base = s.declare_array("A", 2, 1);
+        let (zero, one, bit) = (s.bv_u64(0, 2), s.bv_u64(1, 2), s.bv_u64(1, 1));
+        let mut a = base;
+        for k in 0..40 {
+            let c = s.declare_bool(&format!("c{k}"));
+            let stored = s.store(a, one, bit);
+            a = s.ite(c, stored, a);
+        }
+        let x = s.declare_bv("x", 2);
+        let x_zero = s.eq(x, zero);
+        let nonzero = s.not(x_zero);
+        let low = s.bv_u64(0, 1);
+        let before = s.select(base, zero);
+        let before_low = s.eq(before, low);
+        let written = s.store(a, x, bit);
+        let after = s.select(written, zero);
+        let after_low = s.eq(after, low);
+        for t in [nonzero, before_low, after_low] {
+            s.assert(t);
+        }
+        if certified {
+            let cert = s.certified_cnf(0).expect("eager encoding");
+            let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+            cdcl.add_cnf(cert.cnf());
+            assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+        } else {
+            let r = s.check_sat();
+            assert!(matches!(r, SolveResult::Sat(_)), "{r:?}");
+        }
+    }
+}
