@@ -320,7 +320,14 @@ impl Theory {
                 let mut excluded = self.generic_spans.get(&index).cloned().unwrap_or_default();
                 excluded.extend_from_slice(&spans);
                 let excluded = merge_spans(excluded);
-                let blocked = (set.len() as u64).saturating_add(span_len(&excluded));
+                // Constant index terms inside the spans are counted there already.
+                let in_spans = |c: u64| {
+                    let k = excluded.partition_point(|&(lo, _)| lo <= c);
+                    k > 0 && c <= excluded[k - 1].1
+                };
+                let outside =
+                    set.iter().filter(|&&i| !terms.bv_value(i).and_then(|v| v.to_u64()).is_some_and(in_spans)).count();
+                let blocked = (outside as u64).saturating_add(span_len(&excluded));
                 let room = index == 64 || blocked.saturating_add(1) < 1u64 << index;
                 if room && span_len(&spans) <= ROM_EXTENSIONALITY_LIMIT {
                     self.generic_spans.insert(index, excluded);
@@ -340,7 +347,11 @@ impl Theory {
                     set.push(u);
                     set
                 } else if 1u64 << index.min(63) <= ROM_EXTENSIONALITY_LIMIT {
-                    (0..1u64 << index).map(|c| terms.bv_u64(c, index)).collect()
+                    // Every constant, and still the index terms: a read at a symbolic
+                    // index then meets the other side through its own lemma (and the
+                    // ROM's run lemmas) instead of one constant read per refinement.
+                    set.extend((0..1u64 << index).map(|c| terms.bv_u64(c, index)));
+                    set
                 } else {
                     self.incomplete = Some(format!("no free {index}-bit index for the generic array index"));
                     return;
@@ -518,8 +529,11 @@ impl Theory {
             }
         }
         for reads in by_base.values() {
-            for (x, &s1) in reads.iter().enumerate() {
-                for &s2 in &reads[x + 1..] {
+            // Distinct constant indices never meet, so constant pairs need no lemma.
+            let (fixed, open): (Vec<Term>, Vec<Term>) =
+                reads.iter().partition(|&&s| terms.bv_value(terms.arg(s, 1)).is_some());
+            for (x, &s1) in open.iter().enumerate() {
+                for &s2 in open[x + 1..].iter().chain(&fixed) {
                     let (i1, i2) = (terms.arg(s1, 1), terms.arg(s2, 1));
                     let same_index = terms.eq(i1, i2);
                     let same_value = terms.eq(s1, s2);

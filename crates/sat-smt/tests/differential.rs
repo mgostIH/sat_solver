@@ -1272,6 +1272,39 @@ fn rom_array_equalities_share_their_generic_index_safely() {
 }
 
 #[test]
+fn full_rom_array_equalities_stay_tractable() {
+    // A declared 16-bit array equal to a ROM covering the whole sort: every index is
+    // instantiated, and the eager encoding must not pair those constant reads up.
+    let build = || {
+        let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+        let rom = s.add_rom(RomTable::new(0, vec![1u8; 1 << 16]));
+        let r = s.rom_array(rom, 16, None);
+        let a = s.declare_array("A", 16, 8);
+        let same = s.eq(a, r);
+        s.assert(same);
+        s
+    };
+    assert!(matches!(build().check_sat(), SolveResult::Sat(_)));
+    let mut s = build();
+    let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+    cdcl.add_cnf(cert.cnf());
+    assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+    // Two equalities on one solver whose tables split [0, 65536) of a 17-bit sort: the
+    // instantiated constant reads lie inside the tables and leave the rest free.
+    let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+    for (k, base) in [0u64, 1 << 15].into_iter().enumerate() {
+        let rom = s.add_rom(RomTable::new(base, vec![1u8; 1 << 15]));
+        let r = s.rom_array(rom, 17, None);
+        let a = s.declare_array(&format!("A{k}"), 17, 8);
+        let same = s.eq(a, r);
+        s.push();
+        s.assert(same);
+        assert!(matches!(s.check_sat(), SolveResult::Sat(_)), "equality {k}");
+    }
+}
+
+#[test]
 fn adjacent_table_reads_through_different_address_widths_stay_separate() {
     let mut s = Solver::new();
     let rom = s.add_rom(RomTable::new(0, vec![1u8, 2, 3, 4]));

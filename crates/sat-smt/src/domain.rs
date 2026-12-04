@@ -169,7 +169,7 @@ impl Domain {
         let mut n = 0u128;
         // Walk `x` from the top bit, counting the values that first drop below it at
         // each set bit of `x`; stop once no value can follow `x`'s prefix.
-        for i in (0..width).rev() {
+        for i in (0..width.min(u64::BITS)).rev() {
             let bit = 1u64 << i;
             if x & bit != 0 {
                 if self.ones & bit == 0 {
@@ -523,6 +523,9 @@ mod tests {
         let brute: Vec<u64> = (0..256).filter(|&v| d.contains(v)).collect();
         assert_eq!(vals, brute);
         assert_eq!(d.count(8), vals.len() as u128);
+        // Wider terms are abstracted by their low 64 bits.
+        assert_eq!(Domain::top(65).count(65), 1u128 << 64);
+        assert_eq!(Domain::constant(7).values(65, 1), Some(vec![7]));
     }
 
     /// Every domain of `width` bits, normalized and deduplicated (including inconsistent
