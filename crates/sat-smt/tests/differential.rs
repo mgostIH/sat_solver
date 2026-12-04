@@ -535,6 +535,23 @@ fn operations_over_ite_trees_of_constants_fold_per_branch() {
     assert_eq!(s.bv_value(product), None);
 }
 
+/// Differences of offsets from one base fold to the difference of the offsets, modulo
+/// the width.
+#[test]
+fn differences_of_offsets_from_one_base_are_constant() {
+    let mut s = Solver::new();
+    for w in [8u32, 32, 128] {
+        let x = s.declare_bv(&format!("x{w}"), w);
+        let k = |s: &mut Solver, v: u128| s.bv(big(v & mask(w), w));
+        let (sixteen, twenty) = (k(&mut s, 16), k(&mut s, 20));
+        let (a, b) = (s.bvadd(x, sixteen), s.bvsub(x, twenty));
+        for (left, right, want) in [(a, x, 16u128), (x, a, neg(16, w)), (a, b, 36), (b, a, neg(36, w))] {
+            let d = s.bvsub(left, right);
+            assert_eq!(s.bv_value(d), Some(&big(want & mask(w), w)), "width {w}");
+        }
+    }
+}
+
 #[test]
 fn corner_cases_at_every_width_including_129_bits() {
     for &w in &[1u32, 7, 8, 16, 32, 64, 128, 129] {

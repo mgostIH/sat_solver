@@ -1010,7 +1010,22 @@ impl Terms {
             let neg = self.bv(c.neg());
             return self.bvadd(a, neg);
         }
+        // (x + c1) - (x + c2) = c1 - c2, where a missing offset is zero.
+        let ((x, c1), (y, c2)) = (self.base_offset(a), self.base_offset(b));
+        if x == y {
+            return self.bv(c1.sub(&c2));
+        }
         self.intern(Kind::BvSub, Sort::BitVec(w), &[a, b])
+    }
+
+    /// `t` as `x + c` for a constant `c` (zero when `t` is no such sum).
+    fn base_offset(&self, t: Term) -> (Term, BvVal) {
+        if self.kind(t) == Kind::BvAdd
+            && let Some(c) = self.konst(self.arg(t, 1))
+        {
+            return (self.arg(t, 0), c);
+        }
+        (t, BvVal::zero(self.width(t)))
     }
 
     pub fn bvmul(&mut self, a: Term, b: Term) -> Term {
