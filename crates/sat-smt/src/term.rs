@@ -303,11 +303,21 @@ impl Terms {
                 }
             }
         }
+        let dom = self.compute_domain(kind, sort, args);
+        // An operation whose abstraction admits one value is that constant.
+        if !matches!(kind, Kind::Const(_) | Kind::Bool(_) | Kind::Var(_))
+            && let Some(v) = dom.value()
+        {
+            match sort {
+                Sort::Bool => return self.bool_val(v == 1),
+                Sort::BitVec(w) if w <= 64 => return self.bv_u64(v, w),
+                Sort::BitVec(_) | Sort::Array { .. } => {}
+            }
+        }
         let id = Term(u32::try_from(self.nodes.len()).expect("term store exceeds 2^32 terms"));
         let start = u32::try_from(self.args.len()).expect("term argument arena exceeds 2^32 entries");
         self.args.extend_from_slice(args);
         self.nodes.push(Node { kind, sort, start, len: args.len() as u32 });
-        let dom = self.compute_domain(kind, sort, args);
         self.domains.push(dom);
         match self.table.get_mut(&key) {
             None => {
