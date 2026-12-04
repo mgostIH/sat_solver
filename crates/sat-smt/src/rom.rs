@@ -54,12 +54,15 @@ impl RomTable {
             .unwrap_or(0)
     }
 
-    /// Whether all `size` bytes at `address` lie inside the table (no wrap-around).
+    /// Whether all `size` bytes at `address` lie inside the table without wrapping
+    /// around the 64-bit address space (a table may extend past `u64::MAX`, whose bytes
+    /// no read reaches).
     pub fn contains(&self, address: u64, size: u32) -> bool {
-        address
-            .checked_sub(self.base)
-            .and_then(|offset| offset.checked_add(u64::from(size)))
-            .is_some_and(|end| end <= self.bytes.len() as u64)
+        address.checked_add(u64::from(size).saturating_sub(1)).is_some()
+            && address
+                .checked_sub(self.base)
+                .and_then(|offset| offset.checked_add(u64::from(size)))
+                .is_some_and(|end| end <= self.bytes.len() as u64)
     }
 
     /// A read of at most 8 bytes, following the type-level read semantics.

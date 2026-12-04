@@ -1386,11 +1386,11 @@ impl Terms {
         else {
             return None;
         };
-        if r1 != r2 || n1 + n2 > 8 {
-            return None;
-        }
         let (ah, al) = (self.arg(high, 0), self.arg(low, 0));
         let aw = self.width(al);
+        if r1 != r2 || n1 + n2 > 8 || self.width(ah) != aw {
+            return None;
+        }
         for endian in [Endian::Little, Endian::Big] {
             if (e1 != endian && n1 > 1) || (e2 != endian && n2 > 1) {
                 continue;

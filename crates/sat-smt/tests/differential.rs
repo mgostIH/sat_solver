@@ -1033,6 +1033,17 @@ fn rom_bounds_exclude_reads_that_wrap_the_address_space() {
             }
         }
     }
+    // A table reaching past u64::MAX: `contains` and `rom_in_bounds` agree that no read
+    // wraps into it.
+    let table = RomTable::new(u64::MAX - 1, vec![0x11, 0x22, 0x33, 0x44]);
+    let mut s = Solver::new();
+    let rom = s.add_rom(table.clone());
+    for (at, size) in [(u64::MAX - 1, 2), (u64::MAX, 1), (u64::MAX, 2), (u64::MAX - 1, 3)] {
+        let address = s.bv_u64(at, 64);
+        let inside = s.rom_in_bounds(rom, address, size);
+        assert_eq!(table.contains(at, size), at.checked_add(u64::from(size) - 1).is_some(), "{at:#x} {size}");
+        assert_eq!(s.bool_value(inside), Some(table.contains(at, size)), "{at:#x} {size}");
+    }
 }
 
 #[test]
@@ -1200,6 +1211,56 @@ fn certified_cnf_encodes_arrays_and_functions_eagerly() {
         .collect();
     let model = s.certified_model(&cert, &bits).expect("validated model");
     assert_ne!(model.eval_bv(&s, i), model.eval_bv(&s, j));
+}
+
+#[test]
+fn wide_array_equalities_see_rom_contents() {
+    // A 9-bit ROM array with byte 7 at index 300 cannot equal the all-zero array, in the
+    // lazy engine and in the eager certified CNF alike.
+    let build = || {
+        let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+        let rom = s.add_rom(RomTable::new(300, vec![7u8]));
+        let a = s.rom_array(rom, 9, None);
+        let zero = s.bv_u64(0, 8);
+        let b = s.const_array(9, zero);
+        let same = s.eq(a, b);
+        s.assert(same);
+        s
+    };
+    assert!(matches!(build().check_sat(), SolveResult::Unsat(_)));
+    let mut s = build();
+    let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+    cdcl.add_cnf(cert.cnf());
+    assert_eq!(cdcl.solve(), sat_types::Status::Unsat);
+    // Equal contents through a store are still equal.
+    let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+    let rom = s.add_rom(RomTable::new(300, vec![7u8]));
+    let a = s.rom_array(rom, 9, None);
+    let zero = s.bv_u64(0, 8);
+    let b = s.const_array(9, zero);
+    let (at, seven) = (s.bv_u64(300, 9), s.bv_u64(7, 8));
+    let b7 = s.store(b, at, seven);
+    let same = s.eq(a, b7);
+    s.assert(same);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+}
+
+#[test]
+fn adjacent_table_reads_through_different_address_widths_stay_separate() {
+    let mut s = Solver::new();
+    let rom = s.add_rom(RomTable::new(0, vec![1u8, 2, 3, 4]));
+    let (narrow, wide) = (s.declare_bv("narrow", 1), s.declare_bv("wide", 2));
+    let low = s.rom_read(rom, narrow, 1, Endian::Little);
+    let high = s.rom_read(rom, wide, 1, Endian::Little);
+    let both = s.concat(high, low);
+    let (n0, w1) = (s.bv_u64(0, 1), s.bv_u64(1, 2));
+    let at_n = s.eq(narrow, n0);
+    let at_w = s.eq(wide, w1);
+    s.assert(at_n);
+    s.assert(at_w);
+    let model = s.check_sat().model().cloned().expect("sat");
+    assert_eq!(model.eval_bv(&s, both).map(|v| v.low_u64()), Some(0x0201));
 }
 
 // ---------------------------------------------------------------------------

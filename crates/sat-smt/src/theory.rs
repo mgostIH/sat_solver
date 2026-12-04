@@ -8,10 +8,43 @@
 //! is added at most once, so refinement terminates on every finite index set.
 
 use crate::blast::{Blaster, Sink};
-use crate::bv::BvVal;
+use crate::bv::{BvVal, mask64};
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use sat_types::Lit;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Most indices an array equality instantiates for the ROM tables under it.
+const ROM_EXTENSIONALITY_LIMIT: u64 = 1 << 16;
+
+/// Inclusive index spans (within `index`-bit indices) of the ROM tables an array
+/// term reads through stores, `ite`s and overlays: the indices where it need not
+/// equal its uniform background.
+fn rom_spans(terms: &Terms, array: Term, index: u32, out: &mut Vec<(u64, u64)>) {
+    let top = mask64(index);
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![array];
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t) {
+            continue;
+        }
+        match terms.kind(t) {
+            Kind::Store => stack.push(terms.arg(t, 0)),
+            Kind::Ite => stack.extend([terms.arg(t, 1), terms.arg(t, 2)]),
+            Kind::RomArray { values, free } => {
+                for rom in std::iter::once(values).chain(free) {
+                    let table = terms.rom(rom);
+                    if table.is_empty() || table.base > top {
+                        continue;
+                    }
+                    let last = table.base.saturating_add(table.len() as u64 - 1).min(top);
+                    out.push((table.base, last));
+                }
+                stack.extend(terms.args(t).iter().copied());
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Values of the current propositional model.
 pub(crate) trait Assignment {
@@ -224,11 +257,12 @@ impl Theory {
     /// Instantiates `e -> a[i] = b[i]` for each equality `e` at enough indices that a
     /// model satisfying the lemmas makes the arrays equal everywhere:
     /// - index sorts of at most 8 bits: every constant index;
-    /// - wider sorts: every index term of the problem and one generic index `u`, kept
-    ///   distinct from all of them. Since there are fewer index terms than index values,
+    /// - wider sorts: every index term of the problem, every index a ROM table under
+    ///   either side covers (where a ROM array is not uniform), and one generic index
+    ///   `u` kept distinct from all of them. Since they leave some index value free,
     ///   such a `u` exists in every model, so constraining it is satisfiability-preserving;
-    ///   both arrays read their background at `u`, so the lemma there equates the
-    ///   backgrounds (the arrays' values at every unmentioned index).
+    ///   both arrays read their uniform background at `u`, so the lemma there equates
+    ///   the backgrounds (the arrays' values at every unmentioned index).
     fn equalities<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>, eqs: &[Term], out: &mut Vec<Lemma>) {
         if eqs.is_empty() {
             return;
@@ -250,11 +284,20 @@ impl Theory {
             let set: Vec<Term> = if index <= 8 {
                 (0..1u64 << index).map(|c| terms.bv_u64(c, index)).collect()
             } else {
+                let mut spans = Vec::new();
+                rom_spans(terms, a, index, &mut spans);
+                rom_spans(terms, b, index, &mut spans);
+                let total = spans.iter().fold(0u64, |n, &(lo, hi)| n.saturating_add(hi - lo + 1));
+                if total > ROM_EXTENSIONALITY_LIMIT {
+                    self.incomplete = Some(format!("ROM-backed {index}-bit array equality covers too many indices"));
+                    return;
+                }
+                let covered: BTreeSet<u64> = spans.iter().flat_map(|&(lo, hi)| lo..=hi).collect();
                 let mut set: Vec<Term> = indices.get(&index).map(|s| s.iter().copied().collect()).unwrap_or_default();
                 let u =
                     *self.generic.entry(index).or_insert_with(|| terms.declare_bv(&format!("generic!{index}"), index));
                 set.retain(|&i| i != u);
-                if index < 64 && set.len() as u64 + 1 >= 1u64 << index {
+                if index < 64 && (set.len() + covered.len()) as u64 + 1 >= 1u64 << index {
                     self.incomplete = Some(format!("too many {index}-bit index terms for the generic array index"));
                     return;
                 }
@@ -263,6 +306,14 @@ impl Theory {
                     let apart = terms.not(same);
                     self.push(out, apart, terms);
                 }
+                for &(lo, hi) in &spans {
+                    let (lo_t, hi_t) = (terms.bv_u64(lo, index), terms.bv_u64(hi, index));
+                    let below = terms.bvult(u, lo_t);
+                    let above = terms.bvult(hi_t, u);
+                    let outside = terms.or2(below, above);
+                    self.push(out, outside, terms);
+                }
+                set.extend(covered.into_iter().map(|c| terms.bv_u64(c, index)));
                 set.push(u);
                 set
             };

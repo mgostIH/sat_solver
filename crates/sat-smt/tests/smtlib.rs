@@ -177,6 +177,22 @@ fn domain_only_constants_take_a_member_of_their_domain() {
 }
 
 #[test]
+fn contradictory_constant_domains_answer_unsat() {
+    // The asserted bits and interval of x leave no value; terms over x must not be
+    // evaluated on that empty domain (both scripts used to abort in a division).
+    for script in [
+        "(declare-const x (_ BitVec 4))
+         (assert (= ((_ extract 1 0) x) #b00)) (assert (bvuge x #b1001)) (assert (bvule x #b1011))
+         (assert (= (bvudiv #b1111 (bvudiv #b0110 (bvnot x))) #b0010)) (check-sat)",
+        "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+         (assert (= (bvand x #x03) #x03)) (assert (bvuge x #xfc)) (assert (bvule x #xfe))
+         (assert (bvult (bvudiv y (bvnot x)) #x01)) (check-sat)",
+    ] {
+        assert_eq!(run(script).trim(), "unsat", "{script}");
+    }
+}
+
+#[test]
 fn lemmas_found_at_the_refinement_limit_serve_later_checks() {
     let config = Config { max_refinements: 0, exhaustive_limit: 0, ..Config::default() };
     let script = "(declare-fun f ((_ BitVec 2)) Bool) (declare-const x (_ BitVec 2)) (declare-const y (_ BitVec 2))
