@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 sat-types.workspace = true
 sat-cdcl.workspace = true
+sat-smt.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 

@@ -240,3 +240,33 @@ fn huge_page_tunable_is_set_once_and_can_be_declined() {
     assert_eq!(piped.status.code(), Some(20));
     assert_eq!(line(&piped, "c malloc_hugetlb "), "c malloc_hugetlb 1");
 }
+
+#[test]
+fn smt_mode_runs_scripts_from_files_and_stdin() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.smt2");
+    std::fs::write(
+        &path,
+        "(set-logic QF_BV)(declare-const x (_ BitVec 8))(assert (= (bvmul x #x03) #x07))(check-sat)(get-value (x))",
+    )
+    .unwrap();
+    let out = solver().arg("smt").arg(&path).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "sat\n((x #xad))\n");
+    let mut child = solver()
+        .args(["smt", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"(declare-const p Bool)(assert (and p (not p)))(check-sat)").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "unsat\n");
+    // A sort error is reported and fails the run.
+    let bad = dir.path().join("bad.smt2");
+    std::fs::write(&bad, "(assert (bvadd #x01 #b1))").unwrap();
+    let out = solver().arg("smt").arg(&bad).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("(error"));
+}

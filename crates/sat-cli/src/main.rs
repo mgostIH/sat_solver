@@ -5,12 +5,16 @@
 //! checked against the parsed input formula before it is printed; a failing
 //! check is reported as an internal error, never as an answer.
 //!
+//! `sat-solver smt [FILE]` instead runs an SMT-LIB2 script (`QF_AUFBV` and its
+//! sub-logics) with the word-level solver `sat-smt`; see `sat-solver smt --help`.
+//!
 //! On Linux with glibc the process restarts itself once with
 //! `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so that `malloc` asks for transparent huge pages
 //! (module `huge_pages`). `--no-huge-pages` asks for none; without the flag an assignment of
 //! the tunable in the environment is kept.
 
 mod huge_pages;
+mod smt;
 
 use clap::{Parser, ValueEnum};
 use sat_cdcl::{Config, CutSweep, ModePolicy, ProofFormat, RestartPolicy, Solver, TargetPhases};
@@ -307,6 +311,9 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "smt") {
+        return smt::main(std::env::args_os().skip(1));
+    }
     let args = Args::parse();
     huge_pages::restart(args.no_huge_pages);
     match run(&args) {
