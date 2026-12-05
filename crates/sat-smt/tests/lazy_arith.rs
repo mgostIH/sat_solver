@@ -344,3 +344,65 @@ fn certified_cnf_stays_eager_under_lazy_widths() {
         }
     }
 }
+
+/// Review regression: narrowing a product by its operand's low zero bits sliced the
+/// other operand once per path through a shared DAG (here 2^37 visits).
+#[test]
+fn narrowing_products_of_shared_dags_stays_linear() {
+    let mut s = Solver::new();
+    let mut t = s.declare_bv("x", 32);
+    for _ in 0..40 {
+        t = s.bvmul(t, t);
+    }
+    let y = s.declare_bv("y", 31);
+    let zero = s.bv_zero(1);
+    let shifted = s.concat(y, zero);
+    let p = s.bvmul(t, shifted);
+    assert_eq!(s.width(p), 32);
+    let slice = s.extract(t, 30, 0);
+    assert_eq!(s.width(slice), 31);
+}
+
+/// Review regression: a Euclidean fact the candidate's own (lazy) product value
+/// already satisfied cost a counted refinement round, so a one-round budget ran out
+/// before the divider was encoded.
+#[test]
+fn euclidean_facts_use_the_products_current_value() {
+    let mut s = Solver::with_config(Config { max_refinements: 1, ..engine(8) });
+    let (a, d) = (s.declare_bv("a", 32), s.declare_bv("d", 32));
+    pin(&mut s, a, 7, 5);
+    pin(&mut s, d, 3, 9);
+    let q = s.bvudiv(a, d);
+    let r = s.bvurem(a, d);
+    let p = s.bvmul(q, d);
+    for (t, v) in [(q, 2), (r, 0), (p, 7)] {
+        let c = s.bv_u64(v, 32);
+        let e = s.eq(t, c);
+        s.assert(e);
+    }
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}
+
+/// Review regression: congruence lemmas between two products were deduplicated by the
+/// pair alone, so after a check needing the crossed pairing, a later check needing the
+/// direct one found no lemma and had to encode multipliers (here beyond the gate budget).
+#[test]
+fn product_congruence_covers_both_pairings_across_checks() {
+    let mut s = Solver::with_config(Config { gate_limit: 4_000, ..engine(8) });
+    let vars: Vec<Term> = ["a", "b", "c", "d"].iter().map(|n| s.declare_bv(n, 64)).collect();
+    let p = s.bvmul(vars[0], vars[1]);
+    let q = s.bvmul(vars[2], vars[3]);
+    let same = s.eq(p, q);
+    let differ = s.not(same);
+    for values in [[2, 3, 3, 2], [2, 3, 2, 3]] {
+        s.push();
+        for (&x, v) in vars.iter().zip(values) {
+            pin(&mut s, x, v, 0x55);
+        }
+        s.assert(differ);
+        let result = s.check_sat();
+        assert!(matches!(result, SolveResult::Unsat(_)), "{values:?}: {result:?}");
+        s.pop(1);
+    }
+}

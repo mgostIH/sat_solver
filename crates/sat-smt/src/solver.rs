@@ -163,7 +163,7 @@ struct Engine {
     blaster: Blaster<CdclSink>,
     theory: Theory,
     /// Lazy term pairs that already have a congruence lemma (see [`refine_lazy`]).
-    congruent: FxMap<(Term, Term), ()>,
+    congruent: FxMap<(Term, Term, bool), ()>,
     /// Division facts already added (see [`division_axioms`]).
     axioms: FxMap<Term, ()>,
 }
@@ -988,8 +988,9 @@ fn refine_lazy(
     }
     let cone = cone.get_or_insert_with(|| terms.topological(roots).into_iter().map(|t| (t, ())).collect());
     let current = |t: &Term| cone.contains_key(t);
+    // Keyed with the pairing: the same two products may need both orientations.
     let fresh: Vec<(Term, Term, bool)> =
-        congruent.into_iter().filter(|&(u, t, _)| engine.congruent.insert((u, t), ()).is_none()).collect();
+        congruent.into_iter().filter(|&pair| engine.congruent.insert(pair, ()).is_none()).collect();
     let mut lemmas = Vec::with_capacity(fresh.len());
     let mut charged = false;
     let (mut div_lemmas, mut mul_lemmas) = (0u64, 0u64);
@@ -1025,14 +1026,20 @@ fn refine_lazy(
         let mut facts = Vec::new();
         let blaster = &engine.blaster;
         let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
-        division_axioms(terms, t, &value, &mut facts);
-        let before = lemmas.len();
+        let eager_products = (terms.width(t) as usize) < blaster.lazy_mul_width;
+        division_axioms(terms, t, &value, eager_products, &mut facts);
+        // A fact another term already queued this round still constrains `t`.
+        let mut produced = false;
         for l in facts {
-            if terms.bool_value(l) != Some(true) && engine.axioms.insert(l, ()).is_none() {
+            if terms.bool_value(l) == Some(true) {
+                continue;
+            }
+            produced = true;
+            if engine.axioms.insert(l, ()).is_none() {
                 lemmas.push(l);
             }
         }
-        charged |= lemmas.len() > before && current(&t);
+        charged |= produced && current(&t);
     }
     if !lemmas.is_empty() {
         stats.div_axiom_lemmas += lemmas.len() as u64;
@@ -1089,11 +1096,18 @@ fn magnitude_term(terms: &mut Terms, x: Term) -> Term {
 /// - `bvsmod`: `d = 0 => t = a`; `d = 1 => t = 0`; `d = ~0 => t = 0`;
 ///   `d != 0 => |t| < |d|`; `d != 0 => t = 0` or `t` has `d`'s sign;
 /// - `udiv(a, d) * d + urem(a, d) = a` and `sdiv(a, d) * d + srem(a, d) = a` (modulo
-///   `2^n`), when both terms of the pair are blasted.
+///   `2^n`), when both terms of the pair are blasted and the product's value is known:
+///   blasted already, or `eager_products` (it will be encoded exactly).
 ///
-/// Magnitudes are compared unsigned. The facts mention only `a`, `d`, `t` and its
-/// partner, so they create no division terms.
-fn division_axioms(terms: &mut Terms, t: Term, value: &dyn Fn(Term) -> Option<BvVal>, out: &mut Vec<Term>) {
+/// Magnitudes are compared unsigned. The facts mention only `a`, `d`, `t`, its partner
+/// and their product, so they create no division terms.
+fn division_axioms(
+    terms: &mut Terms,
+    t: Term,
+    value: &dyn Fn(Term) -> Option<BvVal>,
+    eager_products: bool,
+    out: &mut Vec<Term>,
+) {
     let (a, d) = (terms.arg(t, 0), terms.arg(t, 1));
     let (Some(x), Some(y), Some(v)) = (value(a), value(d), value(t)) else { return };
     let w = x.width();
@@ -1201,8 +1215,13 @@ fn division_axioms(terms: &mut Terms, t: Term, value: &dyn Fn(Term) -> Option<Bv
     };
     let (Some(q), Some(r)) = (terms.find(quotient, &[a, d]), terms.find(remainder, &[a, d])) else { return };
     let (Some(qv), Some(rv)) = (value(q), value(r)) else { return };
-    if qv.mul(&y).add(&rv) != x {
-        let product = terms.bvmul(q, d);
+    let product = terms.bvmul(q, d);
+    let pv = match value(product) {
+        Some(pv) => pv,
+        None if eager_products => qv.mul(&y),
+        None => return,
+    };
+    if pv.add(&rv) != x {
         let sum = terms.bvadd(product, r);
         out.push(terms.eq(sum, a));
     }
@@ -1264,12 +1283,13 @@ fn build_model<S: Sink>(
 mod tests {
     use super::*;
 
-    /// Every fact `division_axioms` can produce, for every operand pair, every claimed
-    /// result and (up to three bits) every claimed partner result, holds under the
-    /// operation's true semantics: no fact excludes a real value.
+    /// Every distinct fact `division_axioms` emits, for any claimed result (and, up to
+    /// three bits, any claimed partner result) at any operand pair, holds at every
+    /// operand pair under the operations' true semantics: no fact excludes a real value,
+    /// whatever its guard.
     #[test]
     fn division_facts_hold_for_every_value() {
-        let mut produced = 0usize;
+        let mut checked = 0usize;
         for w in 1..=4u32 {
             let n = 1u64 << w;
             for kind in [Kind::BvUdiv, Kind::BvUrem, Kind::BvSdiv, Kind::BvSrem, Kind::BvSmod] {
@@ -1285,6 +1305,7 @@ mod tests {
                 let partner_kind = partner.map_or(kind, |u| terms.kind(u));
                 assert_eq!(terms.kind(t), kind);
                 let partner_values = if partner.is_some() && w <= 3 { n } else { 1 };
+                let mut facts: Vec<Term> = Vec::new();
                 for (x, y, v, p) in (0..n).flat_map(|x| {
                     (0..n).flat_map(move |y| (0..n).flat_map(move |v| (0..partner_values).map(move |p| (x, y, v, p))))
                 }) {
@@ -1306,22 +1327,28 @@ mod tests {
                             None
                         }
                     };
-                    let mut facts = Vec::new();
-                    division_axioms(&mut terms, t, &value, &mut facts);
-                    let mut model = Model::default();
-                    model.vars.insert(a, Value::Bv(xv.clone()));
-                    model.vars.insert(d, Value::Bv(yv.clone()));
-                    for f in facts {
-                        produced += 1;
-                        assert_eq!(
-                            model.eval_bool(&terms, f),
-                            Some(true),
-                            "{kind:?} at {w} bits, a = {x}, d = {y}, claimed {v} (partner {p})"
-                        );
+                    division_axioms(&mut terms, t, &value, true, &mut facts);
+                }
+                facts.sort_unstable();
+                facts.dedup();
+                assert!(facts.len() >= 3, "{kind:?} at {w} bits: only {} distinct facts", facts.len());
+                for x in 0..n {
+                    for y in 0..n {
+                        let mut model = Model::default();
+                        model.vars.insert(a, Value::Bv(BvVal::from_u64(x, w)));
+                        model.vars.insert(d, Value::Bv(BvVal::from_u64(y, w)));
+                        for &f in &facts {
+                            checked += 1;
+                            assert_eq!(
+                                model.eval_bool(&terms, f),
+                                Some(true),
+                                "{kind:?} at {w} bits, a = {x}, d = {y}"
+                            );
+                        }
                     }
                 }
             }
         }
-        assert!(produced > 10_000, "only {produced} facts checked");
+        assert!(checked > 5_000, "only {checked} fact evaluations");
     }
 }

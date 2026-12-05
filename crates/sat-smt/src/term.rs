@@ -205,6 +205,10 @@ pub struct Terms {
     /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
     /// one shared array, which would otherwise be read once per path.
     ite_reads: FxMap<(Term, Term), Term>,
+    /// Slices by `(term, hi, lo)`: slicing pushes through shared operands (sums,
+    /// products, bitwise operations), which would otherwise be revisited once per path
+    /// through the DAG.
+    extracts: FxMap<(Term, u32, u32), Term>,
 }
 
 impl Terms {
@@ -1558,6 +1562,15 @@ impl Terms {
         if lo == 0 && hi == w - 1 {
             return a;
         }
+        if let Some(&t) = self.extracts.get(&(a, hi, lo)) {
+            return t;
+        }
+        let t = self.slice(a, hi, lo, w);
+        self.extracts.insert((a, hi, lo), t);
+        t
+    }
+
+    fn slice(&mut self, a: Term, hi: u32, lo: u32, w: u32) -> Term {
         if let Some(v) = self.konst(a) {
             return self.bv(v.extract(hi, lo));
         }

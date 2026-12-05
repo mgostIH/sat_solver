@@ -1201,6 +1201,7 @@ fn scopes_and_assumptions_match_fresh_solvers() {
             let conj = all.iter().cloned().reduce(|a, b| B::And(Box::new(a), Box::new(b))).expect("nonempty");
             let expected = brute_force(&widths, 0, &conj);
             let r = s.check_sat_assuming(&[at]);
+            assert_ne!(r.status(), sat_types::Status::Unknown, "{r:?}");
             assert_eq!(r.status() == sat_types::Status::Sat, expected, "{r:?}");
         }
     }

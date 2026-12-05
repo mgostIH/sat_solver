@@ -847,9 +847,10 @@ impl Solver {
         }
         // Root preprocessing runs once and can cost far more than a query whose
         // assumptions unit propagation alone refutes (an activation literal that guards
-        // a contradiction): try that first.
+        // a contradiction): try that first, unless a limit already stops the solve.
         let status = if !internal_assumptions.is_empty()
             && self.root_preprocessing_pending()
+            && !self.limit_reached(self.stats.conflicts, true)
             && self.assumptions_refuted_by_propagation(&internal_assumptions)
         {
             Status::Unsat
@@ -900,10 +901,11 @@ impl Solver {
     /// Decides `assumptions` in order (one level each, as search does) with unit
     /// propagation only. On a falsified assumption or a conflict, `failed` holds the
     /// assumptions involved and the result is true; either way the trail returns to
-    /// the root. A root conflict is left to preprocessing.
+    /// the root. A conflict at the root makes the formula unsatisfiable (empty `failed`).
     fn assumptions_refuted_by_propagation(&mut self, assumptions: &[Lit]) -> bool {
         if self.propagate().is_some() {
-            return false;
+            self.mark_unsat();
+            return true;
         }
         let mut refuted = false;
         for &lit in assumptions {
@@ -3305,6 +3307,7 @@ mod tests {
                 s.add_clause(&lits(c));
             }
             let status = s.solve_with_assumptions(&lits(&assumptions));
+            assert_ne!(status, Status::Unknown);
             assert_eq!(status == Status::Sat, satisfiable(&clauses, &assumptions), "{clauses:?} {assumptions:?}");
             if status == Status::Unsat && satisfiable(&clauses, &[]) {
                 let failed: Vec<i32> = s.failed_assumptions().iter().map(|l| l.to_dimacs()).collect();
@@ -3314,6 +3317,48 @@ mod tests {
             }
         }
         assert!(early > 20, "propagation refuted only {early} queries before preprocessing");
+    }
+
+    /// Review regression: the assumption probe used to answer even when a limit
+    /// already stopped the solve (the solve before it returned `Unknown`).
+    #[test]
+    fn assumption_probe_honours_limits() {
+        let mut s = Solver::default();
+        s.add_clause(&lits(&[1]));
+        s.set_conflict_limit(Some(0));
+        assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unknown);
+        s.set_conflict_limit(None);
+        assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unsat);
+    }
+
+    /// Review regression: a root conflict the probe's propagation found was dropped
+    /// (the queue had already moved past it), and search then answered `Sat` with a
+    /// falsified clause.
+    #[test]
+    fn assumption_probe_marks_a_pending_root_conflict() {
+        let mut s = Solver::new(Config {
+            probe: false,
+            congruence: false,
+            cut_sweep: CutSweep::Off,
+            sweep: false,
+            factor: false,
+            eliminate: false,
+            subsume: false,
+            lucky: false,
+            substitute: true,
+            ..Config::baseline()
+        });
+        for c in [[1, 2], [1, -2], [-1, 2], [-1, -2]] {
+            s.add_clause(&lits(&c));
+        }
+        s.ensure_vars(3);
+        // Root assignments still queued, as search leaves learnt units when a limit stops
+        // it: (-1 | -2) is falsified.
+        s.assign(Lit::from_dimacs(1).unwrap(), ClauseRef::NONE);
+        s.assign(Lit::from_dimacs(2).unwrap(), ClauseRef::NONE);
+        assert_eq!(s.solve_with_assumptions(&lits(&[3])), Status::Unsat);
+        assert!(!s.ok);
+        assert!(s.failed_assumptions().is_empty());
     }
 
     #[test]
