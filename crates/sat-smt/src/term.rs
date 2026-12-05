@@ -209,6 +209,9 @@ pub struct Terms {
     /// products, bitwise operations), which would otherwise be revisited once per path
     /// through the DAG.
     extracts: FxMap<(Term, u32, u32), Term>,
+    /// One-bit `bvand`/`bvor` trees compared with a constant bit, by `(tree, bit)`: the
+    /// Boolean form pushes through shared operands like `extracts`.
+    bit_eqs: FxMap<(Term, bool), Term>,
 }
 
 impl Terms {
@@ -733,15 +736,18 @@ impl Terms {
                     }
                 }
                 // One-bit conjunctions and disjunctions become Boolean ones (so their
-                // conjuncts are seen as such, e.g. as definitions).
+                // conjuncts are seen as such, e.g. as definitions), once per shared tree.
                 Kind::BvAnd | Kind::BvOr if w == 1 => {
+                    let key = (a, c.is_one());
+                    if let Some(&t) = self.bit_eqs.get(&key) {
+                        return t;
+                    }
                     let (x, y) = (self.arg(a, 0), self.arg(a, 1));
                     let (ex, ey) = (self.bv_eq(x, b, 1), self.bv_eq(y, b, 1));
-                    return if (self.kind(a) == Kind::BvAnd) == c.is_one() {
-                        self.and2(ex, ey)
-                    } else {
-                        self.or2(ex, ey)
-                    };
+                    let t =
+                        if (self.kind(a) == Kind::BvAnd) == c.is_one() { self.and2(ex, ey) } else { self.or2(ex, ey) };
+                    self.bit_eqs.insert(key, t);
+                    return t;
                 }
                 Kind::Concat => {
                     let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));

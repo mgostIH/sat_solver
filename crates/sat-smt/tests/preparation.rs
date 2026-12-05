@@ -87,3 +87,58 @@ fn bounded_constants_keep_their_bound_and_values() {
     assert_eq!(value(&s, &result, a), 3);
     assert_eq!(value(&s, &result, quotient), 253);
 }
+
+/// Review regression: a definition's value was resolved against definitions whose own
+/// values were not, so `u = f(x)` kept `f(y)` after `x = y, y = z`, and `u != f(z)` was
+/// left to the search instead of folding.
+#[test]
+fn definitions_resolve_through_later_definitions() {
+    let mut s = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        eliminate_unconstrained: false,
+        tick_limit: Some(0),
+        ..Config::default()
+    });
+    let [x, y, z, u] = ["x", "y", "z", "u"].map(|n| s.declare_bv(n, 8));
+    let f = s.declare_fun("f", &[sat_smt::Sort::BitVec(8)], sat_smt::Sort::BitVec(8));
+    let (fx, fz) = (s.apply(f, &[x]), s.apply(f, &[z]));
+    let xy = s.eq(x, y);
+    let yz = s.eq(y, z);
+    let ufx = s.eq(u, fx);
+    let ufz = s.eq(u, fz);
+    let differ = s.not(ufz);
+    for t in [xy, yz, ufx, differ] {
+        s.assert(t);
+    }
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+    // A three-definition cycle x = y + 1, y = z + 1, z = x + 1 forces x = x + 3.
+    let mut s = solver();
+    let [x, y, z] = ["x", "y", "z"].map(|n| s.declare_bv(n, 8));
+    let one = s.bv_u64(1, 8);
+    for (a, b) in [(x, y), (y, z), (z, x)] {
+        let next = s.bvadd(b, one);
+        let def = s.eq(a, next);
+        s.assert(def);
+    }
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+}
+
+/// Review regression: comparing a one-bit `bvand`/`bvor` tree with a constant rewrote
+/// shared operands once per path (exponential in the depth of this 90-node DAG).
+#[test]
+fn one_bit_trees_compare_in_linear_time() {
+    let mut s = solver();
+    let mut t = s.declare_bv("t0", 1);
+    for i in 0..64 {
+        let a = s.declare_bv(&format!("a{i}"), 1);
+        let b = s.declare_bv(&format!("b{i}"), 1);
+        let left = s.bvand(t, a);
+        let right = s.bvand(t, b);
+        t = s.bvor(left, right);
+    }
+    let one = s.bv_u64(1, 1);
+    let set = s.eq(t, one);
+    s.assert(set);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+}

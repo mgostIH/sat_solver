@@ -520,37 +520,39 @@ impl Solver {
     }
 
     /// Definitions `x = t` of declared bit-vector constants by non-constant terms, with
-    /// `x` not occurring in `t` once earlier definitions are applied: every other root
+    /// `x` not occurring in `t` once the earlier definitions are applied: every other root
     /// uses `t` for `x`, so circuits built on `x` and on `t` share their gates. Each
     /// definition stays a root (it constrains `x`'s model value). Equisatisfiable: the
-    /// definitions hold. (Constant values are the domains' job.)
+    /// definitions hold. (Constant values are the domains' job.) Each definition rewrites
+    /// the earlier ones, so at most `MAX_DEFINITIONS` are taken; later ones stay plain
+    /// conjuncts.
     fn substitute_definitions(&mut self, rest: Vec<Term>) -> Vec<Term> {
+        const MAX_DEFINITIONS: usize = 256;
         let rest = self.conjuncts(&rest);
-        let mut order: Vec<(Term, Term)> = Vec::new();
+        // Fully resolved: no value mentions a defined constant.
         let mut map: FxMap<Term, Term> = FxMap::default();
         let mut others = Vec::with_capacity(rest.len());
         let mut definitions = Vec::new();
         for c in rest {
-            if let Some((x, t)) = self.definition(c, &map) {
-                order.push((x, t));
-                map.insert(x, t);
-                definitions.push(c);
-            } else {
+            let found = if map.len() < MAX_DEFINITIONS { self.definition(c, &map) } else { None };
+            let Some((x, t)) = found else {
                 others.push(c);
+                continue;
+            };
+            let only: FxMap<Term, Term> = [(x, t)].into_iter().collect();
+            let defined: Vec<Term> = map.keys().copied().collect();
+            let values: Vec<Term> = defined.iter().map(|y| map[y]).collect();
+            for (y, value) in defined.into_iter().zip(self.terms.substitute(&values, &only)) {
+                map.insert(y, value);
             }
+            map.insert(x, t);
+            definitions.push(c);
         }
-        if order.is_empty() {
+        if map.is_empty() {
             return others;
         }
-        // A definition may mention variables defined after it (never before, never
-        // itself): resolve from the last one back.
-        let mut resolved: FxMap<Term, Term> = FxMap::default();
-        for &(x, t) in order.iter().rev() {
-            let t = if resolved.is_empty() { t } else { self.terms.substitute(&[t], &resolved)[0] };
-            resolved.insert(x, t);
-        }
         let mut out = definitions;
-        out.extend(self.terms.substitute(&others, &resolved));
+        out.extend(self.terms.substitute(&others, &map));
         out
     }
 

@@ -642,12 +642,17 @@ fn facts_the_candidate_satisfies_are_not_queued() {
     // a's static domain is [0, 9], so `a <s 0` folds to false in every fact.
     let a = s.bvmul(x, y);
     let r = s.bvsrem(a, d);
+    // Two inequalities, so `carrier` is not a definition substituted into the other roots
+    // (that would fold `zext(a) = 255` against a's static domain before any search).
     let carrier = s.declare_bv("carrier", 65);
     pin_eq(&mut s, carrier, 255);
     let wide_a = s.zext(a, 57);
-    let eq = s.eq(wide_a, carrier);
-    s.assert(eq);
+    let below = s.bvule(wide_a, carrier);
+    let above = s.bvule(carrier, wide_a);
+    s.assert(below);
+    s.assert(above);
     pin_eq(&mut s, r, 1);
     let result = s.check_sat();
     assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+    assert!(s.stats().sat_calls > 0, "decided before the engine ran");
 }
