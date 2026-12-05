@@ -371,11 +371,22 @@ impl<S: Sink> Blaster<S> {
         out
     }
 
+    /// `a - b` into `out`, returning the borrow out (`a <u b`). The borrow chain is
+    /// `less`'s, and a divider row subtracts with it too, so a comparison, the matching
+    /// subtraction and a divider step on the same bits share their gates.
+    fn sub_into(&mut self, a: &[Lit], b: &[Lit], out: &mut Vec<Lit>) -> Lit {
+        let mut borrow = !self.t;
+        for (&x, &y) in a.iter().zip(b) {
+            let differ = self.xor(x, y);
+            out.push(self.xor(differ, borrow));
+            borrow = self.ite(differ, y, borrow);
+        }
+        borrow
+    }
+
     fn sub(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
-        let nb: Vec<Lit> = b.iter().map(|&l| !l).collect();
         let mut out = Vec::with_capacity(a.len());
-        let t = self.t;
-        self.add_into(a, &nb, t, &mut out);
+        self.sub_into(a, b, &mut out);
         out
     }
 
@@ -438,14 +449,25 @@ impl<S: Sink> Blaster<S> {
         done
     }
 
-    /// Divides on the dividend's significant bits: with `a < 2^m`, a divisor with a set
-    /// bit at or above `m` exceeds `a` (quotient 0, remainder `a`); otherwise both fit in
-    /// `m` bits. The quotient's bits from `m` up are set exactly for a zero divisor.
+    /// Divides on the dividend's significant bits: with `a < 2^m`, the quotient's bits
+    /// from `m` up are set exactly for a zero divisor and the remainder's are zero. A
+    /// non-constant divisor runs the restoring rows on `a`'s low `m` bits against the
+    /// whole divisor, so row `i` depends only on the bits consumed so far: the divider of
+    /// `2a + b` reuses every row of `a`'s (one loop step of a shift-and-subtract
+    /// division). A constant divisor with a set bit at or above `m` exceeds `a`
+    /// (quotient 0, remainder `a`); otherwise both fit in `m` bits.
     fn udivrem_significant(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
         let n = a.len();
         let m = n - self.leading_zeros(a);
         if m == n {
             return self.udivrem_low(a, d);
+        }
+        if d.iter().any(|&l| self.as_const(l).is_none()) {
+            let zero = self.is_zero(d);
+            let (mut q, mut r) = self.udivrem_rows(&a[..m], d);
+            q.resize(n, zero);
+            r.resize(n, !self.t);
+            return (q, r);
         }
         let above = self.or_all(&d[m..]);
         if self.as_const(above) == Some(true) {
@@ -496,9 +518,11 @@ impl<S: Sink> Blaster<S> {
     /// after a row the partial remainder is below a nonzero divisor, so its bits from `s`
     /// up are zero. A zero divisor takes every row (quotient `~0`) and leaves the
     /// dividend in place, except the bits from `s` up, which are restored at the end.
+    /// The divisor may be wider than the dividend (a row compares only the bits it has
+    /// consumed; a set divisor bit above them blocks the subtraction).
     fn udivrem_rows(&mut self, a: &[Lit], d: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
         let n = a.len();
-        let s = n - self.leading_zeros(d);
+        let s = d.len() - self.leading_zeros(d);
         if s == 0 {
             return (vec![self.t; n], a.to_vec());
         }
@@ -517,14 +541,9 @@ impl<S: Sink> Blaster<S> {
             if self.as_const(high) == Some(true) {
                 continue;
             }
-            let mut borrow = !self.t;
             let mut diff = Vec::with_capacity(width);
-            for j in 0..width {
-                let (x, y) = (rem[i + j], d[j]);
-                let dxy = self.xor(x, y);
-                diff.push(self.xor(dxy, borrow));
-                borrow = self.ite(dxy, y, borrow);
-            }
+            let window = rem[i..i + width].to_vec();
+            let borrow = self.sub_into(&window, &d[..width], &mut diff);
             let take = !self.or(borrow, high);
             quotient[i] = take;
             for j in 0..width {
@@ -741,6 +760,17 @@ impl<S: Sink> Blaster<S> {
                 vec![self.xor(a, b)]
             }
             Kind::Ite => {
+                // `ite(x <s 0, -x, x)` is `|x|`: the gates of a signed divider's magnitude,
+                // so a division of `|x|` and a signed division of `x` share their rows.
+                if terms.kind(args[0]) == Kind::BvSlt
+                    && terms.arg(args[0], 0) == args[2]
+                    && terms.bv_value(terms.arg(args[0], 1)).is_some_and(|v| v.is_zero())
+                    && terms.kind(args[1]) == Kind::BvNeg
+                    && terms.arg(args[1], 0) == args[2]
+                {
+                    let x = self.word(args[2]);
+                    return self.abs_word(&x);
+                }
                 let c = self.word(args[0])[0];
                 let (x, y) = (self.word(args[1]), self.word(args[2]));
                 x.iter().zip(&y).map(|(&a, &b)| self.ite(c, a, b)).collect()

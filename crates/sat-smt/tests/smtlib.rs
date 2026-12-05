@@ -195,8 +195,9 @@ fn contradictory_constant_domains_answer_unsat() {
 #[test]
 fn lemmas_found_at_the_refinement_limit_serve_later_checks() {
     let config = Config { max_refinements: 0, exhaustive_limit: 0, ..Config::default() };
+    // x = y as two inequalities: an equality would be a definition substituted into f(x).
     let script = "(declare-fun f ((_ BitVec 2)) Bool) (declare-const x (_ BitVec 2)) (declare-const y (_ BitVec 2))
-        (assert (f x)) (assert (not (f y))) (assert (= x y)) (check-sat) (check-sat)";
+        (assert (f x)) (assert (not (f y))) (assert (bvule x y)) (assert (bvule y x)) (check-sat) (check-sat)";
     let (_, results) = run_script(script, config).expect("runs");
     assert!(
         matches!(results[..], [SolveResult::Unknown(sat_smt::Reason::RefinementLimit), SolveResult::Unsat(_)]),

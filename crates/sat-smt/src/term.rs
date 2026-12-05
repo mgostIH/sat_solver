@@ -732,6 +732,17 @@ impl Terms {
                         return self.bv_eq(x, t, w);
                     }
                 }
+                // One-bit conjunctions and disjunctions become Boolean ones (so their
+                // conjuncts are seen as such, e.g. as definitions).
+                Kind::BvAnd | Kind::BvOr if w == 1 => {
+                    let (x, y) = (self.arg(a, 0), self.arg(a, 1));
+                    let (ex, ey) = (self.bv_eq(x, b, 1), self.bv_eq(y, b, 1));
+                    return if (self.kind(a) == Kind::BvAnd) == c.is_one() {
+                        self.and2(ex, ey)
+                    } else {
+                        self.or2(ex, ey)
+                    };
+                }
                 Kind::Concat => {
                     let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));
                     let lw = self.width(lo);
@@ -1032,6 +1043,14 @@ impl Terms {
         if let Some(t) = self.offset_difference(a, b, &mut nodes) {
             return t;
         }
+        // Constant offsets move outward: x - (y + c) = (x - y) - c and
+        // (x + c) - y = (x - y) + c, so differences of shifted values meet.
+        let ((x, c1), (y, c2)) = (self.base_offset(a), self.base_offset(b));
+        if !c1.is_zero() || !c2.is_zero() {
+            let inner = self.bvsub(x, y);
+            let offset = self.bv(c1.sub(&c2));
+            return self.bvadd(inner, offset);
+        }
         self.intern(Kind::BvSub, Sort::BitVec(w), &[a, b])
     }
 
@@ -1119,6 +1138,21 @@ impl Terms {
                     let inner = self.bvmul(x, q);
                     let k = self.bv(c);
                     return self.bvmul(inner, k);
+                }
+            }
+        }
+        // (x + c) * y = x * y + c * y for a non-constant y: products of shifted values
+        // (loop counters, offsets) share the base product.
+        if self.konst(b).is_none() {
+            for (p, q) in [(a, b), (b, a)] {
+                if self.kind(p) == Kind::BvAdd
+                    && let Some(c) = self.konst(self.arg(p, 1))
+                {
+                    let x = self.arg(p, 0);
+                    let base = self.bvmul(x, q);
+                    let k = self.bv(c);
+                    let scaled = self.bvmul(q, k);
+                    return self.bvadd(base, scaled);
                 }
             }
         }

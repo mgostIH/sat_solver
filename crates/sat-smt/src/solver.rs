@@ -53,7 +53,8 @@ pub struct Config {
     /// fresh bits in the incremental engine: congruent pairs (operands equal in either
     /// order) get lemmas first, and the multiplier is encoded once a candidate model
     /// contradicts the term. The certified CNF always encodes multipliers eagerly.
-    /// `u32::MAX` disables it.
+    /// `u32::MAX` disables it. The default equals `lazy_division_width`'s, so the
+    /// product of a Euclidean fact is never an eager multiplier.
     pub lazy_mul_width: u32,
     /// Configuration of the CDCL core.
     pub cdcl: sat_cdcl::Config,
@@ -71,7 +72,7 @@ impl Default for Config {
             rom_group_domain: 512,
             eliminate_unconstrained: true,
             lazy_division_width: 8,
-            lazy_mul_width: 32,
+            lazy_mul_width: 8,
             cdcl: sat_cdcl::Config::default(),
         }
     }
@@ -473,20 +474,30 @@ impl Solver {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
-        // Constants with a single possible value are substituted into the other roots.
+        // Constants with a single possible value are substituted into the other roots, and
+        // bounded ones by their bounds' common leading bits concatenated with the rest
+        // (every value between the bounds has that prefix: e.g. a sign bit a bound fixes).
         let mut subst: FxMap<Term, Term> = FxMap::default();
         for (&x, d) in &domains {
+            let w = self.terms.width(x);
             if let Some(v) = d.value() {
-                let w = self.terms.width(x);
                 let c =
                     if self.terms.sort(x).is_bool() { self.terms.bool_val(v == 1) } else { self.terms.bv_u64(v, w) };
                 subst.insert(x, c);
+            } else if self.terms.sort(x).is_bv() {
+                let free = u64::BITS - (d.lo ^ d.hi).leading_zeros();
+                if free > 0 && free < w {
+                    let prefix = self.terms.bv_u64(d.lo >> free, w - free);
+                    let low = self.terms.extract(x, free - 1, 0);
+                    subst.insert(x, self.terms.concat(prefix, low));
+                }
             }
         }
         let mut rest = if subst.is_empty() { rest } else { self.terms.substitute(&rest, &subst) };
         if !domains.is_empty() {
             rest = self.simplify_in_context(&rest, &domains);
         }
+        let rest = self.substitute_definitions(rest);
         let mut evaluate = Vec::new();
         for t in rest {
             match self.terms.bool_value(t) {
@@ -506,6 +517,76 @@ impl Solver {
         let mut roots = defining;
         roots.extend(evaluate.iter().copied());
         Ok(Prepared { roots, domains, evaluate, recover })
+    }
+
+    /// Definitions `x = t` of declared bit-vector constants by non-constant terms, with
+    /// `x` not occurring in `t` once earlier definitions are applied: every other root
+    /// uses `t` for `x`, so circuits built on `x` and on `t` share their gates. Each
+    /// definition stays a root (it constrains `x`'s model value). Equisatisfiable: the
+    /// definitions hold. (Constant values are the domains' job.)
+    fn substitute_definitions(&mut self, rest: Vec<Term>) -> Vec<Term> {
+        let rest = self.conjuncts(&rest);
+        let mut order: Vec<(Term, Term)> = Vec::new();
+        let mut map: FxMap<Term, Term> = FxMap::default();
+        let mut others = Vec::with_capacity(rest.len());
+        let mut definitions = Vec::new();
+        for c in rest {
+            if let Some((x, t)) = self.definition(c, &map) {
+                order.push((x, t));
+                map.insert(x, t);
+                definitions.push(c);
+            } else {
+                others.push(c);
+            }
+        }
+        if order.is_empty() {
+            return others;
+        }
+        // A definition may mention variables defined after it (never before, never
+        // itself): resolve from the last one back.
+        let mut resolved: FxMap<Term, Term> = FxMap::default();
+        for &(x, t) in order.iter().rev() {
+            let t = if resolved.is_empty() { t } else { self.terms.substitute(&[t], &resolved)[0] };
+            resolved.insert(x, t);
+        }
+        let mut out = definitions;
+        out.extend(self.terms.substitute(&others, &resolved));
+        out
+    }
+
+    /// `c` as a definition `(x, t)` of an undefined bit-vector constant `x`, with the
+    /// definitions in `map` applied to `t` and `x` not occurring in it.
+    fn definition(&mut self, c: Term, map: &FxMap<Term, Term>) -> Option<(Term, Term)> {
+        if self.terms.kind(c) != Kind::Eq {
+            return None;
+        }
+        let (a, b) = (self.terms.arg(c, 0), self.terms.arg(c, 1));
+        if !self.terms.sort(a).is_bv() {
+            return None;
+        }
+        let is_var = |t: Term| matches!(self.terms.kind(t), Kind::Var(_)) && !map.contains_key(&t);
+        let (x, t) = if is_var(a) {
+            (a, b)
+        } else if is_var(b) {
+            (b, a)
+        } else {
+            return None;
+        };
+        let t = if map.is_empty() { t } else { self.terms.substitute(&[t], map)[0] };
+        if matches!(self.terms.kind(t), Kind::Const(_)) {
+            return None;
+        }
+        let mut stack = vec![t];
+        let mut seen: FxMap<Term, ()> = FxMap::default();
+        while let Some(u) = stack.pop() {
+            if u == x {
+                return None;
+            }
+            if seen.insert(u, ()).is_none() {
+                stack.extend_from_slice(self.terms.args(u));
+            }
+        }
+        Some((x, t))
     }
 
     /// Domains of every term below `roots` given the constants' domains.

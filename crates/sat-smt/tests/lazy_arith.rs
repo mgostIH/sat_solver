@@ -197,9 +197,21 @@ fn abs(x: &str, w: u32) -> String {
     format!("(ite (bvslt {x} (_ bv0 {w})) (bvneg {x}) {x})")
 }
 
-/// Division facts, the Euclidean identities and canonical products decide these
-/// at 32 and 64 bits within a small budget (an eager divider or multiplier needs an
-/// exponential search on most of them).
+/// One step of a shift-and-subtract division of `n` by `d` (both terms of width `w`):
+/// from the quotient and remainder of `n >> 1`, the quotient and remainder of `n`.
+fn division_step(n: &str, d: &str, w: u32) -> (String, String) {
+    let one = format!("(_ bv1 {w})");
+    let t = format!("(bvlshr {n} {one})");
+    let (q, r) = (format!("(bvudiv {t} {d})"), format!("(bvurem {t} {d})"));
+    let r2 = format!("(bvor (bvshl {r} {one}) (bvand {n} {one}))");
+    let fits = format!("(bvuge {r2} {d})");
+    let quotient = format!("(bvadd (bvshl {q} {one}) (ite {fits} {one} (_ bv0 {w})))");
+    (quotient, format!("(ite {fits} (bvsub {r2} {d}) {r2})"))
+}
+
+/// Division facts, the Euclidean identities, canonical products and dividers sharing
+/// their rows decide these at 32 and 64 bits within a small budget (an eager divider or
+/// multiplier needs an exponential search on most of them).
 #[test]
 fn wide_division_and_product_identities_are_decided() {
     for w in [8u32, 16, 32, 64] {
@@ -245,6 +257,25 @@ fn wide_division_and_product_identities_are_decided() {
             (
                 "product shift",
                 format!("(assert (not (= (bvmul (bvshl a (_ bv3 {w})) b) (bvshl (bvmul a b) (_ bv3 {w})))))\n"),
+                "unsat",
+            ),
+            (
+                "unsigned division step",
+                {
+                    let (q, r) = division_step("a", "b", w);
+                    format!("{nz}(assert (not (and (= (bvudiv a b) {q}) (= (bvurem a b) {r}))))\n")
+                },
+                "unsat",
+            ),
+            (
+                "signed division step",
+                {
+                    let (q, r) = division_step(&abs("a", w), &abs("b", w), w);
+                    format!(
+                        "{nz}(assert (not (and (= (bvsdiv a b) (ite (xor (bvslt a {z}) (bvslt b {z})) (bvneg {q}) {q})) \
+                     (= (bvsrem a b) (ite (bvslt a {z}) (bvneg {r}) {r})))))\n"
+                    )
+                },
                 "unsat",
             ),
             ("urem without guard", "(assert (not (bvult (bvurem a b) b)))\n".into(), "sat"),
@@ -563,12 +594,15 @@ fn old_division_fact_does_not_charge_a_round_for_a_retired_term() {
     assert!(matches!(first, SolveResult::Unsat(_)), "{first:?}");
     assert_eq!(s.stats().div_axiom_lemmas, 1);
     s.pop(1);
-    // Raw a = 255 without letting the word-level domain fold the equality.
+    // Raw a = 255 without letting the word-level domain fold the equality (two
+    // inequalities, so `carrier` is not a definition substituted into the other roots).
     let carrier = s.declare_bv("carrier", 65);
     pin_eq(&mut s, carrier, 255);
     let wide_a = s.zext(a, 57);
-    let eq = s.eq(wide_a, carrier);
-    s.assert(eq);
+    let below = s.bvule(wide_a, carrier);
+    let above = s.bvule(carrier, wide_a);
+    s.assert(below);
+    s.assert(above);
     pin_eq(&mut s, r, 1);
     pin_eq(&mut s, old_a, 1);
     let calls = s.stats().sat_calls;
