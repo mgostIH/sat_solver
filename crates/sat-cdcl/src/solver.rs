@@ -902,6 +902,8 @@ impl Solver {
     /// propagation only. On a falsified assumption or a conflict, `failed` holds the
     /// assumptions involved and the result is true; either way the trail returns to
     /// the root. A conflict at the root makes the formula unsatisfiable (empty `failed`).
+    /// Limits are polled before each assumption and before a refutation is accepted: a
+    /// probe that exhausts one gives up (preprocessing then reports `Unknown`).
     fn assumptions_refuted_by_propagation(&mut self, assumptions: &[Lit]) -> bool {
         if self.propagate().is_some() {
             self.mark_unsat();
@@ -909,6 +911,9 @@ impl Solver {
         }
         let mut refuted = false;
         for &lit in assumptions {
+            if self.limit_reached(self.stats.conflicts, true) {
+                break;
+            }
             let a = self.representatives[lit.code()];
             match self.value(a) {
                 1 => {
@@ -925,8 +930,10 @@ impl Solver {
             self.new_decision_level();
             self.assign(a, ClauseRef::NONE);
             if let Some(confl) = self.propagate() {
-                self.analyze_conflict_final(confl);
-                refuted = true;
+                if !self.limit_reached(self.stats.conflicts, true) {
+                    self.analyze_conflict_final(confl);
+                    refuted = true;
+                }
                 break;
             }
         }
@@ -3329,6 +3336,22 @@ mod tests {
         assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unknown);
         s.set_conflict_limit(None);
         assert_eq!(s.solve_with_assumptions(&lits(&[-1])), Status::Unsat);
+    }
+
+    /// Review regression: a probe that exhausted the work budget while propagating an
+    /// assumption still went on and returned a refutation.
+    #[test]
+    fn assumption_probe_gives_up_once_its_propagation_exhausts_the_budget() {
+        let mut s = Solver::default();
+        s.add_clause(&lits(&[1]));
+        for c in [[-2, 4], [-4, 5], [-5, 6], [-6, 7]] {
+            s.add_clause(&lits(&c));
+        }
+        s.set_tick_limit(Some(s.stats().work_ticks() + 1));
+        assert_eq!(s.solve_with_assumptions(&lits(&[2, 3, -1])), Status::Unknown);
+        s.set_tick_limit(None);
+        assert_eq!(s.solve_with_assumptions(&lits(&[2, 3, -1])), Status::Unsat);
+        assert_eq!(s.failed_assumptions(), lits(&[-1]).as_slice());
     }
 
     /// Review regression: a root conflict the probe's propagation found was dropped

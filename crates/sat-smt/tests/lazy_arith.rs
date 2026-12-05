@@ -406,3 +406,58 @@ fn product_congruence_covers_both_pairings_across_checks() {
         s.pop(1);
     }
 }
+
+/// Review regression (reproduction by the reviewer): a Euclidean fact first queued by a
+/// retired remainder was not charged when the current quotient produced it too.
+#[test]
+fn facts_constraining_current_terms_are_charged() {
+    let pin_eq = |solver: &mut Solver, term: Term, value: u64| {
+        let width = solver.width(term);
+        let value = solver.bv_u64(value, width);
+        let eq = solver.eq(term, value);
+        solver.assert(eq);
+    };
+    let mut solver = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        eliminate_unconstrained: false,
+        lazy_division_width: 1,
+        lazy_mul_width: u32::MAX,
+        max_refinements: 0,
+        cdcl: sat_cdcl::Config {
+            initial_phase: false,
+            target_phases: sat_cdcl::TargetPhases::Off,
+            restart: sat_cdcl::RestartPolicy::Never,
+            ..sat_cdcl::Config::baseline()
+        },
+        ..Config::default()
+    });
+    // 65 bits keep the operand pins from being substituted during preparation.
+    let a = solver.declare_bv("a", 65);
+    let d = solver.declare_bv("d", 65);
+    let r = solver.bvurem(a, d);
+    let q = solver.bvudiv(a, d);
+    let p = solver.bvmul(q, d);
+    solver.push();
+    // Blast r before q, pinned bit by bit so nothing steers r after the pop.
+    for i in 0..65 {
+        let bit = solver.extract(r, i, i);
+        pin_eq(&mut solver, bit, 0);
+    }
+    pin_eq(&mut solver, a, 0);
+    pin_eq(&mut solver, d, 3);
+    pin_eq(&mut solver, q, 0);
+    pin_eq(&mut solver, p, 0);
+    assert!(matches!(solver.check_sat(), SolveResult::Sat(_)));
+    solver.pop(1);
+    // The first candidate has a = 7, d = 3, q = 1, r = 0, p = 3: both results are wrong
+    // and their only violated fact is the same Euclidean identity, queued by r first.
+    pin_eq(&mut solver, a, 7);
+    pin_eq(&mut solver, d, 3);
+    pin_eq(&mut solver, q, 1);
+    let calls = solver.stats().sat_calls;
+    let facts = solver.stats().div_axiom_lemmas;
+    let result = solver.check_sat();
+    assert_eq!(solver.stats().sat_calls - calls, 1, "{result:?}");
+    assert_eq!(solver.stats().div_axiom_lemmas - facts, 1);
+    assert!(matches!(result, SolveResult::Unknown(sat_smt::Reason::RefinementLimit)), "{result:?}");
+}
