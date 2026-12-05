@@ -512,3 +512,108 @@ fn euclidean_facts_charge_their_current_partner() {
     assert_eq!(solver.stats().sat_calls - calls, 1, "{result:?}");
     assert!(matches!(result, SolveResult::Unknown(sat_smt::Reason::RefinementLimit)), "{result:?}");
 }
+
+/// Review regression (reproduction by the reviewer): a division fact asserted in an
+/// earlier check and regenerated from raw values charged a round for a retired term.
+#[test]
+fn old_division_fact_does_not_charge_a_round_for_a_retired_term() {
+    let pin_eq = |s: &mut Solver, term: Term, value: u64| {
+        let width = s.width(term);
+        let constant = s.bv_u64(value, width);
+        let eq = s.eq(term, constant);
+        s.assert(eq);
+    };
+    let mut s = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        eliminate_unconstrained: false,
+        lazy_division_width: 8,
+        lazy_mul_width: 8,
+        max_refinements: 1,
+        cdcl: sat_cdcl::Config {
+            initial_phase: false,
+            target_phases: sat_cdcl::TargetPhases::Off,
+            restart: sat_cdcl::RestartPolicy::Never,
+            ..sat_cdcl::Config::baseline()
+        },
+        ..Config::default()
+    });
+    // x = 1, y = 1, d = 3, pinned without substituting any of them before blasting.
+    let inputs = s.declare_bv("inputs", 65);
+    pin_eq(&mut s, inputs, 0x35);
+    let x = s.extract(inputs, 1, 0);
+    let y = s.extract(inputs, 3, 2);
+    let d = s.extract(inputs, 11, 4);
+    let x = s.zext(x, 6);
+    let y = s.zext(y, 6);
+    let a = s.bvmul(x, y);
+    let r = s.bvsrem(a, d);
+    let old_a = s.declare_bv("old_a", 65);
+    let old_d = s.declare_bv("old_d", 65);
+    let old_r = s.bvurem(old_a, old_d);
+    pin_eq(&mut s, old_d, 0);
+    s.push();
+    pin_eq(&mut s, old_a, 0);
+    for i in 0..65 {
+        let bit = s.extract(old_r, i, i);
+        pin_eq(&mut s, bit, 0);
+    }
+    pin_eq(&mut s, a, 1);
+    pin_eq(&mut s, r, 255);
+    let first = s.check_sat();
+    assert!(matches!(first, SolveResult::Unsat(_)), "{first:?}");
+    assert_eq!(s.stats().div_axiom_lemmas, 1);
+    s.pop(1);
+    // Raw a = 255 without letting the word-level domain fold the equality.
+    let carrier = s.declare_bv("carrier", 65);
+    pin_eq(&mut s, carrier, 255);
+    let wide_a = s.zext(a, 57);
+    let eq = s.eq(wide_a, carrier);
+    s.assert(eq);
+    pin_eq(&mut s, r, 1);
+    pin_eq(&mut s, old_a, 1);
+    let calls = s.stats().sat_calls;
+    let facts = s.stats().div_axiom_lemmas;
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+    assert_eq!(s.stats().div_axiom_lemmas - facts, 1);
+    assert_eq!(s.stats().sat_calls - calls, 3);
+}
+
+/// Review regression: a fresh division fact whose folded form the candidate already
+/// satisfied (a lazy product's raw value contradicting its static domain) still charged
+/// a round, so a one-round budget ran out before the circuits were encoded.
+#[test]
+fn facts_the_candidate_satisfies_are_not_queued() {
+    let pin_eq = |s: &mut Solver, term: Term, value: u64| {
+        let width = s.width(term);
+        let constant = s.bv_u64(value, width);
+        let eq = s.eq(term, constant);
+        s.assert(eq);
+    };
+    let mut s = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        eliminate_unconstrained: false,
+        lazy_division_width: 8,
+        lazy_mul_width: 8,
+        max_refinements: 1,
+        ..Config::default()
+    });
+    let inputs = s.declare_bv("inputs", 65);
+    pin_eq(&mut s, inputs, 0x35);
+    let x = s.extract(inputs, 1, 0);
+    let y = s.extract(inputs, 3, 2);
+    let d = s.extract(inputs, 11, 4);
+    let x = s.zext(x, 6);
+    let y = s.zext(y, 6);
+    // a's static domain is [0, 9], so `a <s 0` folds to false in every fact.
+    let a = s.bvmul(x, y);
+    let r = s.bvsrem(a, d);
+    let carrier = s.declare_bv("carrier", 65);
+    pin_eq(&mut s, carrier, 255);
+    let wide_a = s.zext(a, 57);
+    let eq = s.eq(wide_a, carrier);
+    s.assert(eq);
+    pin_eq(&mut s, r, 1);
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}

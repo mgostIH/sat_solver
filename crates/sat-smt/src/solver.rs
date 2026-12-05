@@ -1033,7 +1033,9 @@ fn refine_lazy(
         let eager_products = (terms.width(t) as usize) < blaster.lazy_mul_width;
         division_axioms(terms, t, &value, eager_products, &mut facts);
         for (l, partner) in facts {
-            if terms.bool_value(l) == Some(true) {
+            // The fact as built (subterms folded by their static domains, which raw lazy
+            // values may contradict) must exclude the candidate, or it makes no progress.
+            if terms.bool_value(l) == Some(true) || candidate_value(terms, l, &value).is_some_and(|v| !v.is_zero()) {
                 continue;
             }
             if engine.axioms.insert(l, ()).is_none() {
@@ -1073,6 +1075,62 @@ fn exact_value(kind: Kind, x: &BvVal, y: &BvVal) -> BvVal {
         Kind::BvSrem => x.srem(y),
         _ => x.smod(y),
     }
+}
+
+/// The value `t` takes under the current candidate: blasted terms read their bits,
+/// others combine their operands' candidate values (as their gates will once blasted).
+/// `None` when `t` needs an operation this evaluator does not cover.
+fn candidate_value(terms: &Terms, t: Term, value: &dyn Fn(Term) -> Option<BvVal>) -> Option<BvVal> {
+    fn go(
+        terms: &Terms,
+        t: Term,
+        value: &dyn Fn(Term) -> Option<BvVal>,
+        memo: &mut FxMap<Term, Option<BvVal>>,
+    ) -> Option<BvVal> {
+        if let Some(v) = memo.get(&t) {
+            return v.clone();
+        }
+        let v = value(t).or_else(|| {
+            let mut arg = |i: usize| go(terms, terms.arg(t, i), value, memo);
+            let bool1 = BvVal::from_bool;
+            Some(match terms.kind(t) {
+                Kind::Bool(b) => bool1(b),
+                Kind::Const(_) => terms.bv_value(t)?.clone(),
+                Kind::Not => bool1(arg(0)?.is_zero()),
+                Kind::And | Kind::Or => {
+                    let all = terms.kind(t) == Kind::And;
+                    let mut acc = all;
+                    for i in 0..terms.args(t).len() {
+                        let set = !arg(i)?.is_zero();
+                        acc = if all { acc && set } else { acc || set };
+                    }
+                    bool1(acc)
+                }
+                Kind::Xor => bool1(arg(0)? != arg(1)?),
+                Kind::Ite => {
+                    if arg(0)?.is_zero() {
+                        arg(2)?
+                    } else {
+                        arg(1)?
+                    }
+                }
+                Kind::Eq if !terms.sort(terms.arg(t, 0)).is_array() => bool1(arg(0)? == arg(1)?),
+                Kind::BvNeg => arg(0)?.neg(),
+                Kind::BvNot => arg(0)?.not(),
+                Kind::BvAdd => arg(0)?.add(&arg(1)?),
+                Kind::BvSub => arg(0)?.sub(&arg(1)?),
+                Kind::BvMul => arg(0)?.mul(&arg(1)?),
+                Kind::BvUlt => bool1(arg(0)?.ult(&arg(1)?)),
+                Kind::BvSlt => bool1(arg(0)?.slt(&arg(1)?)),
+                Kind::Extract { hi, lo } => arg(0)?.extract(hi, lo),
+                Kind::Concat => arg(0)?.concat(&arg(1)?),
+                _ => return None,
+            })
+        });
+        memo.insert(t, v.clone());
+        v
+    }
+    go(terms, t, value, &mut FxMap::default())
 }
 
 /// `|v|` of a two's-complement value, as an unsigned value (`|INT_MIN| = 2^(n-1)`).
