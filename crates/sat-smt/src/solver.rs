@@ -952,26 +952,27 @@ impl Solver {
     fn finish_model(&mut self, mut model: Model, original: &[Term], recover: &[Vec<Recover>]) -> SolveResult {
         // A later round eliminated fresh variables of earlier rounds, so rounds go in
         // reverse. Within a round an elimination can sit below another one (in its other
-        // operand), never above, so rounds go forward.
+        // operand), never above, so rounds go forward. Each eliminated constant occurred
+        // once, under its own eliminated term, so the operands evaluated before its
+        // recovery never mention it: one memo serves every recovery.
+        let mut memo = FxMap::default();
         for rec in recover.iter().rev().flatten() {
+            let mut bv = |t: Term| {
+                let value = model.eval_memo(&self.terms, t, &mut memo);
+                value.as_bv().cloned().unwrap_or_else(|| BvVal::zero(self.terms.width(t).max(1)))
+            };
             let (var, value) = match *rec {
-                Recover::Add { var, fresh, other } => {
-                    let (f, o) = (bv(&model, &self.terms, fresh), bv(&model, &self.terms, other));
-                    (var, f.sub(&o))
-                }
+                Recover::Add { var, fresh, other } => (var, bv(fresh).sub(&bv(other))),
                 Recover::Sub { var, fresh, other, var_first } => {
-                    let (f, o) = (bv(&model, &self.terms, fresh), bv(&model, &self.terms, other));
+                    let (f, o) = (bv(fresh), bv(other));
                     (var, if var_first { f.add(&o) } else { o.sub(&f) })
                 }
-                Recover::Xor { var, fresh, other } => {
-                    let (f, o) = (bv(&model, &self.terms, fresh), bv(&model, &self.terms, other));
-                    (var, f.xor(&o))
-                }
-                Recover::Not { var, fresh } => (var, bv(&model, &self.terms, fresh).not()),
-                Recover::Neg { var, fresh } => (var, bv(&model, &self.terms, fresh).neg()),
+                Recover::Xor { var, fresh, other } => (var, bv(fresh).xor(&bv(other))),
+                Recover::Not { var, fresh } => (var, bv(fresh).not()),
+                Recover::Neg { var, fresh } => (var, bv(fresh).neg()),
                 Recover::Eq { var, fresh, other } => {
-                    let o = bv(&model, &self.terms, other);
-                    let equal = model.eval_bool(&self.terms, fresh).unwrap_or(false);
+                    let o = bv(other);
+                    let equal = model.eval_memo(&self.terms, fresh, &mut memo).as_bool().unwrap_or(false);
                     (var, if equal { o } else { o.add(&BvVal::from_u64(1, o.width())) })
                 }
             };
@@ -1059,10 +1060,6 @@ fn scalar(sort: Sort, v: u64) -> Value {
         Sort::RoundingMode => Value::Bv(BvVal::from_u64(v, 3)),
         Sort::Array { value, .. } => Value::Bv(BvVal::zero(value)),
     }
-}
-
-fn bv(model: &Model, terms: &Terms, t: Term) -> BvVal {
-    model.eval_bv(terms, t).unwrap_or_else(|| BvVal::zero(terms.width(t).max(1)))
 }
 
 fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveResult {

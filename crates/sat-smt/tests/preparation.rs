@@ -394,3 +394,32 @@ fn word_programs_compile_shared_graphs_once() {
     let compiled = started.elapsed();
     assert!(compiled < built * 20, "compiling {compiled:?} vs building {built:?}");
 }
+
+/// Review regression: each eliminated constant's recovery evaluated its operand afresh,
+/// so constants compared with one shared (substituted) definition cost quadratic time.
+#[test]
+fn recoveries_share_operand_evaluation() {
+    let run = |others: usize| {
+        let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+        let mut chain = s.declare_bv("d0", 8);
+        for i in 1..20_000 {
+            let c = s.declare_bool(&format!("c{i}"));
+            let d = s.declare_bv(&format!("d{i}"), 8);
+            chain = s.ite(c, chain, d);
+        }
+        let x = s.declare_bv("x", 8);
+        let defined = s.eq(x, chain);
+        s.assert(defined);
+        for i in 0..others {
+            let a = s.declare_bv(&format!("a{i}"), 8);
+            let same = s.eq(a, x);
+            let differ = s.not(same);
+            s.assert(differ);
+        }
+        let started = std::time::Instant::now();
+        assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+        started.elapsed()
+    };
+    let (one, many) = (run(1), run(20_000));
+    assert!(many < one * 10, "{many:?} with 20,000 recovered constants vs {one:?} with one");
+}
