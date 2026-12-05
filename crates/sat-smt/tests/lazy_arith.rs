@@ -714,3 +714,53 @@ fn narrowing_long_product_chains_uses_bounded_stack() {
     });
     assert!(run.expect("spawn").join().expect("joins"));
 }
+
+/// A slice cut short by the descent bound below a cached one does not leave a
+/// non-canonical slice in the cache: slicing `x + !z` again meets the canonical form.
+#[test]
+fn truncated_slices_do_not_poison_the_slice_cache() {
+    let config = Config { exhaustive_limit: 0, tick_limit: Some(0), ..Config::default() };
+    let mut s = Solver::with_config(config);
+    let (x, z) = (s.declare_bv("x", 8), s.declare_bv("z", 8));
+    let not_z = s.bvnot(z);
+    let sum = s.bvadd(x, not_z);
+    let mut t = sum;
+    for _ in 0..31 {
+        t = s.bvadd(x, t);
+    }
+    let _deep = s.extract(t, 6, 0);
+    let sliced = s.extract(sum, 6, 0);
+    let (lx, lz) = (s.extract(x, 6, 0), s.extract(z, 6, 0));
+    let not_lz = s.bvnot(lz);
+    let expected = s.bvadd(lx, not_lz);
+    let same = s.eq(sliced, expected);
+    let differ = s.not(same);
+    s.assert(differ);
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}
+
+/// Equalities with constants peel negations and complements without recursion: a
+/// divisor guard over a long `!(-d)` chain is built in a small stack.
+#[test]
+fn equality_rewrites_peel_long_unary_chains_in_bounded_stack() {
+    let run = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut s = Solver::new();
+        let wide = s.declare_bv("wide", 65);
+        let zero = s.bv_u64(0, 65);
+        let pinned = s.eq(wide, zero);
+        s.assert(pinned);
+        let mut d = s.extract(wide, 7, 0);
+        for _ in 0..65_536 {
+            let neg = s.bvneg(d);
+            d = s.bvnot(neg);
+        }
+        let one = s.bv_u64(1, 8);
+        let quotient = s.bvudiv(one, d);
+        let zero8 = s.bv_u64(0, 8);
+        let goal = s.eq(quotient, zero8);
+        s.assert(goal);
+        matches!(s.check_sat(), SolveResult::Unsat(_))
+    });
+    assert!(run.expect("spawn").join().expect("joins"));
+}

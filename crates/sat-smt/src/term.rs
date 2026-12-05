@@ -227,9 +227,10 @@ const LIFT_LEAVES: usize = 16;
 /// `Terms::bvmul`); longer products keep their two operands.
 const MUL_FACTORS: usize = 8;
 
-/// Most nested levels the rewrites that rebuild operands (products, slices) descend:
-/// `Terms::bvmul` and `Terms::extract` share one counter, since they call each other.
-/// Deeper terms keep their operands as built, so construction uses bounded stack.
+/// Most nested levels the rewrites that rebuild operands descend (products, slices,
+/// equalities split at concatenations): they share one counter, since they call each
+/// other. Deeper terms keep their operands as built, so construction uses bounded
+/// stack.
 const REWRITE_DEPTH: u32 = 32;
 
 /// The term store and builder.
@@ -249,8 +250,11 @@ pub struct Terms {
     ite_reads: FxMap<(Term, Term), Term>,
     /// Slices by `(term, hi, lo)`: slicing pushes through shared operands (sums,
     /// products, bitwise operations), which would otherwise be revisited once per path
-    /// through the DAG.
-    extracts: FxMap<(Term, u32, u32), Term>,
+    /// through the DAG. Each comes with the depth budget it was built with (`u32::MAX`
+    /// when no rewrite below it stopped at `REWRITE_DEPTH`): a slice cut short is reused
+    /// only where the remaining budget is no larger, so a shallower request rebuilds it
+    /// (at most `REWRITE_DEPTH` times) while shared operands stay linear.
+    extracts: FxMap<(Term, u32, u32), (Term, u32)>,
     /// One-bit `bvand`/`bvor` trees compared with a constant bit, by `(tree, bit)`: the
     /// Boolean form pushes through shared operands like `extracts`.
     bit_eqs: FxMap<(Term, bool), Term>,
@@ -260,8 +264,11 @@ pub struct Terms {
     fp_nans: FxMap<Format, Term>,
     /// Hidden functions of unspecified floating-point results.
     fp_hidden: FxMap<fp::Hidden, FunId>,
-    /// Nesting of `bvmul`/`extract` rewrites in progress (see `REWRITE_DEPTH`).
+    /// Nesting of operand-rebuilding rewrites in progress (see `REWRITE_DEPTH`).
     descent: u32,
+    /// Set when such a rewrite stopped at the bound: a result built meanwhile may not be
+    /// canonical, so it is memoized only for requests with no more budget.
+    cut: bool,
 }
 
 impl Terms {
@@ -862,54 +869,58 @@ impl Terms {
 
     fn bv_eq(&mut self, a: Term, b: Term, w: u32) -> Term {
         // Constants go second.
-        let (a, b) = if self.bv_value(a).is_some() { (b, a) } else { (a, b) };
-        if let Some(t) = self.bv_eq_decided(a, b, w) {
-            return t;
-        }
-        if let Some(c) = self.bv_value(b).cloned() {
+        let (mut a, mut b) = if self.bv_value(a).is_some() { (b, a) } else { (a, b) };
+        // Peeling a complement, negation or constant offset off `a = c` loops: chains of
+        // them can be long.
+        loop {
+            if let Some(t) = self.bv_eq_decided(a, b, w) {
+                return t;
+            }
+            let Some(c) = self.bv_value(b).cloned() else { break };
             // One-bit trees become Boolean ones (so their conjuncts are seen as such,
             // e.g. as definitions).
             if self.bit_eq_parts(a, c.is_one()).is_some() {
                 return self.bit_eq(a, c.is_one());
             }
-            match self.kind(a) {
-                Kind::BvNot => {
-                    let x = self.arg(a, 0);
-                    let nc = self.bv(c.not());
-                    return self.bv_eq(x, nc, w);
+            let peeled = match self.kind(a) {
+                Kind::BvNot => Some(c.not()),
+                Kind::BvNeg => Some(c.neg()),
+                Kind::BvAdd | Kind::BvXor => {
+                    self.bv_value(self.arg(a, 1)).map(|k| if self.kind(a) == Kind::BvAdd { c.sub(k) } else { c.xor(k) })
                 }
-                Kind::BvNeg => {
-                    let x = self.arg(a, 0);
-                    let nc = self.bv(c.neg());
-                    return self.bv_eq(x, nc, w);
-                }
-                Kind::BvAdd | Kind::BvXor if self.bv_value(self.arg(a, 1)).is_some() => {
-                    let (x, k) = (self.arg(a, 0), self.bv_value(self.arg(a, 1)).cloned());
-                    if let Some(k) = k {
-                        let target = if self.kind(a) == Kind::BvAdd { c.sub(&k) } else { c.xor(&k) };
-                        let t = self.bv(target);
-                        return self.bv_eq(x, t, w);
-                    }
-                }
-                Kind::Concat => {
-                    let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));
-                    let lw = self.width(lo);
-                    let (ch, cl) = (c.extract(w - 1, lw), c.extract(lw - 1, 0));
-                    let (ch, cl) = (self.bv(ch), self.bv(cl));
-                    let eh = self.bv_eq(hi, ch, w - lw);
-                    let el = self.bv_eq(lo, cl, lw);
-                    return self.and2(eh, el);
-                }
-                _ => {}
+                _ => None,
+            };
+            if let Some(target) = peeled {
+                a = self.arg(a, 0);
+                b = self.bv(target);
+                continue;
             }
+            if self.kind(a) == Kind::Concat && self.descent >= REWRITE_DEPTH {
+                self.cut = true;
+            } else if self.kind(a) == Kind::Concat {
+                let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));
+                let lw = self.width(lo);
+                let (ch, cl) = (c.extract(w - 1, lw), c.extract(lw - 1, 0));
+                let (ch, cl) = (self.bv(ch), self.bv(cl));
+                self.descent += 1;
+                let eh = self.bv_eq(hi, ch, w - lw);
+                let el = self.bv_eq(lo, cl, lw);
+                self.descent -= 1;
+                return self.and2(eh, el);
+            }
+            break;
         }
-        if self.kind(a) == Kind::Concat
+        let split = self.kind(a) == Kind::Concat
             && self.kind(b) == Kind::Concat
-            && self.width(self.arg(a, 1)) == self.width(self.arg(b, 1))
-        {
+            && self.width(self.arg(a, 1)) == self.width(self.arg(b, 1));
+        if split && self.descent >= REWRITE_DEPTH {
+            self.cut = true;
+        } else if split {
             let (ah, al, bh, bl) = (self.arg(a, 0), self.arg(a, 1), self.arg(b, 0), self.arg(b, 1));
+            self.descent += 1;
             let eh = self.eq(ah, bh);
             let el = self.eq(al, bl);
+            self.descent -= 1;
             return self.and2(eh, el);
         }
         let (x, y) = if a <= b || self.bv_value(b).is_some() { (a, b) } else { (b, a) };
@@ -1241,6 +1252,7 @@ impl Terms {
     /// rebuild operand products descend at most `REWRITE_DEPTH` nested levels.
     pub fn bvmul(&mut self, a: Term, b: Term) -> Term {
         let descend = self.descent < REWRITE_DEPTH;
+        self.cut |= !descend;
         self.descent += 1;
         let t = self.bvmul_rewrite(a, b, descend);
         self.descent -= 1;
@@ -1757,17 +1769,22 @@ impl Terms {
         if lo == 0 && hi == w - 1 {
             return a;
         }
-        if let Some(&t) = self.extracts.get(&(a, hi, lo)) {
+        let budget = REWRITE_DEPTH.saturating_sub(self.descent);
+        if let Some(&(t, built)) = self.extracts.get(&(a, hi, lo))
+            && built >= budget
+        {
+            self.cut |= built != u32::MAX;
             return t;
         }
-        let descend = self.descent < REWRITE_DEPTH;
+        let descend = budget > 0;
+        // Cuts below this slice are tracked apart from those of enclosing rewrites.
+        let outer = std::mem::replace(&mut self.cut, !descend);
         self.descent += 1;
         let t = self.slice(a, hi, lo, w, descend);
         self.descent -= 1;
-        // A slice cut short by the depth bound is not the canonical one: not memoized.
-        if descend {
-            self.extracts.insert((a, hi, lo), t);
-        }
+        let built = if self.cut { budget } else { u32::MAX };
+        self.extracts.insert((a, hi, lo), (t, built));
+        self.cut |= outer;
         t
     }
 
