@@ -555,3 +555,39 @@ fn certified_applications_join_patterns_without_pairing_them() {
     let (small, large) = (run(9), run(12));
     assert!(large < small * 24, "{large:?} for 4,096 keys vs {small:?} for 512");
 }
+
+/// Review regression: the compatible-pair join copied a large symbolic part into every
+/// constant group and rescanned it there before later arguments rejected the pairs, so a
+/// linear input forming no pair took quadratic time and memory.
+#[test]
+fn certified_joins_look_up_symbolic_parts() {
+    let run = |n: u64| {
+        let mut s = Solver::new();
+        let f = s.declare_fun("f", &[Sort::Fp(Format::F32), Sort::BitVec(16), Sort::Bool], Sort::BitVec(8));
+        let (yes, no, zero16, zero) = (s.tt(), s.ff(), s.bv_u64(0, 16), s.bv_u64(0, 8));
+        let float = |s: &mut Solver, i: u64| s.fp_const(Format::F32, &BvVal::from_u64(0x3f80_0000 + i, 32));
+        let mut keys = Vec::new();
+        for i in 0..n + 2 {
+            let (x, b) = (float(&mut s, i), s.declare_bool(&format!("b{i}")));
+            keys.push([x, zero16, b]);
+        }
+        for i in 0..n {
+            let x = s.declare(&format!("x{i}"), Sort::Fp(Format::F32));
+            keys.push([x, s.bv_u64(i + 1, 16), no]);
+        }
+        for i in 0..n + 1 {
+            let (x, v) = (float(&mut s, 0x10_0000 + i), s.declare_bv(&format!("v{i}"), 16));
+            keys.push([x, v, yes]);
+        }
+        for args in keys {
+            let app = s.apply(f, &args);
+            let eq = s.eq(app, zero);
+            s.assert(eq);
+        }
+        let started = std::time::Instant::now();
+        s.certified_cnf(1 << 22).expect("eager encoding");
+        started.elapsed()
+    };
+    let (small, large) = (run(512), run(4_096));
+    assert!(large < small * 24, "{large:?} for 4,096 per family vs {small:?} for 512");
+}

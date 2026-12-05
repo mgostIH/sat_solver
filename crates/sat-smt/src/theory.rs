@@ -39,16 +39,12 @@ fn is_constant(terms: &Terms, t: Term) -> bool {
     matches!(terms.kind(t), Kind::Bool(_) | Kind::Const(_))
 }
 
-/// A step of [`compatible_pairs`]: the pairs within one set, or across two disjoint sets,
-/// that agree at the first `depth` positions of the order.
-enum Join {
-    Within(Vec<Term>, usize),
-    Across(Vec<Term>, Vec<Term>, usize),
-}
+/// Applications by their constant at one position, and those symbolic there.
+type Split = (BTreeMap<Term, Vec<Term>>, Vec<Term>);
 
 /// The applications in `set` with a constant at position `k`, by that constant, and
 /// those with a symbolic argument there.
-fn split(terms: &Terms, set: &[Term], k: usize) -> (BTreeMap<Term, Vec<Term>>, Vec<Term>) {
+fn split(terms: &Terms, set: &[Term], k: usize) -> Split {
     let (mut groups, mut open) = (BTreeMap::<Term, Vec<Term>>::new(), Vec::new());
     for &app in set {
         let arg = terms.arg(app, k);
@@ -57,49 +53,67 @@ fn split(terms: &Terms, set: &[Term], k: usize) -> (BTreeMap<Term, Vec<Term>>, V
     (groups, open)
 }
 
+/// Whether `a` and `b` have no position among `positions` where both arguments are
+/// distinct constants.
+fn agree(terms: &Terms, a: Term, b: Term, positions: &[usize]) -> bool {
+    positions.iter().all(|&k| {
+        let (p, q) = (terms.arg(a, k), terms.arg(b, k));
+        p == q || !is_constant(terms, p) || !is_constant(terms, q)
+    })
+}
+
 /// Appends to `out` every pair of `apps` (applications of one function) with no position
 /// where both arguments are distinct constants. Applications are split one position at a
-/// time, positions with fewer symbolic arguments first; a symbolic argument matches every
-/// constant, so the work follows the pairs formed rather than all pairs.
+/// time, positions with fewer symbolic arguments first: pairs within a constant group or
+/// within the symbolic part continue to the next position, and each constant-group member
+/// looks up its partners in the symbolic part through an index of the remaining
+/// positions, starting from its most selective one. Inputs that only reject their pairs
+/// at the last positions examined can still cost quadratic time (deciding whether any
+/// pair is compatible is that hard in general), never quadratic memory.
 fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
     let arity = terms.args(apps[0]).len();
     let mut order: Vec<usize> = (0..arity).collect();
     order.sort_by_key(|&k| apps.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count());
-    let mut work = vec![Join::Within(apps.to_vec(), 0)];
-    while let Some(step) = work.pop() {
-        match step {
-            Join::Within(set, _) if set.len() < 2 => {}
-            Join::Within(set, depth) if depth == arity => {
-                for (x, &a) in set.iter().enumerate() {
-                    out.extend(set[x + 1..].iter().map(|&b| (a, b)));
-                }
+    let mut work = vec![(apps.to_vec(), 0)];
+    while let Some((set, depth)) = work.pop() {
+        if set.len() < 2 {
+            continue;
+        }
+        if depth == arity {
+            for (x, &a) in set.iter().enumerate() {
+                out.extend(set[x + 1..].iter().map(|&b| (a, b)));
             }
-            Join::Within(set, depth) => {
-                let (groups, open) = split(terms, &set, order[depth]);
-                for group in groups.into_values() {
-                    work.push(Join::Across(open.clone(), group.clone(), depth + 1));
-                    work.push(Join::Within(group, depth + 1));
+            continue;
+        }
+        let (groups, open) = split(terms, &set, order[depth]);
+        let rest = &order[depth + 1..];
+        if !open.is_empty() && !groups.is_empty() {
+            // Per remaining position: the symbolic part's members by constant, and those
+            // symbolic there.
+            let index: Vec<Split> = rest.iter().map(|&k| split(terms, &open, k)).collect();
+            for &b in groups.values().flatten() {
+                let mut best: Option<(&[Term], &[Term])> = None;
+                for (&k, (constants, symbolic)) in rest.iter().zip(&index) {
+                    let arg = terms.arg(b, k);
+                    if !is_constant(terms, arg) {
+                        continue;
+                    }
+                    let same = constants.get(&arg).map_or(&[][..], Vec::as_slice);
+                    if best.is_none_or(|(s, w)| same.len() + symbolic.len() < s.len() + w.len()) {
+                        best = Some((same, symbolic));
+                    }
                 }
-                work.push(Join::Within(open, depth + 1));
-            }
-            Join::Across(a, b, _) if a.is_empty() || b.is_empty() => {}
-            Join::Across(a, b, depth) if depth == arity => {
-                for &x in &a {
-                    out.extend(b.iter().map(|&y| (x, y)));
+                match best {
+                    None => out.extend(open.iter().map(|&a| (a, b))),
+                    Some((same, symbolic)) => {
+                        let partners = same.iter().chain(symbolic).filter(|&&a| agree(terms, a, b, rest));
+                        out.extend(partners.map(|&a| (a, b)));
+                    }
                 }
-            }
-            Join::Across(a, b, depth) => {
-                let k = order[depth];
-                let (a_groups, a_open) = split(terms, &a, k);
-                let (mut b_groups, b_open) = split(terms, &b, k);
-                for (constant, group) in a_groups {
-                    let mut matching = b_groups.remove(&constant).unwrap_or_default();
-                    matching.extend_from_slice(&b_open);
-                    work.push(Join::Across(group, matching, depth + 1));
-                }
-                work.push(Join::Across(a_open, b, depth + 1));
             }
         }
+        work.extend(groups.into_values().map(|group| (group, depth + 1)));
+        work.push((open, depth + 1));
     }
 }
 
