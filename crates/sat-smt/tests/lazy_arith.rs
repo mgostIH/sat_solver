@@ -849,3 +849,19 @@ fn sparse_wide_products_stay_eager() {
     let (eager, lazy) = (run(u32::MAX), run(8));
     assert!(lazy < eager * 10 + std::time::Duration::from_millis(50), "lazy {lazy:?} vs eager {eager:?}");
 }
+
+/// Review regression: a lazy product allocated fresh bits above its significant width
+/// (the operands' together), so bits that are structurally zero needed a refinement.
+#[test]
+fn lazy_products_are_zero_above_their_significant_width() {
+    let mut s = Solver::with_config(Config { max_refinements: 0, ..engine(8) });
+    let (a, b) = (s.declare_bv("a", 4), s.declare_bv("b", 4));
+    let (wa, wb) = (s.zext(a, 1_020), s.zext(b, 1_020));
+    let product = s.bvmul(wa, wb);
+    let bit = s.extract(product, 8, 8);
+    let one = s.bv_u64(1, 1);
+    let set = s.eq(bit, one);
+    s.assert(set);
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}

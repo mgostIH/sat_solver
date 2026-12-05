@@ -255,12 +255,26 @@ impl BvVal {
     pub fn mul(&self, other: &BvVal) -> BvVal {
         debug_assert_eq!(self.width, other.width);
         let n = self.limbs.len();
+        // Zero limbs contribute nothing: the cost is that of the nonzero parts.
+        let m = other.limbs.iter().rposition(|&l| l != 0).map_or(0, |p| p + 1);
         let mut out = vec![0u64; n];
         for i in 0..n {
+            if self.limbs[i] == 0 {
+                continue;
+            }
             let mut carry = 0u128;
-            for j in 0..n - i {
+            let end = m.min(n - i);
+            for j in 0..end {
                 let cur = u128::from(out[i + j]) + u128::from(self.limbs[i]) * u128::from(other.limbs[j]) + carry;
                 out[i + j] = cur as u64;
+                carry = cur >> 64;
+            }
+            for limb in &mut out[i + end..] {
+                if carry == 0 {
+                    break;
+                }
+                let cur = u128::from(*limb) + carry;
+                *limb = cur as u64;
                 carry = cur >> 64;
             }
         }

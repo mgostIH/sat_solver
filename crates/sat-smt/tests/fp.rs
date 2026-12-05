@@ -438,3 +438,31 @@ fn certified_conversions_skip_keys_with_distinct_constant_operands() {
     cdcl.add_cnf(cert.cnf());
     assert_eq!(cdcl.solve(), sat_types::Status::Sat);
 }
+
+/// Review regression: one conversion with a symbolic operand put every conversion in one
+/// bucket, so certification inspected the quadratically many pairs of distinct constant
+/// operands although only the pairs with the symbolic one can be congruent.
+#[test]
+fn certified_conversions_pair_only_compatible_keys() {
+    let run = |count: u64| {
+        let mut s = Solver::new();
+        let mode = s.declare("mode", Sort::RoundingMode);
+        let zero = s.bv_u64(0, 1);
+        for i in 0..count {
+            let negative = BvVal::from_u64(0xbf80_0000 + i, 32);
+            let x = s.fp_const(Format::F32, &negative);
+            let result = s.fp_to_int(mode, x, 1, false);
+            let eq = s.eq(result, zero);
+            s.assert(eq);
+        }
+        let free = s.declare("free", Sort::Fp(Format::F32));
+        let result = s.fp_to_int(mode, free, 1, false);
+        let eq = s.eq(result, zero);
+        s.assert(eq);
+        let started = std::time::Instant::now();
+        s.certified_cnf(1 << 20).expect("eager encoding");
+        started.elapsed()
+    };
+    let (small, large) = (run(512), run(4_096));
+    assert!(large < small * 24, "{large:?} for 4,096 conversions vs {small:?} for 512");
+}
