@@ -466,3 +466,29 @@ fn certified_conversions_pair_only_compatible_keys() {
     let (small, large) = (run(512), run(4_096));
     assert!(large < small * 24, "{large:?} for 4,096 conversions vs {small:?} for 512");
 }
+
+/// Review regression: applications differing only in a constant beyond the first 64
+/// arguments were all paired (and rejected one pair at a time) in certification.
+#[test]
+fn certified_applications_split_on_any_constant_position() {
+    let run = |count: u64| {
+        let mut s = Solver::new();
+        let mut domain = vec![Sort::BitVec(8); 64];
+        domain.push(Sort::BitVec(16));
+        let f = s.declare_fun("f", &domain, Sort::BitVec(8));
+        let shared: Vec<_> = (0..64).map(|i| s.declare_bv(&format!("s{i}"), 8)).collect();
+        let zero = s.bv_u64(0, 8);
+        for i in 0..count {
+            let mut args = shared.clone();
+            args.push(s.bv_u64(i, 16));
+            let app = s.apply(f, &args);
+            let eq = s.eq(app, zero);
+            s.assert(eq);
+        }
+        let started = std::time::Instant::now();
+        s.certified_cnf(1 << 20).expect("eager encoding");
+        started.elapsed()
+    };
+    let (small, large) = (run(256), run(2_048));
+    assert!(large < small * 24, "{large:?} for 2,048 applications vs {small:?} for 256");
+}
