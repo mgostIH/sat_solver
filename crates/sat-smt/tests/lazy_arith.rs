@@ -568,14 +568,15 @@ fn old_division_fact_does_not_charge_a_round_for_a_retired_term() {
         },
         ..Config::default()
     });
-    // x = 1, y = 1, d = 3, pinned without substituting any of them before blasting.
+    // x = 1, y = 1, d = 3, pinned without substituting any of them before blasting. The
+    // operands' significant widths (1 and 7) add up to the lazy width.
     let inputs = s.declare_bv("inputs", 65);
-    pin_eq(&mut s, inputs, 0x35);
-    let x = s.extract(inputs, 1, 0);
-    let y = s.extract(inputs, 3, 2);
-    let d = s.extract(inputs, 11, 4);
-    let x = s.zext(x, 6);
-    let y = s.zext(y, 6);
+    pin_eq(&mut s, inputs, 0x303);
+    let x = s.extract(inputs, 0, 0);
+    let y = s.extract(inputs, 7, 1);
+    let d = s.extract(inputs, 15, 8);
+    let x = s.zext(x, 7);
+    let y = s.zext(y, 1);
     let a = s.bvmul(x, y);
     let r = s.bvsrem(a, d);
     let old_a = s.declare_bv("old_a", 65);
@@ -633,13 +634,14 @@ fn facts_the_candidate_satisfies_are_not_queued() {
         ..Config::default()
     });
     let inputs = s.declare_bv("inputs", 65);
-    pin_eq(&mut s, inputs, 0x35);
-    let x = s.extract(inputs, 1, 0);
-    let y = s.extract(inputs, 3, 2);
-    let d = s.extract(inputs, 11, 4);
-    let x = s.zext(x, 6);
-    let y = s.zext(y, 6);
-    // a's static domain is [0, 9], so `a <s 0` folds to false in every fact.
+    pin_eq(&mut s, inputs, 0x303);
+    let x = s.extract(inputs, 0, 0);
+    let y = s.extract(inputs, 7, 1);
+    let d = s.extract(inputs, 15, 8);
+    let x = s.zext(x, 7);
+    let y = s.zext(y, 1);
+    // a's static domain is [0, 127], so `a <s 0` folds to false in every fact; the
+    // operands' significant widths (1 and 7) keep the product lazy.
     let a = s.bvmul(x, y);
     let r = s.bvsrem(a, d);
     // Two inequalities, so `carrier` is not a definition substituted into the other roots
@@ -821,4 +823,29 @@ fn wrong_products_leave_the_lazy_registry_in_one_pass() {
     };
     let (small, large) = (run(2_048), run(32_768));
     assert!(large < small * 32, "32,768 products took {large:?}; 2,048 took {small:?}");
+}
+
+/// Review regression: a wide product of zero-extended one-bit operands was made lazy
+/// (fresh result bits, a full-width candidate product, a refinement round) although its
+/// eager circuit is a single gate.
+#[test]
+fn sparse_wide_products_stay_eager() {
+    let run = |lazy: u32| {
+        let mut s = Solver::with_config(engine(lazy));
+        for i in 0..128 {
+            let (a, b) = (s.declare_bv(&format!("a{i}"), 1), s.declare_bv(&format!("b{i}"), 1));
+            let (wa, wb) = (s.zext(a, 16_383), s.zext(b, 16_383));
+            let product = s.bvmul(wa, wb);
+            let bit = s.extract(product, 1, 1);
+            let one = s.bv_u64(1, 1);
+            let set = s.eq(bit, one);
+            s.assert(set);
+        }
+        let started = std::time::Instant::now();
+        // A product of one-bit values is 0 or 1: bit 1 is clear.
+        assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+        started.elapsed()
+    };
+    let (eager, lazy) = (run(u32::MAX), run(8));
+    assert!(lazy < eager * 10 + std::time::Duration::from_millis(50), "lazy {lazy:?} vs eager {eager:?}");
 }

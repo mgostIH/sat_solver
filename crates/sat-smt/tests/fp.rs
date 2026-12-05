@@ -413,3 +413,28 @@ fn certified_conversions_skip_distinct_constant_keys() {
     cdcl.add_cnf(cert.cnf());
     assert_eq!(cdcl.solve(), sat_types::Status::Unsat);
 }
+
+/// Review regression: certified saturation paired conversions sharing a symbolic
+/// rounding mode but distinct constant operands, building a conclusion for each of the
+/// quadratically many pairs whose premise is already false.
+#[test]
+fn certified_conversions_skip_keys_with_distinct_constant_operands() {
+    const COUNT: usize = 512;
+    let mut s = Solver::new();
+    let mode = s.declare("mode", Sort::RoundingMode);
+    let zero = s.bv_u64(0, 1);
+    for i in 0..COUNT {
+        let negative = BvVal::from_u64(0xbf80_0000 + i as u64, 32);
+        let x = s.fp_const(Format::F32, &negative);
+        let result = s.fp_to_int(mode, x, 1, false);
+        let eq = s.eq(result, zero);
+        s.assert(eq);
+    }
+    let before = s.len();
+    let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+    let added = s.len() - before;
+    assert!(added <= 4 * COUNT, "{added} terms interned for {COUNT} keys with distinct constant operands");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+    cdcl.add_cnf(cert.cnf());
+    assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+}

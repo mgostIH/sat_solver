@@ -34,6 +34,11 @@ fn span_len(spans: &[(u64, u64)]) -> u64 {
     spans.iter().fold(0u64, |n, &(lo, hi)| n.saturating_add(hi - lo).saturating_add(1))
 }
 
+/// A Boolean or interned constant: two distinct ones are distinct values.
+fn is_constant(terms: &Terms, t: Term) -> bool {
+    matches!(terms.kind(t), Kind::Bool(_) | Kind::Const(_))
+}
+
 /// Inclusive index spans (within `index`-bit indices) of the ROM tables an array
 /// term reads through stores, `ite`s and overlays: the indices where it need not
 /// equal its uniform background.
@@ -571,30 +576,45 @@ impl Theory {
         // Extensionality for every array equality, whatever its polarity.
         let eqs = blaster.array_eqs.clone();
         self.equalities(terms, blaster, &eqs, &mut out);
-        // Ackermann, pairwise per function.
-        let mut by_fun: BTreeMap<crate::term::FunId, (Vec<Term>, Vec<Term>)> = BTreeMap::new();
+        // Ackermann, pairwise per function. Interned constants (FP ones NaN-canonical) are
+        // distinct values, so two applications with distinct constants at one argument
+        // position cannot be congruent: applications are bucketed by their arguments at
+        // the positions where every application of the function has a constant, two
+        // fixed keys (constants throughout) are never paired, and other pairs with
+        // distinct constants somewhere are skipped before any term is built.
+        let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
         for &app in &blaster.applies {
             if let Kind::Apply(f) = terms.kind(app) {
-                let (fixed, open) = by_fun.entry(f).or_default();
-                if terms.args(app).iter().all(|&arg| matches!(terms.kind(arg), Kind::Bool(_) | Kind::Const(_))) {
+                by_fun.entry(f).or_default().push(app);
+            }
+        }
+        for apps in by_fun.values() {
+            let arity = terms.args(apps[0]).len();
+            let fixed_at: Vec<usize> =
+                (0..arity).filter(|&k| apps.iter().all(|&a| is_constant(terms, terms.arg(a, k)))).collect();
+            let mut buckets: BTreeMap<Vec<Term>, (Vec<Term>, Vec<Term>)> = BTreeMap::new();
+            for &app in apps {
+                let (fixed, open) = buckets.entry(fixed_at.iter().map(|&k| terms.arg(app, k)).collect()).or_default();
+                if terms.args(app).iter().all(|&arg| is_constant(terms, arg)) {
                     fixed.push(app);
                 } else {
                     open.push(app);
                 }
             }
-        }
-        for (fixed, open) in by_fun.values() {
-            // Interning gives each constant tuple one application, so two fixed keys
-            // cannot be equal. Every potentially congruent pair has an open key.
-            for (x, &a1) in open.iter().enumerate() {
-                for &a2 in open[x + 1..].iter().chain(fixed) {
-                    let pairs: Vec<(Term, Term)> =
-                        terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
-                    let eqs: Vec<Term> = pairs.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
-                    let premise = terms.and(&eqs);
-                    let conclusion = terms.eq(a1, a2);
-                    let lemma = terms.implies(premise, conclusion);
-                    self.stats.ackermann_lemmas += u64::from(self.push(&mut out, lemma, terms));
+            for (fixed, open) in buckets.values() {
+                for (x, &a1) in open.iter().enumerate() {
+                    for &a2 in open[x + 1..].iter().chain(fixed) {
+                        let pairs: Vec<(Term, Term)> =
+                            terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
+                        if pairs.iter().any(|&(p, q)| p != q && is_constant(terms, p) && is_constant(terms, q)) {
+                            continue;
+                        }
+                        let eqs: Vec<Term> = pairs.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
+                        let premise = terms.and(&eqs);
+                        let conclusion = terms.eq(a1, a2);
+                        let lemma = terms.implies(premise, conclusion);
+                        self.stats.ackermann_lemmas += u64::from(self.push(&mut out, lemma, terms));
+                    }
                 }
             }
         }

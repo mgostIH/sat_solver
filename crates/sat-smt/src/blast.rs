@@ -841,8 +841,13 @@ impl<S: Sink> Blaster<S> {
             }
             Kind::BvMul => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
+                // The product's significant width (at most the operands' together, above
+                // their constant-zero high bits) decides laziness, so sparse products of
+                // zero-extended operands stay small eager circuits.
                 let symbolic = |v: &[Lit]| v.iter().any(|&l| self.as_const(l).is_none());
-                if w >= self.lazy_mul_width && symbolic(&x) && symbolic(&y) {
+                let significant = (x.len() - self.leading_zeros(&x)) + (y.len() - self.leading_zeros(&y));
+                let width = w.min(significant);
+                if width >= self.lazy_mul_width && symbolic(&x) && symbolic(&y) {
                     self.lazy.push(t);
                     (0..w).map(|_| self.fresh()).collect()
                 } else {
