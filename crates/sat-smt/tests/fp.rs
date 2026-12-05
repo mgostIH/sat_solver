@@ -262,7 +262,7 @@ fn significand_widths_stay_within_exact_intermediates() {
     let rejected = run_script(&script, Config::default());
     assert!(rejected.as_ref().is_err_and(|e| e.contains("2 32768) is not a supported")), "{rejected:?}");
     let f = Format::new(17, Format::MAX_SB).expect("the widest significand");
-    let p = f.sb;
+    let p = f.sb();
     let one_field = f.bias() as u64;
     // x = 1 + 2^-(p-1), so x * x = 1 + 2^-(p-2) + 2^-(2p-2); z is just inside sb + 3
     // extra bits below the product, with a full significand.
@@ -276,7 +276,7 @@ fn significand_widths_stay_within_exact_intermediates() {
 
 /// The encoding of a positive value with biased exponent `field` and fraction `frac`.
 fn positive(f: Format, field: u64, frac: &BvVal) -> BvVal {
-    BvVal::zero(1).concat(&BvVal::from_u64(field, f.eb)).concat(frac)
+    BvVal::zero(1).concat(&BvVal::from_u64(field, f.eb())).concat(frac)
 }
 
 /// Integer conversions at the widest bit-vector: a signed all-ones input is -1, and a

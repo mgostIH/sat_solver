@@ -15,11 +15,16 @@ pub mod soft;
 use crate::bv::BvVal;
 
 /// A binary format: `eb` exponent bits and `sb` significand bits including the hidden
-/// bit (`Float32` is `(8, 24)`).
+/// bit (`Float32` is `(8, 24)`). Formats come from [`Format::new`] or the constants, so
+/// every format satisfies its bounds:
+///
+/// ```compile_fail
+/// let wide = sat_smt::Format { eb: 2, sb: 32768 };
+/// ```
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Format {
-    pub eb: u32,
-    pub sb: u32,
+    pub(crate) eb: u32,
+    pub(crate) sb: u32,
 }
 
 impl Format {
@@ -39,6 +44,16 @@ impl Format {
     /// The format `(eb, sb)` when `2 <= eb <= MAX_EB` and `2 <= sb <= MAX_SB`.
     pub fn new(eb: u32, sb: u32) -> Option<Format> {
         ((2..=Self::MAX_EB).contains(&eb) && (2..=Self::MAX_SB).contains(&sb)).then_some(Format { eb, sb })
+    }
+
+    /// Exponent bits.
+    pub fn eb(self) -> u32 {
+        self.eb
+    }
+
+    /// Significand bits, the hidden bit included.
+    pub fn sb(self) -> u32 {
+        self.sb
     }
 
     /// Bits of the interchange encoding.
