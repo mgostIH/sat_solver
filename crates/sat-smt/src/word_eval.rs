@@ -121,8 +121,16 @@ impl Program {
         };
         let mut table_ids: FxMap<u32, u32> = FxMap::default();
         for &root in roots {
-            for t in terms.topological(&[root]) {
+            // Post-order over the terms not compiled for an earlier root: roots often
+            // share most of their graph.
+            let mut stack = vec![(root, false)];
+            while let Some((t, expanded)) = stack.pop() {
                 if reg.contains_key(&t) {
+                    continue;
+                }
+                if !expanded {
+                    stack.push((t, true));
+                    stack.extend(terms.args(t).iter().rev().filter(|a| !reg.contains_key(a)).map(|&a| (a, false)));
                     continue;
                 }
                 let instr = program.instr(terms, t, &reg, &mut table_ids)?;

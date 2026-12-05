@@ -330,3 +330,67 @@ fn shared_nested_conjunctions_split_once() {
     s.assert(current);
     assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
 }
+
+/// Repeating operands of a retained (long) conjunction builds that conjunction again, as
+/// full flattening did.
+#[test]
+fn operands_of_a_retained_conjunction_are_absorbed() {
+    let mut s = solver();
+    let atoms: Vec<Term> = (0..65).map(|i| s.declare_bool(&format!("f{i}"))).collect();
+    let all = s.and(&atoms);
+    let mut again = atoms.clone();
+    again.push(all);
+    assert_eq!(s.and(&again), all);
+    let extra = s.declare_bool("g");
+    again.push(extra);
+    let more = s.and(&again);
+    assert_eq!(s.args(more).len(), 2, "the retained run and the new operand");
+}
+
+/// Review regression: roots rewritten by definitions were split one at a time, so
+/// rewritten roots sharing a long conjunction each copied all of its operands.
+#[test]
+fn rewritten_roots_sharing_a_conjunction_split_once() {
+    let mut s = solver();
+    let (x, y) = (s.declare_bv("x", 8), s.declare_bv("y", 8));
+    let one = s.bv_u64(1, 8);
+    let next = s.bvadd(y, one);
+    let defined = s.eq(x, next);
+    s.assert(defined);
+    let atoms: Vec<Term> = (0..40_000).map(|i| s.declare_bool(&format!("a{i}"))).collect();
+    let shared = s.and(&atoms);
+    let other = s.declare_bool("r");
+    for i in 0..40_000 {
+        let q = s.declare_bool(&format!("q{i}"));
+        let branch = s.and2(shared, q);
+        let root = s.ite(defined, branch, other);
+        s.assert(root);
+    }
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+}
+
+/// Review regression: compiling roots for word-level evaluation walked each root's
+/// whole graph, so roots sharing a long chain cost quadratic time.
+#[test]
+fn word_programs_compile_shared_graphs_once() {
+    let mut s = solver();
+    let started = std::time::Instant::now();
+    let common: Vec<Term> = (0..65).map(|i| s.declare_bool(&format!("f{i}"))).collect();
+    let mut chain = s.and(&common);
+    let mut roots = Vec::new();
+    for i in 0..30_000 {
+        let fresh = s.declare_bool(&format!("a{i}"));
+        let mut items = common.clone();
+        items.extend([chain, fresh]);
+        chain = s.and(&items);
+    }
+    for i in 0..30_000 {
+        let q = s.declare_bool(&format!("q{i}"));
+        roots.push(s.or2(chain, q));
+    }
+    let built = started.elapsed();
+    let started = std::time::Instant::now();
+    assert!(sat_smt::Program::compile(&s, &roots).is_some());
+    let compiled = started.elapsed();
+    assert!(compiled < built * 20, "compiling {compiled:?} vs building {built:?}");
+}

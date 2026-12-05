@@ -500,7 +500,7 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let rest = self.substitute_definitions(rest);
-        let mut evaluate = Vec::new();
+        let mut undecided = Vec::with_capacity(rest.len());
         for t in rest {
             match self.terms.bool_value(t) {
                 Some(true) => {}
@@ -508,9 +508,11 @@ impl Solver {
                     self.stats.rewriter_unsat += 1;
                     return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
                 }
-                None => evaluate.extend(self.conjuncts(&[t])),
+                None => undecided.push(t),
             }
         }
+        // One split for all roots: rewritten roots can share nested conjunctions.
+        let mut evaluate = self.conjuncts(&undecided);
         let mut recover = Vec::new();
         if self.config.eliminate_unconstrained {
             let protected: Vec<Term> = domains.keys().copied().collect();

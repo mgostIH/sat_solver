@@ -670,6 +670,12 @@ impl Terms {
         }
         flat.sort_unstable();
         flat.dedup();
+        // Operands already among the (sorted) operands of the largest retained run add
+        // nothing, as full flattening would have merged them.
+        if let Some(&run) = flat.iter().filter(|&&t| self.kind(t) == kind).max_by_key(|&&t| self.args(t).len()) {
+            let inner = self.args(run);
+            flat.retain(|&t| t == run || inner.binary_search(&t).is_err());
+        }
         // `x` and `not x` together decide the result.
         for &t in &flat {
             let (atom, positive) = self.polarity(t);
