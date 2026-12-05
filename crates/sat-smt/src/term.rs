@@ -179,6 +179,24 @@ enum Slot {
     Many(Vec<Term>),
 }
 
+/// `a == bit` in terms of one-bit operands each compared with a bit (see
+/// `Terms::bit_eq_parts`).
+enum BitEq {
+    Same((Term, bool)),
+    And(((Term, bool), (Term, bool))),
+    Or(((Term, bool), (Term, bool))),
+}
+
+impl BitEq {
+    fn operands(self) -> impl Iterator<Item = (Term, bool)> {
+        let (x, y) = match self {
+            Self::Same(x) => (x, None),
+            Self::And((x, y)) | Self::Or((x, y)) => (x, Some(y)),
+        };
+        std::iter::once(x).chain(y)
+    }
+}
+
 /// Largest address domain whose table values are scanned for a read's known bits.
 const ROM_SCAN_LIMIT: u64 = 4096;
 
@@ -700,22 +718,89 @@ impl Terms {
         }
     }
 
-    fn bv_eq(&mut self, a: Term, b: Term, w: u32) -> Term {
-        // Constants go second.
-        let (a, b) = if self.bv_value(a).is_some() { (b, a) } else { (a, b) };
+    /// `a == b` when constants, constant trees or domains decide it.
+    fn bv_eq_decided(&mut self, a: Term, b: Term, w: u32) -> Option<Term> {
         if let (Some(x), Some(y)) = (self.bv_value(a), self.bv_value(b)) {
             let r = x == y;
-            return self.bool_val(r);
+            return Some(self.bool_val(r));
         }
         if let Some(t) = self.lift2(a, b, &|s, x, y| s.bool_val(x == y)) {
-            return t;
+            return Some(t);
         }
         if w <= 64
             && let Some(r) = domain::eq(&self.domains[a.index()], &self.domains[b.index()])
         {
-            return self.bool_val(r);
+            return Some(self.bool_val(r));
+        }
+        None
+    }
+
+    /// How `a == bit` splits for a one-bit `a` built by not, negation, a constant xor or
+    /// add, and, or or; `None` for any other term.
+    fn bit_eq_parts(&self, a: Term, bit: bool) -> Option<BitEq> {
+        if self.width(a) != 1 {
+            return None;
+        }
+        let x = || self.arg(a, 0);
+        match self.kind(a) {
+            Kind::BvNot => Some(BitEq::Same((x(), !bit))),
+            Kind::BvNeg => Some(BitEq::Same((x(), bit))),
+            Kind::BvAdd | Kind::BvXor => self.bv_value(self.arg(a, 1)).map(|k| BitEq::Same((x(), bit ^ k.is_one()))),
+            Kind::BvAnd | Kind::BvOr => {
+                let parts = ((x(), bit), (self.arg(a, 1), bit));
+                Some(if (self.kind(a) == Kind::BvAnd) == bit { BitEq::And(parts) } else { BitEq::Or(parts) })
+            }
+            _ => None,
+        }
+    }
+
+    /// `a == bit` for a one-bit `a`, as Boolean structure through the terms
+    /// [`Terms::bit_eq_parts`] splits: once per shared node, without recursion.
+    fn bit_eq(&mut self, root: Term, bit: bool) -> Term {
+        let mut stack = vec![(root, bit, false)];
+        while let Some((a, bit, expanded)) = stack.pop() {
+            if self.bit_eqs.contains_key(&(a, bit)) {
+                continue;
+            }
+            let constant = self.bv(BvVal::from_bool(bit));
+            if !expanded && let Some(t) = self.bv_eq_decided(a, constant, 1) {
+                self.bit_eqs.insert((a, bit), t);
+                continue;
+            }
+            let t = match self.bit_eq_parts(a, bit) {
+                None => self.bv_eq(a, constant, 1),
+                Some(parts) if !expanded => {
+                    stack.push((a, bit, true));
+                    stack.extend(parts.operands().map(|(t, b)| (t, b, false)));
+                    continue;
+                }
+                Some(BitEq::Same(x)) => self.bit_eqs[&x],
+                Some(BitEq::And((x, y))) => {
+                    let (ex, ey) = (self.bit_eqs[&x], self.bit_eqs[&y]);
+                    self.and2(ex, ey)
+                }
+                Some(BitEq::Or((x, y))) => {
+                    let (ex, ey) = (self.bit_eqs[&x], self.bit_eqs[&y]);
+                    self.or2(ex, ey)
+                }
+            };
+            self.bit_eqs.insert((a, bit), t);
+        }
+        self.bit_eqs[&(root, bit)]
+    }
+
+    fn bv_eq(&mut self, a: Term, b: Term, w: u32) -> Term {
+        // Constants go second.
+        let (a, b) = if self.bv_value(a).is_some() { (b, a) } else { (a, b) };
+        if let Some(t) = self.bv_eq_decided(a, b, w) {
+            return t;
         }
         if let Some(c) = self.bv_value(b).cloned() {
+            // One-bit trees become Boolean ones (so their conjuncts are seen as such,
+            // e.g. as definitions).
+            if self.bit_eq_parts(a, c.is_one()).is_some() {
+                return self.bit_eq(a, c.is_one());
+            }
             match self.kind(a) {
                 Kind::BvNot => {
                     let x = self.arg(a, 0);
@@ -734,20 +819,6 @@ impl Terms {
                         let t = self.bv(target);
                         return self.bv_eq(x, t, w);
                     }
-                }
-                // One-bit conjunctions and disjunctions become Boolean ones (so their
-                // conjuncts are seen as such, e.g. as definitions), once per shared tree.
-                Kind::BvAnd | Kind::BvOr if w == 1 => {
-                    let key = (a, c.is_one());
-                    if let Some(&t) = self.bit_eqs.get(&key) {
-                        return t;
-                    }
-                    let (x, y) = (self.arg(a, 0), self.arg(a, 1));
-                    let (ex, ey) = (self.bv_eq(x, b, 1), self.bv_eq(y, b, 1));
-                    let t =
-                        if (self.kind(a) == Kind::BvAnd) == c.is_one() { self.and2(ex, ey) } else { self.or2(ex, ey) };
-                    self.bit_eqs.insert(key, t);
-                    return t;
                 }
                 Kind::Concat => {
                     let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));

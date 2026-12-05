@@ -238,3 +238,30 @@ fn folded_branches_do_not_attract_rewrites() {
     let prepared = started.elapsed();
     assert!(prepared < built * 10, "preparation {prepared:?} vs building {built:?}");
 }
+
+/// Review regression: comparing a deep one-bit and/or tree with a constant (here after
+/// a definition resolved to one) rewrote the tree recursively, one stack frame per level.
+#[test]
+fn deep_bit_trees_compare_with_constants_in_bounded_stack() {
+    let run = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut s = solver();
+        let [a, b, d] = ["a", "b", "d"].map(|n| s.declare_bv(n, 1));
+        let mut tree = s.declare_bv("t0", 1);
+        for i in 1..65_536 {
+            let leaf = s.declare_bv(&format!("t{i}"), 1);
+            tree = if i % 2 == 0 { s.bvand(tree, leaf) } else { s.bvor(tree, leaf) };
+        }
+        let same = s.eq(a, b);
+        s.assert(same);
+        let xor = s.bvxor(a, b);
+        let def = s.eq(d, xor);
+        s.assert(def);
+        let differ = s.not(same);
+        s.assert(differ);
+        let other = s.eq(tree, d);
+        let other = s.not(other);
+        s.assert(other);
+        matches!(s.check_sat(), SolveResult::Unsat(_))
+    });
+    assert!(run.expect("spawn").join().expect("joins"));
+}
