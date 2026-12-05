@@ -580,8 +580,8 @@ impl Theory {
         // distinct values, so two applications with distinct constants at one argument
         // position cannot be congruent. Applications are partitioned by their constants
         // at the positions constant in all of them; within a partition they are grouped
-        // by which positions hold constants (the first 64), and two groups are joined on
-        // their constants at the positions constant in both.
+        // by which positions hold constants, and two groups are joined on their constants
+        // at the positions constant in both: every pair formed may be congruent.
         let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
         for &app in &blaster.applies {
             if let Kind::Apply(f) = terms.kind(app) {
@@ -590,8 +590,6 @@ impl Theory {
         }
         let mut pairs = Vec::new();
         for apps in by_fun.values() {
-            // First by the arguments at the positions (any of them) where every
-            // application has a constant: different ones there are never congruent.
             let arity = terms.args(apps[0]).len();
             let fixed_at: Vec<usize> =
                 (0..arity).filter(|&k| apps.iter().all(|&a| is_constant(terms, terms.arg(a, k)))).collect();
@@ -600,23 +598,21 @@ impl Theory {
                 partitions.entry(fixed_at.iter().map(|&k| terms.arg(app, k)).collect()).or_default().push(app);
             }
             for part in partitions.values().filter(|part| part.len() > 1) {
-                let mut by_pattern: BTreeMap<u64, Vec<Term>> = BTreeMap::new();
+                let mut by_pattern: BTreeMap<Vec<usize>, Vec<Term>> = BTreeMap::new();
                 for &app in part {
-                    let pattern = terms.args(app).iter().take(64).enumerate().filter(|&(_, &a)| is_constant(terms, a));
-                    by_pattern.entry(pattern.fold(0, |m, (k, _)| m | 1 << k)).or_default().push(app);
+                    let pattern = (0..arity).filter(|&k| is_constant(terms, terms.arg(app, k))).collect();
+                    by_pattern.entry(pattern).or_default().push(app);
                 }
-                let groups: Vec<(u64, Vec<Term>)> = by_pattern.into_iter().collect();
-                for (g, (m1, first)) in groups.iter().enumerate() {
-                    for (m2, second) in &groups[g..] {
-                        let common = m1 & m2;
-                        let key = |app: Term| -> Vec<Term> {
-                            (0..64).filter(|k| common >> k & 1 == 1).map(|k| terms.arg(app, k)).collect()
-                        };
+                let groups: Vec<(Vec<usize>, Vec<Term>)> = by_pattern.into_iter().collect();
+                for (g, (p1, first)) in groups.iter().enumerate() {
+                    for (p2, second) in &groups[g..] {
+                        let common: Vec<usize> = p1.iter().copied().filter(|k| p2.binary_search(k).is_ok()).collect();
+                        let key = |app: Term| -> Vec<Term> { common.iter().map(|&k| terms.arg(app, k)).collect() };
                         let mut index: BTreeMap<Vec<Term>, Vec<Term>> = BTreeMap::new();
                         for &b in second {
                             index.entry(key(b)).or_default().push(b);
                         }
-                        if m1 == m2 {
+                        if p1 == p2 {
                             for same in index.values() {
                                 for (x, &a1) in same.iter().enumerate() {
                                     pairs.extend(same[x + 1..].iter().map(|&a2| (a1, a2)));
@@ -635,10 +631,6 @@ impl Theory {
         }
         for (a1, a2) in pairs {
             let args: Vec<(Term, Term)> = terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
-            // Positions past the first 64 were not grouped.
-            if args.iter().any(|&(p, q)| p != q && is_constant(terms, p) && is_constant(terms, q)) {
-                continue;
-            }
             let eqs: Vec<Term> = args.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
             let premise = terms.and(&eqs);
             let conclusion = terms.eq(a1, a2);

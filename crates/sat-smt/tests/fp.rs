@@ -492,3 +492,32 @@ fn certified_applications_split_on_any_constant_position() {
     let (small, large) = (run(256), run(2_048));
     assert!(large < small * 24, "{large:?} for 2,048 applications vs {small:?} for 256");
 }
+
+/// Review regression: with one symbolic argument at position 65 the constants there no
+/// longer partitioned the applications, and the constant patterns covered only the
+/// first 64 positions, so every pair of distinct constant keys was formed.
+#[test]
+fn certified_applications_join_on_every_constant_position() {
+    let run = |count: u64| {
+        let mut s = Solver::new();
+        let mut domain = vec![Sort::BitVec(8); 64];
+        domain.push(Sort::BitVec(16));
+        let f = s.declare_fun("f", &domain, Sort::BitVec(8));
+        let shared: Vec<_> = (0..64).map(|i| s.declare_bv(&format!("s{i}"), 8)).collect();
+        let zero = s.bv_u64(0, 8);
+        let mut last: Vec<_> = (0..count).map(|i| s.bv_u64(i, 16)).collect();
+        last.push(s.declare_bv("free", 16));
+        for key in last {
+            let mut args = shared.clone();
+            args.push(key);
+            let app = s.apply(f, &args);
+            let eq = s.eq(app, zero);
+            s.assert(eq);
+        }
+        let started = std::time::Instant::now();
+        s.certified_cnf(1 << 20).expect("eager encoding");
+        started.elapsed()
+    };
+    let (small, large) = (run(256), run(2_048));
+    assert!(large < small * 24, "{large:?} for 2,048 applications vs {small:?} for 256");
+}
