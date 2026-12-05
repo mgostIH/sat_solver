@@ -31,10 +31,14 @@ impl Format {
     /// Most exponent bits a format may have: exponents stay far inside `i64`.
     pub const MAX_EB: u32 = 30;
 
-    /// The format `(eb, sb)` when `2 <= eb <= MAX_EB`, `2 <= sb` and its encoding fits a
-    /// bit-vector.
+    /// Most significand bits a format may have: the widest exact intermediate of
+    /// [`soft`] (the aligned sum of a fused multiply-add, under `4 * sb + 8` bits) fits
+    /// a bit-vector.
+    pub const MAX_SB: u32 = (crate::bv::MAX_WIDTH - 8) / 4;
+
+    /// The format `(eb, sb)` when `2 <= eb <= MAX_EB` and `2 <= sb <= MAX_SB`.
     pub fn new(eb: u32, sb: u32) -> Option<Format> {
-        ((2..=Self::MAX_EB).contains(&eb) && sb >= 2 && sb <= crate::bv::MAX_WIDTH - eb).then_some(Format { eb, sb })
+        ((2..=Self::MAX_EB).contains(&eb) && (2..=Self::MAX_SB).contains(&sb)).then_some(Format { eb, sb })
     }
 
     /// Bits of the interchange encoding.

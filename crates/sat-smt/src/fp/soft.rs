@@ -447,7 +447,9 @@ fn to_fp(from: Format, to: Format, rm: RoundingMode, x: &BvVal) -> (BvVal, Flags
 
 fn from_int(to: Format, rm: RoundingMode, v: &BvVal, signed: bool) -> (BvVal, Flags) {
     let negative = signed && v.msb();
-    let mag = if negative { v.sign_extend(1).neg() } else { v.clone() };
+    // Negation at the input's width is the magnitude as an unsigned number, the least
+    // signed value included.
+    let mag = if negative { v.neg() } else { v.clone() };
     round(to, rm, negative, &mag, 0, false)
 }
 
@@ -484,7 +486,8 @@ pub fn to_int(f: Format, rm: RoundingMode, x: &BvVal, w: u32, signed: bool) -> O
         Class::Nan | Class::Inf => return None,
         Class::Zero => return Some(BvVal::zero(w)),
         Class::Finite { mag, exp } if exp >= 0 => {
-            if i64::from(bitlen(&mag)) + exp > i64::from(w) + 1 {
+            // Every representable integer has at most `w` bits.
+            if i64::from(bitlen(&mag)) + exp > i64::from(w) {
                 return None;
             }
             shl(&mag, exp as u32)

@@ -239,3 +239,71 @@ fn certified_cnf_encodes_floating_point_eagerly() {
     let sum = soft::rounded(sat_smt::Rounded::Add, f, mode, &[&vx, &vy]).0;
     assert_eq!(sum, f.zero(true));
 }
+
+/// Rounding to an integral value overflows in a format whose largest finite value is
+/// not an integer: in (2, 3), 3.5 rounds to +oo.
+#[test]
+fn round_to_integral_overflows_in_tiny_formats() {
+    let x = "(ite c (fp #b0 #b10 #b11) (_ +zero 2 3))";
+    let body = format!("(assert c) (assert (fp.isInfinite (fp.roundToIntegral RNE {x})))");
+    assert_eq!(check("(declare-const c Bool)", &body), "sat");
+    let finite = "(assert (not (fp.isNaN y))) (assert (not (fp.isInfinite y))) \
+                  (assert (fp.isInfinite (fp.roundToIntegral RNA y)))";
+    assert_eq!(check("(declare-const y (_ FloatingPoint 2 3))", finite), "sat");
+}
+
+/// Exact evaluation needs about four significands of intermediate width: wider
+/// formats are rejected, and the widest accepted one evaluates the widest
+/// intermediate (a fused multiply-add whose addend is far below the product).
+#[test]
+fn significand_widths_stay_within_exact_intermediates() {
+    let one = "((_ to_fp 2 32768) (concat #b001 (_ bv0 32767)))";
+    let script = format!("(set-logic QF_BVFP)\n(assert (fp.eq (fp.mul RNE {one} {one}) {one}))\n(check-sat)\n");
+    let rejected = run_script(&script, Config::default());
+    assert!(rejected.as_ref().is_err_and(|e| e.contains("2 32768) is not a supported")), "{rejected:?}");
+    let f = Format::new(17, Format::MAX_SB).expect("the widest significand");
+    let p = f.sb;
+    let one_field = f.bias() as u64;
+    // x = 1 + 2^-(p-1), so x * x = 1 + 2^-(p-2) + 2^-(2p-2); z is just inside sb + 3
+    // extra bits below the product, with a full significand.
+    let x = positive(f, one_field, &BvVal::from_u64(1, p - 1));
+    let z_field = -3 * i64::from(p) - 2 + f.bias();
+    let z = positive(f, z_field as u64, &BvVal::ones(p - 1));
+    let fma = |rm| soft::rounded(sat_smt::Rounded::Fma, f, rm, &[&x, &x, &z]).0;
+    assert_eq!(fma(RoundingMode::Rtz), positive(f, one_field, &BvVal::from_u64(2, p - 1)));
+    assert_eq!(fma(RoundingMode::Rtp), positive(f, one_field, &BvVal::from_u64(3, p - 1)));
+}
+
+/// The encoding of a positive value with biased exponent `field` and fraction `frac`.
+fn positive(f: Format, field: u64, frac: &BvVal) -> BvVal {
+    BvVal::zero(1).concat(&BvVal::from_u64(field, f.eb)).concat(frac)
+}
+
+/// Integer conversions at the widest bit-vector: a signed all-ones input is -1, and a
+/// value needing one bit more than the target is out of range (unspecified).
+#[test]
+fn widest_integer_conversions_are_exact() {
+    let minus_one = "(fp #b1 #x7f #b00000000000000000000000)";
+    let body = format!("(assert (not (= ((_ to_fp 8 24) RNE (bvnot (_ bv0 65535))) {minus_one})))");
+    assert_eq!(check("", &body), "unsat");
+    // 2^65535 in (18, 2).
+    let field = 65_535 + (1 << 17) - 1;
+    let big = format!("(fp #b0 #b{field:018b} #b0)");
+    let decls = "(declare-const r (_ BitVec 65535))";
+    assert_eq!(check(decls, &format!("(assert (= r ((_ fp.to_ubv 65535) RNE {big})))")), "sat");
+    let f = Format::new(18, 2).expect("format");
+    let bits = positive(f, field, &BvVal::zero(1));
+    assert_eq!(soft::to_int(f, RoundingMode::Rne, &bits, 65_535, false), None);
+}
+
+/// Theory names do not shadow user symbols that merely start with `fp`, and indexed
+/// floating-point sorts and constants take exactly two indices.
+#[test]
+fn floating_point_names_and_indices_are_exact() {
+    let decls = "(declare-fun fproxy (Float16) Bool)\n(declare-const x Float16)";
+    assert_eq!(check(decls, "(assert (fproxy x)) (assert (not (fproxy (fp.neg x))))"), "sat");
+    for bad in ["(declare-const y (_ FloatingPoint 5 11 3))\n", "(assert (fp.isNaN (_ NaN 5 11 7)))\n"] {
+        let script = format!("(set-logic QF_FP)\n{bad}(check-sat)\n");
+        assert!(run_script(&script, Config::default()).is_err(), "{bad}");
+    }
+}

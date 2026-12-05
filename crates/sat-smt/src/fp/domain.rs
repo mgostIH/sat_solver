@@ -339,13 +339,15 @@ fn transfer(terms: &Terms, op: FpOp, f: Format, args: &[Term]) -> FpDomain {
             let x = d(args[1]);
             let extra = x.classes & (NAN | INF);
             let Some((lo, hi)) = x.finite_bounds(f) else {
-                return FpDomain {
-                    classes: extra | if x.classes & FINITE != 0 { ZERO | NORM } else { 0 },
-                    bounds: None,
-                };
+                // A finite value overflows when the largest finite value is no integer
+                // (an exponent range narrower than the precision).
+                let overflow = soft::is_inf(f, &soft::round_to_integral(f, UP, &f.max_finite(false)));
+                let finite = if x.may(FINITE) { ZERO | NORM | if overflow { INF } else { 0 } } else { 0 };
+                return FpDomain { classes: extra | finite, bounds: None };
             };
+            // Monotone: the bounds round outward, an infinite end being an overflow.
             let (lo, hi) = (soft::round_to_integral(f, DOWN, &lo), soft::round_to_integral(f, UP, &hi));
-            let mut out = from_bounds(f, lo, hi, extra);
+            let mut out = rounded_bounds(f, lo, hi, extra);
             out.classes &= !SUB;
             out
         }

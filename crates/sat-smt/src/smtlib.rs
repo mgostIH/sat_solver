@@ -507,7 +507,7 @@ impl Driver {
                 // (_ bvN W), or a floating-point constant (_ +zero eb sb) and so on.
                 let name = items.get(1).and_then(SExpr::symbol).ok_or("bad (_ ...) term")?;
                 if matches!(name, "+zero" | "-zero" | "+oo" | "-oo" | "NaN") {
-                    let f = format_of(items.get(2), items.get(3))?;
+                    let f = format_of(&items[2..])?;
                     let s = &mut self.solver;
                     return Ok(match name {
                         "+zero" => s.fp_zero(f, false),
@@ -706,7 +706,7 @@ impl Driver {
                     _ => s.bvsge(x, y),
                 })
             }
-            _ if op.starts_with("fp") => self.fp_operator(op, a),
+            _ if op == "fp" || op.starts_with("fp.") => self.fp_operator(op, a),
             "select" => {
                 self.need(op, a, 2)?;
                 match self.solver.sort(a[0]) {
@@ -728,20 +728,23 @@ impl Driver {
                     _ => Err("store expects an array, an index and a value of its sorts".into()),
                 }
             }
-            name => match self.lookup(name, &[]) {
-                Some(Binding::Fun(f)) => {
-                    let decl = self.solver.fun(f).clone();
-                    if decl.domain.len() != a.len()
-                        || decl.domain.iter().zip(a).any(|(s, &x)| *s != self.solver.sort(x))
-                    {
-                        return Err(format!("{name}: argument sorts differ from its declaration"));
-                    }
-                    Ok(self.solver.apply(f, a))
+            name => self.user_function(name, a),
+        }
+    }
+
+    /// An application of a declared function or a macro.
+    fn user_function(&mut self, name: &str, a: &[Term]) -> Result<Term, String> {
+        match self.lookup(name, &[]) {
+            Some(Binding::Fun(f)) => {
+                let decl = self.solver.fun(f).clone();
+                if decl.domain.len() != a.len() || decl.domain.iter().zip(a).any(|(s, &x)| *s != self.solver.sort(x)) {
+                    return Err(format!("{name}: argument sorts differ from its declaration"));
                 }
-                Some(Binding::Macro { params, body }) => self.expand(name, a, &params, body),
-                Some(Binding::Term(_)) => Err(format!("{name} is not a function")),
-                None => Err(format!("unknown function {name}")),
-            },
+                Ok(self.solver.apply(f, a))
+            }
+            Some(Binding::Macro { params, body }) => self.expand(name, a, &params, body),
+            Some(Binding::Term(_)) => Err(format!("{name} is not a function")),
+            None => Err(format!("unknown function {name}")),
         }
     }
 
@@ -886,7 +889,7 @@ impl Driver {
                 Ok(s.and(&pairs))
             }
             "fp.rem" => Err("fp.rem is not supported".into()),
-            other => Err(format!("unknown function {other}")),
+            other => self.user_function(other, a),
         }
     }
 
@@ -894,8 +897,8 @@ impl Driver {
         let rm_first = a.first().is_some_and(|&x| self.solver.sort(x) == Sort::RoundingMode);
         match (op, idx) {
             ("to_fp" | "to_fp_unsigned", &[eb, sb]) => {
-                let f =
-                    Format::new(eb, sb).ok_or_else(|| format!("({op} {eb} {sb}) is not a floating-point format"))?;
+                let f = Format::new(eb, sb)
+                    .ok_or_else(|| format!("({op} {eb} {sb}) is not a supported floating-point format"))?;
                 let s = &mut self.solver;
                 match (op, a) {
                     ("to_fp", &[bits]) if s.sort(bits) == Sort::BitVec(f.width()) => Ok(s.fp_from_ieee(f, bits)),
@@ -990,8 +993,10 @@ fn rounding_mode(name: &str) -> Option<RoundingMode> {
     })
 }
 
-fn format_of(eb: Option<&SExpr>, sb: Option<&SExpr>) -> Result<Format, String> {
-    let (eb, sb) = (numeral(eb.ok_or("missing exponent width")?)?, numeral(sb.ok_or("missing significand width")?)?);
+/// The format of the indices `eb sb` of `(_ FloatingPoint eb sb)` and the constants.
+fn format_of(indices: &[SExpr]) -> Result<Format, String> {
+    let [eb, sb] = indices else { return Err("a floating-point format takes two indices".into()) };
+    let (eb, sb) = (numeral(eb)?, numeral(sb)?);
     Format::new(eb, sb).ok_or_else(|| format!("(_ FloatingPoint {eb} {sb}) is not a supported format"))
 }
 
@@ -1060,7 +1065,7 @@ fn parse_sort(e: &SExpr) -> Result<Sort, String> {
         }
         SExpr::List(items) => match items.first().and_then(SExpr::symbol) {
             Some("_") if items.get(1).and_then(SExpr::symbol) == Some("FloatingPoint") => {
-                Ok(Sort::Fp(format_of(items.get(2), items.get(3))?))
+                Ok(Sort::Fp(format_of(&items[2..])?))
             }
             Some("_") if items.get(1).and_then(SExpr::symbol) == Some("BitVec") => {
                 let w = numeral(items.get(2).ok_or("BitVec needs a width")?)?;
