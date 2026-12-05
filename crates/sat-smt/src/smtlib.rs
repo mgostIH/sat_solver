@@ -1040,6 +1040,7 @@ fn floating_point_name(name: &str) -> bool {
                 | "fp.isNegative"
                 | "fp.isPositive"
                 | "fp.to_ieee_bv"
+                | "fp.to_real"
         )
 }
 

@@ -335,11 +335,13 @@ fn double_negation_keeps_canonical_nan() {
 /// declaring or defining one is an error.
 #[test]
 fn floating_point_builtins_are_reserved_in_floating_point_logics() {
-    for logic in ["(set-logic QF_FP)\n", "(set-logic QF_AUFBVFP)\n", ""] {
+    for logic in ["(set-logic QF_FP)\n", "(set-logic QF_AUFBVFP)\n", "(set-logic ALL)\n", ""] {
         for decl in [
             "(define-fun fp.isNaN ((x Float16)) Bool true)",
             "(declare-const RNE Bool)",
             "(declare-fun fp (Bool) Bool)",
+            // Reserved although the real-valued conversion is not supported.
+            "(define-fun fp.to_real ((x Float16)) Bool true)",
         ] {
             let script = format!("{logic}{decl}\n(check-sat)\n");
             assert!(run_script(&script, Config::default()).is_err(), "{script}");
