@@ -22,6 +22,9 @@ struct SmtArgs {
     /// Largest input-domain product the exhaustive word evaluator may search (0 disables it).
     #[arg(long, default_value_t = 65_536)]
     exhaustive_limit: u128,
+    /// Propagation-based SAT probe steps per check-sat (0 disables it).
+    #[arg(long, default_value_t = Config::default().prop_steps)]
+    prop_steps: u64,
     /// Theory refinement rounds per check-sat.
     #[arg(long, default_value_t = 10_000)]
     max_refinements: u64,
@@ -45,6 +48,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
     let config = Config {
         tick_limit: args.tick_limit,
         exhaustive_limit: args.exhaustive_limit,
+        prop_steps: args.prop_steps,
         max_refinements: args.max_refinements,
         ..Config::default()
     };
@@ -55,6 +59,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
     let _ = out.flush();
     if args.stats {
         eprintln!("c {:?}", driver.solver().stats());
+        eprintln!("c terms {}", driver.solver().terms().len());
     }
     match result {
         Ok(_) => ExitCode::SUCCESS,

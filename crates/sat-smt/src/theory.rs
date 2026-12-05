@@ -272,6 +272,10 @@ impl Theory {
     pub fn eager<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>) -> Vec<Lemma> {
         let mut out = Vec::new();
         for &e in &blaster.array_eqs {
+            // Past the term limit the check stops; the rest wait for a later check.
+            if terms.over_limit() {
+                break;
+            }
             if self.skolems.contains_key(&e) {
                 continue;
             }
@@ -299,8 +303,15 @@ impl Theory {
         self.ackermann_pairs.clear();
         let val = |t: Term| word_value(blaster, assignment, t);
         self.read_over_write(terms, blaster, assignment, &mut out);
+        // Past the term limit the check stops (it then answers nothing).
+        if terms.over_limit() {
+            return out;
+        }
         self.congruence(terms, blaster, assignment, &mut out);
         self.extensionality(terms, blaster, assignment, &mut out);
+        if terms.over_limit() {
+            return out;
+        }
         let before = out.len();
         self.ackermann(terms, blaster, &val, &mut out);
         let ackermann = out.len() - before;

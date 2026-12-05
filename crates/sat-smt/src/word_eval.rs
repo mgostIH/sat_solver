@@ -111,6 +111,16 @@ impl Program {
     /// Compiles `roots`, or `None` when a term is outside the word fragment (arrays,
     /// functions, or wider than 64 bits).
     pub fn compile(terms: &Terms, roots: &[Term]) -> Option<Program> {
+        Self::compile_with::<false>(terms, roots, 0)
+    }
+
+    /// Like `compile`, but declines if traversal or generated code exceeds the
+    /// probe's size bound. The unbounded exhaustive path uses the same compiler.
+    pub(crate) fn compile_bounded(terms: &Terms, roots: &[Term], limit: usize) -> Option<Program> {
+        Self::compile_with::<true>(terms, roots, limit)
+    }
+
+    fn compile_with<const BOUNDED: bool>(terms: &Terms, roots: &[Term], limit: usize) -> Option<Program> {
         let mut reg: FxMap<Term, u32> = FxMap::default();
         let mut program = Program {
             instrs: Vec::new(),
@@ -120,18 +130,37 @@ impl Program {
             signatures: Vec::new(),
         };
         let mut table_ids: FxMap<u32, u32> = FxMap::default();
+        let mut visits = 0usize;
         for &root in roots {
             // Post-order over the terms not compiled for an earlier root: roots often
             // share most of their graph.
             let mut stack = vec![(root, false)];
             while let Some((t, expanded)) = stack.pop() {
+                if BOUNDED {
+                    visits += 1;
+                    if visits > limit.saturating_mul(4) {
+                        return None;
+                    }
+                }
                 if reg.contains_key(&t) {
                     continue;
                 }
                 if !expanded {
+                    if BOUNDED && stack.len().saturating_add(terms.args(t).len()) >= limit {
+                        return None;
+                    }
                     stack.push((t, true));
                     stack.extend(terms.args(t).iter().rev().filter(|a| !reg.contains_key(a)).map(|&a| (a, false)));
                     continue;
+                }
+                if BOUNDED {
+                    let emitted = match terms.kind(t) {
+                        Kind::And | Kind::Or => terms.args(t).len() - 1,
+                        _ => 1,
+                    };
+                    if emitted > limit - program.instrs.len() {
+                        return None;
+                    }
                 }
                 let instr = program.instr(terms, t, &reg, &mut table_ids)?;
                 reg.insert(t, program.instrs.len() as u32);
@@ -284,7 +313,7 @@ impl Program {
     }
 
     #[inline]
-    fn step(&self, ins: &Instr, inputs: &[u64], regs: &[u64]) -> u64 {
+    pub(crate) fn step(&self, ins: &Instr, inputs: &[u64], regs: &[u64]) -> u64 {
         let (a, b) = (regs.get(ins.a as usize).copied().unwrap_or(0), regs.get(ins.b as usize).copied().unwrap_or(0));
         let w = ins.width;
         let m = mask64(ins.out);

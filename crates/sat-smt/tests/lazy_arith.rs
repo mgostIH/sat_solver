@@ -54,6 +54,7 @@ impl Op {
 fn engine(lazy: u32) -> Config {
     Config {
         exhaustive_limit: 0,
+        prop_steps: 0,
         eliminate_unconstrained: false,
         lazy_division_width: lazy,
         lazy_mul_width: lazy,

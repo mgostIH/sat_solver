@@ -48,7 +48,13 @@ impl Op {
 
 /// Exhaustive evaluation and unconstrained elimination off: the divider decides.
 fn engine(lazy_division_width: u32) -> Config {
-    Config { exhaustive_limit: 0, eliminate_unconstrained: false, lazy_division_width, ..Config::default() }
+    Config {
+        exhaustive_limit: 0,
+        prop_steps: 0,
+        eliminate_unconstrained: false,
+        lazy_division_width,
+        ..Config::default()
+    }
 }
 
 /// Lazy dividers at every width, then eager ones.

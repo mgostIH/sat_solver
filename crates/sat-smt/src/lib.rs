@@ -6,9 +6,10 @@
 //!   constructors (constant folding with SMT-LIB2 total semantics, algebraic
 //!   identities, known bits and intervals, static read-over-write, ROM folding, an exact
 //!   soft-float evaluator and a domain of special values: see [`fp`]).
-//! - [`Solver`]: assertions, scopes and assumptions; an exhaustive word-level fast path
-//!   ([`WordEvaluator`]); gate-level bit-blasting into `sat-cdcl` with lazy arrays,
-//!   extensionality, uninterpreted functions and ROM tables; validated models.
+//! - [`Solver`]: assertions, scopes and assumptions; exhaustive word-level search
+//!   ([`WordEvaluator`]); a bounded propagation-based SAT probe; gate-level bit-blasting
+//!   into `sat-cdcl` with lazy arrays, extensionality, uninterpreted functions and ROM
+//!   tables; validated models.
 //! - [`smtlib`]: an SMT-LIB2 front end for the same subset.
 //!
 //! Answers distinguish how UNSAT was established ([`UnsatCert`]) and never turn an
@@ -21,6 +22,7 @@ pub mod bv;
 pub mod domain;
 pub mod fp;
 mod model;
+mod prop;
 mod rom;
 pub mod smtlib;
 mod solver;

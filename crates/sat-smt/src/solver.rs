@@ -1,5 +1,6 @@
-//! The incremental solver: assertion stack, word-level preprocessing, the exhaustive
-//! fast path, bit-blasting with lazy theory refinement, and model validation.
+//! The incremental solver: assertion stack, word-level preprocessing, exhaustive
+//! evaluation and propagation probing, bit-blasting with lazy theory refinement,
+//! and model validation.
 //!
 //! Soundness contract:
 //! - `Unsat` comes from the rewriter folding an assertion to false, from an exhaustive
@@ -7,12 +8,14 @@
 //!   a definitional encoding plus valid theory lemmas.
 //! - `Sat` is reported only after the model satisfies every original assertion and
 //!   assumption under the reference evaluator ([`Model::eval`]).
-//! - Any exhausted budget (ticks, refinements, gates) is `Unknown`.
+//! - Any exhausted budget (ticks, refinements, gates, terms) is `Unknown`.
+//!   Exhausting the propagation probe only falls through to bit-blasting.
 
 use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
 use crate::model::{ArrayModel, Model, Value};
+use crate::prop;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use crate::theory::{Assignment, Theory, TheoryStats, word_value};
 use crate::word_eval::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
@@ -30,8 +33,17 @@ pub struct Config {
     pub max_refinements: u64,
     /// Gates over the solver's lifetime.
     pub gate_limit: u64,
+    /// Terms the solver's store may hold over its lifetime, the caller's included.
+    /// Past it, rewrites that rebuild operands stop (each construction then adds a
+    /// bounded number of terms, except that a read through ROM-array overlays still
+    /// lowers to one table read per overlay level) and checks return
+    /// [`Reason::TermLimit`].
+    pub term_limit: u64,
     /// Largest input-domain product the exhaustive evaluator may search; 0 disables it.
     pub exhaustive_limit: u128,
+    /// Propagation-based SAT probe steps per check (default 64; 0 disables it).
+    /// This budget does not affect the CDCL work limit or the certified CNF.
+    pub prop_steps: u64,
     /// ROM reads with at most this many possible addresses are encoded as muxes.
     pub rom_inline_limit: u64,
     /// Lazy refinements of one ROM read before it switches to a value-grouped encoding.
@@ -65,8 +77,10 @@ impl Default for Config {
         Config {
             tick_limit: None,
             max_refinements: 10_000,
-            gate_limit: 50_000_000,
+            gate_limit: 5_000_000,
+            term_limit: 4_000_000,
             exhaustive_limit: 65_536,
+            prop_steps: 64,
             rom_inline_limit: 16,
             rom_group_after: 32,
             rom_group_domain: 512,
@@ -93,6 +107,8 @@ pub enum Reason {
     TickLimit,
     RefinementLimit,
     GateLimit,
+    /// The term store outgrew [`Config::term_limit`].
+    TermLimit,
     /// The procedure cannot decide this input (the message says why).
     Incomplete(String),
     /// A candidate model failed validation: an internal error, never an answer.
@@ -105,6 +121,7 @@ impl std::fmt::Display for Reason {
             Reason::TickLimit => f.write_str("tick limit"),
             Reason::RefinementLimit => f.write_str("refinement limit"),
             Reason::GateLimit => f.write_str("gate limit"),
+            Reason::TermLimit => f.write_str("term limit"),
             Reason::Incomplete(why) => write!(f, "incomplete: {why}"),
             Reason::Internal(why) => write!(f, "internal error: {why}"),
         }
@@ -141,6 +158,12 @@ pub struct Stats {
     pub rewriter_unsat: u64,
     pub exhaustive_checks: u64,
     pub exhaustive_points: u128,
+    /// Checks that ran the propagation probe.
+    pub prop_runs: u64,
+    /// Local moves attempted, including paths that could not change a variable.
+    pub prop_steps: u64,
+    /// Checks solved by the probe whose model passed validation.
+    pub prop_sat: u64,
     pub sat_calls: u64,
     pub refinements: u64,
     pub gates: u64,
@@ -157,6 +180,8 @@ pub struct Stats {
     pub mul_refinements: u64,
     /// Congruence lemmas between lazy multiplications.
     pub mul_congruence_lemmas: u64,
+    /// Euclidean uniqueness lemmas added from quotient/remainder identities.
+    pub euclid_lemmas: u64,
     pub theory: TheoryStats,
 }
 
@@ -236,8 +261,10 @@ impl Solver {
     }
 
     pub fn with_config(config: Config) -> Solver {
+        let mut terms = Terms::new();
+        terms.set_limit(usize::try_from(config.term_limit).ok());
         Solver {
-            terms: Terms::new(),
+            terms,
             config,
             assertions: Vec::new(),
             scopes: Vec::new(),
@@ -323,8 +350,21 @@ impl Solver {
     }
 
     /// Checks the assertions together with `assumptions`, which hold for this call only.
+    /// A store over [`Config::term_limit`] at any point of the check makes it `Unknown`.
     pub fn check_sat_assuming(&mut self, assumptions: &[Term]) -> SolveResult {
         self.stats.checks += 1;
+        // The configuration may have changed since the last check.
+        self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
+        if self.terms.over_limit() {
+            return SolveResult::Unknown(Reason::TermLimit);
+        }
+        let result = self.check_within_limit(assumptions);
+        // Preprocessing, theory lemmas and refinement build terms too: past the limit
+        // no answer stands, whichever phase crossed it.
+        if self.terms.over_limit() { SolveResult::Unknown(Reason::TermLimit) } else { result }
+    }
+
+    fn check_within_limit(&mut self, assumptions: &[Term]) -> SolveResult {
         let mut original = self.assertions.clone();
         for &a in assumptions {
             assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
@@ -334,8 +374,23 @@ impl Solver {
             Ok(p) => p,
             Err(result) => return result,
         };
+        if self.terms.over_limit() {
+            return SolveResult::Unknown(Reason::TermLimit);
+        }
         if let Some(result) = self.try_exhaustive(&original, &prepared) {
             return result;
+        }
+        if self.config.prop_steps != 0
+            && let Some(probe) = prop::run(&self.terms, &prepared.roots, &prepared.domains, self.config.prop_steps)
+        {
+            self.stats.prop_runs += 1;
+            self.stats.prop_steps += probe.steps;
+            if let Some(model) = probe.model
+                && let result @ SolveResult::Sat(_) = self.finish_model(model, &original, &prepared.recover)
+            {
+                self.stats.prop_sat += 1;
+                return result;
+            }
         }
         self.solve_engine(&original, &prepared)
     }
@@ -520,6 +575,9 @@ impl Solver {
         }
         let mut roots = defining;
         roots.extend(evaluate.iter().copied());
+        let lemmas = euclidean_uniqueness(&mut self.terms, &evaluate);
+        self.stats.euclid_lemmas += lemmas.len() as u64;
+        roots.extend(lemmas);
         Ok(Prepared { roots, domains, evaluate, recover })
     }
 
@@ -874,9 +932,17 @@ impl Solver {
         // Terms below this check's roots, once a lazy term needs checking.
         let mut cone: Option<FxMap<Term, ()>> = None;
         let result = loop {
+            // Lemmas and refinements build terms too.
+            if terms.over_limit() {
+                break SolveResult::Unknown(Reason::TermLimit);
+            }
             let lemmas = engine.theory.eager(terms, &engine.blaster);
             if let Err(reason) = add_lemmas(terms, engine, &lemmas) {
                 break SolveResult::Unknown(reason);
+            }
+            // The eager lemmas build terms: no search past the limit.
+            if terms.over_limit() {
+                break SolveResult::Unknown(Reason::TermLimit);
             }
             let used = spent(engine);
             if budget.is_some_and(|b| used >= b) {
@@ -907,7 +973,8 @@ impl Solver {
             }
             let lemmas = engine.theory.check(terms, &engine.blaster, &engine.blaster.sink.solver);
             let incomplete = engine.theory.incomplete.take();
-            if lemmas.is_empty() && incomplete.is_none() {
+            // A check the term limit cut short accepts no model.
+            if lemmas.is_empty() && incomplete.is_none() && !terms.over_limit() {
                 let model = build_model(terms, &engine.blaster, &engine.blaster.sink.solver, &engine.theory);
                 break SolveResult::Sat(model);
             }
@@ -918,6 +985,9 @@ impl Solver {
             }
             if let Some(why) = incomplete {
                 break SolveResult::Unknown(Reason::Incomplete(why));
+            }
+            if terms.over_limit() {
+                break SolveResult::Unknown(Reason::TermLimit);
             }
             // Consistency lemmas between applications of earlier checks only (popped
             // scopes) are kept but charge nothing, as for lazy arithmetic.
@@ -993,7 +1063,13 @@ impl Solver {
     /// The assertions as one CNF with every theory lemma instantiated eagerly, for a
     /// fresh proof-producing SAT solve. Each ROM read needs an address domain of at most
     /// `rom_limit` values, or at most `rom_limit` addresses at which it touches the table.
+    /// A store over [`Config::term_limit`], before or after the lemmas, is
+    /// [`Reason::TermLimit`].
     pub fn certified_cnf(&mut self, rom_limit: u64) -> Result<CertifiedCnf, Reason> {
+        self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
+        if self.terms.over_limit() {
+            return Err(Reason::TermLimit);
+        }
         let roots = self.assertions.clone();
         let mut blaster = Blaster::new(CnfSink::default(), self.config.gate_limit, self.config.rom_inline_limit);
         let mut theory = Theory::new(u32::MAX, 0);
@@ -1004,6 +1080,9 @@ impl Solver {
         }
         loop {
             let lemmas = theory.saturate(&mut self.terms, &blaster, rom_limit)?;
+            if self.terms.over_limit() {
+                return Err(Reason::TermLimit);
+            }
             if let Some(why) = theory.incomplete.take() {
                 return Err(Reason::Incomplete(why));
             }
@@ -1050,7 +1129,7 @@ impl CertifiedCnf {
     }
 }
 
-fn scalar(sort: Sort, v: u64) -> Value {
+pub(crate) fn scalar(sort: Sort, v: u64) -> Value {
     match sort {
         Sort::Bool => Value::Bool(v == 1),
         Sort::BitVec(w) => Value::Bv(BvVal::from_u64(v, w)),
@@ -1366,6 +1445,88 @@ fn magnitude_term(terms: &mut Terms, x: Term) -> Term {
     let negative = terms.bvslt(x, zero);
     let negated = terms.bvneg(x);
     terms.ite(negative, negated, x)
+}
+
+/// `x` widened by at least its own width: `(x, signed)` for a zero or sign extension.
+fn widened(terms: &Terms, t: Term) -> Option<(Term, bool)> {
+    let (inner, extra, signed) = match terms.kind(t) {
+        Kind::Concat if terms.bv_value(terms.arg(t, 0)).is_some_and(BvVal::is_zero) => {
+            (terms.arg(t, 1), terms.width(terms.arg(t, 0)), false)
+        }
+        Kind::SignExt(extra) => (terms.arg(t, 0), extra, true),
+        _ => return None,
+    };
+    (extra >= terms.width(inner)).then_some((inner, signed))
+}
+
+/// Valid lemmas tying a quotient/remainder pair stated by a conjunct to the division
+/// terms of the same operands. A conjunct `ext(q) * ext(d) + ext(r) = ext(n)`, each
+/// `w`-bit operand extended by at least `w` bits, states `n = q * d + r` exactly. With
+/// zero extensions, `d != 0` and `r <u d`, the unsigned quotient and remainder are
+/// unique: `q = n udiv d` and `r = n urem d`. With sign extensions, `d != 0`,
+/// `|r| <u |d|` and `r = 0` or `r` has the sign of `n`, truncating division is unique:
+/// `q = n sdiv d` and `r = n srem d` (no `w`-bit `q` meets the identity for
+/// `INT_MIN / -1`, whose quotient overflows). Each lemma keeps the identity in its
+/// premise, so it holds in every model; only division terms already built are named.
+fn euclidean_uniqueness(terms: &mut Terms, conjuncts: &[Term]) -> Vec<Term> {
+    let mut lemmas = Vec::new();
+    for &c in conjuncts {
+        if terms.kind(c) != Kind::Eq || !terms.sort(terms.arg(c, 0)).is_bv() {
+            continue;
+        }
+        let (a, b) = (terms.arg(c, 0), terms.arg(c, 1));
+        for (sum, total) in [(a, b), (b, a)] {
+            let Some((n, signed)) = widened(terms, total) else { continue };
+            if terms.kind(sum) != Kind::BvAdd {
+                continue;
+            }
+            let (u, v) = (terms.arg(sum, 0), terms.arg(sum, 1));
+            for (product, rest) in [(u, v), (v, u)] {
+                let Some((r, rs)) = widened(terms, rest) else { continue };
+                if terms.kind(product) != Kind::BvMul || rs != signed {
+                    continue;
+                }
+                let (x, y) = (terms.arg(product, 0), terms.arg(product, 1));
+                let (Some((x, xs)), Some((y, ys))) = (widened(terms, x), widened(terms, y)) else { continue };
+                let w = terms.width(n);
+                if xs != signed || ys != signed || [x, y, r].iter().any(|&t| terms.width(t) != w) {
+                    continue;
+                }
+                for (q, d) in [(x, y), (y, x)] {
+                    let (quotient, remainder) =
+                        if signed { (Kind::BvSdiv, Kind::BvSrem) } else { (Kind::BvUdiv, Kind::BvUrem) };
+                    let named = [(terms.find(quotient, &[n, d]), q), (terms.find(remainder, &[n, d]), r)];
+                    if named.iter().all(|(t, _)| t.is_none()) {
+                        continue;
+                    }
+                    let zero = terms.bv_zero(w);
+                    let is_zero = terms.eq(d, zero);
+                    let nonzero = terms.not(is_zero);
+                    let bounded = if signed {
+                        let (mr, md) = (magnitude_term(terms, r), magnitude_term(terms, d));
+                        let below = terms.bvult(mr, md);
+                        let sign = same_sign_or_zero(terms, r, n);
+                        terms.and2(below, sign)
+                    } else {
+                        terms.bvult(r, d)
+                    };
+                    let premise = terms.and(&[c, nonzero, bounded]);
+                    let mut equal = Vec::new();
+                    for (division, value) in named {
+                        if let Some(t) = division {
+                            equal.push(terms.eq(t, value));
+                        }
+                    }
+                    let conclusion = terms.and(&equal);
+                    let lemma = terms.implies(premise, conclusion);
+                    if terms.bool_value(lemma) != Some(true) {
+                        lemmas.push(lemma);
+                    }
+                }
+            }
+        }
+    }
+    lemmas
 }
 
 /// Appends to `out` the valid facts about the lazy division term `t = op(a, d)` that

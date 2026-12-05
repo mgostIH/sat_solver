@@ -273,6 +273,9 @@ pub struct Terms {
     /// Set when such a rewrite stopped at the bound: a result built meanwhile may not be
     /// canonical, so it is memoized only for requests with no more budget.
     cut: bool,
+    /// Terms the store may hold before operand-rebuilding rewrites stop (see
+    /// [`Terms::over_limit`]); `None` is unlimited.
+    limit: Option<usize>,
 }
 
 impl Terms {
@@ -289,6 +292,22 @@ impl Terms {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Bounds the store: once it holds more than `limit` terms, rewrites that rebuild
+    /// operands stop, so each further construction adds a bounded number of terms.
+    pub fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+    }
+
+    /// Whether the store holds more terms than its limit.
+    pub fn over_limit(&self) -> bool {
+        self.limit.is_some_and(|limit| self.nodes.len() > limit)
+    }
+
+    /// Nested operand-rebuilding rewrites still allowed: none past the term limit.
+    fn depth_left(&self) -> u32 {
+        if self.over_limit() { 0 } else { REWRITE_DEPTH.saturating_sub(self.descent) }
     }
 
     pub fn kind(&self, t: Term) -> Kind {
@@ -865,11 +884,16 @@ impl Terms {
 
     /// `a == bit` for a one-bit `a`, as Boolean structure through the terms
     /// [`Terms::bit_eq_parts`] splits: once per shared node, without recursion.
-    fn bit_eq(&mut self, root: Term, bit: bool) -> Term {
-        let mut stack = vec![(root, bit, false)];
+    fn bit_eq(&mut self, root: Term, root_bit: bool) -> Term {
+        let mut stack = vec![(root, root_bit, false)];
         while let Some((a, bit, expanded)) = stack.pop() {
             if self.bit_eqs.contains_key(&(a, bit)) {
                 continue;
+            }
+            if self.over_limit() {
+                // Past the term limit the tree stays one equality.
+                let constant = self.bv(BvVal::from_bool(root_bit));
+                return self.intern(Kind::Eq, Sort::Bool, &[root, constant]);
             }
             let constant = self.bv(BvVal::from_bool(bit));
             if !expanded && let Some(t) = self.bv_eq_decided(a, constant, 1) {
@@ -895,7 +919,7 @@ impl Terms {
             };
             self.bit_eqs.insert((a, bit), t);
         }
-        self.bit_eqs[&(root, bit)]
+        self.bit_eqs[&(root, root_bit)]
     }
 
     fn bv_eq(&mut self, a: Term, b: Term, w: u32) -> Term {
@@ -909,11 +933,12 @@ impl Terms {
             }
             let Some(c) = self.bv_value(b).cloned() else { break };
             // One-bit trees become Boolean ones (so their conjuncts are seen as such,
-            // e.g. as definitions).
-            if self.bit_eq_parts(a, c.is_one()).is_some() {
+            // e.g. as definitions), unless the store is over its limit.
+            if !self.over_limit() && self.bit_eq_parts(a, c.is_one()).is_some() {
                 return self.bit_eq(a, c.is_one());
             }
             let peeled = match self.kind(a) {
+                _ if self.over_limit() => None,
                 Kind::BvNot => Some(c.not()),
                 Kind::BvNeg => Some(c.neg()),
                 Kind::BvAdd | Kind::BvXor => {
@@ -926,7 +951,7 @@ impl Terms {
                 b = self.bv(target);
                 continue;
             }
-            if self.kind(a) == Kind::Concat && self.descent >= REWRITE_DEPTH {
+            if self.kind(a) == Kind::Concat && self.depth_left() == 0 {
                 self.cut = true;
             } else if self.kind(a) == Kind::Concat {
                 let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));
@@ -944,7 +969,7 @@ impl Terms {
         let split = self.kind(a) == Kind::Concat
             && self.kind(b) == Kind::Concat
             && self.width(self.arg(a, 1)) == self.width(self.arg(b, 1));
-        if split && self.descent >= REWRITE_DEPTH {
+        if split && self.depth_left() == 0 {
             self.cut = true;
         } else if split {
             let (ah, al, bh, bl) = (self.arg(a, 0), self.arg(a, 1), self.arg(b, 0), self.arg(b, 1));
@@ -1181,7 +1206,7 @@ impl Terms {
             return None;
         }
         let c = self.konst(b)?;
-        if self.descent >= REWRITE_DEPTH {
+        if self.depth_left() == 0 {
             self.cut = true;
             return None;
         }
@@ -1288,7 +1313,7 @@ impl Terms {
     /// `a * (c * b)` meet, and so do `(a << k) * b` and `(a * b) << k`. Rewrites that
     /// rebuild operand products descend at most `REWRITE_DEPTH` nested levels.
     pub fn bvmul(&mut self, a: Term, b: Term) -> Term {
-        let descend = self.descent < REWRITE_DEPTH;
+        let descend = self.depth_left() > 0;
         self.cut |= !descend;
         self.descent += 1;
         let t = self.bvmul_rewrite(a, b, descend);
@@ -1352,15 +1377,12 @@ impl Terms {
             return self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b]);
         }
         // (x + c) * y = x * y + c * y for a non-constant y: products of shifted values
-        // (loop counters, offsets) share the base product.
+        // (loop counters, offsets) share the base product. A disjoint `x | c` is
+        // `x + c`, and so is a zero-extended sum that cannot carry out.
         if self.konst(b).is_none() {
             for (p, q) in [(a, b), (b, a)] {
-                if self.kind(p) == Kind::BvAdd
-                    && let Some(c) = self.konst(self.arg(p, 1))
-                {
-                    let x = self.arg(p, 0);
+                if let Some((x, k)) = self.offset_sum(p) {
                     let base = self.bvmul(x, q);
-                    let k = self.bv(c);
                     let scaled = self.bvmul(q, k);
                     return self.bvadd(base, scaled);
                 }
@@ -1391,6 +1413,86 @@ impl Terms {
             }
         }
         self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b])
+    }
+
+    /// `(x, c)` with a constant `c` and `t = x + c`: `x + c` itself, `x | c` when the
+    /// bits of `c` are known zero in `x`, `h ++ c` (as `(h ++ 0) + c`), and the zero
+    /// extension of a sum or disjoint `|` that cannot carry out of the narrow width
+    /// (then `zext(x + c) = zext(x) + zext(c)`).
+    fn offset_sum(&mut self, t: Term) -> Option<(Term, Term)> {
+        match self.kind(t) {
+            Kind::BvAdd => {
+                let c = self.arg(t, 1);
+                self.konst(c).map(|_| (self.arg(t, 0), c))
+            }
+            Kind::BvOr => {
+                let (x, c) = (self.arg(t, 0), self.arg(t, 1));
+                let value = self.konst(c)?;
+                self.known_zero(x, &value).then_some((x, c))
+            }
+            Kind::Concat if self.konst(self.arg(t, 1)).is_some_and(|low| !low.is_zero()) => {
+                let (h, low) = (self.arg(t, 0), self.arg(t, 1));
+                let value = self.konst(low)?.zero_extend(self.width(h));
+                let zeros = self.bv_zero(self.width(low));
+                let x = self.concat(h, zeros);
+                Some((x, self.bv(value)))
+            }
+            Kind::Concat if self.konst(self.arg(t, 0)).is_some_and(|z| z.is_zero()) => {
+                let (zeros, inner) = (self.arg(t, 0), self.arg(t, 1));
+                let carries = match self.kind(inner) {
+                    Kind::BvAdd => {
+                        let n = self.width(inner);
+                        let c = self.konst(self.arg(inner, 1))?.to_u64()?;
+                        let hi = (n <= 64).then(|| self.domains[self.arg(inner, 0).index()].hi)?;
+                        hi.checked_add(c).is_none_or(|top| top > mask64(n))
+                    }
+                    Kind::BvOr | Kind::Concat => false,
+                    _ => return None,
+                };
+                let (x, c) = self.offset_sum(inner).filter(|_| !carries)?;
+                let extra = self.width(zeros);
+                Some((self.zext(x, extra), self.zext(c, extra)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether every bit set in `mask` is known to be zero in `t`. Wide terms are split
+    /// at concatenations down to pieces of at most 64 bits, visiting at most
+    /// `KNOWN_ZERO_PIECES` pieces (beyond that the answer is a conservative no).
+    fn known_zero(&self, t: Term, mask: &BvVal) -> bool {
+        const KNOWN_ZERO_PIECES: usize = 64;
+        // `(piece, lowest bit of the piece in t)`.
+        let mut pending = vec![(t, 0u32)];
+        let mut visited = 0;
+        while let Some((u, at)) = pending.pop() {
+            visited += 1;
+            if visited > KNOWN_ZERO_PIECES {
+                return false;
+            }
+            let w = self.width(u);
+            let bits = mask.extract(at + w - 1, at);
+            if bits.is_zero() {
+                continue;
+            }
+            if let Some(v) = self.bv_value(u) {
+                if !v.and(&bits).is_zero() {
+                    return false;
+                }
+            } else if w <= 64 {
+                let m = bits.low_u64();
+                if self.domains[u.index()].zeros & m != m {
+                    return false;
+                }
+            } else if self.kind(u) == Kind::Concat {
+                let (hi, lo) = (self.arg(u, 0), self.arg(u, 1));
+                pending.push((hi, at + self.width(lo)));
+                pending.push((lo, at));
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// Appends the non-constant factors of the product chain `t` (or `t` itself) to
@@ -1806,7 +1908,7 @@ impl Terms {
         if lo == 0 && hi == w - 1 {
             return a;
         }
-        let budget = REWRITE_DEPTH.saturating_sub(self.descent);
+        let budget = self.depth_left();
         if let Some(&(t, built)) = self.extracts.get(&(a, hi, lo))
             && built >= budget
         {
@@ -1819,7 +1921,14 @@ impl Terms {
         self.descent += 1;
         let t = self.slice(a, hi, lo, w, descend);
         self.descent -= 1;
-        let built = if self.cut { budget } else { u32::MAX };
+        // A slice cut short by the term limit is reused only without depth to spare.
+        let built = if self.over_limit() {
+            0
+        } else if self.cut {
+            budget
+        } else {
+            u32::MAX
+        };
         self.extracts.insert((a, hi, lo), (t, built));
         self.cut |= outer;
         t
@@ -2134,7 +2243,7 @@ impl Terms {
                     let overlay = self.bvand(sym, mask);
                     return self.bvor(fixed, overlay);
                 }
-                Kind::Ite => {
+                Kind::Ite if !self.over_limit() => {
                     if let Some(&read) = self.ite_reads.get(&(a, index)) {
                         return read;
                     }

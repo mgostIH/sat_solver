@@ -971,7 +971,7 @@ fn print_array(a: &ArrayVal, sort: Sort) -> String {
 
 fn reason_word(r: &Reason) -> String {
     match r {
-        Reason::TickLimit | Reason::RefinementLimit | Reason::GateLimit => "resourceout".into(),
+        Reason::TickLimit | Reason::RefinementLimit | Reason::GateLimit | Reason::TermLimit => "resourceout".into(),
         Reason::Incomplete(_) => "incomplete".into(),
         Reason::Internal(why) => format!("internal: {why}"),
     }

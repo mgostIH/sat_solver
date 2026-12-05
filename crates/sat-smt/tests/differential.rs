@@ -421,7 +421,7 @@ fn bterm(s: &mut Solver, b: &B, vars: &[Term], bools: &[Term]) -> Term {
 }
 
 fn blasting() -> Config {
-    Config { exhaustive_limit: 0, eliminate_unconstrained: false, ..Config::default() }
+    Config { exhaustive_limit: 0, prop_steps: 0, eliminate_unconstrained: false, ..Config::default() }
 }
 
 /// Blasting with every division and product lazy: refinement, division facts and
@@ -1145,7 +1145,7 @@ fn rom_bounds_exclude_reads_that_wrap_the_address_space() {
 fn wide_table_reads_resolve_lazily() {
     // A 4 KiB table read at a 16-bit index: no mux, a handful of refinements.
     let bytes: Vec<u8> = (0..4096u32).map(|i| ((i * 37) >> 3) as u8).collect();
-    let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+    let mut s = Solver::with_config(Config { exhaustive_limit: 0, prop_steps: 0, ..Config::default() });
     let rom = s.add_rom(RomTable::new(0x1000, bytes.clone()));
     let i = s.declare_bv("i", 16);
     let r = s.rom_read(rom, i, 1, Endian::Little);
@@ -1208,9 +1208,52 @@ fn scopes_and_assumptions_match_fresh_solvers() {
 }
 
 #[test]
+fn random_formulas_and_scopes_agree_with_and_without_propagation() {
+    use sat_smt::smtlib::Driver;
+    use std::fmt::Write as _;
+
+    let mut rng = Rng::new(0x0095_1f89);
+    let widths = vec![6, 5, 5];
+    let mut runs = 0;
+    let mut hits = 0;
+    for _ in 0..48 {
+        let mut script = String::from("(set-logic QF_BV)\n");
+        for (i, w) in widths.iter().enumerate() {
+            writeln!(script, "(declare-const x{i} (_ BitVec {w}))").unwrap();
+        }
+        let mut g = Gen { rng: &mut rng, widths: widths.clone(), bools: 0 };
+        let base = print_b(&g.bool(2), &widths);
+        let scoped = print_b(&g.bool(2), &widths);
+        let assume = print_b(&g.bool(2), &widths);
+        writeln!(
+            script,
+            "(assert {base})\n(check-sat)\n(push 1)\n(assert {scoped})\n(check-sat)\n\
+             (check-sat-assuming ({assume}))\n(pop 1)\n(check-sat)"
+        )
+        .unwrap();
+        let mut outputs = [Vec::new(), Vec::new()];
+        for (steps, out) in [40, 0].into_iter().zip(&mut outputs) {
+            let mut driver = Driver::new(Config { prop_steps: steps, ..blasting() });
+            driver.run(&script, out).unwrap();
+            assert_eq!(driver.results.len(), 4);
+            assert!(driver.results.iter().all(|r| r.status() != sat_types::Status::Unknown), "{script}");
+            let stats = driver.solver().stats();
+            if steps == 0 {
+                assert_eq!(stats.prop_runs, 0);
+            } else {
+                runs += stats.prop_runs;
+                hits += stats.prop_sat;
+            }
+        }
+        assert_eq!(outputs[0], outputs[1], "{script}");
+    }
+    assert!(runs > 0 && hits > 0, "propagation must be exercised");
+}
+
+#[test]
 fn budgets_return_unknown_never_an_answer() {
     // A hard multiplication inverse at 64 bits with a tiny tick budget.
-    let mut s = Solver::with_config(Config { exhaustive_limit: 0, ..Config::default() });
+    let mut s = Solver::with_config(Config { exhaustive_limit: 0, prop_steps: 0, ..Config::default() });
     let (x, y) = (s.declare_bv("x", 64), s.declare_bv("y", 64));
     let p = s.bvmul(x, y);
     let k = s.bv_u64(0x9e37_79b9_7f4a_7c15, 64);
@@ -1224,7 +1267,7 @@ fn budgets_return_unknown_never_an_answer() {
     s.set_tick_limit(Some(10));
     assert!(matches!(s.check_sat(), SolveResult::Unknown(sat_smt::Reason::TickLimit)));
     // The gate budget.
-    let mut g = Solver::with_config(Config { exhaustive_limit: 0, gate_limit: 10, ..Config::default() });
+    let mut g = Solver::with_config(Config { exhaustive_limit: 0, prop_steps: 0, gate_limit: 10, ..Config::default() });
     let (x, y) = (g.declare_bv("x", 32), g.declare_bv("y", 32));
     let p = g.bvmul(x, y);
     let k = g.bv_u64(12345, 32);
@@ -1234,6 +1277,7 @@ fn budgets_return_unknown_never_an_answer() {
     // The refinement budget: a lazy ROM read needs refinements.
     let mut r = Solver::with_config(Config {
         exhaustive_limit: 0,
+        prop_steps: 0,
         rom_inline_limit: 0,
         max_refinements: 0,
         ..Config::default()
@@ -1847,4 +1891,129 @@ fn certified_rom_reads_beyond_the_domain_limit_cover_the_table() {
             assert_eq!(at.to_u64() == Some(u64::MAX), expected == 1, "{at:?}");
         }
     }
+}
+
+/// One random check about the algebraic rewrites and lemmas: products of masked
+/// values or-ed with constants (disjoint or overlapping), of zero-extended sums
+/// (carry-free or not), and quotient/remainder identities with zero or sign extensions
+/// against division terms, under complete or partial premises.
+fn algebra_check(rng: &mut Rng) -> String {
+    let hex = |v: u64, w: u32| format!("(_ bv{} {w})", v & ((1u64 << w) - 1));
+    match rng.below(3) {
+        0 => {
+            let shift = 1 + rng.below(8) as u32;
+            let mask = (u32::MAX << shift) as u64;
+            let overlap = u32::from(rng.chance(0.3));
+            let c = rng.below(1 << (shift + overlap));
+            let masked = format!("(bvand x {})", hex(mask, 32));
+            let lhs = format!("(bvmul (bvor {masked} {}) y)", hex(c, 32));
+            let rhs = format!("(bvadd (bvmul {masked} y) (bvmul y {}))", hex(c, 32));
+            let extra =
+                if rng.bool() { format!("(= ((_ extract 7 0) y) {})", hex(rng.below(256), 8)) } else { "true".into() };
+            format!("(assert (and {extra} (distinct {lhs} {rhs})))")
+        }
+        1 => {
+            // Up to 16 bits wide: the widest sums can carry out of their 16 bits.
+            let narrow = 4 + rng.below(13) as u32;
+            let c = rng.below(1 << narrow);
+            let sum =
+                format!("(bvadd ((_ zero_extend {}) ((_ extract {} 0) x)) {})", 16 - narrow, narrow - 1, hex(c, 16));
+            let lhs = format!("(bvmul ((_ zero_extend 16) {sum}) y)");
+            let base = format!("((_ zero_extend {}) ((_ extract {} 0) x))", 32 - narrow, narrow - 1);
+            let rhs = format!("(bvadd (bvmul {base} y) (bvmul y {}))", hex(c, 32));
+            format!("(assert (distinct {lhs} {rhs}))")
+        }
+        _ => {
+            let signed = rng.bool();
+            let ext = |v: &str| {
+                if signed { format!("((_ sign_extend 32) {v})") } else { format!("((_ zero_extend 32) {v})") }
+            };
+            let identity = format!("(= (bvadd (bvmul {} {}) {}) {})", ext("q"), ext("d"), ext("r"), ext("n"));
+            let magnitude = |v: &str| format!("(ite (bvslt {v} (_ bv0 32)) (bvneg {v}) {v})");
+            let bounded =
+                if signed { format!("(bvult {} {})", magnitude("r"), magnitude("d")) } else { "(bvult r d)".into() };
+            let sign = "(or (= r (_ bv0 32)) (= (bvslt r (_ bv0 32)) (bvslt n (_ bv0 32))))";
+            let premise: Vec<&str> =
+                ["(distinct d (_ bv0 32))", bounded.as_str(), sign].into_iter().filter(|_| rng.chance(0.8)).collect();
+            let (div, rem) = if signed { ("bvsdiv", "bvsrem") } else { ("bvudiv", "bvurem") };
+            let goal = match rng.below(3) {
+                0 => format!("(distinct q ({div} n d))"),
+                1 => format!("(distinct r ({rem} n d))"),
+                _ => format!("(not (and (= q ({div} n d)) (= r ({rem} n d))))"),
+            };
+            let pin = if rng.bool() { format!("(= d {})", hex(rng.below(1 << 32), 32)) } else { "true".into() };
+            format!("(assert (and {identity} {} {goal} {pin}))", premise.join(" "))
+        }
+    }
+}
+
+/// The distributed products and Euclidean uniqueness lemmas against Z3: every check of
+/// random scripts built from [`algebra_check`].
+#[test]
+#[ignore = "needs the z3 executable (or SAT_SMT_Z3)"]
+fn random_offset_products_and_euclidean_identities_agree_with_z3() {
+    use std::io::Write as _;
+    let z3 = std::env::var("SAT_SMT_Z3").unwrap_or_else(|_| "z3".into());
+    let cases: usize = std::env::var("SAT_SMT_Z3_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let mut rng = Rng::new(0x0e0c_11d0);
+    let scripts: Vec<String> = (0..cases)
+        .map(|_| {
+            let mut script = String::from("(set-logic QF_BV)\n");
+            for v in ["x", "y", "q", "d", "r", "n"] {
+                script.push_str(&format!("(declare-const {v} (_ BitVec 32))\n"));
+            }
+            script.push_str(&format!("{}\n(check-sat)\n", algebra_check(&mut rng)));
+            script
+        })
+        .collect();
+    let chunks: Vec<String> = scripts
+        .chunks(scripts.len().div_ceil(8).max(1))
+        .map(|c| c.iter().map(|s| format!("{s}(reset)\n")).collect())
+        .collect();
+    let outputs: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let z3 = &z3;
+                scope.spawn(move || {
+                    let mut child = std::process::Command::new(z3)
+                        .args(["-in", "-smt2", "-t:2000"])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .expect("start z3");
+                    child.stdin.take().expect("stdin").write_all(chunk.as_bytes()).expect("write");
+                    let out = child.wait_with_output().expect("z3 output");
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("z3 thread")).collect()
+    });
+    let text = outputs.concat();
+    let z3_status: Vec<&str> = text.lines().filter(|l| !(l.starts_with("(error") && l.contains("canceled"))).collect();
+    assert_eq!(z3_status.len(), scripts.len(), "{text}");
+    let (mut decided, mut ours_unknown, mut sat) = (0, 0, 0);
+    for (i, (script, want)) in scripts.iter().zip(&z3_status).enumerate() {
+        let config = Config { tick_limit: Some(100_000_000), ..Config::default() };
+        let (_, results) = sat_smt::smtlib::run_script(script, config).expect("sat-smt runs the script");
+        let got = match &results[0] {
+            SolveResult::Sat(_) => "sat",
+            SolveResult::Unsat(_) => "unsat",
+            SolveResult::Unknown(_) => "unknown",
+        };
+        ours_unknown += usize::from(got == "unknown");
+        if *want == "unknown" || got == "unknown" {
+            continue;
+        }
+        assert_eq!(got, *want, "script {i} disagrees with z3:\n{script}");
+        decided += 1;
+        sat += usize::from(got == "sat");
+    }
+    eprintln!(
+        "sat-smt agrees with z3 on {decided}/{} algebra checks ({sat} sat; {ours_unknown} sat-smt unknowns)",
+        scripts.len()
+    );
+    assert!(decided * 4 >= scripts.len() * 3, "{decided} of {} decided", scripts.len());
+    assert!(sat > 0 && sat < decided, "both answers occur: {sat} of {decided}");
 }
