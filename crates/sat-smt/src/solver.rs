@@ -1019,6 +1019,10 @@ fn refine_lazy(
         add_lemmas(terms, engine, &lemmas)?;
         return Ok(Some(charged));
     }
+    // Facts queued this round: one another term queued first still constrains the term
+    // producing it, while one asserted in an earlier round cannot be violated (a fact
+    // regenerated from raw values that its folded form already satisfies charges nothing).
+    let mut queued: FxMap<Term, ()> = FxMap::default();
     for &t in &wrong {
         if terms.kind(t) == Kind::BvMul {
             continue;
@@ -1028,18 +1032,19 @@ fn refine_lazy(
         let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
         let eager_products = (terms.width(t) as usize) < blaster.lazy_mul_width;
         division_axioms(terms, t, &value, eager_products, &mut facts);
-        // A fact another term already queued this round still constrains `t`.
-        let mut produced = false;
-        for l in facts {
+        for (l, partner) in facts {
             if terms.bool_value(l) == Some(true) {
                 continue;
             }
-            produced = true;
             if engine.axioms.insert(l, ()).is_none() {
                 lemmas.push(l);
+                queued.insert(l, ());
+            }
+            if queued.contains_key(&l) {
+                // A Euclidean fact also constrains its partner term.
+                charged |= current(&t) || partner.is_some_and(|p| current(&p));
             }
         }
-        charged |= produced && current(&t);
     }
     if !lemmas.is_empty() {
         stats.div_axiom_lemmas += lemmas.len() as u64;
@@ -1106,7 +1111,7 @@ fn division_axioms(
     t: Term,
     value: &dyn Fn(Term) -> Option<BvVal>,
     eager_products: bool,
-    out: &mut Vec<Term>,
+    out: &mut Vec<(Term, Option<Term>)>,
 ) {
     let (a, d) = (terms.arg(t, 0), terms.arg(t, 1));
     let (Some(x), Some(y), Some(v)) = (value(a), value(d), value(t)) else { return };
@@ -1130,27 +1135,27 @@ fn division_axioms(
             if !y.is_zero() && !v.ult(&y) {
                 let nz = nonzero(terms);
                 let below = terms.bvult(t, d);
-                out.push(terms.implies(nz, below));
+                out.push((terms.implies(nz, below), None));
             }
             if x.ult(&v) {
-                out.push(terms.bvule(t, a));
+                out.push((terms.bvule(t, a), None));
             }
             if y.is_zero() && v != x {
-                out.push(divisor_case(terms, &zero, a));
+                out.push((divisor_case(terms, &zero, a), None));
             }
         }
         Kind::BvUdiv => {
             if y.is_zero() && v != ones {
                 let r = terms.bv(ones.clone());
-                out.push(divisor_case(terms, &zero, r));
+                out.push((divisor_case(terms, &zero, r), None));
             }
             if !y.is_zero() && x.ult(&v) {
                 let nz = nonzero(terms);
                 let le = terms.bvule(t, a);
-                out.push(terms.implies(nz, le));
+                out.push((terms.implies(nz, le), None));
             }
             if y == one && v != x {
-                out.push(divisor_case(terms, &one, a));
+                out.push((divisor_case(terms, &one, a), None));
             }
         }
         Kind::BvSdiv => {
@@ -1159,51 +1164,51 @@ fn division_axioms(
                 let negative = terms.bvslt(a, z);
                 let (p, m) = (terms.bv(one.clone()), terms.bv(ones.clone()));
                 let r = terms.ite(negative, p, m);
-                out.push(divisor_case(terms, &zero, r));
+                out.push((divisor_case(terms, &zero, r), None));
             }
             if y == one && v != x {
-                out.push(divisor_case(terms, &one, a));
+                out.push((divisor_case(terms, &one, a), None));
             }
             if y == ones && v != x.neg() {
                 let r = terms.bvneg(a);
-                out.push(divisor_case(terms, &ones, r));
+                out.push((divisor_case(terms, &ones, r), None));
             }
             if !y.is_zero() && magnitude(&x).ult(&magnitude(&v)) {
                 let nz = nonzero(terms);
                 let (mt, ma) = (magnitude_term(terms, t), magnitude_term(terms, a));
                 let le = terms.bvule(mt, ma);
-                out.push(terms.implies(nz, le));
+                out.push((terms.implies(nz, le), None));
             }
         }
         _ => {
             // bvsrem and bvsmod.
             if y.is_zero() && v != x {
-                out.push(divisor_case(terms, &zero, a));
+                out.push((divisor_case(terms, &zero, a), None));
             }
             for c in [&one, &ones] {
                 if y == *c && !v.is_zero() {
                     let z = terms.bv_zero(w);
-                    out.push(divisor_case(terms, c, z));
+                    out.push((divisor_case(terms, c, z), None));
                 }
             }
             if !y.is_zero() && !magnitude(&v).ult(&magnitude(&y)) {
                 let nz = nonzero(terms);
                 let (mt, md) = (magnitude_term(terms, t), magnitude_term(terms, d));
                 let below = terms.bvult(mt, md);
-                out.push(terms.implies(nz, below));
+                out.push((terms.implies(nz, below), None));
             }
             if kind == Kind::BvSrem {
                 if magnitude(&x).ult(&magnitude(&v)) {
                     let (mt, ma) = (magnitude_term(terms, t), magnitude_term(terms, a));
-                    out.push(terms.bvule(mt, ma));
+                    out.push((terms.bvule(mt, ma), None));
                 }
                 if !v.is_zero() && v.msb() != x.msb() {
-                    out.push(same_sign_or_zero(terms, t, a));
+                    out.push((same_sign_or_zero(terms, t, a), None));
                 }
             } else if !y.is_zero() && !v.is_zero() && v.msb() != y.msb() {
                 let nz = nonzero(terms);
                 let signed = same_sign_or_zero(terms, t, d);
-                out.push(terms.implies(nz, signed));
+                out.push((terms.implies(nz, signed), None));
             }
         }
     }
@@ -1223,7 +1228,8 @@ fn division_axioms(
     };
     if pv.add(&rv) != x {
         let sum = terms.bvadd(product, r);
-        out.push(terms.eq(sum, a));
+        let partner = if t == q { r } else { q };
+        out.push((terms.eq(sum, a), Some(partner)));
     }
 }
 
@@ -1305,7 +1311,7 @@ mod tests {
                 let partner_kind = partner.map_or(kind, |u| terms.kind(u));
                 assert_eq!(terms.kind(t), kind);
                 let partner_values = if partner.is_some() && w <= 3 { n } else { 1 };
-                let mut facts: Vec<Term> = Vec::new();
+                let mut emitted = Vec::new();
                 for (x, y, v, p) in (0..n).flat_map(|x| {
                     (0..n).flat_map(move |y| (0..n).flat_map(move |v| (0..partner_values).map(move |p| (x, y, v, p))))
                 }) {
@@ -1327,8 +1333,9 @@ mod tests {
                             None
                         }
                     };
-                    division_axioms(&mut terms, t, &value, true, &mut facts);
+                    division_axioms(&mut terms, t, &value, true, &mut emitted);
                 }
+                let mut facts: Vec<Term> = emitted.into_iter().map(|(fact, _)| fact).collect();
                 facts.sort_unstable();
                 facts.dedup();
                 assert!(facts.len() >= 3, "{kind:?} at {w} bits: only {} distinct facts", facts.len());

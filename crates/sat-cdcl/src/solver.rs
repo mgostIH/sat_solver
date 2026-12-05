@@ -857,11 +857,8 @@ impl Solver {
         }
         // Root preprocessing runs once and can cost far more than a query whose
         // assumptions unit propagation alone refutes (an activation literal that guards
-        // a contradiction): try that first, unless a limit already stops the solve.
-        let probe = if !internal_assumptions.is_empty()
-            && self.root_preprocessing_pending()
-            && !self.limit_reached(self.stats.conflicts, true)
-        {
+        // a contradiction): try that first (it polls the limits itself).
+        let probe = if !internal_assumptions.is_empty() && self.root_preprocessing_pending() {
             self.probe_assumptions(&internal_assumptions)
         } else {
             Probe::Open

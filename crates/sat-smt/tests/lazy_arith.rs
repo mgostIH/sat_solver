@@ -461,3 +461,54 @@ fn facts_constraining_current_terms_are_charged() {
     assert_eq!(solver.stats().div_axiom_lemmas - facts, 1);
     assert!(matches!(result, SolveResult::Unknown(sat_smt::Reason::RefinementLimit)), "{result:?}");
 }
+
+/// Review regression: a Euclidean fact a retired remainder queued against a current,
+/// exact quotient was not charged (only wrong terms charged their facts).
+#[test]
+fn euclidean_facts_charge_their_current_partner() {
+    let pin_eq = |solver: &mut Solver, term: Term, value: u64| {
+        let width = solver.width(term);
+        let value = solver.bv_u64(value, width);
+        let eq = solver.eq(term, value);
+        solver.assert(eq);
+    };
+    let mut solver = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        eliminate_unconstrained: false,
+        lazy_division_width: 1,
+        lazy_mul_width: u32::MAX,
+        max_refinements: 0,
+        cdcl: sat_cdcl::Config {
+            initial_phase: false,
+            target_phases: sat_cdcl::TargetPhases::Off,
+            restart: sat_cdcl::RestartPolicy::Never,
+            ..sat_cdcl::Config::baseline()
+        },
+        ..Config::default()
+    });
+    let a = solver.declare_bv("a", 65);
+    let d = solver.declare_bv("d", 65);
+    let r = solver.bvurem(a, d);
+    let q = solver.bvudiv(a, d);
+    let p = solver.bvmul(q, d);
+    solver.push();
+    for i in 0..65 {
+        let bit = solver.extract(r, i, i);
+        pin_eq(&mut solver, bit, 0);
+    }
+    pin_eq(&mut solver, a, 0);
+    pin_eq(&mut solver, d, 3);
+    pin_eq(&mut solver, q, 0);
+    pin_eq(&mut solver, p, 0);
+    assert!(matches!(solver.check_sat(), SolveResult::Sat(_)));
+    solver.pop(1);
+    // q = 2 is exact for 7 / 3; the retired r (raw 0) is wrong, and its Euclidean fact
+    // 2 * 3 + 0 != 7 constrains the current q.
+    pin_eq(&mut solver, a, 7);
+    pin_eq(&mut solver, d, 3);
+    pin_eq(&mut solver, q, 2);
+    let calls = solver.stats().sat_calls;
+    let result = solver.check_sat();
+    assert_eq!(solver.stats().sat_calls - calls, 1, "{result:?}");
+    assert!(matches!(result, SolveResult::Unknown(sat_smt::Reason::RefinementLimit)), "{result:?}");
+}
