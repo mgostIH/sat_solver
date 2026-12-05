@@ -1731,7 +1731,8 @@ fn random_wide_arithmetic_with_scopes_agrees_with_z3() {
         handles.into_iter().map(|h| h.join().expect("z3 thread")).collect()
     });
     let text = outputs.concat();
-    let z3_status: Vec<&str> = text.lines().collect();
+    // A check-sat cut short by `-t` may print a `canceled` error besides its `unknown`.
+    let z3_status: Vec<&str> = text.lines().filter(|l| !(l.starts_with("(error") && l.contains("canceled"))).collect();
     assert_eq!(z3_status.len(), 4 * scripts.len(), "{text}");
     let z3_time = started.elapsed();
     let started = std::time::Instant::now();

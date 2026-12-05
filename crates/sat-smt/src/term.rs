@@ -228,10 +228,14 @@ const LIFT_LEAVES: usize = 16;
 const MUL_FACTORS: usize = 8;
 
 /// Most nested levels the rewrites that rebuild operands descend (products, slices,
-/// equalities split at concatenations): they share one counter, since they call each
-/// other. Deeper terms keep their operands as built, so construction uses bounded
-/// stack.
+/// equalities split at concatenations, masks split at concatenations): they share one
+/// counter, since they call each other. Deeper terms keep their operands as built, so
+/// construction uses bounded stack.
 const REWRITE_DEPTH: u32 = 32;
+
+/// Longest nested conjunction (disjunction) whose operands `and` (`or`) merges into its
+/// own; longer ones stay single operands.
+const FLATTEN_ARGS: usize = 64;
 
 /// The term store and builder.
 #[derive(Default)]
@@ -656,7 +660,11 @@ impl Terms {
             match self.kind(t) {
                 Kind::Bool(b) if b == unit => {}
                 Kind::Bool(_) => return self.bool_val(zero),
-                k if k == kind => stack.extend(self.args(t).iter().rev().copied()),
+                // Merging only short nested runs keeps a conjunction built one operand at
+                // a time linear in size (rather than one flattened copy per prefix).
+                k if k == kind && self.args(t).len() <= FLATTEN_ARGS => {
+                    stack.extend(self.args(t).iter().rev().copied())
+                }
                 _ => flat.push(t),
             }
         }
@@ -1144,19 +1152,25 @@ impl Terms {
     }
 
     /// `op(concat(h, l), c)` with a constant `c` splits into the two halves, so masks
-    /// that keep or clear whole halves vanish.
+    /// that keep or clear whole halves vanish (down to `REWRITE_DEPTH` nested halves).
     fn bitwise_split(&mut self, kind: Kind, a: Term, b: Term, w: u32) -> Option<Term> {
         if self.kind(a) != Kind::Concat {
             return None;
         }
         let c = self.konst(b)?;
+        if self.descent >= REWRITE_DEPTH {
+            self.cut = true;
+            return None;
+        }
         let (hi, lo) = (self.arg(a, 0), self.arg(a, 1));
         let lw = self.width(lo);
         let (ch, cl) = (self.bv(c.extract(w - 1, lw)), self.bv(c.extract(lw - 1, 0)));
+        self.descent += 1;
         let (h, l) = match kind {
             Kind::BvAnd => (self.bvand(hi, ch), self.bvand(lo, cl)),
             _ => (self.bvor(hi, ch), self.bvor(lo, cl)),
         };
+        self.descent -= 1;
         Some(self.concat(h, l))
     }
 

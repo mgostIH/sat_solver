@@ -3,7 +3,7 @@
 //! narrowed to their significant bits. Answers must not change, and every model must
 //! still satisfy the original assertions with the defined and bounded constants' values.
 
-use sat_smt::{Config, SolveResult, Solver, Term};
+use sat_smt::{BvVal, Config, SolveResult, Solver, Term};
 
 /// The engine alone, so preparation decides what it sees.
 fn solver() -> Solver {
@@ -261,6 +261,49 @@ fn deep_bit_trees_compare_with_constants_in_bounded_stack() {
         let other = s.eq(tree, d);
         let other = s.not(other);
         s.assert(other);
+        matches!(s.check_sat(), SolveResult::Unsat(_))
+    });
+    assert!(run.expect("spawn").join().expect("joins"));
+}
+
+/// Review regression: comparing a long left-deep one-bit `bvand` chain with 1 built one
+/// flattened conjunction per prefix, quadratic in the chain's length.
+#[test]
+fn long_one_bit_conjunctions_compare_with_constants_in_linear_space() {
+    let mut s = solver();
+    let first = s.declare_bv("t0", 1);
+    let mut tree = first;
+    for i in 1..100_000 {
+        let leaf = s.declare_bv(&format!("t{i}"), 1);
+        tree = s.bvand(tree, leaf);
+    }
+    let one = s.bv_u64(1, 1);
+    let all = s.eq(tree, one);
+    s.assert(all);
+    let zero = s.bv_u64(0, 1);
+    let first_clear = s.eq(first, zero);
+    s.assert(first_clear);
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+}
+
+/// Review regression: masking a deep concatenation with a constant split the mask down
+/// the whole concatenation, one stack frame per level.
+#[test]
+fn masks_split_deep_concatenations_in_bounded_stack() {
+    let run = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut s = solver();
+        let mut bits = s.declare_bv("c0", 1);
+        for i in 1..16_384 {
+            let bit = s.declare_bv(&format!("c{i}"), 1);
+            bits = s.concat(bits, bit);
+        }
+        let pattern: String = "10".repeat(8_192);
+        let mask = s.bv(BvVal::from_binary(&pattern).expect("binary digits"));
+        let masked = s.bvand(bits, mask);
+        let low = s.extract(masked, 0, 0);
+        let one = s.bv_u64(1, 1);
+        let set = s.eq(low, one);
+        s.assert(set);
         matches!(s.check_sat(), SolveResult::Unsat(_))
     });
     assert!(run.expect("spawn").join().expect("joins"));
