@@ -1003,9 +1003,7 @@ impl Solver {
             units.push(r);
         }
         loop {
-            let lemmas = theory
-                .saturate(&mut self.terms, &blaster, rom_limit)
-                .ok_or_else(|| Reason::Incomplete("ROM read address domain too large for an eager encoding".into()))?;
+            let lemmas = theory.saturate(&mut self.terms, &blaster, rom_limit)?;
             if let Some(why) = theory.incomplete.take() {
                 return Err(Reason::Incomplete(why));
             }

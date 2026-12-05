@@ -7,8 +7,9 @@
 //! it (or, for extensionality, when an equality is assumed true), and each lemma term
 //! is added at most once, so refinement terminates on every finite index set.
 
-use crate::blast::{Blaster, Sink};
+use crate::blast::{Blaster, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
+use crate::solver::Reason;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use sat_types::Lit;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,23 +63,41 @@ fn agree(terms: &Terms, a: Term, b: Term, positions: &[usize]) -> bool {
     })
 }
 
+/// Takes `n` units of work from `budget`.
+fn charge(budget: &mut u64, n: usize) -> Result<(), GateLimit> {
+    *budget = budget.checked_sub(n as u64).ok_or(GateLimit)?;
+    Ok(())
+}
+
 /// Appends to `out` every pair of `apps` (applications of one function) with no position
 /// where both arguments are distinct constants. Each set is split at the remaining
 /// position where it has the fewest symbolic arguments: pairs within a constant group or
 /// within the symbolic part continue with the other positions, and each constant-group
 /// member looks up its partners in the symbolic part through an index of the remaining
-/// positions, starting from its most selective one. Inputs that only reject their pairs
-/// at the last positions examined can still cost quadratic time (deciding whether any
-/// pair is compatible is that hard in general), never quadratic memory.
-fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
+/// positions, starting from its most selective one.
+///
+/// Some inputs still make the lookups scan many candidates that are then rejected:
+/// deciding whether any pair is compatible is orthogonal-vectors-hard. So every
+/// argument inspected, candidate checked and pair emitted takes one unit from `budget`,
+/// and running out is a [`GateLimit`]. Each emitted pair costs its lemma at least one
+/// gate, so pairs alone never exhaust a budget of remaining gates that encoding them
+/// would not.
+fn compatible_pairs(
+    terms: &Terms,
+    apps: &[Term],
+    out: &mut Vec<(Term, Term)>,
+    budget: &mut u64,
+) -> Result<(), GateLimit> {
     let arity = terms.args(apps[0]).len();
     let mut work = vec![(apps.to_vec(), (0..arity).collect::<Vec<usize>>())];
     while let Some((set, mut rest)) = work.pop() {
         if set.len() < 2 {
             continue;
         }
+        charge(budget, set.len() * (rest.len() + 1))?;
         let symbolic_at = |k: usize| set.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count();
         let Some(at) = (0..rest.len()).min_by_key(|&i| symbolic_at(rest[i])) else {
+            charge(budget, set.len() * (set.len() - 1) / 2)?;
             for (x, &a) in set.iter().enumerate() {
                 out.extend(set[x + 1..].iter().map(|&b| (a, b)));
             }
@@ -89,8 +108,10 @@ fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
         if !open.is_empty() && !groups.is_empty() {
             // Per remaining position: the symbolic part's members by constant, and those
             // symbolic there.
+            charge(budget, open.len() * rest.len())?;
             let index: Vec<Split> = rest.iter().map(|&k| split(terms, &open, k)).collect();
             for &b in groups.values().flatten() {
+                charge(budget, rest.len())?;
                 let mut best: Option<(&[Term], &[Term])> = None;
                 for (&k, (constants, symbolic)) in rest.iter().zip(&index) {
                     let arg = terms.arg(b, k);
@@ -103,8 +124,12 @@ fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
                     }
                 }
                 match best {
-                    None => out.extend(open.iter().map(|&a| (a, b))),
+                    None => {
+                        charge(budget, open.len())?;
+                        out.extend(open.iter().map(|&a| (a, b)));
+                    }
                     Some((same, symbolic)) => {
+                        charge(budget, same.len() + symbolic.len())?;
                         let partners = same.iter().chain(symbolic).filter(|&&a| agree(terms, a, b, &rest));
                         out.extend(partners.map(|&a| (a, b)));
                     }
@@ -114,6 +139,7 @@ fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
         work.extend(groups.into_values().map(|group| (group, rest.clone())));
         work.push((open, rest));
     }
+    Ok(())
 }
 
 /// Inclusive index spans (within `index`-bit indices) of the ROM tables an array
@@ -583,9 +609,16 @@ impl Theory {
 
     /// The complete (eager) instantiation used for proof-producing solving: every lemma
     /// the lazy procedure could ever need, for the terms blasted so far. Repeat until
-    /// no new lemma appears. Returns `None` when a ROM read's address domain exceeds
-    /// `rom_limit` values (no bounded eager encoding exists).
-    pub fn saturate<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>, rom_limit: u64) -> Option<Vec<Lemma>> {
+    /// no new lemma appears. Fails with [`Reason::Incomplete`] when a ROM read's address
+    /// domain exceeds `rom_limit` values (no bounded eager encoding exists), and with
+    /// [`Reason::GateLimit`] when finding the Ackermann pairs takes more work than
+    /// `blaster` has gates left.
+    pub fn saturate<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        rom_limit: u64,
+    ) -> Result<Vec<Lemma>, Reason> {
         let mut out = self.eager(terms, blaster);
         // Read-over-write: one case lemma per store along each read's chain.
         for &s in &blaster.selects {
@@ -662,9 +695,9 @@ impl Theory {
                 by_fun.entry(f).or_default().push(app);
             }
         }
-        let mut pairs = Vec::new();
+        let (mut pairs, mut budget) = (Vec::new(), blaster.gate_limit.saturating_sub(blaster.gate_count));
         for apps in by_fun.values() {
-            compatible_pairs(terms, apps, &mut pairs);
+            compatible_pairs(terms, apps, &mut pairs, &mut budget).map_err(|GateLimit| Reason::GateLimit)?;
         }
         for (a1, a2) in pairs {
             let args: Vec<(Term, Term)> = terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
@@ -686,7 +719,11 @@ impl Theory {
             let table = terms.rom(rom).clone();
             let (addrs, rest_zero) = match terms.raw_domain(addr).values(aw, rom_limit) {
                 Some(addrs) => (addrs, false),
-                None => (table.touching(bytes, aw, rom_limit)?, true),
+                None => {
+                    let too_large =
+                        || Reason::Incomplete("ROM read address domain too large for an eager encoding".into());
+                    (table.touching(bytes, aw, rom_limit).ok_or_else(too_large)?, true)
+                }
             };
             let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for x in addrs {
@@ -723,7 +760,7 @@ impl Theory {
             }
             self.rom_grouped.insert(r, ());
         }
-        Some(out)
+        Ok(out)
     }
 
     /// The background value of each declared array: its read at the generic index of
@@ -778,8 +815,8 @@ mod tests {
                 let (p, q, id) = (var(&mut t, Sort::Bool), var(&mut t, Sort::Bool), var(&mut t, Sort::BitVec(16)));
                 apps.push(t.apply(f, &[tag1, x, p, q, id]));
             }
-            let (started, mut pairs) = (std::time::Instant::now(), Vec::new());
-            compatible_pairs(&t, &apps, &mut pairs);
+            let (started, mut pairs, mut budget) = (std::time::Instant::now(), Vec::new(), u64::MAX);
+            compatible_pairs(&t, &apps, &mut pairs, &mut budget).expect("unbounded budget");
             assert!(pairs.is_empty(), "no two applications are compatible");
             started.elapsed()
         };

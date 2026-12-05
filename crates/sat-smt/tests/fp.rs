@@ -3,7 +3,7 @@
 
 use sat_smt::fp::soft;
 use sat_smt::smtlib::run_script;
-use sat_smt::{BvVal, Config, Format, RoundingMode, SolveResult, Solver, Sort};
+use sat_smt::{BvVal, Config, Format, Reason, RoundingMode, SolveResult, Solver, Sort};
 
 fn answer(script: &str) -> String {
     let (out, _) = run_script(script, Config::default()).unwrap_or_else(|e| panic!("{e}\n{script}"));
@@ -590,4 +590,24 @@ fn certified_joins_look_up_symbolic_parts() {
     };
     let (small, large) = (run(512), run(4_096));
     assert!(large < small * 24, "{large:?} for 4,096 per family vs {small:?} for 512");
+}
+
+/// Review regression: the certified join emitted every compatible pair, and a lemma term
+/// for each, before any was blasted, so a compact input whose lemmas could never fit
+/// the gate limit still took quadratic time and memory to report it.
+#[test]
+fn certified_joins_stop_at_the_gate_budget() {
+    let mut s = Solver::with_config(Config { gate_limit: 100_000, ..Config::default() });
+    let f = s.declare_fun("f", &[Sort::BitVec(8)], Sort::BitVec(8));
+    let zero = s.bv_u64(0, 8);
+    let n = 2_048;
+    for i in 0..n {
+        let x = s.declare_bv(&format!("x{i}"), 8);
+        let app = s.apply(f, &[x]);
+        let eq = s.eq(app, zero);
+        s.assert(eq);
+    }
+    let before = s.len();
+    assert_eq!(s.certified_cnf(1 << 22).err(), Some(Reason::GateLimit));
+    assert!(s.len() - before < 64 * n, "no lemma terms for 2,096,128 pairs");
 }
