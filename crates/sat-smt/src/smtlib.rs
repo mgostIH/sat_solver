@@ -1,12 +1,14 @@
-//! SMT-LIB2 front end for `QF_AUFBV` (and its sub-logics).
+//! SMT-LIB2 front end for `QF_AUFBV` and `QF_AUFBVFP` (and their sub-logics).
 //!
 //! Supported commands: `set-logic`, `set-option`, `set-info`, `declare-const`,
 //! `declare-fun`, `define-fun`, `assert`, `check-sat`, `check-sat-assuming`,
 //! `get-model`, `get-value`, `push`, `pop`, `reset`, `reset-assertions`, `echo`,
 //! `exit`. Terms: `let`, `!` annotations, `#x`/`#b` literals, `(_ bvN W)`, indexed
 //! `extract`, `zero_extend`, `sign_extend`, `rotate_left`, `rotate_right`, `repeat`,
-//! `(as const (Array ...))`, `select`, `store`, and the Bool and bit-vector operators
-//! of the standard theories.
+//! `(as const (Array ...))`, `select`, `store`, the Bool and bit-vector operators
+//! of the standard theories, and the FloatingPoint theory without `fp.rem` and
+//! real-valued conversions. Its names are reserved in logics with floating point
+//! (and before `set-logic`), and ordinary symbols in the others.
 
 use crate::bv::BvVal;
 use crate::fp::{Format, RoundingMode};
@@ -159,6 +161,9 @@ pub struct Driver {
     /// Names declared in each scope, to undo on `pop`.
     declared: Vec<Vec<String>>,
     print_success: bool,
+    /// Whether the logic has floating point (also before any `set-logic`): its names
+    /// are reserved then, and ordinary symbols otherwise.
+    float_logic: bool,
     last: Option<SolveResult>,
     /// Every `check-sat` result, in order.
     pub results: Vec<SolveResult>,
@@ -178,6 +183,7 @@ impl Driver {
             symbols: HashMap::new(),
             declared: vec![Vec::new()],
             print_success: false,
+            float_logic: true,
             last: None,
             results: Vec::new(),
         }
@@ -214,10 +220,14 @@ impl Driver {
         Ok(Flow::Continue)
     }
 
-    /// Binds `name` in the current scope; a symbol in scope cannot be declared again.
+    /// Binds `name` in the current scope; a symbol in scope cannot be declared again,
+    /// nor a floating-point name in a floating-point logic.
     fn bind(&mut self, name: &str, b: Binding) -> Result<(), String> {
         if matches!(name, "true" | "false") || self.symbols.get(name).is_some_and(|s| !s.is_empty()) {
             return Err(format!("symbol {name} is already declared"));
+        }
+        if self.float_logic && floating_point_name(name) {
+            return Err(format!("{name} is a floating-point theory symbol"));
         }
         self.symbols.entry(name.to_owned()).or_default().push(b);
         if let Some(scope) = self.declared.last_mut() {
@@ -239,7 +249,12 @@ impl Driver {
         let name = items.first().and_then(SExpr::symbol).ok_or("expected a command name")?;
         let w = |out: &mut dyn Write, s: &str| writeln!(out, "{s}").map_err(|e| e.to_string());
         match name {
-            "set-logic" | "set-info" => self.success(out)?,
+            "set-logic" => {
+                let logic = items.get(1).and_then(SExpr::symbol).ok_or("set-logic expects a logic name")?;
+                self.float_logic = logic.contains("FP") || logic == "ALL";
+                self.success(out)?;
+            }
+            "set-info" => self.success(out)?,
             "set-option" => {
                 if let (Some(SExpr::Keyword(k)), Some(v)) = (items.get(1), items.get(2)) {
                     match k.as_str() {
@@ -993,6 +1008,39 @@ fn rounding_mode(name: &str) -> Option<RoundingMode> {
         "RTZ" | "roundTowardZero" => RoundingMode::Rtz,
         _ => return None,
     })
+}
+
+/// A symbol of the floating-point theory (non-indexed).
+fn floating_point_name(name: &str) -> bool {
+    rounding_mode(name).is_some()
+        || matches!(
+            name,
+            "fp" | "fp.abs"
+                | "fp.neg"
+                | "fp.add"
+                | "fp.sub"
+                | "fp.mul"
+                | "fp.div"
+                | "fp.fma"
+                | "fp.sqrt"
+                | "fp.rem"
+                | "fp.roundToIntegral"
+                | "fp.min"
+                | "fp.max"
+                | "fp.leq"
+                | "fp.lt"
+                | "fp.geq"
+                | "fp.gt"
+                | "fp.eq"
+                | "fp.isNormal"
+                | "fp.isSubnormal"
+                | "fp.isZero"
+                | "fp.isInfinite"
+                | "fp.isNaN"
+                | "fp.isNegative"
+                | "fp.isPositive"
+                | "fp.to_ieee_bv"
+        )
 }
 
 /// The format of the indices `eb sb` of `(_ FloatingPoint eb sb)` and the constants.

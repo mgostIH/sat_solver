@@ -330,3 +330,20 @@ fn double_negation_keeps_canonical_nan() {
     let SolveResult::Sat(model) = s.check_sat() else { panic!("satisfiable") };
     assert_eq!(model.eval_bv(&s, twice), Some(f.nan()));
 }
+
+/// In floating-point logics (and without `set-logic`) the theory's names are reserved:
+/// declaring or defining one is an error.
+#[test]
+fn floating_point_builtins_are_reserved_in_floating_point_logics() {
+    for logic in ["(set-logic QF_FP)\n", "(set-logic QF_AUFBVFP)\n", ""] {
+        for decl in [
+            "(define-fun fp.isNaN ((x Float16)) Bool true)",
+            "(declare-const RNE Bool)",
+            "(declare-fun fp (Bool) Bool)",
+        ] {
+            let script = format!("{logic}{decl}\n(check-sat)\n");
+            assert!(run_script(&script, Config::default()).is_err(), "{script}");
+        }
+    }
+    assert_eq!(answer("(set-logic QF_BV)\n(declare-const RNE Bool)\n(assert RNE)\n(check-sat)\n"), "sat");
+}
