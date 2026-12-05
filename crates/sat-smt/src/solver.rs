@@ -345,12 +345,14 @@ impl Solver {
 
     fn conjuncts(&self, roots: &[Term]) -> Vec<Term> {
         let mut out = Vec::new();
+        // Nested conjunctions can be shared: each is split once.
+        let mut split: FxMap<Term, ()> = FxMap::default();
         let mut stack: Vec<Term> = roots.iter().rev().copied().collect();
         while let Some(t) = stack.pop() {
-            if self.terms.kind(t) == Kind::And {
-                stack.extend(self.terms.args(t).iter().rev().copied());
-            } else {
+            if self.terms.kind(t) != Kind::And {
                 out.push(t);
+            } else if split.insert(t, ()).is_none() {
+                stack.extend(self.terms.args(t).iter().rev().copied());
             }
         }
         out.sort_unstable();
@@ -1222,58 +1224,123 @@ fn exact_value(kind: Kind, x: &BvVal, y: &BvVal) -> BvVal {
 
 /// The value `t` takes under the current candidate: blasted terms read their bits,
 /// others combine their operands' candidate values (as their gates will once blasted).
-/// `None` when `t` needs an operation this evaluator does not cover.
-fn candidate_value(terms: &Terms, t: Term, value: &dyn Fn(Term) -> Option<BvVal>) -> Option<BvVal> {
-    fn go(
-        terms: &Terms,
-        t: Term,
-        value: &dyn Fn(Term) -> Option<BvVal>,
-        memo: &mut FxMap<Term, Option<BvVal>>,
-    ) -> Option<BvVal> {
-        if let Some(v) = memo.get(&t) {
-            return v.clone();
+/// `None` when `t` needs an operation this evaluator does not cover. Guards can be
+/// deep, so the evaluation runs on an explicit stack.
+fn candidate_value(terms: &Terms, root: Term, value: &dyn Fn(Term) -> Option<BvVal>) -> Option<BvVal> {
+    let mut memo: FxMap<Term, Option<BvVal>> = FxMap::default();
+    // `(t, next)`: `next` is `None` until `t` is first looked at; then the operands `t`
+    // needs before position `next` have values. An `ite` needs its condition, then the
+    // selected branch only; other terms need their operands in order, and none past
+    // one without a value.
+    let mut stack: Vec<(Term, Option<usize>)> = vec![(root, None)];
+    'terms: while let Some(&(t, next)) = stack.last() {
+        if memo.contains_key(&t) {
+            stack.pop();
+            continue;
         }
-        let v = value(t).or_else(|| {
-            let mut arg = |i: usize| go(terms, terms.arg(t, i), value, memo);
-            let bool1 = BvVal::from_bool;
-            Some(match terms.kind(t) {
-                Kind::Bool(b) => bool1(b),
-                Kind::Const(_) => terms.bv_value(t)?.clone(),
-                Kind::Not => bool1(arg(0)?.is_zero()),
-                Kind::And | Kind::Or => {
-                    let all = terms.kind(t) == Kind::And;
-                    let mut acc = all;
-                    for i in 0..terms.args(t).len() {
-                        let set = !arg(i)?.is_zero();
-                        acc = if all { acc && set } else { acc || set };
-                    }
-                    bool1(acc)
+        let kind = terms.kind(t);
+        let Some(mut next) = next else {
+            let v = value(t);
+            if v.is_some() || kind != Kind::Ite && !candidate_kind(terms, t, kind) {
+                memo.insert(t, v);
+                stack.pop();
+            } else {
+                stack.last_mut().expect("on the stack").1 = Some(0);
+            }
+            continue;
+        };
+        let args = terms.args(t);
+        let selected = |memo: &FxMap<Term, Option<BvVal>>| {
+            let c = memo[&args[0]].as_ref().expect("the condition has a value");
+            args[if c.is_zero() { 2 } else { 1 }]
+        };
+        let available = loop {
+            let operand = match (kind, next) {
+                (Kind::Ite, 0) => Some(args[0]),
+                (Kind::Ite, 1) => Some(selected(&memo)),
+                (Kind::Ite, _) => None,
+                _ => args.get(next).copied(),
+            };
+            let Some(operand) = operand else { break true };
+            match memo.get(&operand) {
+                Some(None) => break false,
+                Some(Some(_)) => next += 1,
+                None => {
+                    stack.last_mut().expect("on the stack").1 = Some(next);
+                    stack.push((operand, None));
+                    continue 'terms;
                 }
-                Kind::Xor => bool1(arg(0)? != arg(1)?),
-                Kind::Ite => {
-                    if arg(0)?.is_zero() {
-                        arg(2)?
-                    } else {
-                        arg(1)?
-                    }
-                }
-                Kind::Eq if !terms.sort(terms.arg(t, 0)).is_array() => bool1(arg(0)? == arg(1)?),
-                Kind::BvNeg => arg(0)?.neg(),
-                Kind::BvNot => arg(0)?.not(),
-                Kind::BvAdd => arg(0)?.add(&arg(1)?),
-                Kind::BvSub => arg(0)?.sub(&arg(1)?),
-                Kind::BvMul => arg(0)?.mul(&arg(1)?),
-                Kind::BvUlt => bool1(arg(0)?.ult(&arg(1)?)),
-                Kind::BvSlt => bool1(arg(0)?.slt(&arg(1)?)),
-                Kind::Extract { hi, lo } => arg(0)?.extract(hi, lo),
-                Kind::Concat => arg(0)?.concat(&arg(1)?),
-                _ => return None,
-            })
-        });
-        memo.insert(t, v.clone());
-        v
+            }
+        };
+        let v = match available {
+            false => None,
+            true if kind == Kind::Ite => memo[&selected(&memo)].clone(),
+            true => combine_candidate(terms, t, &|i| memo[&args[i]].clone()),
+        };
+        memo.insert(t, v);
+        stack.pop();
     }
-    go(terms, t, value, &mut FxMap::default())
+    memo.remove(&root).flatten()
+}
+
+/// Whether [`combine_candidate`] covers `t` (of kind `kind`), so its operands are worth
+/// evaluating.
+fn candidate_kind(terms: &Terms, t: Term, kind: Kind) -> bool {
+    match kind {
+        Kind::Eq => !terms.sort(terms.arg(t, 0)).is_array(),
+        Kind::Bool(_)
+        | Kind::Const(_)
+        | Kind::Not
+        | Kind::And
+        | Kind::Or
+        | Kind::Xor
+        | Kind::BvNeg
+        | Kind::BvNot
+        | Kind::BvAdd
+        | Kind::BvSub
+        | Kind::BvMul
+        | Kind::BvUlt
+        | Kind::BvSlt
+        | Kind::Extract { .. }
+        | Kind::Concat => true,
+        _ => false,
+    }
+}
+
+/// `t`'s candidate value from its operands' (`arg(i)`, `None` when unknown); not for
+/// `ite`, whose branches [`candidate_value`] selects.
+fn combine_candidate(terms: &Terms, t: Term, arg: &dyn Fn(usize) -> Option<BvVal>) -> Option<BvVal> {
+    let bool1 = BvVal::from_bool;
+    let kind = terms.kind(t);
+    if !candidate_kind(terms, t, kind) {
+        return None;
+    }
+    Some(match kind {
+        Kind::Bool(b) => bool1(b),
+        Kind::Const(_) => terms.bv_value(t)?.clone(),
+        Kind::Not => bool1(arg(0)?.is_zero()),
+        Kind::And | Kind::Or => {
+            let all = kind == Kind::And;
+            let mut acc = all;
+            for i in 0..terms.args(t).len() {
+                let set = !arg(i)?.is_zero();
+                acc = if all { acc && set } else { acc || set };
+            }
+            bool1(acc)
+        }
+        Kind::Xor => bool1(arg(0)? != arg(1)?),
+        Kind::Eq => bool1(arg(0)? == arg(1)?),
+        Kind::BvNeg => arg(0)?.neg(),
+        Kind::BvNot => arg(0)?.not(),
+        Kind::BvAdd => arg(0)?.add(&arg(1)?),
+        Kind::BvSub => arg(0)?.sub(&arg(1)?),
+        Kind::BvMul => arg(0)?.mul(&arg(1)?),
+        Kind::BvUlt => bool1(arg(0)?.ult(&arg(1)?)),
+        Kind::BvSlt => bool1(arg(0)?.slt(&arg(1)?)),
+        Kind::Extract { hi, lo } => arg(0)?.extract(hi, lo),
+        Kind::Concat => arg(0)?.concat(&arg(1)?),
+        _ => return None,
+    })
 }
 
 /// `|v|` of a two's-complement value, as an unsigned value (`|INT_MIN| = 2^(n-1)`).

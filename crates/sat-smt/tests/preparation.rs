@@ -308,3 +308,25 @@ fn masks_split_deep_concatenations_in_bounded_stack() {
     });
     assert!(run.expect("spawn").join().expect("joins"));
 }
+
+/// Review regression: assertion splitting expanded a shared nested conjunction once per
+/// path to it, so a DAG of retained conjunctions took exponentially many visits.
+#[test]
+fn shared_nested_conjunctions_split_once() {
+    let mut s = solver();
+    let common: Vec<Term> = (0..65).map(|i| s.declare_bool(&format!("f{i}"))).collect();
+    let level = |s: &mut Solver, extra: &[Term]| {
+        let mut items = common.clone();
+        items.extend_from_slice(extra);
+        s.and(&items)
+    };
+    let (g0, g1) = (s.declare_bool("g0"), s.declare_bool("g1"));
+    let mut previous = level(&mut s, &[g0]);
+    let mut current = level(&mut s, &[g1]);
+    for _ in 2..=50 {
+        let next = level(&mut s, &[current, previous]);
+        (previous, current) = (current, next);
+    }
+    s.assert(current);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+}

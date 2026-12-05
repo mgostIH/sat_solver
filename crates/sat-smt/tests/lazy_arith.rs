@@ -764,3 +764,29 @@ fn equality_rewrites_peel_long_unary_chains_in_bounded_stack() {
     });
     assert!(run.expect("spawn").join().expect("joins"));
 }
+
+/// Review regression: candidate values of refinement guards were computed recursively,
+/// and a divisor guard over a long one-bit `bvand` chain is a deeply nested disjunction.
+#[test]
+fn deep_refinement_guards_evaluate_in_bounded_stack() {
+    let run = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut s = Solver::with_config(engine(1));
+        let wide = s.declare_bv("wide", 65);
+        let zero = s.bv_u64(0, 65);
+        let pinned = s.eq(wide, zero);
+        s.assert(pinned);
+        let mut d = s.extract(wide, 0, 0);
+        for i in 0..131_072 {
+            let bit = s.declare_bv(&format!("b{i}"), 1);
+            d = s.bvand(d, bit);
+        }
+        let a = s.declare_bv("a", 1);
+        let quotient = s.bvudiv(a, d);
+        let zero1 = s.bv_u64(0, 1);
+        let goal = s.eq(quotient, zero1);
+        s.assert(goal);
+        // The divisor is 0, and x / 0 is all ones.
+        matches!(s.check_sat(), SolveResult::Unsat(_))
+    });
+    assert!(run.expect("spawn").join().expect("joins"));
+}
