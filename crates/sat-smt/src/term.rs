@@ -227,9 +227,10 @@ const LIFT_LEAVES: usize = 16;
 /// `Terms::bvmul`); longer products keep their two operands.
 const MUL_FACTORS: usize = 8;
 
-/// Most levels the product rewrites of `Terms::bvmul` descend into operand products;
-/// deeper chains keep their operands as built (term construction uses bounded stack).
-const MUL_DEPTH: u32 = 16;
+/// Most nested levels the rewrites that rebuild operands (products, slices) descend:
+/// `Terms::bvmul` and `Terms::extract` share one counter, since they call each other.
+/// Deeper terms keep their operands as built, so construction uses bounded stack.
+const REWRITE_DEPTH: u32 = 32;
 
 /// The term store and builder.
 #[derive(Default)]
@@ -259,6 +260,8 @@ pub struct Terms {
     fp_nans: FxMap<Format, Term>,
     /// Hidden functions of unspecified floating-point results.
     fp_hidden: FxMap<fp::Hidden, FunId>,
+    /// Nesting of `bvmul`/`extract` rewrites in progress (see `REWRITE_DEPTH`).
+    descent: u32,
 }
 
 impl Terms {
@@ -1235,19 +1238,21 @@ impl Terms {
     /// [`MUL_FACTORS`] non-constant factors are flattened into a left-deep chain sorted
     /// by term id, so association and order do not matter: `(a * b) * c` and
     /// `a * (c * b)` meet, and so do `(a << k) * b` and `(a * b) << k`. Rewrites that
-    /// rebuild operand products descend at most `MUL_DEPTH` levels.
+    /// rebuild operand products descend at most `REWRITE_DEPTH` nested levels.
     pub fn bvmul(&mut self, a: Term, b: Term) -> Term {
-        self.bvmul_at(a, b, 0)
+        let descend = self.descent < REWRITE_DEPTH;
+        self.descent += 1;
+        let t = self.bvmul_rewrite(a, b, descend);
+        self.descent -= 1;
+        t
     }
 
-    fn bvmul_at(&mut self, a: Term, b: Term, depth: u32) -> Term {
+    fn bvmul_rewrite(&mut self, a: Term, b: Term, descend: bool) -> Term {
         let w = self.expect_same_bv(a, b);
         if let Some(t) = self.fold2(a, b, BvVal::mul) {
             return t;
         }
         let (a, b) = self.order(a, b);
-        let deeper = depth + 1;
-        let descend = depth < MUL_DEPTH;
         if let Some(c) = self.konst(b) {
             if c.is_zero() {
                 return b;
@@ -1268,19 +1273,19 @@ impl Terms {
             {
                 let x = self.arg(a, 0);
                 let k = self.bv(c1.mul(&c));
-                return self.bvmul_at(x, k, deeper);
+                return self.bvmul(x, k);
             }
             if descend && self.kind(a) == Kind::BvNeg {
                 let x = self.arg(a, 0);
                 let k = self.bv(c.neg());
-                return self.bvmul_at(x, k, deeper);
+                return self.bvmul(x, k);
             }
         } else if descend {
             for (p, q) in [(a, b), (b, a)] {
                 // -x * y = -(x * y).
                 if self.kind(p) == Kind::BvNeg {
                     let x = self.arg(p, 0);
-                    let inner = self.bvmul_at(x, q, deeper);
+                    let inner = self.bvmul(x, q);
                     return self.bvneg(inner);
                 }
                 // (x * c) * y = (x * y) * c.
@@ -1288,9 +1293,9 @@ impl Terms {
                     && let Some(c) = self.konst(self.arg(p, 1))
                 {
                     let x = self.arg(p, 0);
-                    let inner = self.bvmul_at(x, q, deeper);
+                    let inner = self.bvmul(x, q);
                     let k = self.bv(c);
-                    return self.bvmul_at(inner, k, deeper);
+                    return self.bvmul(inner, k);
                 }
             }
         }
@@ -1305,9 +1310,9 @@ impl Terms {
                     && let Some(c) = self.konst(self.arg(p, 1))
                 {
                     let x = self.arg(p, 0);
-                    let base = self.bvmul_at(x, q, deeper);
+                    let base = self.bvmul(x, q);
                     let k = self.bv(c);
-                    let scaled = self.bvmul_at(q, k, deeper);
+                    let scaled = self.bvmul(q, k);
                     return self.bvadd(base, scaled);
                 }
             }
@@ -1317,7 +1322,7 @@ impl Terms {
             if self.kind(p) == Kind::Concat && self.konst(self.arg(p, 1)).is_some_and(|z| z.is_zero()) {
                 let (h, zeros) = (self.arg(p, 0), self.arg(p, 1));
                 let low = self.extract(q, w - self.width(zeros) - 1, 0);
-                let product = self.bvmul_at(h, low, deeper);
+                let product = self.bvmul(h, low);
                 return self.concat(product, zeros);
             }
         }
@@ -1328,7 +1333,7 @@ impl Terms {
                 let mut acc = factors[0];
                 for &f in &factors[1..] {
                     acc = if self.bv_value(acc).is_some() {
-                        self.bvmul_at(acc, f, deeper)
+                        self.bvmul(acc, f)
                     } else {
                         self.intern(Kind::BvMul, Sort::BitVec(w), &[acc, f])
                     };
@@ -1755,12 +1760,18 @@ impl Terms {
         if let Some(&t) = self.extracts.get(&(a, hi, lo)) {
             return t;
         }
-        let t = self.slice(a, hi, lo, w);
-        self.extracts.insert((a, hi, lo), t);
+        let descend = self.descent < REWRITE_DEPTH;
+        self.descent += 1;
+        let t = self.slice(a, hi, lo, w, descend);
+        self.descent -= 1;
+        // A slice cut short by the depth bound is not the canonical one: not memoized.
+        if descend {
+            self.extracts.insert((a, hi, lo), t);
+        }
         t
     }
 
-    fn slice(&mut self, a: Term, hi: u32, lo: u32, w: u32) -> Term {
+    fn slice(&mut self, a: Term, hi: u32, lo: u32, w: u32, descend: bool) -> Term {
         if let Some(v) = self.konst(a) {
             return self.bv(v.extract(hi, lo));
         }
@@ -1768,74 +1779,78 @@ impl Terms {
             return t;
         }
         let width = hi - lo + 1;
-        match self.kind(a) {
-            Kind::Extract { lo: inner, .. } => {
-                let x = self.arg(a, 0);
-                return self.extract(x, hi + inner, lo + inner);
-            }
-            Kind::Concat => {
-                let (high, low) = (self.arg(a, 0), self.arg(a, 1));
-                let lw = self.width(low);
-                if hi < lw {
-                    return self.extract(low, hi, lo);
+        let kind = self.kind(a);
+        // Past the depth bound only the one-level extract-of-extract rule applies.
+        if descend || matches!(kind, Kind::Extract { .. }) {
+            match kind {
+                Kind::Extract { lo: inner, .. } => {
+                    let x = self.arg(a, 0);
+                    return self.extract(x, hi + inner, lo + inner);
                 }
-                if lo >= lw {
-                    return self.extract(high, hi - lw, lo - lw);
+                Kind::Concat => {
+                    let (high, low) = (self.arg(a, 0), self.arg(a, 1));
+                    let lw = self.width(low);
+                    if hi < lw {
+                        return self.extract(low, hi, lo);
+                    }
+                    if lo >= lw {
+                        return self.extract(high, hi - lw, lo - lw);
+                    }
+                    let h = self.extract(high, hi - lw, 0);
+                    let l = self.extract(low, lw - 1, lo);
+                    return self.concat(h, l);
                 }
-                let h = self.extract(high, hi - lw, 0);
-                let l = self.extract(low, lw - 1, lo);
-                return self.concat(h, l);
-            }
-            Kind::SignExt(k) => {
-                let x = self.arg(a, 0);
-                let xw = w - k;
-                if hi < xw {
-                    return self.extract(x, hi, lo);
+                Kind::SignExt(k) => {
+                    let x = self.arg(a, 0);
+                    let xw = w - k;
+                    if hi < xw {
+                        return self.extract(x, hi, lo);
+                    }
+                    if lo >= xw - 1 {
+                        // Only copies of the sign bit.
+                        let sign = self.extract(x, xw - 1, xw - 1);
+                        return self.sext(sign, width - 1);
+                    }
                 }
-                if lo >= xw - 1 {
-                    // Only copies of the sign bit.
-                    let sign = self.extract(x, xw - 1, xw - 1);
-                    return self.sext(sign, width - 1);
+                Kind::BvNot => {
+                    let x = self.arg(a, 0);
+                    let inner = self.extract(x, hi, lo);
+                    return self.bvnot(inner);
                 }
-            }
-            Kind::BvNot => {
-                let x = self.arg(a, 0);
-                let inner = self.extract(x, hi, lo);
-                return self.bvnot(inner);
-            }
-            Kind::BvAnd | Kind::BvOr | Kind::BvXor => {
-                let (x, y) = (self.arg(a, 0), self.arg(a, 1));
-                let (x, y) = (self.extract(x, hi, lo), self.extract(y, hi, lo));
-                return match self.kind(a) {
-                    Kind::BvAnd => self.bvand(x, y),
-                    Kind::BvOr => self.bvor(x, y),
-                    _ => self.bvxor(x, y),
-                };
-            }
-            Kind::BvAdd | Kind::BvSub | Kind::BvMul if lo == 0 => {
-                // Low bits of a ring operation depend only on the operands' low bits.
-                let (x, y) = (self.arg(a, 0), self.arg(a, 1));
-                let (x, y) = (self.extract(x, hi, 0), self.extract(y, hi, 0));
-                return match self.kind(a) {
-                    Kind::BvAdd => self.bvadd(x, y),
-                    Kind::BvSub => self.bvsub(x, y),
-                    _ => self.bvmul(x, y),
-                };
-            }
-            Kind::BvNeg if lo == 0 => {
-                let x = self.arg(a, 0);
-                let x = self.extract(x, hi, 0);
-                return self.bvneg(x);
-            }
-            Kind::Ite => {
-                let (c, t, e) = (self.arg(a, 0), self.arg(a, 1), self.arg(a, 2));
-                if self.bv_value(t).is_some() && self.bv_value(e).is_some() {
-                    let t = self.extract(t, hi, lo);
-                    let e = self.extract(e, hi, lo);
-                    return self.ite(c, t, e);
+                Kind::BvAnd | Kind::BvOr | Kind::BvXor => {
+                    let (x, y) = (self.arg(a, 0), self.arg(a, 1));
+                    let (x, y) = (self.extract(x, hi, lo), self.extract(y, hi, lo));
+                    return match self.kind(a) {
+                        Kind::BvAnd => self.bvand(x, y),
+                        Kind::BvOr => self.bvor(x, y),
+                        _ => self.bvxor(x, y),
+                    };
                 }
+                Kind::BvAdd | Kind::BvSub | Kind::BvMul if lo == 0 => {
+                    // Low bits of a ring operation depend only on the operands' low bits.
+                    let (x, y) = (self.arg(a, 0), self.arg(a, 1));
+                    let (x, y) = (self.extract(x, hi, 0), self.extract(y, hi, 0));
+                    return match self.kind(a) {
+                        Kind::BvAdd => self.bvadd(x, y),
+                        Kind::BvSub => self.bvsub(x, y),
+                        _ => self.bvmul(x, y),
+                    };
+                }
+                Kind::BvNeg if lo == 0 => {
+                    let x = self.arg(a, 0);
+                    let x = self.extract(x, hi, 0);
+                    return self.bvneg(x);
+                }
+                Kind::Ite => {
+                    let (c, t, e) = (self.arg(a, 0), self.arg(a, 1), self.arg(a, 2));
+                    if self.bv_value(t).is_some() && self.bv_value(e).is_some() {
+                        let t = self.extract(t, hi, lo);
+                        let e = self.extract(e, hi, lo);
+                        return self.ite(c, t, e);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
         if w <= 64 {
             let d = domain::extract(&self.domains[a.index()], hi, lo);

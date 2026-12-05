@@ -681,3 +681,36 @@ fn deep_offset_chains_multiply_in_bounded_stack() {
     });
     assert!(run.expect("spawn").join().expect("joins"));
 }
+
+/// Narrowing a long product chain (multiplying it by `h ++ 0` slices its low bits)
+/// descends a bounded depth too, and the narrowed product keeps its value.
+#[test]
+fn narrowing_long_product_chains_uses_bounded_stack() {
+    const STEPS: u32 = 4096;
+    let run = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut s = Solver::new();
+        let (x, y, h) = (s.declare_bv("x", 8), s.declare_bv("y", 8), s.declare_bv("h", 7));
+        let mut p = x;
+        for _ in 0..STEPS {
+            p = s.bvmul(p, y);
+        }
+        let zero = s.bv_u64(0, 1);
+        let even = s.concat(h, zero);
+        let product = s.bvmul(p, even);
+        let (vx, vy, vh) = (3u8, 5u8, 7u8);
+        let chain = (0..STEPS).fold(vx, |acc, _| acc.wrapping_mul(vy));
+        let want = chain.wrapping_mul(vh << 1);
+        for (t, v) in [(x, u64::from(vx)), (y, u64::from(vy)), (h, u64::from(vh))] {
+            let width = s.width(t);
+            let k = s.bv_u64(v, width);
+            let pinned = s.eq(t, k);
+            s.assert(pinned);
+        }
+        let expected = s.bv_u64(u64::from(want), 8);
+        let same = s.eq(product, expected);
+        let differ = s.not(same);
+        s.assert(differ);
+        matches!(s.check_sat(), SolveResult::Unsat(_))
+    });
+    assert!(run.expect("spawn").join().expect("joins"));
+}
