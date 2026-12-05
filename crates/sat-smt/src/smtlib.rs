@@ -706,7 +706,9 @@ impl Driver {
                     _ => s.bvsge(x, y),
                 })
             }
-            _ if op == "fp" || op.starts_with("fp.") => self.fp_operator(op, a),
+            // As with rounding-mode names, a user binding wins (outside FP logics these
+            // are ordinary symbols).
+            _ if (op == "fp" || op.starts_with("fp.")) && self.lookup(op, &[]).is_none() => self.fp_operator(op, a),
             "select" => {
                 self.need(op, a, 2)?;
                 match self.solver.sort(a[0]) {

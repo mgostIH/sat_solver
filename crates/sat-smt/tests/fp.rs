@@ -307,3 +307,26 @@ fn floating_point_names_and_indices_are_exact() {
         assert!(run_script(&script, Config::default()).is_err(), "{bad}");
     }
 }
+
+/// Outside a floating-point logic, `fp.`-names are ordinary user symbols.
+#[test]
+fn user_definitions_of_floating_point_names_are_honored() {
+    let script = "(set-logic QF_BV)\n(define-fun fp.abs ((x Bool)) Bool x)\n(assert (fp.abs true))\n(check-sat)\n";
+    assert_eq!(answer(script), "sat");
+}
+
+/// Negating twice is the value with a NaN made canonical, as each negation does.
+#[test]
+fn double_negation_keeps_canonical_nan() {
+    let f = Format::new(2, 2).expect("format");
+    let mut s = Solver::new();
+    let b = s.declare("b", Sort::BitVec(4));
+    let all_ones = s.bv_u64(0b1111, 4);
+    let pinned = s.eq(b, all_ones);
+    s.assert(pinned);
+    let x = s.fp_from_ieee(f, b);
+    let once = s.fp_neg(x);
+    let twice = s.fp_neg(once);
+    let SolveResult::Sat(model) = s.check_sat() else { panic!("satisfiable") };
+    assert_eq!(model.eval_bv(&s, twice), Some(f.nan()));
+}

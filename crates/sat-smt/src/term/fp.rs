@@ -347,7 +347,11 @@ impl Terms {
         }
         let first = args[0];
         match (op, self.kind(first)) {
-            (FpOp::Neg, Kind::Fp(FpOp::Neg)) => return self.arg(first, 0),
+            // Each negation makes a NaN canonical.
+            (FpOp::Neg, Kind::Fp(FpOp::Neg)) => {
+                let inner = self.arg(first, 0);
+                return self.fp_canon(inner);
+            }
             (FpOp::Abs, Kind::Fp(FpOp::Abs | FpOp::Neg)) => {
                 let inner = self.arg(first, 0);
                 return self.fp_abs(inner);
