@@ -374,8 +374,7 @@ impl<S: Sink> Blaster<S> {
     }
 
     /// `a - b` into `out`, returning the borrow out (`a <u b`). The borrow chain is
-    /// `less`'s, and a divider row subtracts with it too, so a comparison, the matching
-    /// subtraction and a divider step on the same bits share their gates.
+    /// `less`'s, so a divider row's comparison and subtraction share their gates.
     fn sub_into(&mut self, a: &[Lit], b: &[Lit], out: &mut Vec<Lit>) -> Lit {
         let mut borrow = !self.t;
         for (&x, &y) in a.iter().zip(b) {
@@ -386,9 +385,13 @@ impl<S: Sink> Blaster<S> {
         borrow
     }
 
+    /// `a + ~b + 1`. Encoding word subtractions on `sub_into`'s borrow chain instead
+    /// slowed counterexample searches through lifted code several-fold.
     fn sub(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
+        let nb: Vec<Lit> = b.iter().map(|&l| !l).collect();
         let mut out = Vec::with_capacity(a.len());
-        self.sub_into(a, b, &mut out);
+        let t = self.t;
+        self.add_into(a, &nb, t, &mut out);
         out
     }
 
