@@ -1139,8 +1139,12 @@ pub(crate) fn scalar(sort: Sort, v: u64) -> Value {
     }
 }
 
+/// An `Unknown` before the check's search: the gate and CDCL counters still include
+/// the clauses blasted so far (adding them may already have cost CDCL work).
 fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveResult {
     stats.gates = engine.blaster.gate_count;
+    stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
+    stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
     SolveResult::Unknown(reason)
 }
 

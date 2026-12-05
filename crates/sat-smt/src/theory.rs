@@ -446,6 +446,10 @@ impl Theory {
             indices.entry(terms.width(k)).or_default().insert(k);
         }
         for &e in eqs {
+            // Past the term limit instantiation stops; callers then answer nothing.
+            if terms.over_limit() {
+                return;
+            }
             let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
             let Sort::Array { index, .. } = terms.sort(a) else { continue };
             let set: Vec<Term> = if index <= 8 {
@@ -506,6 +510,9 @@ impl Theory {
                 }
             };
             for i in set {
+                if terms.over_limit() {
+                    return;
+                }
                 let (ra, rb) = (terms.select(a, i), terms.select(b, i));
                 if terms.bv_value(i).is_none() {
                     for r in [ra, rb] {
@@ -636,21 +643,25 @@ impl Theory {
     /// The complete (eager) instantiation used for proof-producing solving: every lemma
     /// the lazy procedure could ever need, for the terms blasted so far. Repeat until
     /// no new lemma appears. Fails with [`Reason::Incomplete`] when a ROM read's address
-    /// domain exceeds `rom_limit` values (no bounded eager encoding exists), and with
+    /// domain exceeds `rom_limit` values (no bounded eager encoding exists), with
     /// [`Reason::GateLimit`] when finding the Ackermann pairs takes more work than the
-    /// gate limit (or [`PAIR_WORK_FLOOR`], if larger) allows.
+    /// gate limit (or [`PAIR_WORK_FLOOR`], if larger) allows, and with
+    /// [`Reason::TermLimit`] as soon as the term store passes its limit.
     pub fn saturate<S: Sink>(
         &mut self,
         terms: &mut Terms,
         blaster: &Blaster<S>,
         rom_limit: u64,
     ) -> Result<Vec<Lemma>, Reason> {
+        let over = |terms: &Terms| if terms.over_limit() { Err(Reason::TermLimit) } else { Ok(()) };
         let mut out = self.eager(terms, blaster);
+        over(terms)?;
         // Read-over-write: one case lemma per store along each read's chain.
         for &s in &blaster.selects {
             let (array, i) = (terms.arg(s, 0), terms.arg(s, 1));
             let mut stack = vec![(array, Vec::<Term>::new())];
             while let Some((cur, premises)) = stack.pop() {
+                over(terms)?;
                 match terms.kind(cur) {
                     Kind::Store => {
                         let (base, j, v) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
@@ -701,6 +712,7 @@ impl Theory {
                 reads.iter().partition(|&&s| terms.bv_value(terms.arg(s, 1)).is_some());
             for (x, &s1) in open.iter().enumerate() {
                 for &s2 in open[x + 1..].iter().chain(&fixed) {
+                    over(terms)?;
                     let (i1, i2) = (terms.arg(s1, 1), terms.arg(s2, 1));
                     let same_index = terms.eq(i1, i2);
                     let same_value = terms.eq(s1, s2);
@@ -712,6 +724,7 @@ impl Theory {
         // Extensionality for every array equality, whatever its polarity.
         let eqs = blaster.array_eqs.clone();
         self.equalities(terms, blaster, &eqs, &mut out);
+        over(terms)?;
         // Ackermann, pairwise per function. Interned constants (FP ones NaN-canonical) are
         // distinct values, so two applications with distinct constants at one argument
         // position cannot be congruent: only the other pairs get a congruence lemma.
@@ -727,6 +740,7 @@ impl Theory {
                 compatible_pairs(terms, apps, &mut pairs, &mut budget).map_err(|GateLimit| Reason::GateLimit)?;
             }
             for (a1, a2) in pairs {
+                over(terms)?;
                 let (args1, args2) = (terms.args(a1), terms.args(a2));
                 let differ: Vec<(Term, Term)> =
                     args1.iter().copied().zip(args2.iter().copied()).filter(|(p, q)| p != q).collect();
@@ -741,6 +755,7 @@ impl Theory {
         // ROM reads: the whole address domain grouped by value, or, for a larger domain,
         // the addresses whose bytes touch the table (all other addresses read zero).
         for &r in &blaster.lazy_roms {
+            over(terms)?;
             if self.rom_grouped.contains_key(&r) {
                 continue;
             }
@@ -765,13 +780,12 @@ impl Theory {
             }
             let mut nonzero = Vec::new();
             for (value, members) in groups {
-                let hits: Vec<Term> = members
-                    .iter()
-                    .map(|&x| {
-                        let c = terms.bv_u64(x, aw);
-                        terms.eq(addr, c)
-                    })
-                    .collect();
+                let mut hits = Vec::with_capacity(members.len());
+                for &x in &members {
+                    over(terms)?;
+                    let c = terms.bv_u64(x, aw);
+                    hits.push(terms.eq(addr, c));
+                }
                 let premise = terms.or(&hits);
                 if rest_zero {
                     nonzero.push(premise);

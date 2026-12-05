@@ -104,6 +104,25 @@ fn no_answer_stands_past_the_term_limit() {
     assert!(s.terms().len() - before <= 6, "{} terms", s.terms().len() - before);
 }
 
+/// Eager saturation for a certified CNF stops at the term limit: pairwise read
+/// congruence over many symbolic indices would otherwise build lemmas far past it.
+#[test]
+fn certified_saturation_stops_at_the_term_limit() {
+    const LIMIT: usize = 5_000;
+    let mut s = Solver::with_config(Config { term_limit: LIMIT as u64, ..Config::default() });
+    let array = s.declare_array("a", 16, 8);
+    let zero = s.bv_u64(0, 8);
+    for i in 0..300 {
+        let index = s.declare_bv(&format!("i{i}"), 16);
+        let read = s.select(array, index);
+        let is_zero = s.eq(read, zero);
+        s.assert(is_zero);
+    }
+    assert!(s.terms().len() < LIMIT, "the setup stays under the limit");
+    assert!(matches!(s.certified_cnf(1 << 16), Err(Reason::TermLimit)));
+    assert!(s.terms().len() <= LIMIT + 16, "{} terms", s.terms().len());
+}
+
 #[test]
 fn carry_free_offsets_distribute_over_products() {
     let mut s = Solver::new();
