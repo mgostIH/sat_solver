@@ -521,3 +521,37 @@ fn certified_applications_join_on_every_constant_position() {
     let (small, large) = (run(256), run(2_048));
     assert!(large < small * 24, "{large:?} for 2,048 applications vs {small:?} for 256");
 }
+
+/// Review regression: applications with distinct constant patterns (and one fully
+/// symbolic application keeping any position from partitioning them) joined every pair
+/// of patterns, although only the pairs with the symbolic one can be congruent.
+#[test]
+fn certified_applications_join_patterns_without_pairing_them() {
+    let run = |flags: u32| {
+        let mut s = Solver::new();
+        let mut domain = vec![Sort::Fp(Format::F32)];
+        domain.extend((0..flags).map(|_| Sort::Bool));
+        let f = s.declare_fun("f", &domain, Sort::BitVec(8));
+        let symbolic: Vec<_> = (0..flags).map(|j| s.declare_bool(&format!("b{j}"))).collect();
+        let (yes, zero) = (s.tt(), s.bv_u64(0, 8));
+        let mut keys = Vec::new();
+        for i in 0..1u64 << flags {
+            let mut args = vec![s.fp_const(Format::F32, &BvVal::from_u64(0x3f80_0000 + i, 32))];
+            args.extend((0..flags).map(|j| if i >> j & 1 == 1 { yes } else { symbolic[j as usize] }));
+            keys.push(args);
+        }
+        let mut wild = vec![s.declare("x", Sort::Fp(Format::F32))];
+        wild.extend_from_slice(&symbolic);
+        keys.push(wild);
+        for args in keys {
+            let app = s.apply(f, &args);
+            let eq = s.eq(app, zero);
+            s.assert(eq);
+        }
+        let started = std::time::Instant::now();
+        s.certified_cnf(1 << 20).expect("eager encoding");
+        started.elapsed()
+    };
+    let (small, large) = (run(9), run(12));
+    assert!(large < small * 24, "{large:?} for 4,096 keys vs {small:?} for 512");
+}

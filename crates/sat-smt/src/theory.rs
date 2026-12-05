@@ -39,6 +39,70 @@ fn is_constant(terms: &Terms, t: Term) -> bool {
     matches!(terms.kind(t), Kind::Bool(_) | Kind::Const(_))
 }
 
+/// A step of [`compatible_pairs`]: the pairs within one set, or across two disjoint sets,
+/// that agree at the first `depth` positions of the order.
+enum Join {
+    Within(Vec<Term>, usize),
+    Across(Vec<Term>, Vec<Term>, usize),
+}
+
+/// The applications in `set` with a constant at position `k`, by that constant, and
+/// those with a symbolic argument there.
+fn split(terms: &Terms, set: &[Term], k: usize) -> (BTreeMap<Term, Vec<Term>>, Vec<Term>) {
+    let (mut groups, mut open) = (BTreeMap::<Term, Vec<Term>>::new(), Vec::new());
+    for &app in set {
+        let arg = terms.arg(app, k);
+        if is_constant(terms, arg) { groups.entry(arg).or_default().push(app) } else { open.push(app) }
+    }
+    (groups, open)
+}
+
+/// Appends to `out` every pair of `apps` (applications of one function) with no position
+/// where both arguments are distinct constants. Applications are split one position at a
+/// time, positions with fewer symbolic arguments first; a symbolic argument matches every
+/// constant, so the work follows the pairs formed rather than all pairs.
+fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
+    let arity = terms.args(apps[0]).len();
+    let mut order: Vec<usize> = (0..arity).collect();
+    order.sort_by_key(|&k| apps.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count());
+    let mut work = vec![Join::Within(apps.to_vec(), 0)];
+    while let Some(step) = work.pop() {
+        match step {
+            Join::Within(set, _) if set.len() < 2 => {}
+            Join::Within(set, depth) if depth == arity => {
+                for (x, &a) in set.iter().enumerate() {
+                    out.extend(set[x + 1..].iter().map(|&b| (a, b)));
+                }
+            }
+            Join::Within(set, depth) => {
+                let (groups, open) = split(terms, &set, order[depth]);
+                for group in groups.into_values() {
+                    work.push(Join::Across(open.clone(), group.clone(), depth + 1));
+                    work.push(Join::Within(group, depth + 1));
+                }
+                work.push(Join::Within(open, depth + 1));
+            }
+            Join::Across(a, b, _) if a.is_empty() || b.is_empty() => {}
+            Join::Across(a, b, depth) if depth == arity => {
+                for &x in &a {
+                    out.extend(b.iter().map(|&y| (x, y)));
+                }
+            }
+            Join::Across(a, b, depth) => {
+                let k = order[depth];
+                let (a_groups, a_open) = split(terms, &a, k);
+                let (mut b_groups, b_open) = split(terms, &b, k);
+                for (constant, group) in a_groups {
+                    let mut matching = b_groups.remove(&constant).unwrap_or_default();
+                    matching.extend_from_slice(&b_open);
+                    work.push(Join::Across(group, matching, depth + 1));
+                }
+                work.push(Join::Across(a_open, b, depth + 1));
+            }
+        }
+    }
+}
+
 /// Inclusive index spans (within `index`-bit indices) of the ROM tables an array
 /// term reads through stores, `ite`s and overlays: the indices where it need not
 /// equal its uniform background.
@@ -578,10 +642,7 @@ impl Theory {
         self.equalities(terms, blaster, &eqs, &mut out);
         // Ackermann, pairwise per function. Interned constants (FP ones NaN-canonical) are
         // distinct values, so two applications with distinct constants at one argument
-        // position cannot be congruent. Applications are partitioned by their constants
-        // at the positions constant in all of them; within a partition they are grouped
-        // by which positions hold constants, and two groups are joined on their constants
-        // at the positions constant in both: every pair formed may be congruent.
+        // position cannot be congruent: only the other pairs get a congruence lemma.
         let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
         for &app in &blaster.applies {
             if let Kind::Apply(f) = terms.kind(app) {
@@ -590,44 +651,7 @@ impl Theory {
         }
         let mut pairs = Vec::new();
         for apps in by_fun.values() {
-            let arity = terms.args(apps[0]).len();
-            let fixed_at: Vec<usize> =
-                (0..arity).filter(|&k| apps.iter().all(|&a| is_constant(terms, terms.arg(a, k)))).collect();
-            let mut partitions: BTreeMap<Vec<Term>, Vec<Term>> = BTreeMap::new();
-            for &app in apps {
-                partitions.entry(fixed_at.iter().map(|&k| terms.arg(app, k)).collect()).or_default().push(app);
-            }
-            for part in partitions.values().filter(|part| part.len() > 1) {
-                let mut by_pattern: BTreeMap<Vec<usize>, Vec<Term>> = BTreeMap::new();
-                for &app in part {
-                    let pattern = (0..arity).filter(|&k| is_constant(terms, terms.arg(app, k))).collect();
-                    by_pattern.entry(pattern).or_default().push(app);
-                }
-                let groups: Vec<(Vec<usize>, Vec<Term>)> = by_pattern.into_iter().collect();
-                for (g, (p1, first)) in groups.iter().enumerate() {
-                    for (p2, second) in &groups[g..] {
-                        let common: Vec<usize> = p1.iter().copied().filter(|k| p2.binary_search(k).is_ok()).collect();
-                        let key = |app: Term| -> Vec<Term> { common.iter().map(|&k| terms.arg(app, k)).collect() };
-                        let mut index: BTreeMap<Vec<Term>, Vec<Term>> = BTreeMap::new();
-                        for &b in second {
-                            index.entry(key(b)).or_default().push(b);
-                        }
-                        if p1 == p2 {
-                            for same in index.values() {
-                                for (x, &a1) in same.iter().enumerate() {
-                                    pairs.extend(same[x + 1..].iter().map(|&a2| (a1, a2)));
-                                }
-                            }
-                        } else {
-                            for &a1 in first {
-                                if let Some(matching) = index.get(&key(a1)) {
-                                    pairs.extend(matching.iter().map(|&a2| (a1, a2)));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            compatible_pairs(terms, apps, &mut pairs);
         }
         for (a1, a2) in pairs {
             let args: Vec<(Term, Term)> = terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
