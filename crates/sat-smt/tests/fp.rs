@@ -375,3 +375,41 @@ fn popped_conversions_do_not_charge_later_checks() {
     let result = s.check_sat_assuming(&[r_rne, t_rne]);
     assert!(matches!(result, SolveResult::Sat(_)), "{result:?}");
 }
+
+#[test]
+fn certified_conversions_skip_distinct_constant_keys() {
+    const COUNT: usize = 512;
+    let mut s = Solver::new();
+    let rne = s.rm(RoundingMode::Rne);
+    let zero = s.bv_u64(0, 1);
+    let one = s.bv_u64(1, 1);
+    for i in 0..COUNT {
+        let negative = BvVal::from_u64(0xbf80_0000 + i as u64, 32);
+        let x = s.fp_const(Format::F32, &negative);
+        let result = s.fp_to_int(rne, x, 1, false);
+        let expected = if i % 2 == 0 { zero } else { one };
+        let eq = s.eq(result, expected);
+        s.assert(eq);
+    }
+
+    let before = s.len();
+    let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+    let added = s.len() - before;
+    assert!(added <= COUNT, "{added} terms interned for {COUNT} distinct constant keys");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+    cdcl.add_cnf(cert.cnf());
+    assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+
+    // A symbolic key can still equal a fixed one and must agree on its result.
+    let mode = s.declare("mode", Sort::RoundingMode);
+    let same_mode = s.eq(mode, rne);
+    s.assert(same_mode);
+    let x = s.fp_const(Format::F32, &BvVal::from_u64(0xbf80_0000, 32));
+    let result = s.fp_to_int(mode, x, 1, false);
+    let different_result = s.eq(result, one);
+    s.assert(different_result);
+    let cert = s.certified_cnf(1 << 16).expect("eager encoding");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
+    cdcl.add_cnf(cert.cnf());
+    assert_eq!(cdcl.solve(), sat_types::Status::Unsat);
+}

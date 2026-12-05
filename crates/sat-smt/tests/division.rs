@@ -467,3 +467,34 @@ fn congruence_lemmas_that_simplify_away_still_make_progress() {
     let r = s.check_sat();
     assert!(matches!(r, SolveResult::Sat(_)), "{r:?}");
 }
+
+/// Review regression: each division fact's candidate value was computed with a fresh
+/// memo, so facts sharing one long divisor guard cost quadratic time per round.
+#[test]
+fn division_facts_share_candidate_evaluation() {
+    let run = |quotients: usize| {
+        let mut s = Solver::with_config(engine(1));
+        let wide = s.declare_bv("wide", 65);
+        let zero = s.bv_u64(0, 65);
+        let pinned = s.eq(wide, zero);
+        s.assert(pinned);
+        let mut divisor = s.extract(wide, 0, 0);
+        for i in 0..20_000 {
+            let leaf = s.declare_bv(&format!("l{i}"), 1);
+            divisor = s.bvand(divisor, leaf);
+        }
+        let zero1 = s.bv_u64(0, 1);
+        for i in 0..quotients {
+            let a = s.declare_bv(&format!("a{i}"), 1);
+            let q = s.bvudiv(a, divisor);
+            let goal = s.eq(q, zero1);
+            s.assert(goal);
+        }
+        let started = std::time::Instant::now();
+        // The divisor is 0, and x / 0 is all ones.
+        assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+        started.elapsed()
+    };
+    let (one, many) = (run(1), run(5_000));
+    assert!(many < one * 50, "{many:?} with 5,000 quotients vs {one:?} with one");
+}

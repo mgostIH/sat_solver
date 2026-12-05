@@ -611,20 +611,40 @@ impl<S: Sink> Blaster<S> {
         }
     }
 
-    /// Constrains the fresh bits of the lazy term `t` to its divider or multiplier.
-    pub fn refine_lazy(&mut self, terms: &Terms, t: Term) -> Result<(), GateLimit> {
-        let args = terms.args(t);
-        let (x, y) = (self.word(args[0]), self.word(args[1]));
-        let exact = match terms.kind(t) {
-            Kind::BvMul => self.mul(&x, &y),
-            kind => self.divide(kind, &x, &y),
-        };
-        for (f, e) in self.word(t).into_iter().zip(exact) {
-            self.sink.add_clause(&[!f, e]);
-            self.sink.add_clause(&[f, !e]);
+    /// Constrains the fresh bits of `batch`, a subsequence of `lazy` in registry order,
+    /// to their circuits. A gate-limit error gives the number of circuits encoded,
+    /// including the one that crossed the limit.
+    pub fn refine_lazy(&mut self, terms: &Terms, batch: &[Term]) -> Result<(), (GateLimit, usize)> {
+        let mut count = 0;
+        for &t in batch {
+            let args = terms.args(t);
+            let (x, y) = (self.word(args[0]), self.word(args[1]));
+            let exact = match terms.kind(t) {
+                Kind::BvMul => self.mul(&x, &y),
+                kind => self.divide(kind, &x, &y),
+            };
+            for (f, e) in self.word(t).into_iter().zip(exact) {
+                self.sink.add_clause(&[!f, e]);
+                self.sink.add_clause(&[f, !e]);
+            }
+            count += 1;
+            if self.gate_count > self.gate_limit {
+                break;
+            }
         }
-        self.lazy.retain(|&u| u != t);
-        if self.gate_count > self.gate_limit { Err(GateLimit) } else { Ok(()) }
+        let mut refined = &batch[..count];
+        self.lazy.retain(|t| {
+            if let Some((head, tail)) = refined.split_first()
+                && head == t
+            {
+                refined = tail;
+                false
+            } else {
+                true
+            }
+        });
+        debug_assert!(refined.is_empty());
+        if self.gate_count > self.gate_limit { Err((GateLimit, count)) } else { Ok(()) }
     }
 
     fn shift(&mut self, a: &[Lit], amount: &[Lit], left: bool, fill: Lit) -> Vec<Lit> {

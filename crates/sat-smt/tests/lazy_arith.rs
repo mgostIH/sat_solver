@@ -790,3 +790,35 @@ fn deep_refinement_guards_evaluate_in_bounded_stack() {
     });
     assert!(run.expect("spawn").join().expect("joins"));
 }
+
+/// One candidate contradicts every product, but their equal results need no congruence
+/// lemmas. Each multiplier has only one nonconstant partial row besides `x` itself.
+#[test]
+fn wrong_products_leave_the_lazy_registry_in_one_pass() {
+    let run = |count: u64| {
+        let mut s = Solver::with_config(Config { cdcl: sat_cdcl::Config::baseline(), ..engine(8) });
+        let wide = s.declare_bv("wide", 65);
+        let x = s.extract(wide, 7, 0);
+        let zero = s.bv_u64(0, 65);
+        let pinned = s.eq(wide, zero);
+        s.assert(pinned);
+        let one = s.bv_u64(1, 8);
+        let high_and_low = s.bv_u64(129, 8);
+        for i in 0..count {
+            let high = s.declare_bool(&format!("high{i}"));
+            let y = s.ite(high, high_and_low, one);
+            let product = s.bvmul(x, y);
+            let wrong = s.eq(product, one);
+            s.assert(wrong);
+        }
+
+        let started = std::time::Instant::now();
+        assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+        let elapsed = started.elapsed();
+        assert_eq!(s.stats().mul_refinements, count);
+        assert_eq!(s.stats().mul_congruence_lemmas, 0);
+        elapsed
+    };
+    let (small, large) = (run(2_048), run(32_768));
+    assert!(large < small * 32, "32,768 products took {large:?}; 2,048 took {small:?}");
+}

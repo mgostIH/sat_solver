@@ -1167,19 +1167,23 @@ fn refine_lazy(
     // producing it, while one asserted in an earlier round cannot be violated (a fact
     // regenerated from raw values that its folded form already satisfies charges nothing).
     let mut queued: FxMap<Term, ()> = FxMap::default();
+    let blaster = &engine.blaster;
+    let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
+    // One candidate assignment for every fact: facts often share their guards.
+    let mut candidates = FxMap::default();
     for &t in &wrong {
         if terms.kind(t) == Kind::BvMul {
             continue;
         }
         let mut facts = Vec::new();
-        let blaster = &engine.blaster;
-        let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
         let eager_products = (terms.width(t) as usize) < blaster.lazy_mul_width;
         division_axioms(terms, t, &value, eager_products, &mut facts);
         for (l, partner) in facts {
             // The fact as built (subterms folded by their static domains, which raw lazy
             // values may contradict) must exclude the candidate, or it makes no progress.
-            if terms.bool_value(l) == Some(true) || candidate_value(terms, l, &value).is_some_and(|v| !v.is_zero()) {
+            if terms.bool_value(l) == Some(true)
+                || candidate_value(terms, l, &value, &mut candidates).is_some_and(|v| !v.is_zero())
+            {
                 continue;
             }
             if engine.axioms.insert(l, ()).is_none() {
@@ -1198,14 +1202,20 @@ fn refine_lazy(
         return Ok(Some(charged));
     }
     let charged = wrong.iter().any(current);
-    for t in wrong {
+    // One batch: the registry of lazy terms is updated once.
+    let refined = engine.blaster.refine_lazy(terms, &wrong);
+    let count = match refined {
+        Ok(()) => wrong.len(),
+        Err((GateLimit, count)) => count,
+    };
+    for &t in &wrong[..count] {
         if terms.kind(t) == Kind::BvMul {
             stats.mul_refinements += 1;
         } else {
             stats.div_refinements += 1;
         }
-        engine.blaster.refine_lazy(terms, t).map_err(|GateLimit| Reason::GateLimit)?;
     }
+    refined.map_err(|(GateLimit, _)| Reason::GateLimit)?;
     Ok(Some(charged))
 }
 
@@ -1225,8 +1235,13 @@ fn exact_value(kind: Kind, x: &BvVal, y: &BvVal) -> BvVal {
 /// others combine their operands' candidate values (as their gates will once blasted).
 /// `None` when `t` needs an operation this evaluator does not cover. Guards can be
 /// deep, so the evaluation runs on an explicit stack.
-fn candidate_value(terms: &Terms, root: Term, value: &dyn Fn(Term) -> Option<BvVal>) -> Option<BvVal> {
-    let mut memo: FxMap<Term, Option<BvVal>> = FxMap::default();
+/// `memo` holds values under the same candidate.
+fn candidate_value(
+    terms: &Terms,
+    root: Term,
+    value: &dyn Fn(Term) -> Option<BvVal>,
+    memo: &mut FxMap<Term, Option<BvVal>>,
+) -> Option<BvVal> {
     // `(t, next)`: `next` is `None` until `t` is first looked at; then the operands `t`
     // needs before position `next` have values. An `ite` needs its condition, then the
     // selected branch only; other terms need their operands in order, and none past
@@ -1256,7 +1271,7 @@ fn candidate_value(terms: &Terms, root: Term, value: &dyn Fn(Term) -> Option<BvV
         let available = loop {
             let operand = match (kind, next) {
                 (Kind::Ite, 0) => Some(args[0]),
-                (Kind::Ite, 1) => Some(selected(&memo)),
+                (Kind::Ite, 1) => Some(selected(memo)),
                 (Kind::Ite, _) => None,
                 _ => args.get(next).copied(),
             };
@@ -1273,13 +1288,13 @@ fn candidate_value(terms: &Terms, root: Term, value: &dyn Fn(Term) -> Option<BvV
         };
         let v = match available {
             false => None,
-            true if kind == Kind::Ite => memo[&selected(&memo)].clone(),
+            true if kind == Kind::Ite => memo[&selected(memo)].clone(),
             true => combine_candidate(terms, t, &|i| memo[&args[i]].clone()),
         };
         memo.insert(t, v);
         stack.pop();
     }
-    memo.remove(&root).flatten()
+    memo[&root].clone()
 }
 
 /// Whether [`combine_candidate`] covers `t` (of kind `kind`), so its operands are worth

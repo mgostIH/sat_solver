@@ -572,15 +572,22 @@ impl Theory {
         let eqs = blaster.array_eqs.clone();
         self.equalities(terms, blaster, &eqs, &mut out);
         // Ackermann, pairwise per function.
-        let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
+        let mut by_fun: BTreeMap<crate::term::FunId, (Vec<Term>, Vec<Term>)> = BTreeMap::new();
         for &app in &blaster.applies {
             if let Kind::Apply(f) = terms.kind(app) {
-                by_fun.entry(f).or_default().push(app);
+                let (fixed, open) = by_fun.entry(f).or_default();
+                if terms.args(app).iter().all(|&arg| matches!(terms.kind(arg), Kind::Bool(_) | Kind::Const(_))) {
+                    fixed.push(app);
+                } else {
+                    open.push(app);
+                }
             }
         }
-        for apps in by_fun.values() {
-            for (x, &a1) in apps.iter().enumerate() {
-                for &a2 in &apps[x + 1..] {
+        for (fixed, open) in by_fun.values() {
+            // Interning gives each constant tuple one application, so two fixed keys
+            // cannot be equal. Every potentially congruent pair has an open key.
+            for (x, &a1) in open.iter().enumerate() {
+                for &a2 in open[x + 1..].iter().chain(fixed) {
                     let pairs: Vec<(Term, Term)> =
                         terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
                     let eqs: Vec<Term> = pairs.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
