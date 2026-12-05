@@ -915,10 +915,20 @@ impl Solver {
             if let Some(why) = incomplete {
                 break SolveResult::Unknown(Reason::Incomplete(why));
             }
-            refinements += 1;
-            self.stats.refinements += 1;
-            if refinements > max_refinements {
-                break SolveResult::Unknown(Reason::RefinementLimit);
+            // Consistency lemmas between applications of earlier checks only (popped
+            // scopes) are kept but charge nothing, as for lazy arithmetic.
+            let theory = &engine.theory;
+            let charged = theory.other_lemmas > 0 || {
+                let cone = cone
+                    .get_or_insert_with(|| terms.topological(&prepared.roots).into_iter().map(|t| (t, ())).collect());
+                theory.ackermann_pairs.iter().any(|(a, b)| cone.contains_key(a) || cone.contains_key(b))
+            };
+            if charged {
+                refinements += 1;
+                self.stats.refinements += 1;
+                if refinements > max_refinements {
+                    break SolveResult::Unknown(Reason::RefinementLimit);
+                }
             }
         };
         // Retire this check's roots.

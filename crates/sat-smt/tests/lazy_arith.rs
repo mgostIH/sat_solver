@@ -656,3 +656,28 @@ fn facts_the_candidate_satisfies_are_not_queued() {
     assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
     assert!(s.stats().sat_calls > 0, "decided before the engine ran");
 }
+
+/// Product rewrites that rebuild operand products (negation hoisting, offset
+/// distribution) descend a bounded depth: a long `-(p + 1)` chain multiplied by a
+/// variable is built in a small stack, and keeps its value.
+#[test]
+fn deep_offset_chains_multiply_in_bounded_stack() {
+    let run = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut s = Solver::new();
+        let (x, y) = (s.declare_bv("x", 8), s.declare_bv("y", 8));
+        let one = s.bv_u64(1, 8);
+        let mut p = x;
+        for _ in 0..65_536 {
+            let sum = s.bvadd(p, one);
+            p = s.bvneg(sum);
+        }
+        let product = s.bvmul(p, y);
+        // -(p + 1) = !p, so an even number of steps gives back x.
+        let expected = s.bvmul(x, y);
+        let differ = s.eq(product, expected);
+        let differ = s.not(differ);
+        s.assert(differ);
+        matches!(s.check_sat(), SolveResult::Unsat(_))
+    });
+    assert!(run.expect("spawn").join().expect("joins"));
+}

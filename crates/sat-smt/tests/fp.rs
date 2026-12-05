@@ -349,3 +349,29 @@ fn floating_point_builtins_are_reserved_in_floating_point_logics() {
     }
     assert_eq!(answer("(set-logic QF_BV)\n(declare-const RNE Bool)\n(assert RNE)\n(check-sat)\n"), "sat");
 }
+
+/// Consistency lemmas between hidden-function applications of a popped scope are kept
+/// but do not count against a later check's refinement budget. (Without variable
+/// elimination, the popped results keep their saved phases and collide.)
+#[test]
+fn popped_conversions_do_not_charge_later_checks() {
+    let mut cdcl = sat_cdcl::Config::baseline();
+    cdcl.eliminate = false;
+    let config = Config { exhaustive_limit: 0, max_refinements: 0, cdcl, ..Config::default() };
+    let mut s = Solver::with_config(config);
+    let (r, t) = (s.declare("r", Sort::RoundingMode), s.declare("t", Sort::RoundingMode));
+    s.push();
+    let inf = s.fp_inf(Format::F16, false);
+    let (cr, ct) = (s.fp_to_int(r, inf, 1, false), s.fp_to_int(t, inf, 1, false));
+    let (zero, one) = (s.bv_u64(0, 1), s.bv_u64(1, 1));
+    let same = s.eq(r, t);
+    for goal in [s.not(same), s.eq(cr, zero), s.eq(ct, one)] {
+        s.assert(goal);
+    }
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)), "different modes, different unspecified results");
+    s.pop(1);
+    let rne = s.rm(RoundingMode::Rne);
+    let (r_rne, t_rne) = (s.eq(r, rne), s.eq(t, rne));
+    let result = s.check_sat_assuming(&[r_rne, t_rne]);
+    assert!(matches!(result, SolveResult::Sat(_)), "{result:?}");
+}

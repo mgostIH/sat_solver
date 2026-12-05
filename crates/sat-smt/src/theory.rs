@@ -118,6 +118,11 @@ pub(crate) struct Theory {
     eager_groups: FxMap<Term, ()>,
     /// Set when no complete instantiation exists; the check must answer `Unknown`.
     pub incomplete: Option<String>,
+    /// The function applications each Ackermann lemma of the last `check` relates, and
+    /// how many of its lemmas were of other kinds: a refinement is charged to the
+    /// current check unless every lemma only relates applications outside it.
+    pub ackermann_pairs: Vec<(Term, Term)>,
+    pub other_lemmas: usize,
     pub stats: TheoryStats,
     pub rom_group_after: u32,
     pub rom_group_domain: u64,
@@ -168,12 +173,16 @@ impl Theory {
         assignment: &(impl Assignment + ?Sized),
     ) -> Vec<Lemma> {
         let mut out = Vec::new();
+        self.ackermann_pairs.clear();
         let val = |t: Term| word_value(blaster, assignment, t);
         self.read_over_write(terms, blaster, assignment, &mut out);
         self.congruence(terms, blaster, assignment, &mut out);
         self.extensionality(terms, blaster, assignment, &mut out);
+        let before = out.len();
         self.ackermann(terms, blaster, &val, &mut out);
+        let ackermann = out.len() - before;
         self.rom(terms, blaster, &val, &mut out);
+        self.other_lemmas = out.len() - ackermann;
         out
     }
 
@@ -401,7 +410,10 @@ impl Theory {
                         let premise = terms.and(&eqs);
                         let conclusion = terms.eq(app, other);
                         let lemma = terms.implies(premise, conclusion);
-                        self.stats.ackermann_lemmas += u64::from(self.push(out, lemma, terms));
+                        if self.push(out, lemma, terms) {
+                            self.stats.ackermann_lemmas += 1;
+                            self.ackermann_pairs.push((app, other));
+                        }
                     }
                 }
             }

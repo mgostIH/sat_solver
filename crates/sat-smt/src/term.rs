@@ -227,6 +227,10 @@ const LIFT_LEAVES: usize = 16;
 /// `Terms::bvmul`); longer products keep their two operands.
 const MUL_FACTORS: usize = 8;
 
+/// Most levels the product rewrites of `Terms::bvmul` descend into operand products;
+/// deeper chains keep their operands as built (term construction uses bounded stack).
+const MUL_DEPTH: u32 = 16;
+
 /// The term store and builder.
 #[derive(Default)]
 pub struct Terms {
@@ -1230,13 +1234,20 @@ impl Terms {
     /// low zero bits (`h ++ 0`) multiplies only the other operand's low bits; up to
     /// [`MUL_FACTORS`] non-constant factors are flattened into a left-deep chain sorted
     /// by term id, so association and order do not matter: `(a * b) * c` and
-    /// `a * (c * b)` meet, and so do `(a << k) * b` and `(a * b) << k`.
+    /// `a * (c * b)` meet, and so do `(a << k) * b` and `(a * b) << k`. Rewrites that
+    /// rebuild operand products descend at most `MUL_DEPTH` levels.
     pub fn bvmul(&mut self, a: Term, b: Term) -> Term {
+        self.bvmul_at(a, b, 0)
+    }
+
+    fn bvmul_at(&mut self, a: Term, b: Term, depth: u32) -> Term {
         let w = self.expect_same_bv(a, b);
         if let Some(t) = self.fold2(a, b, BvVal::mul) {
             return t;
         }
         let (a, b) = self.order(a, b);
+        let deeper = depth + 1;
+        let descend = depth < MUL_DEPTH;
         if let Some(c) = self.konst(b) {
             if c.is_zero() {
                 return b;
@@ -1251,24 +1262,25 @@ impl Terms {
                 return self.bvneg(a);
             }
             // (x * c1) * c = x * (c1 * c) and -x * c = x * -c.
-            if self.kind(a) == Kind::BvMul
+            if descend
+                && self.kind(a) == Kind::BvMul
                 && let Some(c1) = self.konst(self.arg(a, 1))
             {
                 let x = self.arg(a, 0);
                 let k = self.bv(c1.mul(&c));
-                return self.bvmul(x, k);
+                return self.bvmul_at(x, k, deeper);
             }
-            if self.kind(a) == Kind::BvNeg {
+            if descend && self.kind(a) == Kind::BvNeg {
                 let x = self.arg(a, 0);
                 let k = self.bv(c.neg());
-                return self.bvmul(x, k);
+                return self.bvmul_at(x, k, deeper);
             }
-        } else {
+        } else if descend {
             for (p, q) in [(a, b), (b, a)] {
                 // -x * y = -(x * y).
                 if self.kind(p) == Kind::BvNeg {
                     let x = self.arg(p, 0);
-                    let inner = self.bvmul(x, q);
+                    let inner = self.bvmul_at(x, q, deeper);
                     return self.bvneg(inner);
                 }
                 // (x * c) * y = (x * y) * c.
@@ -1276,11 +1288,14 @@ impl Terms {
                     && let Some(c) = self.konst(self.arg(p, 1))
                 {
                     let x = self.arg(p, 0);
-                    let inner = self.bvmul(x, q);
+                    let inner = self.bvmul_at(x, q, deeper);
                     let k = self.bv(c);
-                    return self.bvmul(inner, k);
+                    return self.bvmul_at(inner, k, deeper);
                 }
             }
+        }
+        if !descend {
+            return self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b]);
         }
         // (x + c) * y = x * y + c * y for a non-constant y: products of shifted values
         // (loop counters, offsets) share the base product.
@@ -1290,9 +1305,9 @@ impl Terms {
                     && let Some(c) = self.konst(self.arg(p, 1))
                 {
                     let x = self.arg(p, 0);
-                    let base = self.bvmul(x, q);
+                    let base = self.bvmul_at(x, q, deeper);
                     let k = self.bv(c);
-                    let scaled = self.bvmul(q, k);
+                    let scaled = self.bvmul_at(q, k, deeper);
                     return self.bvadd(base, scaled);
                 }
             }
@@ -1302,7 +1317,7 @@ impl Terms {
             if self.kind(p) == Kind::Concat && self.konst(self.arg(p, 1)).is_some_and(|z| z.is_zero()) {
                 let (h, zeros) = (self.arg(p, 0), self.arg(p, 1));
                 let low = self.extract(q, w - self.width(zeros) - 1, 0);
-                let product = self.bvmul(h, low);
+                let product = self.bvmul_at(h, low, deeper);
                 return self.concat(product, zeros);
             }
         }
@@ -1313,7 +1328,7 @@ impl Terms {
                 let mut acc = factors[0];
                 for &f in &factors[1..] {
                     acc = if self.bv_value(acc).is_some() {
-                        self.bvmul(acc, f)
+                        self.bvmul_at(acc, f, deeper)
                     } else {
                         self.intern(Kind::BvMul, Sort::BitVec(w), &[acc, f])
                     };
