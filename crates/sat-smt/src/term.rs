@@ -810,6 +810,23 @@ impl Terms {
         }
     }
 
+    /// `a = b` for operands that are already blasted: bit-vector equalities fold when
+    /// constants, constant trees or domains decide them, but chains are not peeled and
+    /// concatenations not split, so each costs constant work however deep its operands.
+    pub(crate) fn eq_plain(&mut self, a: Term, b: Term) -> Term {
+        let Sort::BitVec(w) = self.sort(a) else { return self.eq(a, b) };
+        assert_eq!(self.sort(b), Sort::BitVec(w), "equality operand sorts differ");
+        if a == b {
+            return self.tt();
+        }
+        if let Some(t) = self.bv_eq_decided(a, b, w) {
+            return t;
+        }
+        let (a, b) = if self.bv_value(a).is_some() { (b, a) } else { (a, b) };
+        let (x, y) = if a <= b || self.bv_value(b).is_some() { (a, b) } else { (b, a) };
+        self.intern(Kind::Eq, Sort::Bool, &[x, y])
+    }
+
     /// `a == b` when constants, constant trees or domains decide it.
     fn bv_eq_decided(&mut self, a: Term, b: Term, w: u32) -> Option<Term> {
         if let (Some(x), Some(y)) = (self.bv_value(a), self.bv_value(b)) {

@@ -644,3 +644,30 @@ fn certified_joins_meter_lemma_construction() {
     }
     assert_eq!(s.certified_cnf(1 << 22).err(), Some(Reason::GateLimit));
 }
+
+/// Review regression: each certified congruence premise was built by the rewriting
+/// equality, which peels a chain of complements and negations again for every constant
+/// it is compared with: applications at one deep argument and many constants took
+/// quadratic time and memory outside the join's meter.
+#[test]
+fn certified_lemmas_compare_arguments_without_rewriting() {
+    let mut s = Solver::new();
+    let f = s.declare_fun("f", &[Sort::BitVec(32)], Sort::Bool);
+    let n = 2_048;
+    let mut d = s.declare_bv("x", 32);
+    for _ in 0..n {
+        let negated = s.bvneg(d);
+        d = s.bvnot(negated);
+    }
+    let app = s.apply(f, &[d]);
+    s.assert(app);
+    // Constants 2^16 apart: no two peel the chain through a shared intermediate value.
+    for i in 0..n {
+        let c = s.bv_u64(i << 16, 32);
+        let app = s.apply(f, &[c]);
+        s.assert(app);
+    }
+    let before = s.len();
+    s.certified_cnf(1 << 22).expect("eager encoding");
+    assert!(s.len() - before < 64 * n as usize, "linear lemma terms");
+}

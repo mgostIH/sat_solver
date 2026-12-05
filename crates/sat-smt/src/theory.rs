@@ -41,12 +41,12 @@ fn is_constant(terms: &Terms, t: Term) -> bool {
 }
 
 /// Applications by their constant at one position, and those symbolic there.
-type Split = (BTreeMap<Term, Vec<Term>>, Vec<Term>);
+type Split = (FxMap<Term, Vec<Term>>, Vec<Term>);
 
 /// The applications in `set` with a constant at position `k`, by that constant, and
 /// those with a symbolic argument there.
 fn split(terms: &Terms, set: &[Term], k: usize) -> Split {
-    let (mut groups, mut open) = (BTreeMap::<Term, Vec<Term>>::new(), Vec::new());
+    let (mut groups, mut open) = (FxMap::<Term, Vec<Term>>::default(), Vec::new());
     for &app in set {
         let arg = terms.arg(app, k);
         if is_constant(terms, arg) { groups.entry(arg).or_default().push(app) } else { open.push(app) }
@@ -702,7 +702,7 @@ impl Theory {
         // distinct values, so two applications with distinct constants at one argument
         // position cannot be congruent: only the other pairs get a congruence lemma.
         if blaster.applies.len() > self.paired_applies {
-            let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
+            let mut by_fun: FxMap<crate::term::FunId, Vec<Term>> = FxMap::default();
             for &app in &blaster.applies {
                 if let Kind::Apply(f) = terms.kind(app) {
                     by_fun.entry(f).or_default().push(app);
@@ -716,9 +716,9 @@ impl Theory {
                 let (args1, args2) = (terms.args(a1), terms.args(a2));
                 let differ: Vec<(Term, Term)> =
                     args1.iter().copied().zip(args2.iter().copied()).filter(|(p, q)| p != q).collect();
-                let eqs: Vec<Term> = differ.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
+                let eqs: Vec<Term> = differ.into_iter().map(|(p, q)| terms.eq_plain(p, q)).collect();
                 let premise = terms.and(&eqs);
-                let conclusion = terms.eq(a1, a2);
+                let conclusion = terms.eq_plain(a1, a2);
                 let lemma = terms.implies(premise, conclusion);
                 self.stats.ackermann_lemmas += u64::from(self.push(&mut out, lemma, terms));
             }
