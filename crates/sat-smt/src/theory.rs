@@ -63,30 +63,29 @@ fn agree(terms: &Terms, a: Term, b: Term, positions: &[usize]) -> bool {
 }
 
 /// Appends to `out` every pair of `apps` (applications of one function) with no position
-/// where both arguments are distinct constants. Applications are split one position at a
-/// time, positions with fewer symbolic arguments first: pairs within a constant group or
-/// within the symbolic part continue to the next position, and each constant-group member
-/// looks up its partners in the symbolic part through an index of the remaining
+/// where both arguments are distinct constants. Each set is split at the remaining
+/// position where it has the fewest symbolic arguments: pairs within a constant group or
+/// within the symbolic part continue with the other positions, and each constant-group
+/// member looks up its partners in the symbolic part through an index of the remaining
 /// positions, starting from its most selective one. Inputs that only reject their pairs
 /// at the last positions examined can still cost quadratic time (deciding whether any
 /// pair is compatible is that hard in general), never quadratic memory.
 fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
     let arity = terms.args(apps[0]).len();
-    let mut order: Vec<usize> = (0..arity).collect();
-    order.sort_by_key(|&k| apps.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count());
-    let mut work = vec![(apps.to_vec(), 0)];
-    while let Some((set, depth)) = work.pop() {
+    let mut work = vec![(apps.to_vec(), (0..arity).collect::<Vec<usize>>())];
+    while let Some((set, mut rest)) = work.pop() {
         if set.len() < 2 {
             continue;
         }
-        if depth == arity {
+        let symbolic_at = |k: usize| set.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count();
+        let Some(at) = (0..rest.len()).min_by_key(|&i| symbolic_at(rest[i])) else {
             for (x, &a) in set.iter().enumerate() {
                 out.extend(set[x + 1..].iter().map(|&b| (a, b)));
             }
             continue;
-        }
-        let (groups, open) = split(terms, &set, order[depth]);
-        let rest = &order[depth + 1..];
+        };
+        let k = rest.swap_remove(at);
+        let (groups, open) = split(terms, &set, k);
         if !open.is_empty() && !groups.is_empty() {
             // Per remaining position: the symbolic part's members by constant, and those
             // symbolic there.
@@ -106,14 +105,14 @@ fn compatible_pairs(terms: &Terms, apps: &[Term], out: &mut Vec<(Term, Term)>) {
                 match best {
                     None => out.extend(open.iter().map(|&a| (a, b))),
                     Some((same, symbolic)) => {
-                        let partners = same.iter().chain(symbolic).filter(|&&a| agree(terms, a, b, rest));
+                        let partners = same.iter().chain(symbolic).filter(|&&a| agree(terms, a, b, &rest));
                         out.extend(partners.map(|&a| (a, b)));
                     }
                 }
             }
         }
-        work.extend(groups.into_values().map(|group| (group, depth + 1)));
-        work.push((open, depth + 1));
+        work.extend(groups.into_values().map(|group| (group, rest.clone())));
+        work.push((open, rest));
     }
 }
 
@@ -743,5 +742,48 @@ impl Theory {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review regression: one position order for all applications let other applications
+    /// skew it, so a partition split first where its keys have many symbolic arguments
+    /// and scanned candidates that its next argument rejects outright.
+    #[test]
+    fn compatible_pairs_order_positions_per_set() {
+        let run = |n: u64| {
+            let mut t = Terms::new();
+            let domain = [Sort::BitVec(1), Sort::BitVec(32), Sort::Bool, Sort::Bool, Sort::BitVec(16)];
+            let f = t.declare_fun("f", &domain, Sort::BitVec(1));
+            let (yes, no, tag0, tag1) = (t.tt(), t.ff(), t.bv_u64(0, 1), t.bv_u64(1, 1));
+            let mut fresh = 0;
+            let mut var = |t: &mut Terms, sort: Sort| {
+                fresh += 1;
+                t.declare(&format!("v{fresh}"), sort)
+            };
+            let mut apps = Vec::new();
+            for i in 0..n {
+                let (x, id) = (t.bv_u64(i, 32), var(&mut t, Sort::BitVec(16)));
+                apps.push(t.apply(f, &[tag0, x, no, no, id]));
+                let (x, p, id) = (var(&mut t, Sort::BitVec(32)), var(&mut t, Sort::Bool), t.bv_u64(i, 16));
+                apps.push(t.apply(f, &[tag0, x, p, yes, id]));
+                let (x, q, id) = (var(&mut t, Sort::BitVec(32)), var(&mut t, Sort::Bool), t.bv_u64(n + i, 16));
+                apps.push(t.apply(f, &[tag0, x, yes, q, id]));
+            }
+            for i in 0..2 * n + 1 {
+                let x = t.bv_u64(n + i, 32);
+                let (p, q, id) = (var(&mut t, Sort::Bool), var(&mut t, Sort::Bool), var(&mut t, Sort::BitVec(16)));
+                apps.push(t.apply(f, &[tag1, x, p, q, id]));
+            }
+            let (started, mut pairs) = (std::time::Instant::now(), Vec::new());
+            compatible_pairs(&t, &apps, &mut pairs);
+            assert!(pairs.is_empty(), "no two applications are compatible");
+            started.elapsed()
+        };
+        let (small, large) = (run(2_048), run(16_384));
+        assert!(large < small * 24, "{large:?} for 16,384 per family vs {small:?} for 2,048");
     }
 }
