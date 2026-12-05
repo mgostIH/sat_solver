@@ -523,27 +523,36 @@ impl Solver {
     /// `x` not occurring in `t` once the earlier definitions are applied: every other root
     /// uses `t` for `x`, so circuits built on `x` and on `t` share their gates. Each
     /// definition stays a root (it constrains `x`'s model value). Equisatisfiable: the
-    /// definitions hold. (Constant values are the domains' job.) Each definition rewrites
-    /// the earlier ones, so at most `MAX_DEFINITIONS` are taken; later ones stay plain
-    /// conjuncts.
+    /// definitions hold. (Constant values are the domains' job.) A new definition
+    /// rewrites the earlier values that mention its constant; at most `MAX_DEFINITIONS`
+    /// are taken, later ones stay plain conjuncts.
     fn substitute_definitions(&mut self, rest: Vec<Term>) -> Vec<Term> {
         const MAX_DEFINITIONS: usize = 256;
         let rest = self.conjuncts(&rest);
         // Fully resolved: no value mentions a defined constant.
         let mut map: FxMap<Term, Term> = FxMap::default();
+        // For each constant, the defined constants whose values mention it.
+        let mut users: FxMap<Term, Vec<Term>> = FxMap::default();
         let mut others = Vec::with_capacity(rest.len());
         let mut definitions = Vec::new();
         for c in rest {
             let found = if map.len() < MAX_DEFINITIONS { self.definition(c, &map) } else { None };
-            let Some((x, t)) = found else {
+            let Some((x, t, mentioned)) = found else {
                 others.push(c);
                 continue;
             };
-            let only: FxMap<Term, Term> = [(x, t)].into_iter().collect();
-            let defined: Vec<Term> = map.keys().copied().collect();
-            let values: Vec<Term> = defined.iter().map(|y| map[y]).collect();
-            for (y, value) in defined.into_iter().zip(self.terms.substitute(&values, &only)) {
-                map.insert(y, value);
+            if let Some(dependents) = users.remove(&x) {
+                let only: FxMap<Term, Term> = [(x, t)].into_iter().collect();
+                let values: Vec<Term> = dependents.iter().map(|y| map[y]).collect();
+                for (&y, value) in dependents.iter().zip(self.terms.substitute(&values, &only)) {
+                    map.insert(y, value);
+                    for &v in &mentioned {
+                        users.entry(v).or_default().push(y);
+                    }
+                }
+            }
+            for &v in &mentioned {
+                users.entry(v).or_default().push(x);
             }
             map.insert(x, t);
             definitions.push(c);
@@ -556,9 +565,9 @@ impl Solver {
         out
     }
 
-    /// `c` as a definition `(x, t)` of an undefined bit-vector constant `x`, with the
-    /// definitions in `map` applied to `t` and `x` not occurring in it.
-    fn definition(&mut self, c: Term, map: &FxMap<Term, Term>) -> Option<(Term, Term)> {
+    /// `c` as a definition `(x, t, constants of t)` of an undefined bit-vector constant
+    /// `x`, with the definitions in `map` applied to `t` and `x` not occurring in it.
+    fn definition(&mut self, c: Term, map: &FxMap<Term, Term>) -> Option<(Term, Term, Vec<Term>)> {
         if self.terms.kind(c) != Kind::Eq {
             return None;
         }
@@ -580,15 +589,19 @@ impl Solver {
         }
         let mut stack = vec![t];
         let mut seen: FxMap<Term, ()> = FxMap::default();
+        let mut mentioned = Vec::new();
         while let Some(u) = stack.pop() {
             if u == x {
                 return None;
             }
             if seen.insert(u, ()).is_none() {
+                if matches!(self.terms.kind(u), Kind::Var(_)) {
+                    mentioned.push(u);
+                }
                 stack.extend_from_slice(self.terms.args(u));
             }
         }
-        Some((x, t))
+        Some((x, t, mentioned))
     }
 
     /// Domains of every term below `roots` given the constants' domains.

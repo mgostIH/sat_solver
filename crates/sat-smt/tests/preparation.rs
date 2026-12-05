@@ -142,3 +142,38 @@ fn one_bit_trees_compare_in_linear_time() {
     s.assert(set);
     assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
 }
+
+/// Review regression: each definition rewrote every earlier definition's value, so 255
+/// aliases after one long definition walked its body 255 times before any search.
+/// Preparation (which decides this: the last alias differs from the first) must cost
+/// about one walk of the body, measured against the time building it took.
+#[test]
+fn aliases_do_not_rewrite_unrelated_definitions() {
+    let mut s = solver();
+    let built = std::time::Instant::now();
+    let x = s.declare_bv("x", 32);
+    let mut body = s.declare_bv("c0", 32);
+    for i in 1..200_000 {
+        let p = s.declare_bool(&format!("p{i}"));
+        let c = s.declare_bv(&format!("c{i}"), 32);
+        body = s.ite(p, body, c);
+    }
+    let long = s.eq(x, body);
+    s.assert(long);
+    let first = s.declare_bv("alias0", 32);
+    let mut previous = first;
+    for i in 1..256 {
+        let alias = s.declare_bv(&format!("alias{i}"), 32);
+        let same = s.eq(alias, previous);
+        s.assert(same);
+        previous = alias;
+    }
+    let differ = s.eq(previous, first);
+    let differ = s.not(differ);
+    s.assert(differ);
+    let built = built.elapsed();
+    let started = std::time::Instant::now();
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+    let prepared = started.elapsed();
+    assert!(prepared < built * 10, "preparation {prepared:?} vs building {built:?}");
+}
