@@ -80,6 +80,16 @@ enum Episode {
     Restart,
 }
 
+/// Outcome of propagating the assumptions before root preprocessing.
+enum Probe {
+    /// UNSAT under the assumptions (or at the root).
+    Refuted,
+    /// Not refuted by propagation alone.
+    Open,
+    /// A limit stopped the probe: the solve ends `Unknown`.
+    Stopped,
+}
+
 /// Phase resets applied by rephasing (Biere & Fleury 2020).
 #[derive(Copy, Clone, Debug)]
 enum Rephase {
@@ -848,23 +858,33 @@ impl Solver {
         // Root preprocessing runs once and can cost far more than a query whose
         // assumptions unit propagation alone refutes (an activation literal that guards
         // a contradiction): try that first, unless a limit already stops the solve.
-        let status = if !internal_assumptions.is_empty()
+        let probe = if !internal_assumptions.is_empty()
             && self.root_preprocessing_pending()
             && !self.limit_reached(self.stats.conflicts, true)
-            && self.assumptions_refuted_by_propagation(&internal_assumptions)
         {
-            Status::Unsat
+            self.probe_assumptions(&internal_assumptions)
         } else {
-            if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
+            Probe::Open
+        };
+        let status = match probe {
+            Probe::Refuted => Status::Unsat,
+            // A stop the probe observed stands even if the flag is cleared again.
+            Probe::Stopped => {
                 self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
-                self.assumptions.clear();
-                return status;
+                return Status::Unknown;
             }
-            let start_conflicts = self.stats.conflicts;
-            loop {
-                match self.search(start_conflicts) {
-                    Episode::Restart => continue,
-                    Episode::Done(status) => break status,
+            Probe::Open => {
+                if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
+                    self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
+                    self.assumptions.clear();
+                    return status;
+                }
+                let start_conflicts = self.stats.conflicts;
+                loop {
+                    match self.search(start_conflicts) {
+                        Episode::Restart => continue,
+                        Episode::Done(status) => break status,
+                    }
                 }
             }
         };
@@ -900,18 +920,19 @@ impl Solver {
 
     /// Decides `assumptions` in order (one level each, as search does) with unit
     /// propagation only. On a falsified assumption or a conflict, `failed` holds the
-    /// assumptions involved and the result is true; either way the trail returns to
-    /// the root. A conflict at the root makes the formula unsatisfiable (empty `failed`).
-    /// Limits are polled before each assumption and before a refutation is accepted: a
-    /// probe that exhausts one gives up (preprocessing then reports `Unknown`).
-    fn assumptions_refuted_by_propagation(&mut self, assumptions: &[Lit]) -> bool {
+    /// assumptions involved ([`Probe::Refuted`]); the trail always returns to the root.
+    /// A conflict at the root makes the formula unsatisfiable (empty `failed`). Limits
+    /// are polled before each assumption and before a refutation is accepted: once one
+    /// is reached the probe stops ([`Probe::Stopped`]), whatever a later poll would say.
+    fn probe_assumptions(&mut self, assumptions: &[Lit]) -> Probe {
         if self.propagate().is_some() {
             self.mark_unsat();
-            return true;
+            return Probe::Refuted;
         }
-        let mut refuted = false;
+        let mut outcome = Probe::Open;
         for &lit in assumptions {
             if self.limit_reached(self.stats.conflicts, true) {
+                outcome = Probe::Stopped;
                 break;
             }
             let a = self.representatives[lit.code()];
@@ -922,7 +943,7 @@ impl Solver {
                 }
                 -1 => {
                     self.analyze_final(!a);
-                    refuted = true;
+                    outcome = Probe::Refuted;
                     break;
                 }
                 _ => {}
@@ -930,15 +951,17 @@ impl Solver {
             self.new_decision_level();
             self.assign(a, ClauseRef::NONE);
             if let Some(confl) = self.propagate() {
-                if !self.limit_reached(self.stats.conflicts, true) {
+                outcome = if self.limit_reached(self.stats.conflicts, true) {
+                    Probe::Stopped
+                } else {
                     self.analyze_conflict_final(confl);
-                    refuted = true;
-                }
+                    Probe::Refuted
+                };
                 break;
             }
         }
         self.cancel_until(0);
-        refuted
+        outcome
     }
 
     /// Value of `lit` in the model of the last satisfiable `solve`.
