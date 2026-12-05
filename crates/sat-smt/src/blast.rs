@@ -13,6 +13,8 @@ use crate::rom::Endian;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use sat_types::{Cnf, Lit, Var};
 
+mod fp;
+
 /// Where clauses go: the incremental CDCL solver or a CNF for certified solving.
 pub(crate) trait Sink {
     fn new_var(&mut self) -> Var;
@@ -743,7 +745,8 @@ impl<S: Sink> Blaster<S> {
             Kind::Bool(b) => vec![self.constant(b)],
             Kind::Const(_) => terms.bv_value(t).map_or_else(Vec::new, |v| self.const_bits(v)),
             Kind::Var(_) => match terms.sort(t) {
-                Sort::Bool | Sort::BitVec(_) => (0..w).map(|_| self.fresh()).collect(),
+                Sort::Bool | Sort::BitVec(_) | Sort::Fp(_) => (0..w).map(|_| self.fresh()).collect(),
+                Sort::RoundingMode => self.rounding_mode_word(),
                 Sort::Array { .. } => Vec::new(),
             },
             Kind::Not => vec![!self.word(args[0])[0]],
@@ -775,15 +778,22 @@ impl<S: Sink> Blaster<S> {
                 let (x, y) = (self.word(args[1]), self.word(args[2]));
                 x.iter().zip(&y).map(|(&a, &b)| self.ite(c, a, b)).collect()
             }
-            Kind::Eq => {
-                if terms.sort(args[0]).is_array() {
+            Kind::Eq => match terms.sort(args[0]) {
+                Sort::Array { .. } => {
                     self.array_eqs.push(t);
                     vec![self.fresh()]
-                } else {
+                }
+                // Every NaN encoding is the one NaN.
+                Sort::Fp(f) => {
+                    let (x, y) = (self.word(args[0]), self.word(args[1]));
+                    let (x, y) = (self.fp_canonical(f, &x), self.fp_canonical(f, &y));
+                    vec![self.equal(&x, &y)]
+                }
+                Sort::Bool | Sort::BitVec(_) | Sort::RoundingMode => {
                     let (x, y) = (self.word(args[0]), self.word(args[1]));
                     vec![self.equal(&x, &y)]
                 }
-            }
+            },
             Kind::BvNot => self.word(args[0]).iter().map(|&l| !l).collect(),
             Kind::BvNeg => {
                 let x = self.word(args[0]);
@@ -863,11 +873,24 @@ impl<S: Sink> Blaster<S> {
             }
             Kind::Apply(_) => {
                 self.applies.push(t);
-                (0..w).map(|_| self.fresh()).collect()
+                if terms.sort(t) == Sort::RoundingMode {
+                    self.rounding_mode_word()
+                } else {
+                    (0..w).map(|_| self.fresh()).collect()
+                }
             }
             Kind::RomRead { rom, bytes, endian } => self.rom_read(terms, t, rom, bytes, endian),
             Kind::Store | Kind::ConstArray | Kind::RomArray { .. } => Vec::new(),
+            Kind::Fp(op) => self.encode_fp(terms, t, op),
         }
+    }
+
+    /// Fresh bits of a rounding mode: a code at most 4.
+    fn rounding_mode_word(&mut self) -> Vec<Lit> {
+        let bits: Vec<Lit> = (0..3).map(|_| self.fresh()).collect();
+        self.sink.add_clause(&[!bits[2], !bits[1]]);
+        self.sink.add_clause(&[!bits[2], !bits[0]]);
+        bits
     }
 
     fn rom_read(&mut self, terms: &Terms, t: Term, rom: crate::rom::RomId, bytes: u32, endian: Endian) -> Vec<Lit> {

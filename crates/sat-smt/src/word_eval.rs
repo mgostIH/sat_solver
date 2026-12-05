@@ -8,10 +8,15 @@
 //! exhausted. Exhaustion of a sound over-approximation is an UNSAT proof
 //! ([`crate::UnsatCert::Exhaustive`]).
 //!
+//! Floating-point operators of formats of at most 64 bits run on the reference
+//! evaluator ([`crate::fp::soft`]), so a query over one Float16 variable is a search
+//! over its 65,536 encodings.
+//!
 //! [`CpuWordEvaluator`] is the reference implementation. The trait is the seam for
 //! other back ends (for example a GPU kernel over the same program).
 
-use crate::bv::{mask64, narrow};
+use crate::bv::{BvVal, mask64, narrow};
+use crate::fp::FpOp;
 use crate::rom::{Endian, RomTable};
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 
@@ -63,6 +68,16 @@ pub enum Op {
         endian: Endian,
         addr_width: u32,
     },
+    /// A floating-point operator of at most three operands; `signature` indexes
+    /// [`Program::signatures`].
+    Fp {
+        op: FpOp,
+        signature: u32,
+    },
+    /// Structural floating-point equality (every NaN encoding is one value).
+    FpEq {
+        signature: u32,
+    },
 }
 
 /// One instruction; its result is the register with the instruction's own index.
@@ -88,6 +103,8 @@ pub struct Program {
     /// holds a root, which must be one.
     pub checks: Vec<(usize, u32)>,
     pub tables: Vec<RomTable>,
+    /// Result and operand sorts of floating-point instructions.
+    pub signatures: Vec<(Sort, Vec<Sort>)>,
 }
 
 impl Program {
@@ -95,7 +112,13 @@ impl Program {
     /// functions, or wider than 64 bits).
     pub fn compile(terms: &Terms, roots: &[Term]) -> Option<Program> {
         let mut reg: FxMap<Term, u32> = FxMap::default();
-        let mut program = Program { instrs: Vec::new(), inputs: Vec::new(), checks: Vec::new(), tables: Vec::new() };
+        let mut program = Program {
+            instrs: Vec::new(),
+            inputs: Vec::new(),
+            checks: Vec::new(),
+            tables: Vec::new(),
+            signatures: Vec::new(),
+        };
         let mut table_ids: FxMap<u32, u32> = FxMap::default();
         for &root in roots {
             for t in terms.topological(&[root]) {
@@ -112,13 +135,18 @@ impl Program {
     }
 
     fn instr(&mut self, terms: &Terms, t: Term, reg: &FxMap<Term, u32>, tables: &mut FxMap<u32, u32>) -> Option<Instr> {
-        let out = match terms.sort(t) {
-            Sort::Bool => 1,
-            Sort::BitVec(w) if w <= 64 => w,
-            Sort::BitVec(_) | Sort::Array { .. } => return None,
+        let word = |s: Sort| match s {
+            Sort::Bool | Sort::RoundingMode => true,
+            Sort::BitVec(w) => w <= 64,
+            Sort::Fp(f) => f.width() <= 64,
+            Sort::Array { .. } => false,
         };
+        if !word(terms.sort(t)) {
+            return None;
+        }
+        let out = terms.width(t);
         let args = terms.args(t);
-        if args.iter().any(|&a| terms.sort(a).is_array() || terms.width(a) > 64) {
+        if args.iter().any(|&a| !word(terms.sort(a))) {
             return None;
         }
         let r = |i: usize| reg[&args[i]];
@@ -158,6 +186,11 @@ impl Program {
                 instr.a = r(0);
                 instr.b = r(1);
                 instr.c = r(2);
+            }
+            Kind::Eq if terms.sort(args[0]).is_fp() => {
+                let signature = self.signatures.len() as u32;
+                self.signatures.push((Sort::Bool, vec![terms.sort(args[0]); 2]));
+                binary(Op::FpEq { signature }, &mut instr);
             }
             Kind::Eq => binary(Op::Eq, &mut instr),
             Kind::BvNot | Kind::BvNeg => {
@@ -208,7 +241,17 @@ impl Program {
                 instr.op = Op::RomRead { table: id, bytes, endian, addr_width: arg_width };
                 instr.a = r(0);
             }
-            Kind::Select | Kind::Store | Kind::ConstArray | Kind::RomArray { .. } | Kind::Apply(_) => return None,
+            Kind::Fp(op) if args.len() <= 3 => {
+                let signature = self.signatures.len() as u32;
+                self.signatures.push((terms.sort(t), args.iter().map(|&a| terms.sort(a)).collect()));
+                instr.op = Op::Fp { op, signature };
+                for (i, slot) in [&mut instr.a, &mut instr.b, &mut instr.c].into_iter().enumerate().take(args.len()) {
+                    *slot = r(i);
+                }
+            }
+            Kind::Select | Kind::Store | Kind::ConstArray | Kind::RomArray { .. } | Kind::Apply(_) | Kind::Fp(_) => {
+                return None;
+            }
         }
         Some(instr)
     }
@@ -277,6 +320,21 @@ impl Program {
             Op::SignExt { from } => narrow::sext(a, from) as u64,
             Op::RomRead { table, bytes, endian, addr_width } => {
                 self.tables[table as usize].read_u64(a, bytes, endian, addr_width)
+            }
+            Op::Fp { op, signature } => {
+                let (sort, operands) = &self.signatures[signature as usize];
+                let c = regs.get(ins.c as usize).copied().unwrap_or(0);
+                let values: Vec<BvVal> =
+                    operands.iter().zip([a, b, c]).map(|(s, v)| BvVal::from_u64(v, s.width())).collect();
+                let refs: Vec<&BvVal> = values.iter().collect();
+                crate::term::evaluate_fp(op, *sort, operands, &refs).low_u64()
+            }
+            Op::FpEq { signature } => {
+                let Sort::Fp(f) = self.signatures[signature as usize].1[0] else {
+                    unreachable!("an equality of floats")
+                };
+                let w = f.width();
+                u64::from(crate::fp::soft::same(f, &BvVal::from_u64(a, w), &BvVal::from_u64(b, w)))
             }
         };
         v & m

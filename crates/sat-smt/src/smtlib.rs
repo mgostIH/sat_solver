@@ -9,6 +9,7 @@
 //! of the standard theories.
 
 use crate::bv::BvVal;
+use crate::fp::{Format, RoundingMode};
 use crate::model::{ArrayVal, Model, Value};
 use crate::solver::{Config, Reason, SolveResult, Solver};
 use crate::term::{FunId, Sort, Term};
@@ -452,6 +453,9 @@ impl Driver {
             SExpr::Symbol(s) => match s.as_str() {
                 "true" => Ok(self.solver.tt()),
                 "false" => Ok(self.solver.ff()),
+                _ if rounding_mode(s).is_some() && self.lookup(s, env).is_none() => {
+                    Ok(self.solver.rm(rounding_mode(s).expect("a rounding mode")))
+                }
                 _ => match self.lookup(s, env) {
                     Some(Binding::Term(t)) => Ok(t),
                     Some(_) => Err(format!("{s} needs arguments")),
@@ -500,8 +504,19 @@ impl Driver {
         let op = head.symbol().ok_or("bad operator")?;
         match op {
             "_" => {
-                // (_ bvN W)
+                // (_ bvN W), or a floating-point constant (_ +zero eb sb) and so on.
                 let name = items.get(1).and_then(SExpr::symbol).ok_or("bad (_ ...) term")?;
+                if matches!(name, "+zero" | "-zero" | "+oo" | "-oo" | "NaN") {
+                    let f = format_of(items.get(2), items.get(3))?;
+                    let s = &mut self.solver;
+                    return Ok(match name {
+                        "+zero" => s.fp_zero(f, false),
+                        "-zero" => s.fp_zero(f, true),
+                        "+oo" => s.fp_inf(f, false),
+                        "-oo" => s.fp_inf(f, true),
+                        _ => s.fp_nan(f),
+                    });
+                }
                 let digits = name.strip_prefix("bv").ok_or(format!("unsupported indexed constant {name}"))?;
                 let width = numeral(items.get(2).ok_or("missing width")?)?;
                 check_width(width)?;
@@ -691,6 +706,7 @@ impl Driver {
                     _ => s.bvsge(x, y),
                 })
             }
+            _ if op.starts_with("fp") => self.fp_operator(op, a),
             "select" => {
                 self.need(op, a, 2)?;
                 match self.solver.sort(a[0]) {
@@ -730,6 +746,9 @@ impl Driver {
     }
 
     fn indexed(&mut self, op: &str, idx: &[u32], a: &[Term]) -> Result<Term, String> {
+        if matches!(op, "to_fp" | "to_fp_unsigned" | "fp.to_ubv" | "fp.to_sbv") {
+            return self.fp_indexed(op, idx, a);
+        }
         self.need(op, a, 1)?;
         self.same_bv(op, a)?;
         let x = a[0];
@@ -764,10 +783,136 @@ impl Driver {
     }
 
     fn print_value(&self, v: &Value, sort: Sort) -> String {
-        match v {
-            Value::Bool(b) => b.to_string(),
-            Value::Bv(x) => x.smtlib(),
-            Value::Array(a) => print_array(a, sort),
+        match (v, sort) {
+            (Value::Bool(b), _) => b.to_string(),
+            (Value::Bv(x), Sort::Fp(f)) => print_fp(f, x),
+            (Value::Bv(x), Sort::RoundingMode) => {
+                RoundingMode::from_code(x.low_u64()).map_or_else(|| x.smtlib(), |m| m.smtlib().to_owned())
+            }
+            (Value::Bv(x), _) => x.smtlib(),
+            (Value::Array(a), _) => print_array(a, sort),
+        }
+    }
+
+    fn fp_args(&self, op: &str, a: &[Term], rounded: bool, n: usize) -> Result<Format, String> {
+        self.need(op, a, n + usize::from(rounded))?;
+        let operands = if rounded {
+            if self.solver.sort(a[0]) != Sort::RoundingMode {
+                return Err(format!("{op} expects a rounding mode first"));
+            }
+            &a[1..]
+        } else {
+            a
+        };
+        let Some(f) = self.solver.fp_format(operands[0]) else {
+            return Err(format!("{op} expects floating-point arguments"));
+        };
+        if operands.iter().any(|&x| self.solver.fp_format(x) != Some(f)) {
+            return Err(format!("{op} expects floating-point arguments of one format"));
+        }
+        Ok(f)
+    }
+
+    fn fp_operator(&mut self, op: &str, a: &[Term]) -> Result<Term, String> {
+        let unary = |d: &mut Driver, f: fn(&mut Solver, Term) -> Term| -> Result<Term, String> {
+            d.fp_args(op, a, false, 1)?;
+            Ok(f(&mut d.solver, a[0]))
+        };
+        match op {
+            "fp" => {
+                self.need(op, a, 3)?;
+                let widths: Vec<Option<u32>> =
+                    a.iter().map(|&x| self.solver.sort(x).is_bv().then(|| self.solver.width(x))).collect();
+                match widths[..] {
+                    [Some(1), Some(eb), Some(frac)] if Format::new(eb, frac + 1).is_some() => {
+                        Ok(self.solver.fp_from_parts(a[0], a[1], a[2]))
+                    }
+                    _ => Err("fp expects a 1-bit sign, an exponent and a significand of a valid format".into()),
+                }
+            }
+            "fp.abs" => unary(self, |s, x| s.fp_abs(x)),
+            "fp.neg" => unary(self, |s, x| s.fp_neg(x)),
+            "fp.isNormal" => unary(self, |s, x| s.fp_is_normal(x)),
+            "fp.isSubnormal" => unary(self, |s, x| s.fp_is_subnormal(x)),
+            "fp.isZero" => unary(self, |s, x| s.fp_is_zero(x)),
+            "fp.isInfinite" => unary(self, |s, x| s.fp_is_infinite(x)),
+            "fp.isNaN" => unary(self, |s, x| s.fp_is_nan(x)),
+            "fp.isNegative" => unary(self, |s, x| s.fp_is_negative(x)),
+            "fp.isPositive" => unary(self, |s, x| s.fp_is_positive(x)),
+            "fp.to_ieee_bv" => unary(self, |s, x| s.fp_to_ieee(x)),
+            "fp.add" | "fp.sub" | "fp.mul" | "fp.div" => {
+                self.fp_args(op, a, true, 2)?;
+                let s = &mut self.solver;
+                Ok(match op {
+                    "fp.add" => s.fp_add(a[0], a[1], a[2]),
+                    "fp.sub" => s.fp_sub(a[0], a[1], a[2]),
+                    "fp.mul" => s.fp_mul(a[0], a[1], a[2]),
+                    _ => s.fp_div(a[0], a[1], a[2]),
+                })
+            }
+            "fp.fma" => {
+                self.fp_args(op, a, true, 3)?;
+                Ok(self.solver.fp_fma(a[0], a[1], a[2], a[3]))
+            }
+            "fp.sqrt" | "fp.roundToIntegral" => {
+                self.fp_args(op, a, true, 1)?;
+                Ok(if op == "fp.sqrt" {
+                    self.solver.fp_sqrt(a[0], a[1])
+                } else {
+                    self.solver.fp_round_to_integral(a[0], a[1])
+                })
+            }
+            "fp.min" | "fp.max" => {
+                self.fp_args(op, a, false, 2)?;
+                Ok(if op == "fp.min" { self.solver.fp_min(a[0], a[1]) } else { self.solver.fp_max(a[0], a[1]) })
+            }
+            "fp.eq" | "fp.lt" | "fp.leq" | "fp.gt" | "fp.geq" => {
+                if a.len() < 2 {
+                    return Err(format!("{op} expects at least two arguments"));
+                }
+                self.fp_args(op, a, false, a.len())?;
+                let s = &mut self.solver;
+                // Chainable: every adjacent pair.
+                let pairs: Vec<Term> = a
+                    .windows(2)
+                    .map(|p| match op {
+                        "fp.eq" => s.fp_eq(p[0], p[1]),
+                        "fp.lt" => s.fp_lt(p[0], p[1]),
+                        "fp.leq" => s.fp_leq(p[0], p[1]),
+                        "fp.gt" => s.fp_gt(p[0], p[1]),
+                        _ => s.fp_geq(p[0], p[1]),
+                    })
+                    .collect();
+                Ok(s.and(&pairs))
+            }
+            "fp.rem" => Err("fp.rem is not supported".into()),
+            other => Err(format!("unknown function {other}")),
+        }
+    }
+
+    fn fp_indexed(&mut self, op: &str, idx: &[u32], a: &[Term]) -> Result<Term, String> {
+        let rm_first = a.first().is_some_and(|&x| self.solver.sort(x) == Sort::RoundingMode);
+        match (op, idx) {
+            ("to_fp" | "to_fp_unsigned", &[eb, sb]) => {
+                let f =
+                    Format::new(eb, sb).ok_or_else(|| format!("({op} {eb} {sb}) is not a floating-point format"))?;
+                let s = &mut self.solver;
+                match (op, a) {
+                    ("to_fp", &[bits]) if s.sort(bits) == Sort::BitVec(f.width()) => Ok(s.fp_from_ieee(f, bits)),
+                    ("to_fp", &[rm, x]) if rm_first && s.fp_format(x).is_some() => Ok(s.fp_to_fp(rm, x, f)),
+                    ("to_fp", &[rm, x]) if rm_first && s.sort(x).is_bv() => Ok(s.fp_from_int(rm, x, f, true)),
+                    ("to_fp_unsigned", &[rm, x]) if rm_first && s.sort(x).is_bv() => Ok(s.fp_from_int(rm, x, f, false)),
+                    _ => Err(format!("unsupported arguments to (_ {op} {eb} {sb})")),
+                }
+            }
+            ("fp.to_ubv" | "fp.to_sbv", &[w]) => {
+                check_width(w)?;
+                if !rm_first || a.len() != 2 || self.solver.fp_format(a[1]).is_none() {
+                    return Err(format!("(_ {op} {w}) expects a rounding mode and a floating-point term"));
+                }
+                Ok(self.solver.fp_to_int(a[0], a[1], w, op == "fp.to_sbv"))
+            }
+            _ => Err(format!("bad indices for {op}")),
         }
     }
 
@@ -812,11 +957,51 @@ fn reason_word(r: &Reason) -> String {
     }
 }
 
+/// A value of format `f` as Z3 prints it: special values by name, others as `fp`.
+fn print_fp(f: Format, x: &BvVal) -> String {
+    let (eb, sb) = (f.eb, f.sb);
+    if crate::fp::soft::is_nan(f, x) {
+        return format!("(_ NaN {eb} {sb})");
+    }
+    let sign = x.bit(f.sign_bit());
+    let pm = if sign { '-' } else { '+' };
+    if crate::fp::soft::is_zero(f, x) {
+        return format!("(_ {pm}zero {eb} {sb})");
+    }
+    if crate::fp::soft::is_inf(f, x) {
+        return format!("(_ {pm}oo {eb} {sb})");
+    }
+    let bin = |v: &BvVal| -> String {
+        format!("#b{}", (0..v.width()).rev().map(|i| if v.bit(i) { '1' } else { '0' }).collect::<String>())
+    };
+    let field = x.extract(f.sign_bit() - 1, sb - 1);
+    let frac = x.extract(sb - 2, 0);
+    format!("(fp #b{} {} {})", u8::from(sign), bin(&field), bin(&frac))
+}
+
+fn rounding_mode(name: &str) -> Option<RoundingMode> {
+    Some(match name {
+        "RNE" | "roundNearestTiesToEven" => RoundingMode::Rne,
+        "RNA" | "roundNearestTiesToAway" => RoundingMode::Rna,
+        "RTP" | "roundTowardPositive" => RoundingMode::Rtp,
+        "RTN" | "roundTowardNegative" => RoundingMode::Rtn,
+        "RTZ" | "roundTowardZero" => RoundingMode::Rtz,
+        _ => return None,
+    })
+}
+
+fn format_of(eb: Option<&SExpr>, sb: Option<&SExpr>) -> Result<Format, String> {
+    let (eb, sb) = (numeral(eb.ok_or("missing exponent width")?)?, numeral(sb.ok_or("missing significand width")?)?);
+    Format::new(eb, sb).ok_or_else(|| format!("(_ FloatingPoint {eb} {sb}) is not a supported format"))
+}
+
 fn sort_text(sort: Sort) -> String {
     match sort {
         Sort::Bool => "Bool".into(),
         Sort::BitVec(w) => format!("(_ BitVec {w})"),
         Sort::Array { index, value } => format!("(Array (_ BitVec {index}) (_ BitVec {value}))"),
+        Sort::Fp(f) => format!("(_ FloatingPoint {} {})", f.eb, f.sb),
+        Sort::RoundingMode => "RoundingMode".into(),
     }
 }
 
@@ -864,7 +1049,19 @@ fn check_width(w: u32) -> Result<(), String> {
 fn parse_sort(e: &SExpr) -> Result<Sort, String> {
     match e {
         SExpr::Symbol(s) if s == "Bool" => Ok(Sort::Bool),
+        SExpr::Symbol(s) if s == "RoundingMode" => Ok(Sort::RoundingMode),
+        SExpr::Symbol(s) if matches!(s.as_str(), "Float16" | "Float32" | "Float64" | "Float128") => {
+            Ok(Sort::Fp(match s.as_str() {
+                "Float16" => Format::F16,
+                "Float32" => Format::F32,
+                "Float64" => Format::F64,
+                _ => Format::F128,
+            }))
+        }
         SExpr::List(items) => match items.first().and_then(SExpr::symbol) {
+            Some("_") if items.get(1).and_then(SExpr::symbol) == Some("FloatingPoint") => {
+                Ok(Sort::Fp(format_of(items.get(2), items.get(3))?))
+            }
             Some("_") if items.get(1).and_then(SExpr::symbol) == Some("BitVec") => {
                 let w = numeral(items.get(2).ok_or("BitVec needs a width")?)?;
                 check_width(w)?;

@@ -83,6 +83,8 @@ fn default_value(sort: Sort) -> Value {
         Sort::Bool => Value::Bool(false),
         Sort::BitVec(w) => Value::Bv(BvVal::zero(w)),
         Sort::Array { value, .. } => Value::Array(Rc::new(ArrayVal::Const(BvVal::zero(value)))),
+        Sort::Fp(f) => Value::Bv(f.zero(false)),
+        Sort::RoundingMode => Value::Bv(BvVal::zero(3)),
     }
 }
 
@@ -229,6 +231,14 @@ impl Model {
                 let aw = addr.width();
                 Value::Bv(terms.rom(rom).read(addr.low_u64(), bytes, endian, aw))
             }
+            Kind::Fp(op) => {
+                let sorts: Vec<Sort> = terms.args(t).iter().map(|&x| terms.sort(x)).collect();
+                let values: Vec<BvVal> = a.iter().map(key_of).collect();
+                let refs: Vec<&BvVal> = values.iter().collect();
+                let sort = terms.sort(t);
+                let v = crate::term::evaluate_fp(op, sort, &sorts, &refs);
+                if sort.is_bool() { Value::Bool(v.is_one()) } else { Value::Bv(v) }
+            }
         }
     }
 }
@@ -318,6 +328,7 @@ pub fn arrays_equal(terms: &Terms, a: &ArrayVal, b: &ArrayVal, index_width: u32)
 fn values_equal(terms: &Terms, a: &Value, b: &Value, sort: Sort) -> bool {
     match (a, b, sort) {
         (Value::Bool(x), Value::Bool(y), _) => x == y,
+        (Value::Bv(x), Value::Bv(y), Sort::Fp(f)) => crate::fp::soft::same(f, x, y),
         (Value::Bv(x), Value::Bv(y), _) => x == y,
         (Value::Array(x), Value::Array(y), Sort::Array { index, .. }) => arrays_equal(terms, x, y, index),
         _ => false,

@@ -787,7 +787,10 @@ impl Solver {
         let mut size: u128 = 1;
         for &x in &program.inputs {
             let w = self.terms.width(x);
-            let d = prepared.domains.get(&x).copied().unwrap_or_else(|| Domain::top(w));
+            let mut d = prepared.domains.get(&x).copied().unwrap_or_else(|| Domain::top(w));
+            if self.terms.sort(x) == Sort::RoundingMode {
+                d = d.meet(Domain { zeros: 0, ones: 0, lo: 0, hi: 4 }.normalize(w), w);
+            }
             let count = d.count(w);
             size = size.checked_mul(count)?;
             if size > self.config.exhaustive_limit {
@@ -1038,6 +1041,8 @@ fn scalar(sort: Sort, v: u64) -> Value {
     match sort {
         Sort::Bool => Value::Bool(v == 1),
         Sort::BitVec(w) => Value::Bv(BvVal::from_u64(v, w)),
+        Sort::Fp(f) => Value::Bv(BvVal::from_u64(v, f.width())),
+        Sort::RoundingMode => Value::Bv(BvVal::from_u64(v, 3)),
         Sort::Array { value, .. } => Value::Bv(BvVal::zero(value)),
     }
 }
@@ -1443,7 +1448,7 @@ fn build_model<S: Sink>(
         }
         let v = match terms.sort(t) {
             Sort::Bool => Value::Bool(assignment.lit_value(blaster.lit(t))),
-            Sort::BitVec(_) => Value::Bv(word_value(blaster, assignment, t)),
+            Sort::BitVec(_) | Sort::Fp(_) | Sort::RoundingMode => Value::Bv(word_value(blaster, assignment, t)),
             Sort::Array { .. } => continue,
         };
         model.vars.insert(t, v);

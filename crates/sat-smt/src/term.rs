@@ -11,6 +11,8 @@
 
 use crate::bv::{BvVal, MAX_WIDTH, mask64};
 use crate::domain::{self, Domain};
+use crate::fp::domain::FpDomain;
+use crate::fp::{Format, FpOp};
 use crate::rom::{Endian, RomId, RomTable};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -25,6 +27,10 @@ impl Term {
     }
 }
 
+mod fp;
+
+pub(crate) use fp::evaluate as evaluate_fp;
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Sort {
     Bool,
@@ -34,16 +40,27 @@ pub enum Sort {
         index: u32,
         value: u32,
     },
+    /// IEEE-754 binary floating point, represented by its interchange encoding.
+    Fp(Format),
+    /// The SMT-LIB2 rounding modes, represented by their 3-bit code.
+    RoundingMode,
 }
 
 impl Sort {
-    /// The width of a bit-vector sort (one for `Bool`, zero for arrays).
+    /// The width of a bit-vector sort (one for `Bool`, zero for arrays), or of the
+    /// representation of a floating-point sort or rounding mode.
     pub fn width(self) -> u32 {
         match self {
             Sort::Bool => 1,
             Sort::BitVec(w) => w,
             Sort::Array { .. } => 0,
+            Sort::Fp(f) => f.width(),
+            Sort::RoundingMode => 3,
         }
+    }
+
+    pub fn is_fp(self) -> bool {
+        matches!(self, Sort::Fp(_))
     }
 
     pub fn is_bool(self) -> bool {
@@ -126,6 +143,8 @@ pub enum Kind {
         bytes: u32,
         endian: Endian,
     },
+    /// A floating-point operator (see [`FpOp`] for its operands).
+    Fp(FpOp),
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +249,12 @@ pub struct Terms {
     /// One-bit `bvand`/`bvor` trees compared with a constant bit, by `(tree, bit)`: the
     /// Boolean form pushes through shared operands like `extracts`.
     bit_eqs: FxMap<(Term, bool), Term>,
+    /// The abstraction of every floating-point node.
+    fp_domains: FxMap<Term, FpDomain>,
+    /// The hidden NaN encoding `fp.to_ieee_bv` gives for NaN, by format.
+    fp_nans: FxMap<Format, Term>,
+    /// Hidden functions of unspecified floating-point results.
+    fp_hidden: FxMap<fp::Hidden, FunId>,
 }
 
 impl Terms {
@@ -270,8 +295,18 @@ impl Terms {
         self.args(t)[i]
     }
 
+    /// The value of a constant: a bit-vector, or the representation of a floating-point
+    /// constant or rounding mode.
     pub fn bv_value(&self, t: Term) -> Option<&BvVal> {
-        match self.kind(t) {
+        self.const_value_of(self.kind(t))
+    }
+
+    pub(crate) fn const_value(&self, t: Term) -> Option<&BvVal> {
+        self.const_value_of(self.kind(t))
+    }
+
+    pub(crate) fn const_value_of(&self, kind: Kind) -> Option<&BvVal> {
+        match kind {
             Kind::Const(i) => Some(&self.consts[i as usize]),
             _ => None,
         }
@@ -356,14 +391,21 @@ impl Terms {
             match sort {
                 Sort::Bool => return self.bool_val(v == 1),
                 Sort::BitVec(w) if w <= 64 => return self.bv_u64(v, w),
-                Sort::BitVec(_) | Sort::Array { .. } => {}
+                Sort::BitVec(_) | Sort::Array { .. } | Sort::Fp(_) | Sort::RoundingMode => {}
             }
         }
+        let fp_domain = match sort {
+            Sort::Fp(f) => Some(crate::fp::domain::node(self, kind, f, args)),
+            Sort::Bool | Sort::BitVec(_) | Sort::Array { .. } | Sort::RoundingMode => None,
+        };
         let id = Term(u32::try_from(self.nodes.len()).expect("term store exceeds 2^32 terms"));
         let start = u32::try_from(self.args.len()).expect("term argument arena exceeds 2^32 entries");
         self.args.extend_from_slice(args);
         self.nodes.push(Node { kind, sort, start, len: args.len() as u32 });
         self.domains.push(dom);
+        if let Some(d) = fp_domain {
+            self.fp_domains.insert(id, d);
+        }
         match self.table.get_mut(&key) {
             None => {
                 self.table.insert(key, Slot::One(id));
@@ -390,7 +432,7 @@ impl Terms {
         let width = match sort {
             Sort::Bool => 1,
             Sort::BitVec(w) if w <= 64 => w,
-            Sort::BitVec(_) | Sort::Array { .. } => return Domain::top(64),
+            Sort::BitVec(_) | Sort::Array { .. } | Sort::Fp(_) | Sort::RoundingMode => return Domain::top(64),
         };
         let d = |i: usize| dom(args[i]);
         let small = |i: usize| self.width(args[i]) <= 64;
@@ -436,7 +478,8 @@ impl Terms {
             | Kind::Store
             | Kind::ConstArray
             | Kind::RomArray { .. }
-            | Kind::Apply(_) => Domain::top(width),
+            | Kind::Apply(_)
+            | Kind::Fp(_) => Domain::top(width),
         }
     }
 
@@ -476,12 +519,17 @@ impl Terms {
 
     pub fn bv(&mut self, value: BvVal) -> Term {
         let width = value.width();
+        self.const_of(value, Sort::BitVec(width))
+    }
+
+    /// The constant of `sort` represented by `value`.
+    fn const_of(&mut self, value: BvVal, sort: Sort) -> Term {
         let next = self.consts.len() as u32;
         let id = *self.const_ids.entry(value.clone()).or_insert(next);
         if id == next {
             self.consts.push(value);
         }
-        self.intern(Kind::Const(id), Sort::BitVec(width), &[])
+        self.intern(Kind::Const(id), sort, &[])
     }
 
     pub fn bv_u64(&mut self, value: u64, width: u32) -> Term {
@@ -500,7 +548,8 @@ impl Terms {
     pub fn declare(&mut self, name: &str, sort: Sort) -> Term {
         match sort {
             Sort::BitVec(w) | Sort::Array { value: w, .. } => assert!((1..=MAX_WIDTH).contains(&w), "width {w}"),
-            Sort::Bool => {}
+            Sort::Fp(f) => assert_eq!(Format::new(f.eb, f.sb), Some(f), "floating-point format {f:?}"),
+            Sort::Bool | Sort::RoundingMode => {}
         }
         if let Sort::Array { index, .. } = sort {
             assert!((1..=64).contains(&index), "array index width {index} outside 1..=64");
@@ -531,6 +580,8 @@ impl Terms {
         id
     }
 
+    /// `f(args)`. Floating-point arguments are canonicalized, so every NaN is one
+    /// argument value.
     pub fn apply(&mut self, f: FunId, args: &[Term]) -> Term {
         let decl = &self.funs[f.0 as usize];
         assert_eq!(decl.domain.len(), args.len(), "arity of {}", decl.name);
@@ -538,7 +589,8 @@ impl Terms {
             assert_eq!(*s, self.sort(a), "argument sort of {}", decl.name);
         }
         let range = decl.range;
-        self.intern(Kind::Apply(f), range, args)
+        let args: Vec<Term> = args.iter().map(|&a| if self.sort(a).is_fp() { self.fp_canon(a) } else { a }).collect();
+        self.intern(Kind::Apply(f), range, &args)
     }
 
     pub fn add_rom(&mut self, table: RomTable) -> RomId {
@@ -711,7 +763,19 @@ impl Terms {
                 self.not(x)
             }
             Sort::BitVec(w) => self.bv_eq(a, b, w),
-            Sort::Array { .. } => {
+            Sort::Fp(f) if self.const_value(a).is_some() && self.const_value(b).is_some() => {
+                let same = crate::fp::soft::same(
+                    f,
+                    self.const_value(a).expect("constant"),
+                    self.const_value(b).expect("constant"),
+                );
+                self.bool_val(same)
+            }
+            Sort::RoundingMode if self.const_value(a).is_some() && self.const_value(b).is_some() => {
+                let same = self.const_value(a) == self.const_value(b);
+                self.bool_val(same)
+            }
+            Sort::Array { .. } | Sort::Fp(_) | Sort::RoundingMode => {
                 let (x, y) = if a <= b { (a, b) } else { (b, a) };
                 self.intern(Kind::Eq, Sort::Bool, &[x, y])
             }
@@ -2145,6 +2209,10 @@ impl Terms {
             }
             Kind::Apply(f) => self.apply(f, a),
             Kind::RomRead { rom, bytes, endian } => self.rom_read(rom, a[0], bytes, endian),
+            Kind::Fp(op) => {
+                let sort = self.sort(t);
+                self.fp_make(op, sort, a)
+            }
         }
     }
 

@@ -1,9 +1,11 @@
-//! Word-level `QF_AUFBV` solving with first-class ROM tables, over the `sat-cdcl` core.
+//! Word-level `QF_AUFBV` and `QF_FP` solving with first-class ROM tables, over the
+//! `sat-cdcl` core.
 //!
-//! - [`Terms`]: hash-consed terms over Bool, bit-vectors (1 to 65,535 bits) and arrays,
-//!   built through simplifying constructors (constant folding with SMT-LIB2 total
-//!   semantics, algebraic identities, known bits and intervals, static read-over-write,
-//!   ROM folding).
+//! - [`Terms`]: hash-consed terms over Bool, bit-vectors (1 to 65,535 bits), arrays,
+//!   IEEE-754 floating point and rounding modes, built through simplifying
+//!   constructors (constant folding with SMT-LIB2 total semantics, algebraic
+//!   identities, known bits and intervals, static read-over-write, ROM folding, an exact
+//!   soft-float evaluator and a domain of special values: see [`fp`]).
 //! - [`Solver`]: assertions, scopes and assumptions; an exhaustive word-level fast path
 //!   ([`WordEvaluator`]); gate-level bit-blasting into `sat-cdcl` with lazy arrays,
 //!   extensionality, uninterpreted functions and ROM tables; validated models.
@@ -17,6 +19,7 @@
 mod blast;
 pub mod bv;
 pub mod domain;
+pub mod fp;
 mod model;
 mod rom;
 pub mod smtlib;
@@ -27,6 +30,7 @@ pub mod word_eval;
 
 pub use bv::{BvVal, MAX_WIDTH};
 pub use domain::Domain;
+pub use fp::{Format, FpOp, Rounded, RoundingMode};
 pub use model::{ArrayModel, ArrayVal, Model, Value};
 pub use rom::{Endian, RomId, RomTable};
 pub use solver::{CertifiedCnf, Config, Reason, SolveResult, Solver, Stats, UnsatCert};
