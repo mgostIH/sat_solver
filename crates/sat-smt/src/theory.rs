@@ -86,8 +86,9 @@ const PAIR_WORK_FLOOR: u64 = 1 << 24;
 ///
 /// Some inputs still make the lookups scan many candidates that are then rejected:
 /// deciding whether any pair is compatible is orthogonal-vectors-hard. So each argument
-/// inspected takes one unit from `budget`, each emitted pair takes `arity + 1` (its
-/// lemma compares every argument), and running out is a [`GateLimit`].
+/// inspected takes one unit from `budget`, each emitted pair takes one per argument and
+/// per bit its lemma compares (arguments and results), and running out is a
+/// [`GateLimit`].
 fn compatible_pairs(
     terms: &Terms,
     apps: &[Term],
@@ -95,6 +96,8 @@ fn compatible_pairs(
     budget: &mut u64,
 ) -> Result<(), GateLimit> {
     let arity = terms.args(apps[0]).len();
+    let bits = |t: Term| terms.width(t) as usize + 1;
+    let pair_cost = bits(apps[0]) + terms.args(apps[0]).iter().map(|&a| bits(a)).sum::<usize>();
     let mut work = vec![(apps.to_vec(), (0..arity).collect::<Vec<usize>>())];
     while let Some((set, mut rest)) = work.pop() {
         if set.len() < 2 {
@@ -103,7 +106,7 @@ fn compatible_pairs(
         charge(budget, set.len() * (rest.len() + 1))?;
         let symbolic_at = |k: usize| set.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count();
         let Some(at) = (0..rest.len()).min_by_key(|&i| symbolic_at(rest[i])) else {
-            charge(budget, (set.len() * (set.len() - 1) / 2).saturating_mul(arity + 1))?;
+            charge(budget, (set.len() * (set.len() - 1) / 2).saturating_mul(pair_cost))?;
             for (x, &a) in set.iter().enumerate() {
                 out.extend(set[x + 1..].iter().map(|&b| (a, b)));
             }
@@ -131,13 +134,13 @@ fn compatible_pairs(
                 }
                 match best {
                     None => {
-                        charge(budget, open.len().saturating_mul(arity + 1))?;
+                        charge(budget, open.len().saturating_mul(pair_cost))?;
                         out.extend(open.iter().map(|&a| (a, b)));
                     }
                     Some((same, symbolic)) => {
                         for &a in same.iter().chain(symbolic) {
                             if agree(terms, a, b, &rest, budget)? {
-                                charge(budget, arity + 1)?;
+                                charge(budget, pair_cost)?;
                                 out.push((a, b));
                             }
                         }

@@ -671,3 +671,20 @@ fn certified_lemmas_compare_arguments_without_rewriting() {
     s.certified_cnf(1 << 22).expect("eager encoding");
     assert!(s.len() - before < 64 * n as usize, "linear lemma terms");
 }
+
+/// Review regression: each emitted pair was charged per argument, but encoding its
+/// lemma walks every bit of the compared words, so wide arguments that differ in one
+/// bit cost pairs × width work inside the budget.
+#[test]
+fn certified_joins_meter_compared_bits() {
+    let (n, width) = (2_048, 1_024);
+    let mut s = Solver::new();
+    let f = s.declare_fun("f", &[Sort::BitVec(width)], Sort::Bool);
+    for i in 0..n {
+        let b = s.declare_bv(&format!("b{i}"), 1);
+        let x = s.zext(b, width - 1);
+        let app = s.apply(f, &[x]);
+        s.assert(app);
+    }
+    assert_eq!(s.certified_cnf(1 << 22).err(), Some(Reason::GateLimit));
+}
