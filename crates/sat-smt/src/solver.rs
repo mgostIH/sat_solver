@@ -519,55 +519,105 @@ impl Solver {
         Ok(Prepared { roots, domains, evaluate, recover })
     }
 
-    /// Definitions `x = t` of declared bit-vector constants by non-constant terms, with
-    /// `x` not occurring in `t` once the earlier definitions are applied: every other root
-    /// uses `t` for `x`, so circuits built on `x` and on `t` share their gates. Each
-    /// definition stays a root (it constrains `x`'s model value). Equisatisfiable: the
-    /// definitions hold. (Constant values are the domains' job.) A new definition
-    /// rewrites the earlier values that mention its constant; at most `MAX_DEFINITIONS`
-    /// are taken, later ones stay plain conjuncts.
+    /// Definitions `x = t` of declared bit-vector constants by non-constant terms: every
+    /// other root uses `t` (with the other definitions applied) for `x`, so circuits built
+    /// on `x` and on `t` share their gates. Each definition stays a root (it constrains
+    /// `x`'s model value). Equisatisfiable: the definitions hold. (Constant values are the
+    /// domains' job.) The first definition of each constant is a candidate (at most
+    /// `MAX_DEFINITIONS`); candidates are taken in order unless their values would
+    /// mention their own constant through the taken ones, then resolved dependencies
+    /// first, so each value is walked twice whatever the number of definitions.
     fn substitute_definitions(&mut self, rest: Vec<Term>) -> Vec<Term> {
         const MAX_DEFINITIONS: usize = 256;
         let rest = self.conjuncts(&rest);
-        // Fully resolved: no value mentions a defined constant.
-        let mut map: FxMap<Term, Term> = FxMap::default();
-        // For each constant, the defined constants whose values mention it.
-        let mut users: FxMap<Term, Vec<Term>> = FxMap::default();
+        let mut candidates: Vec<(Term, Term, Term)> = Vec::new();
+        let mut index: FxMap<Term, usize> = FxMap::default();
         let mut others = Vec::with_capacity(rest.len());
-        let mut definitions = Vec::new();
         for c in rest {
-            let found = if map.len() < MAX_DEFINITIONS { self.definition(c, &map) } else { None };
-            let Some((x, t, mentioned)) = found else {
-                others.push(c);
-                continue;
-            };
-            if let Some(dependents) = users.remove(&x) {
-                let only: FxMap<Term, Term> = [(x, t)].into_iter().collect();
-                let values: Vec<Term> = dependents.iter().map(|y| map[y]).collect();
-                for (&y, value) in dependents.iter().zip(self.terms.substitute(&values, &only)) {
-                    map.insert(y, value);
-                    for &v in &mentioned {
-                        users.entry(v).or_default().push(y);
-                    }
+            match self.definition(c, &index) {
+                Some((x, t)) if candidates.len() < MAX_DEFINITIONS => {
+                    index.insert(x, candidates.len());
+                    candidates.push((x, t, c));
                 }
+                Some(_) | None => others.push(c),
             }
-            for &v in &mentioned {
-                users.entry(v).or_default().push(x);
-            }
-            map.insert(x, t);
-            definitions.push(c);
         }
-        if map.is_empty() {
+        if candidates.is_empty() {
             return others;
         }
-        let mut out = definitions;
-        out.extend(self.terms.substitute(&others, &map));
+        // The candidates each value mentions; one mentioning its own constant is out.
+        let mut deps = vec![Vec::new(); candidates.len()];
+        let mut viable = vec![true; candidates.len()];
+        for (i, &(x, t, _)) in candidates.iter().enumerate() {
+            let mut stack = vec![t];
+            let mut seen: FxMap<Term, ()> = FxMap::default();
+            while let Some(u) = stack.pop() {
+                if seen.insert(u, ()).is_some() {
+                    continue;
+                }
+                if u == x {
+                    viable[i] = false;
+                }
+                if let Some(&j) = index.get(&u) {
+                    deps[i].push(j);
+                }
+                stack.extend_from_slice(self.terms.args(u));
+            }
+        }
+        // Take candidates in order unless one closes a cycle through the taken ones.
+        let mut taken = vec![false; candidates.len()];
+        for i in 0..candidates.len() {
+            if !viable[i] {
+                continue;
+            }
+            taken[i] = true;
+            let mut seen = vec![false; candidates.len()];
+            let mut stack = deps[i].clone();
+            while let Some(j) = stack.pop() {
+                if !taken[j] || std::mem::replace(&mut seen[j], true) {
+                    continue;
+                }
+                if j == i {
+                    taken[i] = false;
+                    break;
+                }
+                stack.extend_from_slice(&deps[j]);
+            }
+        }
+        // Resolve the taken definitions, each after the ones its value mentions.
+        let mut resolved: FxMap<Term, Term> = FxMap::default();
+        let mut done = vec![false; candidates.len()];
+        for root in 0..candidates.len() {
+            if !taken[root] || done[root] {
+                continue;
+            }
+            let mut stack = vec![(root, false)];
+            while let Some((i, ready)) = stack.pop() {
+                if done[i] {
+                    continue;
+                }
+                if ready {
+                    done[i] = true;
+                    let (x, t, _) = candidates[i];
+                    let value = if resolved.is_empty() { t } else { self.terms.substitute(&[t], &resolved)[0] };
+                    resolved.insert(x, value);
+                    continue;
+                }
+                stack.push((i, true));
+                stack.extend(deps[i].iter().filter(|&&j| taken[j] && !done[j]).map(|&j| (j, false)));
+            }
+        }
+        let mut out = Vec::with_capacity(candidates.len() + others.len());
+        for (i, &(_, _, c)) in candidates.iter().enumerate() {
+            if taken[i] { out.push(c) } else { others.push(c) }
+        }
+        out.extend(self.terms.substitute(&others, &resolved));
         out
     }
 
-    /// `c` as a definition `(x, t, constants of t)` of an undefined bit-vector constant
-    /// `x`, with the definitions in `map` applied to `t` and `x` not occurring in it.
-    fn definition(&mut self, c: Term, map: &FxMap<Term, Term>) -> Option<(Term, Term, Vec<Term>)> {
+    /// `c` as a definition `(x, t)` of a bit-vector constant `x` without a candidate
+    /// definition in `index`, by a non-constant term `t`.
+    fn definition(&self, c: Term, index: &FxMap<Term, usize>) -> Option<(Term, Term)> {
         if self.terms.kind(c) != Kind::Eq {
             return None;
         }
@@ -575,7 +625,7 @@ impl Solver {
         if !self.terms.sort(a).is_bv() {
             return None;
         }
-        let is_var = |t: Term| matches!(self.terms.kind(t), Kind::Var(_)) && !map.contains_key(&t);
+        let is_var = |t: Term| matches!(self.terms.kind(t), Kind::Var(_)) && !index.contains_key(&t);
         let (x, t) = if is_var(a) {
             (a, b)
         } else if is_var(b) {
@@ -583,25 +633,7 @@ impl Solver {
         } else {
             return None;
         };
-        let t = if map.is_empty() { t } else { self.terms.substitute(&[t], map)[0] };
-        if matches!(self.terms.kind(t), Kind::Const(_)) {
-            return None;
-        }
-        let mut stack = vec![t];
-        let mut seen: FxMap<Term, ()> = FxMap::default();
-        let mut mentioned = Vec::new();
-        while let Some(u) = stack.pop() {
-            if u == x {
-                return None;
-            }
-            if seen.insert(u, ()).is_none() {
-                if matches!(self.terms.kind(u), Kind::Var(_)) {
-                    mentioned.push(u);
-                }
-                stack.extend_from_slice(self.terms.args(u));
-            }
-        }
-        Some((x, t, mentioned))
+        (!matches!(self.terms.kind(t), Kind::Const(_))).then_some((x, t))
     }
 
     /// Domains of every term below `roots` given the constants' domains.

@@ -177,3 +177,64 @@ fn aliases_do_not_rewrite_unrelated_definitions() {
     let prepared = started.elapsed();
     assert!(prepared < built * 10, "preparation {prepared:?} vs building {built:?}");
 }
+
+/// Review regression: dependents were recorded once per dependency path, which grows
+/// like the Fibonacci numbers along `x_i = f(x_{i+1}, x_{i+2})`.
+#[test]
+fn shared_dependencies_are_recorded_once() {
+    let mut s = solver();
+    let out = s.declare_bv("out", 8);
+    let xs: Vec<Term> = (0..38).map(|i| s.declare_bv(&format!("x{i}"), 8)).collect();
+    let f = s.declare_fun("f", &[sat_smt::Sort::BitVec(8), sat_smt::Sort::BitVec(8)], sat_smt::Sort::BitVec(8));
+    let first = s.eq(out, xs[0]);
+    s.assert(first);
+    for i in 0..36 {
+        let value = s.apply(f, &[xs[i + 1], xs[i + 2]]);
+        let def = s.eq(xs[i], value);
+        s.assert(def);
+    }
+    let started = std::time::Instant::now();
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+}
+
+/// Review regression: a value that lost a branch when an earlier definition folded it
+/// stayed listed under the branch's constants, so their aliases rewrote it again.
+#[test]
+fn folded_branches_do_not_attract_rewrites() {
+    let mut s = solver();
+    let built = std::time::Instant::now();
+    let [out, x, y] = ["out", "x", "y"].map(|n| s.declare_bv(n, 32));
+    let mut long = s.declare_bv("l0", 32);
+    for i in 1..200_000 {
+        let p = s.declare_bool(&format!("p{i}"));
+        let c = s.declare_bv(&format!("l{i}"), 32);
+        long = s.ite(p, long, c);
+    }
+    let branch: Vec<Term> = (0..254).map(|i| s.declare_bv(&format!("a{i}"), 32)).collect();
+    let mut other = branch[0];
+    for &a in &branch[1..] {
+        other = s.bvadd(other, a);
+    }
+    let (nx, ny) = (s.bvnot(x), s.bvnot(y));
+    let same = s.eq(nx, ny);
+    let value = s.ite(same, long, other);
+    let def = s.eq(out, value);
+    s.assert(def);
+    let alias = s.eq(x, y);
+    s.assert(alias);
+    for (i, &a) in branch.iter().enumerate() {
+        let fresh = s.declare_bv(&format!("b{i}"), 32);
+        let same = s.eq(a, fresh);
+        s.assert(same);
+    }
+    // Decided in preparation: out = long, then out differs from long.
+    let differ = s.eq(out, long);
+    let differ = s.not(differ);
+    s.assert(differ);
+    let built = built.elapsed();
+    let started = std::time::Instant::now();
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+    let prepared = started.elapsed();
+    assert!(prepared < built * 10, "preparation {prepared:?} vs building {built:?}");
+}
