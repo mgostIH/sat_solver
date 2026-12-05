@@ -593,14 +593,14 @@ fn certified_joins_look_up_symbolic_parts() {
 }
 
 /// Review regression: the certified join emitted every compatible pair, and a lemma term
-/// for each, before any was blasted, so a compact input whose lemmas could never fit
-/// the gate limit still took quadratic time and memory to report it.
+/// for each, before any was blasted, so a compact input whose pairs exceed any work
+/// allowance still took quadratic time and memory to report it.
 #[test]
-fn certified_joins_stop_at_the_gate_budget() {
+fn certified_joins_stop_at_their_work_allowance() {
     let mut s = Solver::with_config(Config { gate_limit: 100_000, ..Config::default() });
     let f = s.declare_fun("f", &[Sort::BitVec(8)], Sort::BitVec(8));
     let zero = s.bv_u64(0, 8);
-    let n = 2_048;
+    let n = 8_192;
     for i in 0..n {
         let x = s.declare_bv(&format!("x{i}"), 8);
         let app = s.apply(f, &[x]);
@@ -609,5 +609,38 @@ fn certified_joins_stop_at_the_gate_budget() {
     }
     let before = s.len();
     assert_eq!(s.certified_cnf(1 << 22).err(), Some(Reason::GateLimit));
-    assert!(s.len() - before < 64 * n, "no lemma terms for 2,096,128 pairs");
+    assert!(s.len() - before < 64 * n, "no lemma terms for 33,550,336 pairs");
+}
+
+/// Review regression: the join's work came out of the gates left after blasting and
+/// ran again on every saturation pass, so a later pass rediscovering an encoded pair
+/// reported a gate limit the encoding never reached.
+#[test]
+fn certified_joins_meter_apart_from_gates() {
+    let mut s = Solver::with_config(Config { gate_limit: 7, ..Config::default() });
+    let f = s.declare_fun("f", &[Sort::Bool], Sort::Bool);
+    for name in ["x", "y"] {
+        let x = s.declare_bool(name);
+        let app = s.apply(f, &[x]);
+        s.assert(app);
+    }
+    s.certified_cnf(1 << 22).expect("the only lemma takes three gates");
+}
+
+/// Review regression: each emitted pair's lemma compares every argument position, and
+/// that work went unmetered, so applications sharing most of their arguments cost
+/// pairs × arity work inside the budget.
+#[test]
+fn certified_joins_meter_lemma_construction() {
+    let (n, arity) = (4_096u64, 64);
+    let mut s = Solver::with_config(Config { gate_limit: 2 * n * n, ..Config::default() });
+    let f = s.declare_fun("f", &vec![Sort::Bool; arity], Sort::Bool);
+    let shared: Vec<_> = (1..arity).map(|k| s.declare_bool(&format!("s{k}"))).collect();
+    for i in 0..n {
+        let mut args = shared.clone();
+        args.push(s.declare_bool(&format!("x{i}")));
+        let app = s.apply(f, &args);
+        s.assert(app);
+    }
+    assert_eq!(s.certified_cnf(1 << 22).err(), Some(Reason::GateLimit));
 }

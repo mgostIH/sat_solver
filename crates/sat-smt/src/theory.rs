@@ -55,12 +55,16 @@ fn split(terms: &Terms, set: &[Term], k: usize) -> Split {
 }
 
 /// Whether `a` and `b` have no position among `positions` where both arguments are
-/// distinct constants.
-fn agree(terms: &Terms, a: Term, b: Term, positions: &[usize]) -> bool {
-    positions.iter().all(|&k| {
+/// distinct constants. Each position inspected takes one unit from `budget`.
+fn agree(terms: &Terms, a: Term, b: Term, positions: &[usize], budget: &mut u64) -> Result<bool, GateLimit> {
+    let mut inspected = 0;
+    let all = positions.iter().all(|&k| {
+        inspected += 1;
         let (p, q) = (terms.arg(a, k), terms.arg(b, k));
         p == q || !is_constant(terms, p) || !is_constant(terms, q)
-    })
+    });
+    charge(budget, inspected)?;
+    Ok(all)
 }
 
 /// Takes `n` units of work from `budget`.
@@ -68,6 +72,10 @@ fn charge(budget: &mut u64, n: usize) -> Result<(), GateLimit> {
     *budget = budget.checked_sub(n as u64).ok_or(GateLimit)?;
     Ok(())
 }
+
+/// Least work the certified Ackermann join may spend per run; the allowance is the gate
+/// limit when that is larger.
+const PAIR_WORK_FLOOR: u64 = 1 << 24;
 
 /// Appends to `out` every pair of `apps` (applications of one function) with no position
 /// where both arguments are distinct constants. Each set is split at the remaining
@@ -77,11 +85,9 @@ fn charge(budget: &mut u64, n: usize) -> Result<(), GateLimit> {
 /// positions, starting from its most selective one.
 ///
 /// Some inputs still make the lookups scan many candidates that are then rejected:
-/// deciding whether any pair is compatible is orthogonal-vectors-hard. So every
-/// argument inspected, candidate checked and pair emitted takes one unit from `budget`,
-/// and running out is a [`GateLimit`]. Each emitted pair costs its lemma at least one
-/// gate, so pairs alone never exhaust a budget of remaining gates that encoding them
-/// would not.
+/// deciding whether any pair is compatible is orthogonal-vectors-hard. So each argument
+/// inspected takes one unit from `budget`, each emitted pair takes `arity + 1` (its
+/// lemma compares every argument), and running out is a [`GateLimit`].
 fn compatible_pairs(
     terms: &Terms,
     apps: &[Term],
@@ -97,7 +103,7 @@ fn compatible_pairs(
         charge(budget, set.len() * (rest.len() + 1))?;
         let symbolic_at = |k: usize| set.iter().filter(|&&a| !is_constant(terms, terms.arg(a, k))).count();
         let Some(at) = (0..rest.len()).min_by_key(|&i| symbolic_at(rest[i])) else {
-            charge(budget, set.len() * (set.len() - 1) / 2)?;
+            charge(budget, (set.len() * (set.len() - 1) / 2).saturating_mul(arity + 1))?;
             for (x, &a) in set.iter().enumerate() {
                 out.extend(set[x + 1..].iter().map(|&b| (a, b)));
             }
@@ -125,13 +131,16 @@ fn compatible_pairs(
                 }
                 match best {
                     None => {
-                        charge(budget, open.len())?;
+                        charge(budget, open.len().saturating_mul(arity + 1))?;
                         out.extend(open.iter().map(|&a| (a, b)));
                     }
                     Some((same, symbolic)) => {
-                        charge(budget, same.len() + symbolic.len())?;
-                        let partners = same.iter().chain(symbolic).filter(|&&a| agree(terms, a, b, &rest));
-                        out.extend(partners.map(|&a| (a, b)));
+                        for &a in same.iter().chain(symbolic) {
+                            if agree(terms, a, b, &rest, budget)? {
+                                charge(budget, arity + 1)?;
+                                out.push((a, b));
+                            }
+                        }
                     }
                 }
             }
@@ -234,6 +243,9 @@ pub(crate) struct Theory {
     pub stats: TheoryStats,
     pub rom_group_after: u32,
     pub rom_group_domain: u64,
+    /// How many of the blaster's applications the last certified Ackermann join paired:
+    /// a saturation pass that blasted no new application has no new pair to find.
+    paired_applies: usize,
 }
 
 /// One instantiated lemma: the Boolean term to assert.
@@ -611,8 +623,8 @@ impl Theory {
     /// the lazy procedure could ever need, for the terms blasted so far. Repeat until
     /// no new lemma appears. Fails with [`Reason::Incomplete`] when a ROM read's address
     /// domain exceeds `rom_limit` values (no bounded eager encoding exists), and with
-    /// [`Reason::GateLimit`] when finding the Ackermann pairs takes more work than
-    /// `blaster` has gates left.
+    /// [`Reason::GateLimit`] when finding the Ackermann pairs takes more work than the
+    /// gate limit (or [`PAIR_WORK_FLOOR`], if larger) allows.
     pub fn saturate<S: Sink>(
         &mut self,
         terms: &mut Terms,
@@ -689,23 +701,28 @@ impl Theory {
         // Ackermann, pairwise per function. Interned constants (FP ones NaN-canonical) are
         // distinct values, so two applications with distinct constants at one argument
         // position cannot be congruent: only the other pairs get a congruence lemma.
-        let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
-        for &app in &blaster.applies {
-            if let Kind::Apply(f) = terms.kind(app) {
-                by_fun.entry(f).or_default().push(app);
+        if blaster.applies.len() > self.paired_applies {
+            let mut by_fun: BTreeMap<crate::term::FunId, Vec<Term>> = BTreeMap::new();
+            for &app in &blaster.applies {
+                if let Kind::Apply(f) = terms.kind(app) {
+                    by_fun.entry(f).or_default().push(app);
+                }
             }
-        }
-        let (mut pairs, mut budget) = (Vec::new(), blaster.gate_limit.saturating_sub(blaster.gate_count));
-        for apps in by_fun.values() {
-            compatible_pairs(terms, apps, &mut pairs, &mut budget).map_err(|GateLimit| Reason::GateLimit)?;
-        }
-        for (a1, a2) in pairs {
-            let args: Vec<(Term, Term)> = terms.args(a1).iter().copied().zip(terms.args(a2).iter().copied()).collect();
-            let eqs: Vec<Term> = args.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
-            let premise = terms.and(&eqs);
-            let conclusion = terms.eq(a1, a2);
-            let lemma = terms.implies(premise, conclusion);
-            self.stats.ackermann_lemmas += u64::from(self.push(&mut out, lemma, terms));
+            let (mut pairs, mut budget) = (Vec::new(), blaster.gate_limit.max(PAIR_WORK_FLOOR));
+            for apps in by_fun.values() {
+                compatible_pairs(terms, apps, &mut pairs, &mut budget).map_err(|GateLimit| Reason::GateLimit)?;
+            }
+            for (a1, a2) in pairs {
+                let (args1, args2) = (terms.args(a1), terms.args(a2));
+                let differ: Vec<(Term, Term)> =
+                    args1.iter().copied().zip(args2.iter().copied()).filter(|(p, q)| p != q).collect();
+                let eqs: Vec<Term> = differ.into_iter().map(|(p, q)| terms.eq(p, q)).collect();
+                let premise = terms.and(&eqs);
+                let conclusion = terms.eq(a1, a2);
+                let lemma = terms.implies(premise, conclusion);
+                self.stats.ackermann_lemmas += u64::from(self.push(&mut out, lemma, terms));
+            }
+            self.paired_applies = blaster.applies.len();
         }
         // ROM reads: the whole address domain grouped by value, or, for a larger domain,
         // the addresses whose bytes touch the table (all other addresses read zero).
