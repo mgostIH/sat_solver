@@ -186,6 +186,10 @@ const ROM_SCAN_LIMIT: u64 = 4096;
 /// (see `Terms::lift2`).
 const LIFT_LEAVES: usize = 16;
 
+/// Most non-constant factors a product is flattened and sorted over (see
+/// `Terms::bvmul`); longer products keep their two operands.
+const MUL_FACTORS: usize = 8;
+
 /// The term store and builder.
 #[derive(Default)]
 pub struct Terms {
@@ -294,6 +298,15 @@ impl Terms {
             h.write_u32(a.0);
         }
         h.finish()
+    }
+
+    /// The interned node `kind(args)`, if one exists (never creates it).
+    pub(crate) fn find(&self, kind: Kind, args: &[Term]) -> Option<Term> {
+        let candidates: &[Term] = match self.table.get(&Terms::hash_key(&kind, args))? {
+            Slot::One(t) => std::slice::from_ref(t),
+            Slot::Many(v) => v,
+        };
+        candidates.iter().copied().find(|&t| self.nodes[t.index()].kind == kind && self.args(t) == args)
     }
 
     fn intern(&mut self, kind: Kind, sort: Sort, args: &[Term]) -> Term {
@@ -1048,6 +1061,12 @@ impl Terms {
         (t, BvVal::zero(self.width(t)))
     }
 
+    /// The product in a canonical form: constant factors fold into one constant
+    /// operand (second) and negations into one outer `bvneg`; an operand with known
+    /// low zero bits (`h ++ 0`) multiplies only the other operand's low bits; up to
+    /// [`MUL_FACTORS`] non-constant factors are flattened into a left-deep chain sorted
+    /// by term id, so association and order do not matter: `(a * b) * c` and
+    /// `a * (c * b)` meet, and so do `(a << k) * b` and `(a * b) << k`.
     pub fn bvmul(&mut self, a: Term, b: Term) -> Term {
         let w = self.expect_same_bv(a, b);
         if let Some(t) = self.fold2(a, b, BvVal::mul) {
@@ -1067,8 +1086,80 @@ impl Terms {
             if c.is_ones() {
                 return self.bvneg(a);
             }
+            // (x * c1) * c = x * (c1 * c) and -x * c = x * -c.
+            if self.kind(a) == Kind::BvMul
+                && let Some(c1) = self.konst(self.arg(a, 1))
+            {
+                let x = self.arg(a, 0);
+                let k = self.bv(c1.mul(&c));
+                return self.bvmul(x, k);
+            }
+            if self.kind(a) == Kind::BvNeg {
+                let x = self.arg(a, 0);
+                let k = self.bv(c.neg());
+                return self.bvmul(x, k);
+            }
+        } else {
+            for (p, q) in [(a, b), (b, a)] {
+                // -x * y = -(x * y).
+                if self.kind(p) == Kind::BvNeg {
+                    let x = self.arg(p, 0);
+                    let inner = self.bvmul(x, q);
+                    return self.bvneg(inner);
+                }
+                // (x * c) * y = (x * y) * c.
+                if self.kind(p) == Kind::BvMul
+                    && let Some(c) = self.konst(self.arg(p, 1))
+                {
+                    let x = self.arg(p, 0);
+                    let inner = self.bvmul(x, q);
+                    let k = self.bv(c);
+                    return self.bvmul(inner, k);
+                }
+            }
+        }
+        // (h ++ 0_k) * y = (h * y[w-k-1:0]) ++ 0_k.
+        for (p, q) in [(a, b), (b, a)] {
+            if self.kind(p) == Kind::Concat && self.konst(self.arg(p, 1)).is_some_and(|z| z.is_zero()) {
+                let (h, zeros) = (self.arg(p, 0), self.arg(p, 1));
+                let low = self.extract(q, w - self.width(zeros) - 1, 0);
+                let product = self.bvmul(h, low);
+                return self.concat(product, zeros);
+            }
+        }
+        if self.konst(b).is_none() {
+            let mut factors = Vec::new();
+            if self.mul_factors(a, &mut factors) && self.mul_factors(b, &mut factors) && factors.len() > 2 {
+                factors.sort_unstable();
+                let mut acc = factors[0];
+                for &f in &factors[1..] {
+                    acc = if self.bv_value(acc).is_some() {
+                        self.bvmul(acc, f)
+                    } else {
+                        self.intern(Kind::BvMul, Sort::BitVec(w), &[acc, f])
+                    };
+                }
+                return acc;
+            }
         }
         self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b])
+    }
+
+    /// Appends the non-constant factors of the product chain `t` (or `t` itself) to
+    /// `out`; false once more than [`MUL_FACTORS`] are collected.
+    fn mul_factors(&self, t: Term, out: &mut Vec<Term>) -> bool {
+        let mut stack = vec![t];
+        while let Some(u) = stack.pop() {
+            if self.kind(u) == Kind::BvMul && self.bv_value(self.arg(u, 1)).is_none() {
+                stack.extend_from_slice(self.args(u));
+            } else {
+                out.push(u);
+            }
+            if out.len() + stack.len() > MUL_FACTORS {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the sign bit of `t` is known to be zero.

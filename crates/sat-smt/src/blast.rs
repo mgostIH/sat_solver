@@ -106,10 +106,14 @@ pub(crate) struct Blaster<S> {
     /// through their absolute values) on equal operands share one divider.
     divs: FxMap<WordPair, WordPair>,
     /// Division terms at least this wide with a non-constant divisor get fresh result
-    /// bits; [`Blaster::refine_division`] adds the divider when a model contradicts them.
+    /// bits; [`Blaster::refine_lazy`] adds the divider when a model contradicts them.
     pub lazy_div_width: usize,
-    /// Division terms with fresh result bits whose divider is not encoded yet.
-    pub lazy_divs: Vec<Term>,
+    /// Multiplications at least this wide with two non-constant operands get fresh
+    /// result bits; [`Blaster::refine_lazy`] adds the multiplier on demand.
+    pub lazy_mul_width: usize,
+    /// Division, remainder and multiplication terms with fresh result bits whose
+    /// circuit is not encoded yet.
+    pub lazy: Vec<Term>,
 }
 
 impl<S: Sink> Blaster<S> {
@@ -135,7 +139,8 @@ impl<S: Sink> Blaster<S> {
             rom_inline_limit,
             divs: FxMap::default(),
             lazy_div_width: usize::MAX,
-            lazy_divs: Vec::new(),
+            lazy_mul_width: usize::MAX,
+            lazy: Vec::new(),
         }
     }
 
@@ -585,16 +590,19 @@ impl<S: Sink> Blaster<S> {
         }
     }
 
-    /// Constrains the fresh bits of the lazy division term `t` to its divider.
-    pub fn refine_division(&mut self, terms: &Terms, t: Term) -> Result<(), GateLimit> {
+    /// Constrains the fresh bits of the lazy term `t` to its divider or multiplier.
+    pub fn refine_lazy(&mut self, terms: &Terms, t: Term) -> Result<(), GateLimit> {
         let args = terms.args(t);
         let (x, y) = (self.word(args[0]), self.word(args[1]));
-        let exact = self.divide(terms.kind(t), &x, &y);
+        let exact = match terms.kind(t) {
+            Kind::BvMul => self.mul(&x, &y),
+            kind => self.divide(kind, &x, &y),
+        };
         for (f, e) in self.word(t).into_iter().zip(exact) {
             self.sink.add_clause(&[!f, e]);
             self.sink.add_clause(&[f, !e]);
         }
-        self.lazy_divs.retain(|&u| u != t);
+        self.lazy.retain(|&u| u != t);
         if self.gate_count > self.gate_limit { Err(GateLimit) } else { Ok(()) }
     }
 
@@ -773,12 +781,18 @@ impl<S: Sink> Blaster<S> {
             }
             Kind::BvMul => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
-                self.mul(&x, &y)
+                let symbolic = |v: &[Lit]| v.iter().any(|&l| self.as_const(l).is_none());
+                if w >= self.lazy_mul_width && symbolic(&x) && symbolic(&y) {
+                    self.lazy.push(t);
+                    (0..w).map(|_| self.fresh()).collect()
+                } else {
+                    self.mul(&x, &y)
+                }
             }
             Kind::BvUdiv | Kind::BvUrem | Kind::BvSdiv | Kind::BvSrem | Kind::BvSmod => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
                 if w >= self.lazy_div_width && y.iter().any(|&l| self.as_const(l).is_none()) {
-                    self.lazy_divs.push(t);
+                    self.lazy.push(t);
                     (0..w).map(|_| self.fresh()).collect()
                 } else {
                     self.divide(terms.kind(t), &x, &y)

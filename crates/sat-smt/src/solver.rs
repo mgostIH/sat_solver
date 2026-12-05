@@ -42,10 +42,19 @@ pub struct Config {
     /// variables (models are reconstructed).
     pub eliminate_unconstrained: bool,
     /// Division and remainder terms at least this wide with a non-constant divisor start
-    /// as fresh bits in the incremental engine: congruent pairs get lemmas and the
-    /// divider is encoded only once a candidate model contradicts the term. The
-    /// certified CNF always encodes dividers eagerly. `u32::MAX` disables it.
+    /// as fresh bits in the incremental engine: congruent pairs get lemmas, then valid
+    /// division facts the candidate model violates (`d != 0 => a % d < d`, the
+    /// zero-, one- and minus-one-divisor results, remainder signs and magnitudes, the
+    /// Euclidean identity), and the divider is encoded only once a candidate model
+    /// satisfies those and still contradicts the term. The certified CNF always encodes
+    /// dividers eagerly. `u32::MAX` disables it.
     pub lazy_division_width: u32,
+    /// Multiplications at least this wide with two non-constant operands start as
+    /// fresh bits in the incremental engine: congruent pairs (operands equal in either
+    /// order) get lemmas first, and the multiplier is encoded once a candidate model
+    /// contradicts the term. The certified CNF always encodes multipliers eagerly.
+    /// `u32::MAX` disables it.
+    pub lazy_mul_width: u32,
     /// Configuration of the CDCL core.
     pub cdcl: sat_cdcl::Config,
 }
@@ -61,7 +70,8 @@ impl Default for Config {
             rom_group_after: 32,
             rom_group_domain: 512,
             eliminate_unconstrained: true,
-            lazy_division_width: 32,
+            lazy_division_width: 8,
+            lazy_mul_width: 32,
             cdcl: sat_cdcl::Config::default(),
         }
     }
@@ -140,14 +150,22 @@ pub struct Stats {
     pub div_refinements: u64,
     /// Congruence lemmas between lazy division terms.
     pub div_congruence_lemmas: u64,
+    /// Division facts added for lazy division terms a candidate model contradicted.
+    pub div_axiom_lemmas: u64,
+    /// Lazy multiplications whose multiplier was encoded after a contradicting model.
+    pub mul_refinements: u64,
+    /// Congruence lemmas between lazy multiplications.
+    pub mul_congruence_lemmas: u64,
     pub theory: TheoryStats,
 }
 
 struct Engine {
     blaster: Blaster<CdclSink>,
     theory: Theory,
-    /// Lazy division pairs that already have a congruence lemma (see [`refine_divisions`]).
+    /// Lazy term pairs that already have a congruence lemma (see [`refine_lazy`]).
     congruent: FxMap<(Term, Term), ()>,
+    /// Division facts already added (see [`division_axioms`]).
+    axioms: FxMap<Term, ()>,
 }
 
 /// One eliminated variable: `var` is recovered from the fresh `fresh` and the model.
@@ -684,10 +702,12 @@ impl Solver {
                 config.rom_inline_limit,
             );
             blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
+            blaster.lazy_mul_width = usize::try_from(config.lazy_mul_width).unwrap_or(usize::MAX);
             Engine {
                 blaster,
                 theory: Theory::new(config.rom_group_after, config.rom_group_domain),
                 congruent: FxMap::default(),
+                axioms: FxMap::default(),
             }
         })
     }
@@ -716,7 +736,7 @@ impl Solver {
             engine.blaster.sink.add_clause(&[!act, l]);
         }
         let mut refinements = 0u64;
-        // Terms below this check's roots, once a lazy division needs checking.
+        // Terms below this check's roots, once a lazy term needs checking.
         let mut cone: Option<FxMap<Term, ()>> = None;
         let result = loop {
             let lemmas = engine.theory.eager(terms, &engine.blaster);
@@ -736,7 +756,7 @@ impl Solver {
                 Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
                 Status::Sat => {}
             }
-            match refine_divisions(terms, engine, &prepared.roots, &mut cone, &mut self.stats) {
+            match refine_lazy(terms, engine, &prepared.roots, &mut cone, &mut self.stats) {
                 Err(reason) => break SolveResult::Unknown(reason),
                 Ok(Some(charged)) => {
                     if charged {
@@ -912,54 +932,54 @@ fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(),
     Ok(())
 }
 
-/// Lazy division terms the current assignment contradicts. Equal operations on equal
-/// operand values with different results get congruence lemmas first, which settle
-/// queries whose sides divide equal values without encoding a divider; otherwise every
-/// term with a wrong value gets its divider. Terms of earlier checks are refined too:
-/// their values still key array and function entries of the model. Returns `None` when
-/// nothing was added, otherwise whether a term below `roots` was involved (only those
-/// rounds count against the refinement limit). Each pair gets at most one lemma, and a
-/// round without a new one encodes dividers (a lemma that simplifies to true, or one
-/// the raw values of other lazy terms satisfy, need not exclude the assignment), so
-/// every round adds a pair or a divider and the refinement loop ends.
-fn refine_divisions(
+/// Lazy division and multiplication terms the current assignment contradicts. Equal
+/// operations on equal operand values (in either order for products) with different
+/// results get congruence lemmas first, which settle queries whose sides compute
+/// equal values without encoding a circuit; then division terms with a wrong value get
+/// the valid division facts their values violate ([`division_axioms`]); otherwise
+/// every term with a wrong value gets its divider or multiplier. Terms of earlier
+/// checks are refined too: their values still key array and function entries of the
+/// model. Returns `None` when nothing was added, otherwise whether a term below `roots`
+/// was involved (only those rounds count against the refinement limit). Each pair gets
+/// at most one lemma and each fact is added once, and a round without a new one encodes
+/// circuits (a lemma that simplifies to true, or one the raw values of other lazy terms
+/// satisfy, need not exclude the assignment), so every round adds a pair, a fact or a
+/// circuit and the refinement loop ends; facts create no division terms.
+fn refine_lazy(
     terms: &mut Terms,
     engine: &mut Engine,
     roots: &[Term],
     cone: &mut Option<FxMap<Term, ()>>,
     stats: &mut Stats,
 ) -> Result<Option<bool>, Reason> {
-    if engine.blaster.lazy_divs.is_empty() {
+    if engine.blaster.lazy.is_empty() {
         return Ok(None);
     }
     let blaster = &engine.blaster;
     let assignment = &blaster.sink.solver;
-    let mut first: FxMap<(Kind, BvVal, BvVal), (Term, BvVal)> = FxMap::default();
+    // By kind and operand values (sorted for products): the first term and its
+    // first operand's value and result.
+    let mut first: FxMap<(Kind, BvVal, BvVal), (Term, BvVal, BvVal)> = FxMap::default();
     let mut congruent = Vec::new();
     let mut wrong = Vec::new();
-    for &t in &blaster.lazy_divs {
+    for &t in &blaster.lazy {
         let x = word_value(blaster, assignment, terms.arg(t, 0));
         let y = word_value(blaster, assignment, terms.arg(t, 1));
         let value = word_value(blaster, assignment, t);
         let kind = terms.kind(t);
-        let exact = match kind {
-            Kind::BvUdiv => x.udiv(&y),
-            Kind::BvUrem => x.urem(&y),
-            Kind::BvSdiv => x.sdiv(&y),
-            Kind::BvSrem => x.srem(&y),
-            _ => x.smod(&y),
-        };
-        if exact != value {
+        if exact_value(kind, &x, &y) != value {
             wrong.push(t);
         }
-        match first.entry((kind, x, y)) {
+        let key = if kind == Kind::BvMul && y < x { (kind, y, x.clone()) } else { (kind, x.clone(), y) };
+        match first.entry(key) {
             Entry::Occupied(seen) => {
-                if seen.get().1 != value {
-                    congruent.push((seen.get().0, t));
+                let (u, ux, uvalue) = seen.get();
+                if *uvalue != value {
+                    congruent.push((*u, t, *ux != x));
                 }
             }
             Entry::Vacant(slot) => {
-                slot.insert((t, value));
+                slot.insert((t, x, value));
             }
         }
     }
@@ -968,12 +988,15 @@ fn refine_divisions(
     }
     let cone = cone.get_or_insert_with(|| terms.topological(roots).into_iter().map(|t| (t, ())).collect());
     let current = |t: &Term| cone.contains_key(t);
-    let fresh: Vec<(Term, Term)> =
-        congruent.into_iter().filter(|&pair| engine.congruent.insert(pair, ()).is_none()).collect();
+    let fresh: Vec<(Term, Term, bool)> =
+        congruent.into_iter().filter(|&(u, t, _)| engine.congruent.insert((u, t), ()).is_none()).collect();
     let mut lemmas = Vec::with_capacity(fresh.len());
     let mut charged = false;
-    for &(u, t) in &fresh {
+    let (mut div_lemmas, mut mul_lemmas) = (0u64, 0u64);
+    for &(u, t, crossed) in &fresh {
         let (ua, ub, ta, tb) = (terms.arg(u, 0), terms.arg(u, 1), terms.arg(t, 0), terms.arg(t, 1));
+        // Products of equal operands in swapped order are equal too.
+        let (ta, tb) = if crossed { (tb, ta) } else { (ta, tb) };
         let same_a = terms.eq(ua, ta);
         let same_b = terms.eq(ub, tb);
         let same_args = terms.and2(same_a, same_b);
@@ -981,20 +1004,217 @@ fn refine_divisions(
         let lemma = terms.implies(same_args, same);
         if terms.bool_value(lemma) != Some(true) {
             charged |= current(&u) || current(&t);
+            if terms.kind(t) == Kind::BvMul {
+                mul_lemmas += 1;
+            } else {
+                div_lemmas += 1;
+            }
             lemmas.push(lemma);
         }
     }
     if !lemmas.is_empty() {
-        stats.div_congruence_lemmas += lemmas.len() as u64;
+        stats.div_congruence_lemmas += div_lemmas;
+        stats.mul_congruence_lemmas += mul_lemmas;
+        add_lemmas(terms, engine, &lemmas)?;
+        return Ok(Some(charged));
+    }
+    for &t in &wrong {
+        if terms.kind(t) == Kind::BvMul {
+            continue;
+        }
+        let mut facts = Vec::new();
+        let blaster = &engine.blaster;
+        let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
+        division_axioms(terms, t, &value, &mut facts);
+        let before = lemmas.len();
+        for l in facts {
+            if terms.bool_value(l) != Some(true) && engine.axioms.insert(l, ()).is_none() {
+                lemmas.push(l);
+            }
+        }
+        charged |= lemmas.len() > before && current(&t);
+    }
+    if !lemmas.is_empty() {
+        stats.div_axiom_lemmas += lemmas.len() as u64;
         add_lemmas(terms, engine, &lemmas)?;
         return Ok(Some(charged));
     }
     let charged = wrong.iter().any(current);
-    stats.div_refinements += wrong.len() as u64;
     for t in wrong {
-        engine.blaster.refine_division(terms, t).map_err(|GateLimit| Reason::GateLimit)?;
+        if terms.kind(t) == Kind::BvMul {
+            stats.mul_refinements += 1;
+        } else {
+            stats.div_refinements += 1;
+        }
+        engine.blaster.refine_lazy(terms, t).map_err(|GateLimit| Reason::GateLimit)?;
     }
     Ok(Some(charged))
+}
+
+/// The SMT-LIB2 value of the lazy operation `kind` on `x` and `y`.
+fn exact_value(kind: Kind, x: &BvVal, y: &BvVal) -> BvVal {
+    match kind {
+        Kind::BvMul => x.mul(y),
+        Kind::BvUdiv => x.udiv(y),
+        Kind::BvUrem => x.urem(y),
+        Kind::BvSdiv => x.sdiv(y),
+        Kind::BvSrem => x.srem(y),
+        _ => x.smod(y),
+    }
+}
+
+/// `|v|` of a two's-complement value, as an unsigned value (`|INT_MIN| = 2^(n-1)`).
+fn magnitude(v: &BvVal) -> BvVal {
+    if v.msb() { v.neg() } else { v.clone() }
+}
+
+/// `|x|` as a term (see [`magnitude`]).
+fn magnitude_term(terms: &mut Terms, x: Term) -> Term {
+    let zero = terms.bv_zero(terms.width(x));
+    let negative = terms.bvslt(x, zero);
+    let negated = terms.bvneg(x);
+    terms.ite(negative, negated, x)
+}
+
+/// Appends to `out` the valid facts about the lazy division term `t = op(a, d)` that
+/// the current values of `a`, `d` and `t` (and of the matching quotient or remainder
+/// term, for the Euclidean identity) violate. Each holds for every `a` and `d` under
+/// SMT-LIB2 total semantics (`INT_MIN` and width one included):
+/// - `bvurem`: `d != 0 => t < d`; `t <= a`; `d = 0 => t = a`;
+/// - `bvudiv`: `d = 0 => t = ~0`; `d != 0 => t <= a`; `d = 1 => t = a`;
+/// - `bvsdiv`: `d = 0 => t = (a <s 0 ? 1 : ~0)`; `d = 1 => t = a`; `d = ~0 => t = -a`;
+///   `d != 0 => |t| <= |a|`;
+/// - `bvsrem`: `d = 0 => t = a`; `d = 1 => t = 0`; `d = ~0 => t = 0`;
+///   `d != 0 => |t| < |d|`; `|t| <= |a|`; `t = 0` or `t` has `a`'s sign;
+/// - `bvsmod`: `d = 0 => t = a`; `d = 1 => t = 0`; `d = ~0 => t = 0`;
+///   `d != 0 => |t| < |d|`; `d != 0 => t = 0` or `t` has `d`'s sign;
+/// - `udiv(a, d) * d + urem(a, d) = a` and `sdiv(a, d) * d + srem(a, d) = a` (modulo
+///   `2^n`), when both terms of the pair are blasted.
+///
+/// Magnitudes are compared unsigned. The facts mention only `a`, `d`, `t` and its
+/// partner, so they create no division terms.
+fn division_axioms(terms: &mut Terms, t: Term, value: &dyn Fn(Term) -> Option<BvVal>, out: &mut Vec<Term>) {
+    let (a, d) = (terms.arg(t, 0), terms.arg(t, 1));
+    let (Some(x), Some(y), Some(v)) = (value(a), value(d), value(t)) else { return };
+    let w = x.width();
+    let (zero, one, ones) = (BvVal::zero(w), BvVal::from_u64(1, w), BvVal::ones(w));
+    let kind = terms.kind(t);
+    // `d = c => t = r` as a lemma.
+    let divisor_case = |terms: &mut Terms, c: &BvVal, r: Term| {
+        let c = terms.bv(c.clone());
+        let hit = terms.eq(d, c);
+        let result = terms.eq(t, r);
+        terms.implies(hit, result)
+    };
+    let nonzero = |terms: &mut Terms| {
+        let z = terms.bv_zero(w);
+        let e = terms.eq(d, z);
+        terms.not(e)
+    };
+    match kind {
+        Kind::BvUrem => {
+            if !y.is_zero() && !v.ult(&y) {
+                let nz = nonzero(terms);
+                let below = terms.bvult(t, d);
+                out.push(terms.implies(nz, below));
+            }
+            if x.ult(&v) {
+                out.push(terms.bvule(t, a));
+            }
+            if y.is_zero() && v != x {
+                out.push(divisor_case(terms, &zero, a));
+            }
+        }
+        Kind::BvUdiv => {
+            if y.is_zero() && v != ones {
+                let r = terms.bv(ones.clone());
+                out.push(divisor_case(terms, &zero, r));
+            }
+            if !y.is_zero() && x.ult(&v) {
+                let nz = nonzero(terms);
+                let le = terms.bvule(t, a);
+                out.push(terms.implies(nz, le));
+            }
+            if y == one && v != x {
+                out.push(divisor_case(terms, &one, a));
+            }
+        }
+        Kind::BvSdiv => {
+            if y.is_zero() && v != if x.msb() { one.clone() } else { ones.clone() } {
+                let z = terms.bv_zero(w);
+                let negative = terms.bvslt(a, z);
+                let (p, m) = (terms.bv(one.clone()), terms.bv(ones.clone()));
+                let r = terms.ite(negative, p, m);
+                out.push(divisor_case(terms, &zero, r));
+            }
+            if y == one && v != x {
+                out.push(divisor_case(terms, &one, a));
+            }
+            if y == ones && v != x.neg() {
+                let r = terms.bvneg(a);
+                out.push(divisor_case(terms, &ones, r));
+            }
+            if !y.is_zero() && magnitude(&x).ult(&magnitude(&v)) {
+                let nz = nonzero(terms);
+                let (mt, ma) = (magnitude_term(terms, t), magnitude_term(terms, a));
+                let le = terms.bvule(mt, ma);
+                out.push(terms.implies(nz, le));
+            }
+        }
+        _ => {
+            // bvsrem and bvsmod.
+            if y.is_zero() && v != x {
+                out.push(divisor_case(terms, &zero, a));
+            }
+            for c in [&one, &ones] {
+                if y == *c && !v.is_zero() {
+                    let z = terms.bv_zero(w);
+                    out.push(divisor_case(terms, c, z));
+                }
+            }
+            if !y.is_zero() && !magnitude(&v).ult(&magnitude(&y)) {
+                let nz = nonzero(terms);
+                let (mt, md) = (magnitude_term(terms, t), magnitude_term(terms, d));
+                let below = terms.bvult(mt, md);
+                out.push(terms.implies(nz, below));
+            }
+            if kind == Kind::BvSrem {
+                if magnitude(&x).ult(&magnitude(&v)) {
+                    let (mt, ma) = (magnitude_term(terms, t), magnitude_term(terms, a));
+                    out.push(terms.bvule(mt, ma));
+                }
+                if !v.is_zero() && v.msb() != x.msb() {
+                    out.push(same_sign_or_zero(terms, t, a));
+                }
+            } else if !y.is_zero() && !v.is_zero() && v.msb() != y.msb() {
+                let nz = nonzero(terms);
+                let signed = same_sign_or_zero(terms, t, d);
+                out.push(terms.implies(nz, signed));
+            }
+        }
+    }
+    // The Euclidean identity with the partner term of the same operands.
+    let (quotient, remainder) = match kind {
+        Kind::BvUdiv | Kind::BvUrem => (Kind::BvUdiv, Kind::BvUrem),
+        Kind::BvSdiv | Kind::BvSrem => (Kind::BvSdiv, Kind::BvSrem),
+        _ => return,
+    };
+    let (Some(q), Some(r)) = (terms.find(quotient, &[a, d]), terms.find(remainder, &[a, d])) else { return };
+    let (Some(qv), Some(rv)) = (value(q), value(r)) else { return };
+    if qv.mul(&y).add(&rv) != x {
+        let product = terms.bvmul(q, d);
+        let sum = terms.bvadd(product, r);
+        out.push(terms.eq(sum, a));
+    }
+}
+
+/// `t = 0`, or `t` and `s` have the same sign bit.
+fn same_sign_or_zero(terms: &mut Terms, t: Term, s: Term) -> Term {
+    let z = terms.bv_zero(terms.width(t));
+    let is_zero = terms.eq(t, z);
+    let (nt, ns) = (terms.bvslt(t, z), terms.bvslt(s, z));
+    let same = terms.eq(nt, ns);
+    terms.or2(is_zero, same)
 }
 
 /// The model of the blasted terms under a propositional assignment.
@@ -1038,4 +1258,70 @@ fn build_model<S: Sink>(
         model.funs.entry(f).or_insert_with(BTreeMap::new).insert(key, value);
     }
     model
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every fact `division_axioms` can produce, for every operand pair, every claimed
+    /// result and (up to three bits) every claimed partner result, holds under the
+    /// operation's true semantics: no fact excludes a real value.
+    #[test]
+    fn division_facts_hold_for_every_value() {
+        let mut produced = 0usize;
+        for w in 1..=4u32 {
+            let n = 1u64 << w;
+            for kind in [Kind::BvUdiv, Kind::BvUrem, Kind::BvSdiv, Kind::BvSrem, Kind::BvSmod] {
+                let mut terms = Terms::new();
+                let (a, d) = (terms.declare_bv("a", w), terms.declare_bv("d", w));
+                let (t, partner) = match kind {
+                    Kind::BvUdiv => (terms.bvudiv(a, d), Some(terms.bvurem(a, d))),
+                    Kind::BvUrem => (terms.bvurem(a, d), Some(terms.bvudiv(a, d))),
+                    Kind::BvSdiv => (terms.bvsdiv(a, d), Some(terms.bvsrem(a, d))),
+                    Kind::BvSrem => (terms.bvsrem(a, d), Some(terms.bvsdiv(a, d))),
+                    _ => (terms.bvsmod(a, d), None),
+                };
+                let partner_kind = partner.map_or(kind, |u| terms.kind(u));
+                assert_eq!(terms.kind(t), kind);
+                let partner_values = if partner.is_some() && w <= 3 { n } else { 1 };
+                for (x, y, v, p) in (0..n).flat_map(|x| {
+                    (0..n).flat_map(move |y| (0..n).flat_map(move |v| (0..partner_values).map(move |p| (x, y, v, p))))
+                }) {
+                    let (xv, yv) = (BvVal::from_u64(x, w), BvVal::from_u64(y, w));
+                    let value = |u: Term| {
+                        if u == a {
+                            Some(xv.clone())
+                        } else if u == d {
+                            Some(yv.clone())
+                        } else if u == t {
+                            Some(BvVal::from_u64(v, w))
+                        } else if Some(u) == partner {
+                            Some(if partner_values > 1 {
+                                BvVal::from_u64(p, w)
+                            } else {
+                                exact_value(partner_kind, &xv, &yv)
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    let mut facts = Vec::new();
+                    division_axioms(&mut terms, t, &value, &mut facts);
+                    let mut model = Model::default();
+                    model.vars.insert(a, Value::Bv(xv.clone()));
+                    model.vars.insert(d, Value::Bv(yv.clone()));
+                    for f in facts {
+                        produced += 1;
+                        assert_eq!(
+                            model.eval_bool(&terms, f),
+                            Some(true),
+                            "{kind:?} at {w} bits, a = {x}, d = {y}, claimed {v} (partner {p})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(produced > 10_000, "only {produced} facts checked");
+    }
 }

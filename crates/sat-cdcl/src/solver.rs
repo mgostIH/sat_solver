@@ -845,16 +845,26 @@ impl Solver {
         if self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed)) {
             return Status::Unknown;
         }
-        if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
-            self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
-            self.assumptions.clear();
-            return status;
-        }
-        let start_conflicts = self.stats.conflicts;
-        let status = loop {
-            match self.search(start_conflicts) {
-                Episode::Restart => continue,
-                Episode::Done(status) => break status,
+        // Root preprocessing runs once and can cost far more than a query whose
+        // assumptions unit propagation alone refutes (an activation literal that guards
+        // a contradiction): try that first.
+        let status = if !internal_assumptions.is_empty()
+            && self.root_preprocessing_pending()
+            && self.assumptions_refuted_by_propagation(&internal_assumptions)
+        {
+            Status::Unsat
+        } else {
+            if let Some(status) = self.preprocess_with_assumptions(&internal_assumptions) {
+                self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
+                self.assumptions.clear();
+                return status;
+            }
+            let start_conflicts = self.stats.conflicts;
+            loop {
+                match self.search(start_conflicts) {
+                    Episode::Restart => continue,
+                    Episode::Done(status) => break status,
+                }
             }
         };
         self.stats.learnt_live = self.learnts.iter().filter(|&&c| !self.db.is_deleted(c)).count() as u64;
@@ -873,6 +883,53 @@ impl Solver {
             p.flush();
         }
         status
+    }
+
+    /// Whether some one-time root preprocessing step has yet to run.
+    fn root_preprocessing_pending(&self) -> bool {
+        let c = &self.config;
+        let s = &self.stats;
+        (c.probe && s.probe_rounds == 0)
+            || ((c.congruence || c.cut_sweep != CutSweep::Off) && s.congruence_rounds == 0)
+            || (c.substitute && s.substitute_rounds == 0)
+            || (c.sweep && s.sweep_rounds == 0)
+            || (c.factor && s.factor_ticks == 0)
+            || (c.eliminate && s.eliminate_rounds == 0)
+    }
+
+    /// Decides `assumptions` in order (one level each, as search does) with unit
+    /// propagation only. On a falsified assumption or a conflict, `failed` holds the
+    /// assumptions involved and the result is true; either way the trail returns to
+    /// the root. A root conflict is left to preprocessing.
+    fn assumptions_refuted_by_propagation(&mut self, assumptions: &[Lit]) -> bool {
+        if self.propagate().is_some() {
+            return false;
+        }
+        let mut refuted = false;
+        for &lit in assumptions {
+            let a = self.representatives[lit.code()];
+            match self.value(a) {
+                1 => {
+                    self.new_decision_level();
+                    continue;
+                }
+                -1 => {
+                    self.analyze_final(!a);
+                    refuted = true;
+                    break;
+                }
+                _ => {}
+            }
+            self.new_decision_level();
+            self.assign(a, ClauseRef::NONE);
+            if let Some(confl) = self.propagate() {
+                self.analyze_conflict_final(confl);
+                refuted = true;
+                break;
+            }
+        }
+        self.cancel_until(0);
+        refuted
     }
 
     /// Value of `lit` in the model of the last satisfiable `solve`.
@@ -1689,6 +1746,37 @@ impl Solver {
             self.seen[x] = false;
         }
         self.seen[p.var().index()] = false;
+    }
+
+    /// Computes the failed assumptions of a conflict that only assumption decisions
+    /// (and their propagation) reached: the decisions the conflict depends on.
+    fn analyze_conflict_final(&mut self, confl: ClauseRef) {
+        self.failed.clear();
+        for k in 0..self.db.len(confl) {
+            let v = self.db.lit(confl, k).var().index();
+            if self.level[v] > 0 {
+                self.seen[v] = true;
+            }
+        }
+        for i in (self.trail_lim[0]..self.trail.len()).rev() {
+            let lit = self.trail[i];
+            let x = lit.var().index();
+            if !self.seen[x] {
+                continue;
+            }
+            let reason = self.reason[x];
+            if reason.is_none() {
+                self.failed.push(lit);
+            } else {
+                for k in 0..self.db.len(reason) {
+                    let l = self.db.lit(reason, k);
+                    if l.var().index() != x && self.level[l.var().index()] > 0 {
+                        self.seen[l.var().index()] = true;
+                    }
+                }
+            }
+            self.seen[x] = false;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3184,6 +3272,48 @@ mod tests {
         assert_eq!(s.solve_with_assumptions(&lits(&[1])), Status::Sat);
         assert_eq!(s.solve_with_assumptions(&lits(&[4, -4])), Status::Unsat);
         assert_eq!(s.solve(), Status::Sat);
+    }
+
+    /// The first solve tries its assumptions by unit propagation before root
+    /// preprocessing. Its answers agree with brute force, and an assumption failure
+    /// reports assumptions that alone contradict the formula.
+    #[test]
+    fn assumptions_refuted_before_preprocessing_have_sound_failed_sets() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let satisfiable = |clauses: &[Vec<i32>], units: &[i32]| {
+            (0..1u32 << 8).any(|bits| {
+                let holds = |l: i32| (bits >> (l.unsigned_abs() - 1) & 1 == 1) == (l > 0);
+                units.iter().all(|&l| holds(l)) && clauses.iter().all(|c| c.iter().any(|&l| holds(l)))
+            })
+        };
+        let mut early = 0;
+        for _ in 0..400 {
+            let lit = |next: &mut dyn FnMut(u64) -> u64| {
+                let v = next(8) as i32 + 1;
+                if next(2) == 0 { v } else { -v }
+            };
+            let clauses: Vec<Vec<i32>> = (0..14).map(|_| (0..2 + next(2)).map(|_| lit(&mut next)).collect()).collect();
+            let assumptions: Vec<i32> = (0..1 + next(4)).map(|_| lit(&mut next)).collect();
+            let mut s = Solver::default();
+            for c in &clauses {
+                s.add_clause(&lits(c));
+            }
+            let status = s.solve_with_assumptions(&lits(&assumptions));
+            assert_eq!(status == Status::Sat, satisfiable(&clauses, &assumptions), "{clauses:?} {assumptions:?}");
+            if status == Status::Unsat && satisfiable(&clauses, &[]) {
+                let failed: Vec<i32> = s.failed_assumptions().iter().map(|l| l.to_dimacs()).collect();
+                assert!(!failed.is_empty() && failed.iter().all(|l| assumptions.contains(l)), "{failed:?}");
+                assert!(!satisfiable(&clauses, &failed), "{clauses:?} {failed:?}");
+                early += usize::from(s.stats.probe_rounds == 0);
+            }
+        }
+        assert!(early > 20, "propagation refuted only {early} queries before preprocessing");
     }
 
     #[test]

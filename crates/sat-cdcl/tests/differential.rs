@@ -65,10 +65,7 @@ fn configs() -> Vec<(&'static str, Config)> {
     };
     vec![
         ("default", Config::default()),
-        (
-            "default-without-congruence",
-            Config { congruence: false, cut_sweep: CutSweep::Off, ..Config::default() },
-        ),
+        ("default-without-congruence", Config { congruence: false, cut_sweep: CutSweep::Off, ..Config::default() }),
         (
             "default-without-kissat-reduce",
             Config {
@@ -496,8 +493,11 @@ fn cut_sweep_preserves_incremental_assumptions_and_model() {
     let mut solver = Solver::new(Config { cut_sweep: CutSweep::Always, subsume: false, ..Config::default() });
     let lit = |n| Lit::from_dimacs(n).unwrap();
     solver.add_cnf(&cnf);
-    assert_eq!(solver.solve_with_assumptions(&[lit(6), lit(7)]), Status::Unsat);
+    // Root preprocessing first (assumptions this simple are refuted by propagation
+    // before it would run): the assumptions below meet the merged gates.
+    assert_eq!(solver.preprocess(), None);
     assert!(solver.stats().cut_merges > 0);
+    assert_eq!(solver.solve_with_assumptions(&[lit(6), lit(7)]), Status::Unsat);
     solver.add_clause(&[lit(6)]);
     cnf.add_clause(&[lit(6)]);
     assert_eq!(solver.solve_with_assumptions(&[lit(-2)]), Status::Unsat);

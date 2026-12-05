@@ -1,0 +1,346 @@
+//! Lazy products and dividers, division facts and canonical products.
+//!
+//! Lazy terms start as fresh bits; refinement adds congruence lemmas, valid division
+//! facts and finally circuits. Pinned inputs check that no fact excludes a real value
+//! (a satisfiable query would turn unsatisfiable) and that refinement still finds the
+//! exact value; canonical products are compared with their original shape on every
+//! input; wide division and product identities must be decided within small budgets;
+//! the certified CNF stays eager whatever the lazy widths.
+
+use sat_cdcl::ProofFormat;
+use sat_smt::{BvVal, Config, SolveResult, Solver, Term};
+use sat_testkit::rup::check_drat;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Mul,
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+    Smod,
+}
+
+const OPS: [Op; 6] = [Op::Mul, Op::Udiv, Op::Urem, Op::Sdiv, Op::Srem, Op::Smod];
+
+impl Op {
+    fn term(self, s: &mut Solver, a: Term, b: Term) -> Term {
+        match self {
+            Op::Mul => s.bvmul(a, b),
+            Op::Udiv => s.bvudiv(a, b),
+            Op::Urem => s.bvurem(a, b),
+            Op::Sdiv => s.bvsdiv(a, b),
+            Op::Srem => s.bvsrem(a, b),
+            Op::Smod => s.bvsmod(a, b),
+        }
+    }
+
+    fn eval(self, a: &BvVal, b: &BvVal) -> BvVal {
+        match self {
+            Op::Mul => a.mul(b),
+            Op::Udiv => a.udiv(b),
+            Op::Urem => a.urem(b),
+            Op::Sdiv => a.sdiv(b),
+            Op::Srem => a.srem(b),
+            Op::Smod => a.smod(b),
+        }
+    }
+}
+
+/// The engine alone (no exhaustive search or elimination), with products and
+/// dividers lazy from `lazy` bits on.
+fn engine(lazy: u32) -> Config {
+    Config {
+        exhaustive_limit: 0,
+        eliminate_unconstrained: false,
+        lazy_division_width: lazy,
+        lazy_mul_width: lazy,
+        ..Config::default()
+    }
+}
+
+/// `x` constrained to `value` through `x ^ z = value ^ k` and `z = k`: the
+/// preprocessor substitutes `z` but leaves `x` a blasted input, so terms over `x`
+/// stay symbolic (and lazy) instead of folding.
+fn pin(s: &mut Solver, x: Term, value: u64, k: u64) {
+    let w = s.width(x);
+    let z = s.declare_bv("pin", w);
+    let mixed = s.bvxor(x, z);
+    let target = s.bv(BvVal::from_u64(value, w).xor(&BvVal::from_u64(k, w)));
+    let e = s.eq(mixed, target);
+    s.assert(e);
+    let kz = s.bv_u64(k, w);
+    let ez = s.eq(z, kz);
+    s.assert(ez);
+}
+
+#[test]
+fn pinned_inputs_agree_in_every_engine() {
+    for w in 1..=4u32 {
+        for op in OPS {
+            for i in 0..1u64 << w {
+                for j in 0..1u64 << w {
+                    let want = op.eval(&BvVal::from_u64(i, w), &BvVal::from_u64(j, w));
+                    for lazy in [1, u32::MAX] {
+                        for equal in [true, false] {
+                            let mut s = Solver::with_config(engine(lazy));
+                            let (x, y) = (s.declare_bv("x", w), s.declare_bv("y", w));
+                            pin(&mut s, x, i, 0b1010 & ((1 << w) - 1));
+                            pin(&mut s, y, j, 0b0110 & ((1 << w) - 1));
+                            let t = op.term(&mut s, x, y);
+                            let c = s.bv(want.clone());
+                            let e = s.eq(t, c);
+                            let goal = if equal { e } else { s.not(e) };
+                            s.assert(goal);
+                            let r = s.check_sat();
+                            let what = format!("{op:?}({i}, {j}) at {w} bits, lazy {lazy}, equal {equal}: {r:?}");
+                            match r {
+                                SolveResult::Sat(_) => assert!(equal, "{what}"),
+                                SolveResult::Unsat(_) => assert!(!equal, "{what}"),
+                                SolveResult::Unknown(_) => panic!("{what}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The reference value of a product shape on `(a, b, c)` (reduced by the caller).
+type Reference = fn(u64, u64, u64) -> u64;
+
+/// The value of `t` with every declared input replaced by its constant.
+fn folded(s: &mut Solver, t: Term, inputs: &[(Term, u64)]) -> BvVal {
+    let pairs: Vec<(Term, Term)> = inputs
+        .iter()
+        .map(|&(x, v)| {
+            let w = s.width(x);
+            (x, s.bv_u64(v, w))
+        })
+        .collect();
+    let r = s.substitute_pairs(&[t], &pairs)[0];
+    s.bv_value(r).cloned().expect("substituted term folds to a constant")
+}
+
+#[test]
+fn canonical_products_keep_their_value() {
+    let w = 4u32;
+    let m = (1u64 << w) - 1;
+    let mut s = Solver::new();
+    let (a, b, c) = (s.declare_bv("a", w), s.declare_bv("b", w), s.declare_bv("c", w));
+    let (k3, k5, k1, sh) = (s.bv_u64(3, w), s.bv_u64(5, w), s.bv_u64(1, w), s.bv_u64(2, w));
+    let mut shapes: Vec<(&str, Term, Reference)> = Vec::new();
+    let ab = s.bvmul(a, b);
+    let abc = s.bvmul(ab, c);
+    shapes.push(("(a*b)*c", abc, |a, b, c| a * b * c));
+    let cb = s.bvmul(c, b);
+    let a_cb = s.bvmul(a, cb);
+    shapes.push(("a*(c*b)", a_cb, |a, b, c| a * c * b));
+    let a3 = s.bvmul(a, k3);
+    let b5 = s.bvmul(b, k5);
+    let p = s.bvmul(a3, b5);
+    let p = s.bvmul(p, c);
+    shapes.push(("((a*3)*(b*5))*c", p, |a, b, c| a * 3 * b * 5 * c));
+    let na = s.bvneg(a);
+    let nab = s.bvmul(na, b);
+    shapes.push(("(-a)*b", nab, |a, b, _| (16 - a) * b));
+    let nb = s.bvneg(b);
+    let nanb = s.bvmul(na, nb);
+    shapes.push(("(-a)*(-b)", nanb, |a, b, _| (16 - a) * (16 - b)));
+    let a_sh = s.bvshl(a, k1);
+    let p = s.bvmul(a_sh, b);
+    shapes.push(("(a<<1)*b", p, |a, b, _| (a << 1) * b));
+    let b_sh = s.bvshl(b, sh);
+    let p = s.bvmul(a, b_sh);
+    let p = s.bvmul(p, c);
+    shapes.push(("(a*(b<<2))*c", p, |a, b, c| a * (b << 2) * c));
+    let p = s.bvshl(abc, k1);
+    shapes.push(("((a*b)*c)<<1", p, |a, b, c| (a * b * c) << 1));
+    let na3 = s.bvmul(na, k3);
+    let p = s.bvmul(na3, k5);
+    shapes.push(("((-a)*3)*5", p, |a, _, _| (16 - a) * 15));
+    let concat = s.concat(a, b);
+    let wide_c = s.zext(c, w);
+    let p = s.bvmul(concat, wide_c);
+    let p = s.extract(p, w - 1, 0);
+    shapes.push(("((a++b)*zext(c))[3:0]", p, |_, b, c| b * c));
+    for (name, t, f) in shapes {
+        for x in 0..=m {
+            for y in 0..=m {
+                for z in 0..=m {
+                    let got = folded(&mut s, t, &[(a, x), (b, y), (c, z)]);
+                    assert_eq!(got.to_u64(), Some(f(x, y, z) & m), "{name} at a={x} b={y} c={z}");
+                }
+            }
+        }
+    }
+    // Association, order, constant factors and shifts meet in one term.
+    assert_eq!(abc, a_cb);
+    let ba = s.bvmul(b, a);
+    assert_eq!(ab, ba);
+    let lhs = s.bvmul(a_sh, b);
+    let rhs = s.bvshl(ab, k1);
+    assert_eq!(lhs, rhs);
+}
+
+fn script(w: u32, body: &str) -> String {
+    format!(
+        "(set-logic QF_BV)\n(declare-fun a () (_ BitVec {w}))\n(declare-fun b () (_ BitVec {w}))\n\
+         (declare-fun c () (_ BitVec {w}))\n{body}(check-sat)\n"
+    )
+}
+
+fn abs(x: &str, w: u32) -> String {
+    format!("(ite (bvslt {x} (_ bv0 {w})) (bvneg {x}) {x})")
+}
+
+/// Division facts, the Euclidean identities and canonical products decide these
+/// at 32 and 64 bits within a small budget (an eager divider or multiplier needs an
+/// exponential search on most of them).
+#[test]
+fn wide_division_and_product_identities_are_decided() {
+    for w in [8u32, 16, 32, 64] {
+        let z = format!("(_ bv0 {w})");
+        let nz = format!("(assert (not (= b {z})))\n");
+        let cases: Vec<(&str, String, &str)> = vec![
+            ("urem below divisor", format!("{nz}(assert (not (bvult (bvurem a b) b)))\n"), "unsat"),
+            ("urem at most dividend", "(assert (bvugt (bvurem a b) a))\n".into(), "unsat"),
+            ("udiv at most dividend", format!("{nz}(assert (bvugt (bvudiv a b) a))\n"), "unsat"),
+            ("unsigned euclid", "(assert (not (= (bvadd (bvmul (bvudiv a b) b) (bvurem a b)) a)))\n".into(), "unsat"),
+            ("signed euclid", "(assert (not (= (bvadd (bvmul (bvsdiv a b) b) (bvsrem a b)) a)))\n".into(), "unsat"),
+            (
+                "srem magnitude",
+                format!("{nz}(assert (not (bvult {} {})))\n", abs("(bvsrem a b)", w), abs("b", w)),
+                "unsat",
+            ),
+            (
+                "smod range and sign",
+                format!(
+                    "{nz}(assert (not (and (bvult {} {}) (or (= (bvsmod a b) {z}) \
+                     (= (bvslt (bvsmod a b) {z}) (bvslt b {z}))))))\n",
+                    abs("(bvsmod a b)", w),
+                    abs("b", w)
+                ),
+                "unsat",
+            ),
+            (
+                "srem sign",
+                format!("{nz}(assert (not (or (= (bvsrem a b) {z}) (= (bvslt (bvsrem a b) {z}) (bvslt a {z})))))\n"),
+                "unsat",
+            ),
+            (
+                "zero divisor",
+                format!("(assert (= b {z}))\n(assert (not (and (= (bvudiv a b) (bvnot {z})) (= (bvurem a b) a))))\n"),
+                "unsat",
+            ),
+            (
+                "sdiv by minus one",
+                format!("(assert (= b (bvnot {z})))\n(assert (not (= (bvsdiv a b) (bvneg a))))\n"),
+                "unsat",
+            ),
+            ("product association", "(assert (not (= (bvmul (bvmul a b) c) (bvmul a (bvmul c b)))))\n".into(), "unsat"),
+            (
+                "product shift",
+                format!("(assert (not (= (bvmul (bvshl a (_ bv3 {w})) b) (bvshl (bvmul a b) (_ bv3 {w})))))\n"),
+                "unsat",
+            ),
+            ("urem without guard", "(assert (not (bvult (bvurem a b) b)))\n".into(), "sat"),
+            ("quotient times divisor", "(assert (not (= (bvmul (bvudiv a b) b) a)))\n".into(), "sat"),
+            (
+                "srem against dividend",
+                format!("{nz}(assert (not (bvult {} {})))\n", abs("(bvsrem a b)", w), abs("a", w)),
+                "sat",
+            ),
+            ("odd product", format!("(assert (= (bvmul a b) (_ bv1 {w})))\n(assert (not (= a (_ bv1 {w}))))\n"), "sat"),
+        ];
+        for (name, body, want) in cases {
+            let config = Config { tick_limit: Some(200_000_000), ..Config::default() };
+            let (_, results) = sat_smt::smtlib::run_script(&script(w, &body), config).expect("script runs");
+            let got = match results.first() {
+                Some(SolveResult::Sat(_)) => "sat",
+                Some(SolveResult::Unsat(_)) => "unsat",
+                other => panic!("{name} at {w} bits: {other:?}"),
+            };
+            assert_eq!(got, want, "{name} at {w} bits");
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Proof(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Proof {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// With every product and divider lazy in the incremental engine, the certified CNF
+/// still encodes them eagerly: its DRAT proof checks, and its models validate.
+#[test]
+fn certified_cnf_stays_eager_under_lazy_widths() {
+    let w = 5u32;
+    for (expected_sat, build) in [
+        (
+            false,
+            (|s: &mut Solver, a: Term, b: Term| {
+                let zero = s.bv_zero(5);
+                let e = s.eq(b, zero);
+                let nz = s.not(e);
+                let r = s.bvurem(a, b);
+                let below = s.bvult(r, b);
+                let bad = s.not(below);
+                s.and2(nz, bad)
+            }) as fn(&mut Solver, Term, Term) -> Term,
+        ),
+        (false, |s: &mut Solver, a: Term, b: Term| {
+            let q = s.bvsdiv(a, b);
+            let r = s.bvsrem(a, b);
+            let p = s.bvmul(q, b);
+            let sum = s.bvadd(p, r);
+            let e = s.eq(sum, a);
+            s.not(e)
+        }),
+        (true, |s: &mut Solver, a: Term, b: Term| {
+            let p = s.bvmul(a, b);
+            let k = s.bv_u64(21, 5);
+            let e = s.eq(p, k);
+            let three = s.bv_u64(3, 5);
+            let gt = s.bvugt(a, three);
+            s.and2(e, gt)
+        }),
+    ] {
+        let mut s = Solver::with_config(engine(1));
+        let (a, b) = (s.declare_bv("a", w), s.declare_bv("b", w));
+        let goal = build(&mut s, a, b);
+        s.assert(goal);
+        let incremental = s.check_sat();
+        assert_eq!(matches!(incremental, SolveResult::Sat(_)), expected_sat, "{incremental:?}");
+        let cert = s.certified_cnf(0).expect("eager encoding");
+        let proof = Proof::default();
+        let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+        cdcl.set_proof(Box::new(proof.clone()), ProofFormat::Text);
+        cdcl.add_cnf(cert.cnf());
+        let status = cdcl.solve();
+        cdcl.finish_proof().unwrap();
+        if expected_sat {
+            assert_eq!(status, sat_types::Status::Sat);
+            let bits: Vec<bool> = (0..cert.cnf().num_vars())
+                .map(|k| cdcl.model_value(sat_types::Var::from_index(k).positive()) == Some(true))
+                .collect();
+            s.certified_model(&cert, &bits).expect("validated model");
+        } else {
+            assert_eq!(status, sat_types::Status::Unsat);
+            let text = String::from_utf8(proof.0.lock().unwrap().clone()).unwrap();
+            check_drat(cert.cnf(), &text).unwrap_or_else(|e| panic!("bad proof: {e}"));
+        }
+    }
+}

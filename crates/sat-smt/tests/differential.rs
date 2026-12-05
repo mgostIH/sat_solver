@@ -424,6 +424,12 @@ fn blasting() -> Config {
     Config { exhaustive_limit: 0, eliminate_unconstrained: false, ..Config::default() }
 }
 
+/// Blasting with every division and product lazy: refinement, division facts and
+/// congruence lemmas at every width.
+fn lazy_everything() -> Config {
+    Config { lazy_division_width: 1, lazy_mul_width: 1, ..blasting() }
+}
+
 fn value_of(s: &Solver, r: &SolveResult, t: Term) -> u128 {
     let v = r.model().and_then(|m| m.eval_bv(s, t)).expect("model value");
     let limbs = v.limbs();
@@ -660,7 +666,7 @@ fn search_agrees_with_brute_force_and_both_engines_agree() {
         };
         let expected = brute_force(&widths, 2, &f);
         counts[usize::from(expected)] += 1;
-        for config in [blasting(), Config::default()] {
+        for config in [blasting(), Config::default(), lazy_everything()] {
             let mut s = Solver::with_config(config.clone());
             let vars: Vec<Term> = widths.iter().enumerate().map(|(i, &w)| s.declare_bv(&format!("x{i}"), w)).collect();
             let bools: Vec<Term> = (0..2).map(|i| s.declare_bool(&format!("b{i}"))).collect();
@@ -1162,8 +1168,8 @@ fn wide_table_reads_resolve_lazily() {
 fn scopes_and_assumptions_match_fresh_solvers() {
     let mut rng = Rng::new(0x1ac);
     let widths = vec![3u32, 3, 2];
-    for _ in 0..40 {
-        let mut s = Solver::new();
+    for round in 0..80 {
+        let mut s = Solver::with_config(if round % 2 == 0 { Config::default() } else { lazy_everything() });
         let vars: Vec<Term> = widths.iter().enumerate().map(|(i, &w)| s.declare_bv(&format!("x{i}"), w)).collect();
         let mut stack: Vec<Vec<B>> = vec![Vec::new()];
         for _ in 0..12 {
@@ -1635,6 +1641,128 @@ fn random_qf_aufbv_agrees_with_z3() {
     }
     eprintln!("sat-smt agrees with z3 on {decided}/{} random QF_AUFBV scripts", scripts.len());
     assert!(decided >= scripts.len() * 9 / 10);
+}
+
+/// An expression of width `w` rich in products and divisions (operands from `g`'s
+/// leaves: variables, slices, extensions and corner constants like 0, 1, -1, INT_MIN).
+fn arith(g: &mut Gen, w: u32, depth: u32) -> E {
+    if depth == 0 || g.rng.below(4) == 0 {
+        return g.leaf(w);
+    }
+    let op = match g.rng.below(10) {
+        0 | 1 => Bin::Mul,
+        2 => Bin::Udiv,
+        3 => Bin::Urem,
+        4 => Bin::Sdiv,
+        5 => Bin::Srem,
+        6 => Bin::Smod,
+        7 => Bin::Add,
+        8 => Bin::Sub,
+        _ => return E::Neg(Box::new(arith(g, w, depth - 1))),
+    };
+    E::Bin(op, Box::new(arith(g, w, depth - 1)), Box::new(arith(g, w, depth - 1)))
+}
+
+fn arith_atom(g: &mut Gen, depth: u32) -> B {
+    let w = g.widths[g.rng.below(g.widths.len() as u64) as usize];
+    let (x, y) = (arith(g, w, depth), arith(g, w, depth));
+    let atom = match g.rng.below(4) {
+        0 | 1 => B::Eq(x, y),
+        2 => B::Ult(x, y),
+        _ => B::Slt(x, y),
+    };
+    match g.rng.below(4) {
+        0 => B::Not(Box::new(atom)),
+        1 => B::Or(Box::new(atom), Box::new(arith_atom(g, depth.saturating_sub(1)))),
+        _ => atom,
+    }
+}
+
+/// 32- and 64-bit products and divisions (lazy terms, division facts, congruence)
+/// across `push`/`pop`: every `check-sat` of each script against Z3.
+#[test]
+#[ignore = "needs the z3 executable (or SAT_SMT_Z3)"]
+fn random_wide_arithmetic_with_scopes_agrees_with_z3() {
+    use std::io::Write as _;
+    let z3 = std::env::var("SAT_SMT_Z3").unwrap_or_else(|_| "z3".into());
+    let cases: usize = std::env::var("SAT_SMT_Z3_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let mut rng = Rng::new(0x00d1_7a5e);
+    let widths = vec![32u32, 32, 64, 64, 8];
+    let mut scripts = Vec::new();
+    for _ in 0..cases {
+        let mut g = Gen { rng: &mut rng, widths: widths.clone(), bools: 0 };
+        let atoms: Vec<String> = (0..4).map(|_| print_b(&arith_atom(&mut g, 2), &widths)).collect();
+        let mut script = String::from("(set-logic QF_BV)\n");
+        for (i, w) in widths.iter().enumerate() {
+            script.push_str(&format!("(declare-const x{i} (_ BitVec {w}))\n"));
+        }
+        script.push_str(&format!(
+            "(assert {})\n(push 1)\n(assert {})\n(check-sat)\n(pop 1)\n(push 1)\n(assert {})\n(check-sat)\n\
+             (assert {})\n(check-sat)\n(pop 1)\n(check-sat)\n",
+            atoms[0], atoms[1], atoms[2], atoms[3]
+        ));
+        scripts.push(script);
+    }
+    // Z3 is the slow side here (its timeouts): one process per chunk, in parallel.
+    let started = std::time::Instant::now();
+    let chunks: Vec<String> = scripts
+        .chunks(scripts.len().div_ceil(8).max(1))
+        .map(|c| c.iter().map(|s| format!("{s}(reset)\n")).collect())
+        .collect();
+    let outputs: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let z3 = &z3;
+                scope.spawn(move || {
+                    let mut child = std::process::Command::new(z3)
+                        .args(["-in", "-smt2", "-t:2000"])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .expect("start z3");
+                    child.stdin.take().expect("stdin").write_all(chunk.as_bytes()).expect("write");
+                    let out = child.wait_with_output().expect("z3 output");
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("z3 thread")).collect()
+    });
+    let text = outputs.concat();
+    let z3_status: Vec<&str> = text.lines().collect();
+    assert_eq!(z3_status.len(), 4 * scripts.len(), "{text}");
+    let z3_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let (mut decided, mut total, mut ours_unknown) = (0, 0, 0);
+    for (i, script) in scripts.iter().enumerate() {
+        let config = Config { tick_limit: Some(100_000_000), ..Config::default() };
+        let (_, results) = sat_smt::smtlib::run_script(script, config).expect("sat-smt runs the script");
+        assert_eq!(results.len(), 4);
+        for (k, (r, want)) in results.iter().zip(&z3_status[4 * i..4 * i + 4]).enumerate() {
+            total += 1;
+            let got = match r {
+                SolveResult::Sat(_) => "sat",
+                SolveResult::Unsat(_) => "unsat",
+                SolveResult::Unknown(_) => "unknown",
+            };
+            ours_unknown += usize::from(got == "unknown");
+            if *want == "unknown" || got == "unknown" {
+                continue;
+            }
+            assert_eq!(got, *want, "script {i}, check {k} disagrees with z3:\n{script}");
+            decided += 1;
+        }
+    }
+    eprintln!(
+        "sat-smt agrees with z3 on {decided}/{total} wide-arithmetic checks with scopes \
+         ({ours_unknown} sat-smt unknowns; z3 {z3_time:?}, sat-smt {:?})",
+        started.elapsed()
+    );
+    // Z3 gives up on more of these than sat-smt (its 2 s timeouts): bound sat-smt's own
+    // unknowns, and require most checks to be compared.
+    assert!(ours_unknown * 20 <= total, "{ours_unknown} sat-smt unknowns of {total}");
+    assert!(decided * 4 >= total * 3);
 }
 
 /// Static index disequalities (which skip read-over-write lemmas) hold at every point.
