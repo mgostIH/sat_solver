@@ -1121,3 +1121,21 @@ fn absent_residual_bounds_do_not_consume_the_term_budget() {
     let result = s.check_sat();
     assert!(matches!(result, SolveResult::Sat(_)), "{result:?}");
 }
+
+#[test]
+fn contradictory_domains_answer_unsat_without_interning_singletons() {
+    let mut s = Solver::new();
+    let (b, x) = (s.declare_bool("b"), s.declare_bv("x", 8));
+    let not_b = s.not(b);
+    s.assert(b);
+    s.assert(not_b);
+    // Each nibble alone fixes a singleton that the propagation pass would intern.
+    let (hi, lo) = (s.extract(x, 7, 4), s.extract(x, 3, 0));
+    let (a, five) = (s.bv_u64(0xa, 4), s.bv_u64(0x5, 4));
+    let (fix_hi, fix_lo) = (s.eq(hi, a), s.eq(lo, five));
+    s.assert(fix_hi);
+    s.assert(fix_lo);
+    s.config_mut().term_limit = s.terms().len() as u64;
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}

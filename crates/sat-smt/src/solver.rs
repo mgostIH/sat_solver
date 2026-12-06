@@ -538,6 +538,12 @@ impl Solver {
         let mut domains: FxMap<Term, Domain> = FxMap::default();
         let mut defining = Vec::new();
         self.collect_domains(&mut rest, &mut domains, &mut defining);
+        // A contradiction needs no singleton constants (interning one could hit the
+        // term limit and turn the answer into `unknown`).
+        if domains.values().any(Domain::is_empty) {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
         // A singleton can make another root defining too (e.g. by fixing its mask).
         // Take one more domain pass after propagating the singleton values.
         let mut subst: FxMap<Term, Term> = FxMap::default();
