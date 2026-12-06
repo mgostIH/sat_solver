@@ -504,57 +504,101 @@ impl Solver {
         }
     }
 
+    fn collect_domains(&self, roots: &mut Vec<Term>, domains: &mut FxMap<Term, Domain>, defining: &mut Vec<Term>) {
+        roots.retain(|&c| {
+            if self.terms.bool_value(c) == Some(true) {
+                return false;
+            }
+            if let Some((x, d)) = self.defining(c) {
+                let w = self.terms.width(x);
+                let entry = domains.entry(x).or_insert_with(|| Domain::top(w));
+                *entry = entry.meet(d, w);
+                defining.push(c);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn domain_constant(&mut self, x: Term, value: u64) -> Term {
+        if self.terms.sort(x).is_bool() {
+            self.terms.bool_val(value == 1)
+        } else {
+            self.terms.bv_u64(value, self.terms.width(x))
+        }
+    }
+
     fn prepare(&mut self, original: &[Term]) -> Result<Prepared, SolveResult> {
-        let conjuncts = self.conjuncts(original);
-        if conjuncts.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
+        let mut rest = self.conjuncts(original);
+        if rest.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
         let mut domains: FxMap<Term, Domain> = FxMap::default();
         let mut defining = Vec::new();
-        let mut rest = Vec::new();
-        for c in conjuncts {
-            if self.terms.bool_value(c) == Some(true) {
-                continue;
+        self.collect_domains(&mut rest, &mut domains, &mut defining);
+        // A singleton can make another root defining too (e.g. by fixing its mask).
+        // Take one more domain pass after propagating the singleton values.
+        let mut subst: FxMap<Term, Term> = FxMap::default();
+        for (&x, d) in &domains {
+            if self.terms.over_limit() {
+                return Err(SolveResult::Unknown(Reason::TermLimit));
             }
-            match self.defining(c) {
-                Some((x, d)) => {
-                    let w = self.terms.width(x);
-                    let entry = domains.entry(x).or_insert_with(|| Domain::top(w));
-                    *entry = entry.meet(d, w);
-                    defining.push(c);
-                }
-                None => rest.push(c),
+            if let Some(v) = d.value() {
+                subst.insert(x, self.domain_constant(x, v));
             }
+        }
+        if !subst.is_empty() {
+            let rewritten =
+                self.terms.substitute_bounded(&rest, &subst).ok_or(SolveResult::Unknown(Reason::TermLimit))?;
+            if rewritten != rest {
+                rest = self.conjuncts(&rewritten);
+                self.collect_domains(&mut rest, &mut domains, &mut defining);
+            }
+            subst.clear();
         }
         if domains.values().any(Domain::is_empty) {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
-        // Constants with a single possible value are substituted into the other roots, and
-        // bounded ones by their bounds' common leading bits concatenated with the rest
-        // (every value between the bounds has that prefix: e.g. a sign bit a bound fixes).
-        let mut subst: FxMap<Term, Term> = FxMap::default();
+        // Keep defining roots for model recovery. In the other roots, expose the
+        // constant leading and trailing runs, leaving the middle as a slice of x.
         for (&x, d) in &domains {
+            if self.terms.over_limit() {
+                return Err(SolveResult::Unknown(Reason::TermLimit));
+            }
             let w = self.terms.width(x);
             if let Some(v) = d.value() {
-                let c =
-                    if self.terms.sort(x).is_bool() { self.terms.bool_val(v == 1) } else { self.terms.bv_u64(v, w) };
-                subst.insert(x, c);
+                subst.insert(x, self.domain_constant(x, v));
             } else if self.terms.sort(x).is_bv() {
-                let free = u64::BITS - (d.lo ^ d.hi).leading_zeros();
-                if free > 0 && free < w {
-                    let prefix = self.terms.bv_u64(d.lo >> free, w - free);
-                    let low = self.terms.extract(x, free - 1, 0);
-                    subst.insert(x, self.terms.concat(prefix, low));
+                let hi = u64::BITS - (d.lo ^ d.hi).leading_zeros();
+                let lo = (d.zeros | d.ones).trailing_ones().min(w);
+                if lo < hi && (lo != 0 || hi < w) {
+                    let mut replacement = self.terms.extract(x, hi - 1, lo);
+                    if lo != 0 {
+                        let suffix = self.terms.bv_u64(d.ones & mask64(lo), lo);
+                        replacement = self.terms.concat(replacement, suffix);
+                    }
+                    if hi < w {
+                        let prefix = self.terms.bv_u64(d.lo >> hi, w - hi);
+                        replacement = self.terms.concat(prefix, replacement);
+                    }
+                    subst.insert(x, replacement);
                 }
             }
         }
-        let mut rest = if subst.is_empty() { rest } else { self.terms.substitute(&rest, &subst) };
+        if self.terms.over_limit() {
+            return Err(SolveResult::Unknown(Reason::TermLimit));
+        }
+        if !subst.is_empty() {
+            rest = self.terms.substitute_bounded(&rest, &subst).ok_or(SolveResult::Unknown(Reason::TermLimit))?;
+        }
         if !domains.is_empty() {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let rest = self.substitute_definitions(rest);
+        let rest = self.cancel_context_sums(rest)?;
         let mut undecided = Vec::with_capacity(rest.len());
         for t in rest {
             match self.terms.bool_value(t) {
@@ -579,6 +623,86 @@ impl Solver {
         self.stats.euclid_lemmas += lemmas.len() as u64;
         roots.extend(lemmas);
         Ok(Prepared { roots, domains, evaluate, recover })
+    }
+
+    /// Under an asserted `n = a + b`, another test of `n` against a sum that
+    /// includes `a` can compare the residuals instead, even below a negation.
+    /// Keep the asserted equality itself; word addition is cancellative modulo 2^w.
+    fn cancel_context_sums(&mut self, roots: Vec<Term>) -> Result<Vec<Term>, SolveResult> {
+        let terms = &mut self.terms;
+        let mut sums = FxMap::default();
+        for &root in &roots {
+            if terms.kind(root) != Kind::Eq {
+                continue;
+            }
+            let (a, b) = (terms.arg(root, 0), terms.arg(root, 1));
+            match (terms.kind(a) == Kind::BvAdd, terms.kind(b) == Kind::BvAdd) {
+                (true, false) => {
+                    sums.entry(b).or_insert((a, root));
+                }
+                (false, true) => {
+                    sums.entry(a).or_insert((b, root));
+                }
+                _ => {}
+            }
+        }
+        if sums.is_empty() {
+            return Ok(roots);
+        }
+        // Seed the substitution memo with the anchors themselves. Merely skipping
+        // them as rewrite targets would still rewrite their descendants, possibly
+        // changing an assertion using an equivalence that assumes it unchanged.
+        let mut subst: FxMap<_, _> = sums.values().map(|&(_, root)| (root, root)).collect();
+        let anchor_count = subst.len();
+        let mut pending: Vec<_> = roots.iter().rev().copied().filter(|t| !subst.contains_key(t)).collect();
+        if pending.is_empty() {
+            return Ok(roots);
+        }
+        let mut seen = vec![false; terms.len()];
+        'reachable: while let Some(t) = pending.pop() {
+            if subst.contains_key(&t) || std::mem::replace(&mut seen[t.index()], true) {
+                continue;
+            }
+            if terms.over_limit() {
+                return Err(SolveResult::Unknown(Reason::TermLimit));
+            }
+            if terms.kind(t) == Kind::Eq {
+                let (a, b) = (terms.arg(t, 0), terms.arg(t, 1));
+                for (n, sum) in [(a, b), (b, a)] {
+                    let Some(&(anchor_sum, _)) = sums.get(&n) else { continue };
+                    let (x, y) = (terms.arg(anchor_sum, 0), terms.arg(anchor_sum, 1));
+                    for (shared, other) in [(x, y), (y, x)] {
+                        if let Some(remainder) = Self::remove_summand(terms, sum, shared, &mut 16) {
+                            subst.insert(t, terms.eq(other, remainder));
+                            continue 'reachable;
+                        }
+                    }
+                }
+            }
+            // Substitution does not descend into an anchor or a replacement.
+            pending.extend(terms.args(t).iter().rev().copied());
+        }
+        if subst.len() == anchor_count {
+            Ok(roots)
+        } else {
+            terms.substitute_bounded(&roots, &subst).ok_or(SolveResult::Unknown(Reason::TermLimit))
+        }
+    }
+
+    fn remove_summand(terms: &mut Terms, sum: Term, shared: Term, nodes: &mut usize) -> Option<Term> {
+        *nodes = nodes.checked_sub(1)?;
+        if terms.kind(sum) == Kind::BvAdd {
+            let (a, b) = (terms.arg(sum, 0), terms.arg(sum, 1));
+            for (x, y) in [(a, b), (b, a)] {
+                if x == shared {
+                    return Some(y);
+                }
+                if let Some(remainder) = Self::remove_summand(terms, x, shared, nodes) {
+                    return Some(terms.bvadd(remainder, y));
+                }
+            }
+        }
+        None
     }
 
     /// Definitions `x = t` of declared bit-vector constants by non-constant terms: every
@@ -1474,6 +1598,7 @@ fn widened(terms: &Terms, t: Term) -> Option<(Term, bool)> {
 /// premise, so it holds in every model; only division terms already built are named.
 fn euclidean_uniqueness(terms: &mut Terms, conjuncts: &[Term]) -> Vec<Term> {
     let mut lemmas = Vec::new();
+    let mut bounds = None;
     for &c in conjuncts {
         if terms.kind(c) != Kind::Eq || !terms.sort(terms.arg(c, 0)).is_bv() {
             continue;
@@ -1497,6 +1622,14 @@ fn euclidean_uniqueness(terms: &mut Terms, conjuncts: &[Term]) -> Vec<Term> {
                     continue;
                 }
                 for (q, d) in [(x, y), (y, x)] {
+                    if terms.over_limit() {
+                        return lemmas;
+                    }
+                    if !signed
+                        && let Some(lemma) = bounded_residual_division(terms, c, [n, d, q, r], conjuncts, &mut bounds)
+                    {
+                        lemmas.push(lemma);
+                    }
                     let (quotient, remainder) =
                         if signed { (Kind::BvSdiv, Kind::BvSrem) } else { (Kind::BvUdiv, Kind::BvUrem) };
                     let named = [(terms.find(quotient, &[n, d]), q), (terms.find(remainder, &[n, d]), r)];
@@ -1531,6 +1664,184 @@ fn euclidean_uniqueness(terms: &mut Terms, conjuncts: &[Term]) -> Vec<Term> {
         }
     }
     lemmas
+}
+
+/// Recover the signed input from the exact unsigned magnitude `ite(x <s 0, -x, x)`.
+fn magnitude_input(terms: &Terms, t: Term) -> Option<(Term, Term)> {
+    if terms.kind(t) != Kind::Ite {
+        return None;
+    }
+    let (sign, negated, x) = (terms.arg(t, 0), terms.arg(t, 1), terms.arg(t, 2));
+    (terms.kind(sign) == Kind::BvSlt
+        && terms.arg(sign, 0) == x
+        && terms.bv_value(terms.arg(sign, 1)).is_some_and(BvVal::is_zero)
+        && terms.kind(negated) == Kind::BvNeg
+        && terms.arg(negated, 0) == x)
+        .then_some((x, sign))
+}
+
+struct ResidualBounds {
+    asserted: FxMap<Term, ()>,
+    /// Bounds keyed by (divisor, width of the leading zero constant, remaining slice).
+    shifted: FxMap<(Term, u32, Term), Term>,
+    nonzero: FxMap<Term, Term>,
+    #[cfg(test)]
+    probes: std::cell::Cell<usize>,
+}
+
+impl ResidualBounds {
+    fn new(terms: &Terms, conjuncts: &[Term]) -> Self {
+        let mut shifted = FxMap::default();
+        let mut nonzero = FxMap::default();
+        for &t in conjuncts {
+            match terms.kind(t) {
+                Kind::BvUlt => {
+                    if let Some((zeros, slice)) = Self::zero_prefix(terms, terms.arg(t, 0)) {
+                        shifted.insert((terms.arg(t, 1), zeros, slice), t);
+                    }
+                }
+                Kind::Not => {
+                    // `r >> w < d` canonicalizes to `d != 0`.
+                    let e = terms.arg(t, 0);
+                    if terms.kind(e) == Kind::Eq && terms.bv_value(terms.arg(e, 1)).is_some_and(BvVal::is_zero) {
+                        nonzero.insert(terms.arg(e, 0), t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            asserted: conjuncts.iter().map(|&t| (t, ())).collect(),
+            shifted,
+            nonzero,
+            #[cfg(test)]
+            probes: std::cell::Cell::new(0),
+        }
+    }
+
+    fn zero_prefix(terms: &Terms, t: Term) -> Option<(u32, Term)> {
+        if terms.kind(t) == Kind::Concat {
+            let (hi, lo) = (terms.arg(t, 0), terms.arg(t, 1));
+            if terms.bv_value(hi).is_some_and(BvVal::is_zero) {
+                return Some((terms.width(hi), lo));
+            }
+        }
+        None
+    }
+
+    fn shifted_upper(&self, terms: &Terms, r: Term, d: Term) -> Option<(u32, Term)> {
+        let w = terms.width(r);
+        // A constant right shift zero-extends its top slice. If the slice starts
+        // with zeros too, concatenation merges the prefixes. Check the smallest
+        // shifts first, with one lookup per cached slice regardless of divisor fanout.
+        if !self.shifted.is_empty() {
+            for k in 1..=(w - 1).min(64) {
+                let Some(slice) = terms.cached_extract(r, w - 1, k) else { continue };
+                let (zeros, low) = Self::zero_prefix(terms, slice).unwrap_or((0, slice));
+                #[cfg(test)]
+                self.probes.set(self.probes.get() + 1);
+                if let Some(&bound) = self.shifted.get(&(d, k + zeros, low)) {
+                    return Some((k, bound));
+                }
+            }
+        }
+        if w <= 64 {
+            #[cfg(test)]
+            self.probes.set(self.probes.get() + 1);
+            return self.nonzero.get(&d).map(|&bound| (w, bound));
+        }
+        None
+    }
+}
+
+/// An exact unsigned `n = q*d + r` and `r >> k < d` permit continuing division
+/// from digit `k - 1`. Compute only a bounded prefix of that continuation; if
+/// there are more digits, require the remaining residual to be below `d`.
+/// The same relation on magnitudes gives signed division after restoring the
+/// sign, including SMT-LIB's wrapped `INT_MIN / -1`.
+fn bounded_residual_division(
+    terms: &mut Terms,
+    identity: Term,
+    [n, d, q, mut r]: [Term; 4],
+    conjuncts: &[Term],
+    bounds: &mut Option<ResidualBounds>,
+) -> Option<Term> {
+    let unsigned = terms.find(Kind::BvUdiv, &[n, d]);
+    let signed = magnitude_input(terms, n)
+        .zip(magnitude_input(terms, d))
+        .and_then(|((nn, sn), (dd, sd))| terms.find(Kind::BvSdiv, &[nn, dd]).map(|t| (t, sn, sd)));
+    if unsigned.is_none() && signed.is_none() {
+        return None;
+    }
+    // At most a small fixed number of shift/subtract stages, regardless of word width.
+    const MAX_RESIDUAL_BITS: u32 = 4;
+    let w = terms.width(n);
+    let bounds = bounds.get_or_insert_with(|| ResidualBounds::new(terms, conjuncts));
+    let (k, bound) = bounds.shifted_upper(terms, r, d)?;
+    let top = terms.bv_u64(u64::from(k - 1), w);
+    let highest = terms.bvshl(d, top);
+    let unshifted = terms.bvlshr(highest, top);
+    let no_loss = terms.eq(d, unshifted);
+    let aligned_comparison = terms.bool_value(no_loss) == Some(true) || bounds.asserted.contains_key(&no_loss);
+    let last = k.saturating_sub(MAX_RESIDUAL_BITS);
+    let mut quotient = q;
+    for j in (last..k).rev() {
+        if terms.over_limit() {
+            return None;
+        }
+        let shift = terms.bv_u64(u64::from(j), w);
+        let (aligned, fits) = if aligned_comparison {
+            let down = terms.bv_u64(u64::from(k - 1 - j), w);
+            let aligned = terms.bvlshr(highest, down);
+            (aligned, terms.bvuge(r, aligned))
+        } else {
+            let high = terms.bvlshr(r, shift);
+            (terms.bvshl(d, shift), terms.bvuge(high, d))
+        };
+        let bit = 1u64 << j;
+        let digit = terms.bv_u64(bit, w);
+        let update = if terms.domain(quotient).is_some_and(|dom| dom.zeros & bit != 0) {
+            terms.bvor(quotient, digit)
+        } else {
+            terms.bvadd(quotient, digit)
+        };
+        quotient = terms.ite(fits, update, quotient);
+        if j != 0 {
+            let reduced = terms.bvsub(r, aligned);
+            r = terms.ite(fits, reduced, r);
+        }
+    }
+    let mut premise = terms.and2(identity, bound);
+    if aligned_comparison {
+        premise = terms.and2(premise, no_loss);
+    }
+    let next_bound = if last != 0 {
+        let shift = terms.bv_u64(u64::from(last), w);
+        let high = terms.bvlshr(r, shift);
+        let next = terms.bvult(high, d);
+        Some(terms.implies(premise, next))
+    } else {
+        None
+    };
+    let direct = unsigned.map(|u| terms.eq(u, quotient));
+    let with_sign = signed.map(|(s, sn, sd)| {
+        let differ = terms.xor(sn, sd);
+        let negated = terms.bvneg(quotient);
+        let value = terms.ite(differ, negated, quotient);
+        terms.eq(s, value)
+    });
+    let conclusion = match (direct, with_sign) {
+        (Some(a), Some(b)) => terms.and2(a, b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    // The initial strict unsigned bound already implies a nonzero divisor.
+    if last != 0 {
+        let done = terms.bvult(r, d);
+        premise = terms.and2(premise, done);
+    }
+    let result = terms.implies(premise, conclusion);
+    Some(next_bound.map_or(result, |b| terms.and2(b, result)))
 }
 
 /// Appends to `out` the valid facts about the lazy division term `t = op(a, d)` that
@@ -1733,6 +2044,43 @@ fn build_model<S: Sink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_bound_probes_do_not_scale_with_shared_divisor_fanout() {
+        const WIDTH: u32 = 64;
+        const COUNT: usize = 128;
+        let mut terms = Terms::new();
+        let d = terms.declare_bv("d", WIDTH);
+        let shift = terms.bv_u64(1, WIDTH);
+        let mut conjuncts = Vec::new();
+        let mut residuals = Vec::new();
+        for i in 0..COUNT {
+            let extra = if i % 2 == 0 { 0 } else { 3 };
+            let x = terms.declare_bv(&format!("r{i}"), WIDTH - extra);
+            let r = terms.zext(x, extra);
+            let shifted = terms.bvlshr(r, shift);
+            conjuncts.push(terms.bvult(shifted, d));
+            residuals.push(r);
+        }
+        let missing = terms.declare_bv("missing", WIDTH);
+        for k in 1..WIDTH {
+            let shift = terms.bv_u64(u64::from(k), WIDTH);
+            terms.bvlshr(missing, shift);
+        }
+        let zero = terms.bv_zero(WIDTH);
+        let is_zero = terms.eq(d, zero);
+        let nonzero = terms.not(is_zero);
+        conjuncts.push(nonzero);
+
+        let index = ResidualBounds::new(&terms, &conjuncts);
+        for (&r, &bound) in residuals.iter().zip(&conjuncts) {
+            assert_eq!(index.shifted_upper(&terms, r, d), Some((1, bound)));
+        }
+        assert_eq!(index.probes.get(), COUNT, "one probe should find the smallest possible shift");
+        index.probes.set(0);
+        assert_eq!(index.shifted_upper(&terms, missing, d), Some((WIDTH, nonzero)));
+        assert_eq!(index.probes.get(), WIDTH as usize, "at most one probe per possible shift");
+    }
 
     /// Every distinct fact `division_axioms` emits, for any claimed result (and, up to
     /// three bits, any claimed partner result) at any operand pair, holds at every

@@ -1293,6 +1293,34 @@ fn budgets_return_unknown_never_an_answer() {
 }
 
 #[test]
+fn gate_limit_reports_cdcl_work_from_partial_blasting() {
+    let mut s = Solver::with_config(Config { gate_limit: 32, lazy_mul_width: u32::MAX, ..blasting() });
+    let (a, b) = (s.declare_bv("a", 16), s.declare_bv("b", 16));
+    let sum = s.bvadd(a, b);
+    let k = s.bv_u64(42, 16);
+    let small = s.eq(sum, k);
+    let product = s.bvmul(a, b);
+    let large = s.eq(product, k);
+    assert!(matches!(s.check_sat_assuming(&[small, large]), SolveResult::Unknown(sat_smt::Reason::GateLimit)));
+    assert_eq!(s.stats().sat_calls, 0, "the gate limit was reached before search");
+    assert!(s.stats().cdcl_ticks > 0, "{:?}", s.stats());
+}
+
+#[test]
+fn rom_extensionality_bounds_index_materialization() {
+    let limit = 64;
+    let mut s = Solver::with_config(Config { term_limit: limit, ..blasting() });
+    let rom = s.add_rom(RomTable::new(0x1000, vec![1; 65_536]));
+    let array = s.rom_array(rom, 18, None);
+    let zero = s.bv_zero(8);
+    let empty = s.const_array(18, zero);
+    let same = s.eq(array, empty);
+    s.assert(same);
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(sat_smt::Reason::TermLimit)));
+    assert!(s.terms().len() as u64 <= limit + 1, "{} terms for limit {limit}", s.terms().len());
+}
+
+#[test]
 fn unconstrained_elimination_reconstructs_models() {
     let mut s = Solver::new();
     let (x, y, z) = (s.declare_bv("x", 32), s.declare_bv("y", 32), s.declare_bv("z", 32));
@@ -1952,9 +1980,7 @@ fn algebra_check(rng: &mut Rng) -> String {
 #[test]
 #[ignore = "needs the z3 executable (or SAT_SMT_Z3)"]
 fn random_offset_products_and_euclidean_identities_agree_with_z3() {
-    use std::io::Write as _;
-    let z3 = std::env::var("SAT_SMT_Z3").unwrap_or_else(|_| "z3".into());
-    let cases: usize = std::env::var("SAT_SMT_Z3_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let cases = z3_cases();
     let mut rng = Rng::new(0x0e0c_11d0);
     let scripts: Vec<String> = (0..cases)
         .map(|_| {
@@ -1966,6 +1992,85 @@ fn random_offset_products_and_euclidean_identities_agree_with_z3() {
             script
         })
         .collect();
+    compare_algebra_with_z3(&scripts);
+}
+
+fn z3_cases() -> usize {
+    std::env::var("SAT_SMT_Z3_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(150)
+}
+
+/// Check independently expanded products against products of nested branch updates.
+/// The narrow inputs keep counterexamples and exact equivalences cheap to decide,
+/// while the product and its offsets exercise both sides of the 64-bit domain limit.
+#[test]
+#[ignore = "needs the z3 executable (or SAT_SMT_Z3)"]
+fn random_nested_ite_products_agree_with_z3() {
+    let mut rng = Rng::new(0x6465_c71e);
+    let scripts: Vec<_> = (0..z3_cases())
+        .map(|_| {
+            let w = [64, 65, 96, 129][rng.below(4) as usize];
+            let n = 6 + rng.below(5);
+            let narrow = |v: u64| format!("(_ bv{v} {n})");
+            let wide = |v: u64| format!("(_ bv{v} {w})");
+            let kind = rng.below(6);
+            let ext = if kind == 4 { "sign_extend" } else { "zero_extend" };
+            let extend = |v: &str| format!("((_ {ext} {}) {v})", w - n);
+            let base = if kind == 2 { format!("(bvand x {})", narrow((1 << (n - 2)) - 1)) } else { "x".into() };
+            let op = if kind <= 1 { "bvor" } else { "bvadd" };
+            let a = 1 << rng.below(if kind == 0 { 2 } else { n });
+            let b = 1 << rng.below(if kind == 0 { 2 } else { n });
+            let k = rng.below(if kind == 0 { 4 } else { 1 << n });
+            let tree = |a: &str, b: &str, k: &str, z: &str| format!("(ite c (ite d {a} {b}) (ite e {k} {z}))");
+            let with_base = |v| format!("({op} {base} {})", narrow(v));
+            let lhs = if kind == 5 {
+                tree(&wide(a), &wide(b), &wide(k), &wide(0))
+            } else {
+                extend(&tree(&with_base(a), &with_base(b), &with_base(k), &base))
+            };
+            let addend = |v| format!("(bvmul {} y)", wide(v));
+            let delta_product = tree(&addend(a), &addend(b), &addend(k), &wide(0));
+            let rhs =
+                if kind == 5 { delta_product } else { format!("(bvadd (bvmul {} y) {delta_product})", extend(&base)) };
+            let rhs = if rng.chance(0.15) { format!("(bvxor {rhs} {})", wide(1)) } else { rhs };
+            let known_bits =
+                if kind == 0 { format!("(assert (= (bvand x {}) {}))", narrow(3), narrow(0)) } else { String::new() };
+            format!(
+                "(set-logic QF_BV)\n(declare-const x (_ BitVec {n}))\n(declare-const y0 (_ BitVec 2))\n\
+                 (declare-const c Bool) (declare-const d Bool) (declare-const e Bool)\n\
+                 (define-fun y () (_ BitVec {w}) ((_ zero_extend {}) y0))\n{known_bits}\n\
+                 (assert (distinct (bvmul {lhs} y) {rhs}))\n(check-sat)\n",
+                w - 2
+            )
+        })
+        .collect();
+    compare_algebra_with_z3(&scripts);
+}
+
+#[test]
+#[ignore = "needs the z3 executable (or SAT_SMT_Z3)"]
+fn random_sum_anchors_with_nested_comparisons_agree_with_z3() {
+    let mut rng = Rng::new(0xb2b8_160f);
+    let scripts: Vec<_> = (0..z3_cases())
+        .map(|_| {
+            let w = 2 + rng.below(11);
+            let nonzero = (1 << w) - 1;
+            let k = 1 + rng.below(nonzero);
+            let other = 1 + (k + rng.below(nonzero - 1)) % nonzero;
+            let test = if rng.bool() { "t" } else { "(not t)" };
+            let (yes, no) = if rng.bool() { (k, other) } else { (other, k) };
+            format!(
+                "(set-logic QF_BV)\n(declare-const n (_ BitVec {w}))\n(declare-const x (_ BitVec {w}))\n\
+                 (define-fun t () Bool (= n (bvadd x (_ bv{k} {w}))))\n\
+                 (assert (= n (bvadd x (ite {test} (_ bv{yes} {w}) (_ bv{no} {w})))))\n(check-sat)\n"
+            )
+        })
+        .collect();
+    compare_algebra_with_z3(&scripts);
+}
+
+fn compare_algebra_with_z3(scripts: &[String]) {
+    use std::io::Write as _;
+    let z3 = std::env::var("SAT_SMT_Z3").unwrap_or_else(|_| "z3".into());
     let chunks: Vec<String> = scripts
         .chunks(scripts.len().div_ceil(8).max(1))
         .map(|c| c.iter().map(|s| format!("{s}(reset)\n")).collect())
@@ -1993,7 +2098,7 @@ fn random_offset_products_and_euclidean_identities_agree_with_z3() {
     let text = outputs.concat();
     let z3_status: Vec<&str> = text.lines().filter(|l| !(l.starts_with("(error") && l.contains("canceled"))).collect();
     assert_eq!(z3_status.len(), scripts.len(), "{text}");
-    let (mut decided, mut ours_unknown, mut sat) = (0, 0, 0);
+    let (mut decided, mut ours_unknown, mut z3_unknown, mut sat) = (0, 0, 0, 0);
     for (i, (script, want)) in scripts.iter().zip(&z3_status).enumerate() {
         let config = Config { tick_limit: Some(100_000_000), ..Config::default() };
         let (_, results) = sat_smt::smtlib::run_script(script, config).expect("sat-smt runs the script");
@@ -2003,6 +2108,7 @@ fn random_offset_products_and_euclidean_identities_agree_with_z3() {
             SolveResult::Unknown(_) => "unknown",
         };
         ours_unknown += usize::from(got == "unknown");
+        z3_unknown += usize::from(*want == "unknown");
         if *want == "unknown" || got == "unknown" {
             continue;
         }
@@ -2011,7 +2117,7 @@ fn random_offset_products_and_euclidean_identities_agree_with_z3() {
         sat += usize::from(got == "sat");
     }
     eprintln!(
-        "sat-smt agrees with z3 on {decided}/{} algebra checks ({sat} sat; {ours_unknown} sat-smt unknowns)",
+        "sat-smt agrees with z3 on {decided}/{} algebra checks ({sat} sat; {ours_unknown} sat-smt unknowns; {z3_unknown} Z3 unknowns)",
         scripts.len()
     );
     assert!(decided * 4 >= scripts.len() * 3, "{decided} of {} decided", scripts.len());

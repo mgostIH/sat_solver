@@ -453,7 +453,14 @@ impl Theory {
             let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
             let Sort::Array { index, .. } = terms.sort(a) else { continue };
             let set: Vec<Term> = if index <= 8 {
-                (0..1u64 << index).map(|c| terms.bv_u64(c, index)).collect()
+                let mut set = Vec::new();
+                for c in 0..1u64 << index {
+                    if terms.over_limit() {
+                        return;
+                    }
+                    set.push(terms.bv_u64(c, index));
+                }
+                set
             } else {
                 let mut spans = Vec::new();
                 rom_spans(terms, a, index, &mut spans);
@@ -495,14 +502,24 @@ impl Theory {
                         let outside = terms.or2(below, above);
                         self.push(out, outside, terms);
                     }
-                    set.extend(spans.iter().flat_map(|&(lo, hi)| lo..=hi).map(|c| terms.bv_u64(c, index)));
+                    for c in spans.iter().flat_map(|&(lo, hi)| lo..=hi) {
+                        if terms.over_limit() {
+                            return;
+                        }
+                        set.push(terms.bv_u64(c, index));
+                    }
                     set.push(u);
                     set
                 } else if 1u64 << index.min(63) <= ROM_EXTENSIONALITY_LIMIT {
                     // Every constant, and still the index terms: a read at a symbolic
                     // index then meets the other side through its own lemma (and the
                     // ROM's run lemmas) instead of one constant read per refinement.
-                    set.extend((0..1u64 << index).map(|c| terms.bv_u64(c, index)));
+                    for c in 0..1u64 << index {
+                        if terms.over_limit() {
+                            return;
+                        }
+                        set.push(terms.bv_u64(c, index));
+                    }
                     set
                 } else {
                     self.incomplete = Some(format!("no free {index}-bit index for the generic array index"));

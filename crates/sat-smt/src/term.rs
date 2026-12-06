@@ -794,7 +794,81 @@ impl Terms {
             let e = self.arg(e, 2);
             return self.ite(c, t, e);
         }
+        if sort.is_bv()
+            && self.depth_left() > 0
+            && let Some(factored) = self.factor_ite(c, t, e)
+        {
+            return factored;
+        }
         self.intern(Kind::Ite, sort, &[c, t, e])
+    }
+
+    /// Pull a shared base outside the branches, treating a bare base as offset zero.
+    /// Inner ites have already been factored by their own constructors.
+    fn factor_ite(&mut self, c: Term, t: Term, e: Term) -> Option<Term> {
+        // Constant ORs of a cleared suffix are already split by bitwise_split.
+        // Keep their shared high part outside the conditional too.
+        if self.kind(t) == Kind::Concat && self.kind(e) == Kind::Concat && self.arg(t, 0) == self.arg(e, 0) {
+            let (high, low_t, low_e) = (self.arg(t, 0), self.arg(t, 1), self.arg(e, 1));
+            if let Some(leaves) = self.const_tree_leaves(low_t, LIFT_LEAVES - 1)
+                && self.const_tree_leaves(low_e, LIFT_LEAVES - leaves).is_some()
+            {
+                let low = self.ite(c, low_t, low_e);
+                return Some(self.concat(high, low));
+            }
+        }
+        for (lhs, rhs) in [(t, e), (e, t)] {
+            let kind = self.kind(lhs);
+            let Some((base, offset, leaves)) = self.delta_operands(lhs, LIFT_LEAVES - 1) else { continue };
+            let other = if rhs == base {
+                self.bv_zero(self.width(base))
+            } else if self.kind(rhs) == kind {
+                let Some((x, k, _)) = self.delta_operands(rhs, LIFT_LEAVES - leaves) else { continue };
+                if x != base {
+                    continue;
+                }
+                k
+            } else {
+                continue;
+            };
+            let (then, else_) = if lhs == t { (offset, other) } else { (other, offset) };
+            self.descent += 1;
+            let mut delta = self.ite(c, then, else_);
+            let mut base = base;
+            // Consecutive conditional updates can accumulate in the same delta,
+            // but never form more than LIFT_LEAVES combinations.
+            if self.kind(base) == kind
+                && let Some((x, previous, _)) = self.delta_operands(base, LIFT_LEAVES)
+            {
+                let combined = if kind == Kind::BvAdd {
+                    self.fold2(previous, delta, BvVal::add)
+                } else {
+                    self.fold2(previous, delta, BvVal::or)
+                };
+                if let Some(k) = combined {
+                    base = x;
+                    delta = k;
+                }
+            }
+            let result = if kind == Kind::BvAdd { self.bvadd(base, delta) } else { self.bvor(base, delta) };
+            self.descent -= 1;
+            return Some(result);
+        }
+        None
+    }
+
+    /// A sum or OR of a symbolic base and a bounded constant-leaf delta.
+    fn delta_operands(&self, t: Term, limit: usize) -> Option<(Term, Term, usize)> {
+        if !matches!(self.kind(t), Kind::BvAdd | Kind::BvOr) {
+            return None;
+        }
+        let (a, b) = (self.arg(t, 0), self.arg(t, 1));
+        for (base, delta) in [(a, b), (b, a)] {
+            if let Some(leaves) = self.const_tree_leaves(delta, limit) {
+                return Some((base, delta, leaves));
+            }
+        }
+        None
     }
 
     /// Equality over any sort (`iff` on Booleans).
@@ -932,6 +1006,11 @@ impl Terms {
                 return t;
             }
             let Some(c) = self.bv_value(b).cloned() else { break };
+            if self.depth_left() > 0
+                && let Some(borrow) = self.wide_borrow(a)
+            {
+                return if c.is_one() { borrow } else { self.not(borrow) };
+            }
             // One-bit trees become Boolean ones (so their conjuncts are seen as such,
             // e.g. as definitions), unless the store is over its limit.
             if !self.over_limit() && self.bit_eq_parts(a, c.is_one()).is_some() {
@@ -979,8 +1058,82 @@ impl Terms {
             self.descent -= 1;
             return self.and2(eh, el);
         }
+        if self.depth_left() > 0 {
+            for (start, sum) in [(a, b), (b, a)] {
+                if let Some((delta, spent)) = self.guarded_sum(start, sum) {
+                    self.descent += 1;
+                    let eq = self.eq(delta, spent);
+                    self.descent -= 1;
+                    return eq;
+                }
+            }
+        }
         let (x, y) = if a <= b || self.bv_value(b).is_some() { (a, b) } else { (b, a) };
         self.intern(Kind::Eq, Sort::Bool, &[x, y])
+    }
+
+    fn zero_extension_input(&self, t: Term) -> Option<Term> {
+        (self.kind(t) == Kind::Concat && self.bv_value(self.arg(t, 0)).is_some_and(BvVal::is_zero))
+            .then(|| self.arg(t, 1))
+    }
+
+    /// `zext(initial) = zext(residual) + delta` can compare `delta` with just the
+    /// amounts selected by a bounded chain of non-wrapping subtractions.
+    fn guarded_sum(&mut self, start: Term, sum: Term) -> Option<(Term, Term)> {
+        if self.kind(sum) != Kind::BvAdd {
+            return None;
+        }
+        let w = self.width(start);
+        let start = self.zero_extension_input(start)?;
+        let narrow = self.width(start);
+        for (residual, delta) in [(self.arg(sum, 0), self.arg(sum, 1)), (self.arg(sum, 1), self.arg(sum, 0))] {
+            let Some(mut current) = self.zero_extension_input(residual) else { continue };
+            const MAX_SUBTRACTIONS: usize = LIFT_LEAVES.ilog2() as usize;
+            let mut steps = [(start, start); MAX_SUBTRACTIONS];
+            let mut n = 0;
+            while current != start && self.kind(current) == Kind::Ite && n < steps.len() {
+                let [borrow, keep, sub] = [self.arg(current, 0), self.arg(current, 1), self.arg(current, 2)];
+                if self.kind(sub) != Kind::BvSub || self.arg(sub, 0) != keep {
+                    break;
+                }
+                let amount = self.arg(sub, 1);
+                if self.kind(borrow) != Kind::BvUlt || self.args(borrow) != [keep, amount] {
+                    break;
+                }
+                steps[n] = (borrow, amount);
+                n += 1;
+                current = keep;
+            }
+            if current == start && n != 0 {
+                let zero = self.bv_zero(w);
+                let mut spent = zero;
+                for &(borrow, amount) in &steps[..n] {
+                    if self.over_limit() {
+                        return None;
+                    }
+                    let amount = self.zext(amount, w - narrow);
+                    let used = self.ite(borrow, zero, amount);
+                    spent = self.bvadd(spent, used);
+                }
+                return Some((delta, spent));
+            }
+        }
+        None
+    }
+
+    /// The top bit of a difference of two zero-extended operands is their borrow.
+    fn wide_borrow(&mut self, bit: Term) -> Option<Term> {
+        let Kind::Extract { hi, lo } = self.kind(bit) else { return None };
+        let diff = self.arg(bit, 0);
+        let w = self.width(diff);
+        if w < 2 || hi != lo || hi != w - 1 || self.kind(diff) != Kind::BvSub {
+            return None;
+        }
+        let (x, y) = (self.arg(diff, 0), self.arg(diff, 1));
+        self.zero_extension_input(x)?;
+        self.zero_extension_input(y)?;
+        let (x, y) = (self.extract(x, w - 2, 0), self.extract(y, w - 2, 0));
+        Some(self.bvult(x, y))
     }
 
     /// Pairwise distinctness.
@@ -1013,6 +1166,9 @@ impl Terms {
     /// Leaves of `t` as an ite tree over bit-vector constants (a constant is one leaf),
     /// if there are at most `limit`.
     fn const_tree_leaves(&self, t: Term, limit: usize) -> Option<usize> {
+        if limit == 0 {
+            return None;
+        }
         if self.bv_value(t).is_some() {
             return Some(1);
         }
@@ -1028,7 +1184,7 @@ impl Terms {
     /// at least one a tree: the ite tree of the results. Folds per branch what folds on
     /// each branch alone, e.g. `ite(c, 5, 7) * ite(c, 9, 11)` to `ite(c, 45, 77)`.
     fn lift2(&mut self, a: Term, b: Term, f: &dyn Fn(&mut Terms, &BvVal, &BvVal) -> Term) -> Option<Term> {
-        if self.kind(a) != Kind::Ite && self.kind(b) != Kind::Ite {
+        if self.over_limit() || (self.kind(a) != Kind::Ite && self.kind(b) != Kind::Ite) {
             return None;
         }
         let leaves = self.const_tree_leaves(a, LIFT_LEAVES)?;
@@ -1056,7 +1212,7 @@ impl Terms {
 
     /// `f` applied to each leaf of an ite tree of constants (see [`Terms::lift2`]).
     fn lift1(&mut self, a: Term, f: &dyn Fn(&mut Terms, &BvVal) -> Term) -> Option<Term> {
-        if self.kind(a) != Kind::Ite {
+        if self.kind(a) != Kind::Ite || self.over_limit() {
             return None;
         }
         self.const_tree_leaves(a, LIFT_LEAVES)?;
@@ -1280,6 +1436,23 @@ impl Terms {
     /// cancels, visiting at most `nodes` operand pairs.
     fn offset_difference(&mut self, a: Term, b: Term, nodes: &mut usize) -> Option<Term> {
         *nodes = nodes.checked_sub(1)?;
+        for (sum, other, reversed) in [(a, b, false), (b, a, true)] {
+            if self.kind(sum) == Kind::BvAdd
+                && let Some((x, delta, _)) = self.delta_operands(sum, LIFT_LEAVES)
+                && self.kind(delta) == Kind::Ite
+            {
+                if x == other {
+                    return Some(if reversed { self.bvneg(delta) } else { delta });
+                }
+                if let Some((y, offset, _)) = self.delta_operands(other, LIFT_LEAVES)
+                    && self.kind(other) == Kind::BvAdd
+                    && x == y
+                {
+                    let (left, right) = if reversed { (offset, delta) } else { (delta, offset) };
+                    return self.fold2(left, right, BvVal::sub);
+                }
+            }
+        }
         let ((x, c1), (y, c2)) = (self.base_offset(a), self.base_offset(b));
         if x == y {
             return Some(self.bv(c1.sub(&c2)));
@@ -1376,12 +1549,20 @@ impl Terms {
         if !descend {
             return self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b]);
         }
+        for (delta, factor) in [(a, b), (b, a)] {
+            if self.kind(delta) == Kind::Ite
+                && self.const_tree_leaves(delta, LIFT_LEAVES).is_some()
+                && self.const_tree_leaves(factor, LIFT_LEAVES).is_none()
+            {
+                return self.sparse_delta_product(delta, factor).unwrap_or_else(|| self.mul_delta_tree(delta, factor));
+            }
+        }
         // (x + c) * y = x * y + c * y for a non-constant y: products of shifted values
         // (loop counters, offsets) share the base product. A disjoint `x | c` is
         // `x + c`, and so is a zero-extended sum that cannot carry out.
         if self.konst(b).is_none() {
             for (p, q) in [(a, b), (b, a)] {
-                if let Some((x, k)) = self.offset_sum(p) {
+                if let Some((x, k)) = self.offset_sum(p, self.depth_left()) {
                     let base = self.bvmul(x, q);
                     let scaled = self.bvmul(q, k);
                     return self.bvadd(base, scaled);
@@ -1415,46 +1596,121 @@ impl Terms {
         self.intern(Kind::BvMul, Sort::BitVec(w), &[a, b])
     }
 
-    /// `(x, c)` with a constant `c` and `t = x + c`: `x + c` itself, `x | c` when the
-    /// bits of `c` are known zero in `x`, `h ++ c` (as `(h ++ 0) + c`), and the zero
-    /// extension of a sum or disjoint `|` that cannot carry out of the narrow width
-    /// (then `zext(x + c) = zext(x) + zext(c)`).
-    fn offset_sum(&mut self, t: Term) -> Option<(Term, Term)> {
-        match self.kind(t) {
-            Kind::BvAdd => {
-                let c = self.arg(t, 1);
-                self.konst(c).map(|_| (self.arg(t, 0), c))
+    /// Multiply a bounded constant-leaf tree branchwise, including shift rewrites.
+    fn mul_delta_tree(&mut self, delta: Term, factor: Term) -> Term {
+        if self.kind(delta) != Kind::Ite || self.over_limit() {
+            return self.bvmul(factor, delta);
+        }
+        let [c, t, e] = [self.arg(delta, 0), self.arg(delta, 1), self.arg(delta, 2)];
+        let then = self.mul_delta_tree(t, factor);
+        let other = self.mul_delta_tree(e, factor);
+        self.ite(c, then, other)
+    }
+
+    /// Share partial rows across branches when the coefficients together use only a
+    /// few bits. Single-bit coefficients alone are already cheap in the branch form.
+    fn sparse_delta_product(&mut self, delta: Term, factor: Term) -> Option<Term> {
+        const BITS: usize = LIFT_LEAVES.ilog2() as usize;
+        let mut positions = [0; BITS];
+        let (mut n, mut compound) = (0, false);
+        self.collect_delta_bits(delta, &mut positions, &mut n, &mut compound)?;
+        if !compound || self.over_limit() {
+            return None;
+        }
+        positions[..n].sort_unstable();
+        let zero = self.bv_zero(self.width(delta));
+        let one = self.bv_u64(1, 1);
+        let mut sum = zero;
+        for &bit in &positions[..n] {
+            if self.over_limit() {
+                return None;
             }
-            Kind::BvOr => {
-                let (x, c) = (self.arg(t, 0), self.arg(t, 1));
-                let value = self.konst(c)?;
-                self.known_zero(x, &value).then_some((x, c))
-            }
-            Kind::Concat if self.konst(self.arg(t, 1)).is_some_and(|low| !low.is_zero()) => {
-                let (h, low) = (self.arg(t, 0), self.arg(t, 1));
-                let value = self.konst(low)?.zero_extend(self.width(h));
-                let zeros = self.bv_zero(self.width(low));
-                let x = self.concat(h, zeros);
-                Some((x, self.bv(value)))
-            }
-            Kind::Concat if self.konst(self.arg(t, 0)).is_some_and(|z| z.is_zero()) => {
-                let (zeros, inner) = (self.arg(t, 0), self.arg(t, 1));
-                let carries = match self.kind(inner) {
-                    Kind::BvAdd => {
-                        let n = self.width(inner);
-                        let c = self.konst(self.arg(inner, 1))?.to_u64()?;
-                        let hi = (n <= 64).then(|| self.domains[self.arg(inner, 0).index()].hi)?;
-                        hi.checked_add(c).is_none_or(|top| top > mask64(n))
+            let flag = self.extract(delta, bit, bit);
+            let set = self.eq(flag, one);
+            let row = self.shl_const(factor, bit);
+            let part = self.ite(set, row, zero);
+            sum = self.bvadd(sum, part);
+        }
+        Some(sum)
+    }
+
+    fn collect_delta_bits(&self, delta: Term, positions: &mut [u32], n: &mut usize, compound: &mut bool) -> Option<()> {
+        if let Some(value) = self.bv_value(delta) {
+            let mut count = 0;
+            for (i, &limb) in value.limbs().iter().enumerate() {
+                let mut bits = limb;
+                while bits != 0 {
+                    let position = i as u32 * 64 + bits.trailing_zeros();
+                    if !positions[..*n].contains(&position) {
+                        *positions.get_mut(*n)? = position;
+                        *n += 1;
                     }
-                    Kind::BvOr | Kind::Concat => false,
-                    _ => return None,
-                };
-                let (x, c) = self.offset_sum(inner).filter(|_| !carries)?;
+                    bits &= bits - 1;
+                    count += 1;
+                }
+            }
+            *compound |= count > 1;
+        } else {
+            self.collect_delta_bits(self.arg(delta, 1), positions, n, compound)?;
+            self.collect_delta_bits(self.arg(delta, 2), positions, n, compound)?;
+        }
+        Some(())
+    }
+
+    /// `(x, k)` with a constant-leaf `k` and `t = x + k`: a sum itself, a disjoint
+    /// OR, a concatenation with a constant suffix, or a zero-extended carry-free sum.
+    fn offset_sum(&mut self, t: Term, depth: u32) -> Option<(Term, Term)> {
+        if depth == 0 || self.over_limit() {
+            return None;
+        }
+        match self.kind(t) {
+            Kind::BvAdd | Kind::BvOr => {
+                let (x, k, _) = self.delta_operands(t, LIFT_LEAVES)?;
+                (self.kind(t) == Kind::BvAdd || self.disjoint_delta(x, k)).then_some((x, k))
+            }
+            Kind::Concat => {
+                let (h, low) = (self.arg(t, 0), self.arg(t, 1));
+                if !self.bv_value(low).is_some_and(BvVal::is_zero) && self.const_tree_leaves(low, LIFT_LEAVES).is_some()
+                {
+                    let zeros = self.bv_zero(self.width(low));
+                    let x = self.concat(h, zeros);
+                    return Some((x, self.zext(low, self.width(h))));
+                }
+                if !self.bv_value(h).is_some_and(BvVal::is_zero) {
+                    return None;
+                }
+                let (zeros, inner) = (h, low);
+                let (x, c) = self.offset_sum(inner, depth - 1)?;
+                // OR and concatenation already guarantee no carry. Addition needs
+                // either a narrow interval proof or disjointness of every delta.
+                if self.kind(inner) == Kind::BvAdd {
+                    let n = self.width(inner);
+                    let no_carry = n <= 64
+                        && self.domains[x.index()]
+                            .hi
+                            .checked_add(self.domains[c.index()].hi)
+                            .is_some_and(|top| top <= mask64(n));
+                    if !no_carry && !self.disjoint_delta(x, c) {
+                        return None;
+                    }
+                }
                 let extra = self.width(zeros);
                 Some((self.zext(x, extra), self.zext(c, extra)))
             }
             _ => None,
         }
+    }
+
+    /// Every possible delta sets only bits known zero in the base.
+    fn disjoint_delta(&self, base: Term, delta: Term) -> bool {
+        if let Some(mask) = self.bv_value(delta) {
+            return self.known_zero(base, mask);
+        }
+        if self.width(base) <= 64 {
+            return !self.domains[delta.index()].zeros & mask64(self.width(base)) & !self.domains[base.index()].zeros
+                == 0;
+        }
+        self.disjoint_delta(base, self.arg(delta, 1)) && self.disjoint_delta(base, self.arg(delta, 2))
     }
 
     /// Whether every bit set in `mask` is known to be zero in `t`. Wide terms are split
@@ -1900,6 +2156,11 @@ impl Terms {
 
     // ------------------------------------------------------------------
     // Slicing
+
+    /// A slice that construction has already visited, without interning anything.
+    pub(crate) fn cached_extract(&self, t: Term, hi: u32, lo: u32) -> Option<Term> {
+        self.extracts.get(&(t, hi, lo)).map(|&(slice, _)| slice)
+    }
 
     /// Bits `hi..=lo` of `a`.
     pub fn extract(&mut self, a: Term, hi: u32, lo: u32) -> Term {
@@ -2419,11 +2680,19 @@ impl Terms {
     /// Replaces subterms by `map` (bottom-up, simplifying). Terms absent from `map` keep
     /// their identity unless an operand changed.
     pub(crate) fn substitute(&mut self, roots: &[Term], map: &FxMap<Term, Term>) -> Vec<Term> {
-        let mut memo: FxMap<Term, Term> = map.clone();
-        roots.iter().map(|&r| self.substitute_one(r, &mut memo)).collect()
+        self.substitute_impl::<false>(roots, map).expect("unbounded substitution always completes")
     }
 
-    fn substitute_one(&mut self, root: Term, memo: &mut FxMap<Term, Term>) -> Term {
+    pub(crate) fn substitute_bounded(&mut self, roots: &[Term], map: &FxMap<Term, Term>) -> Option<Vec<Term>> {
+        self.substitute_impl::<true>(roots, map)
+    }
+
+    fn substitute_impl<const BOUNDED: bool>(&mut self, roots: &[Term], map: &FxMap<Term, Term>) -> Option<Vec<Term>> {
+        let mut memo: FxMap<Term, Term> = map.clone();
+        roots.iter().map(|&r| self.substitute_one::<BOUNDED>(r, &mut memo)).collect()
+    }
+
+    fn substitute_one<const BOUNDED: bool>(&mut self, root: Term, memo: &mut FxMap<Term, Term>) -> Option<Term> {
         let mut stack = vec![(root, false)];
         let mut scratch = Vec::new();
         while let Some((t, expanded)) = stack.pop() {
@@ -2444,12 +2713,15 @@ impl Terms {
             let new = if scratch.as_slice() == self.args(t) {
                 t
             } else {
-                let a = scratch.clone();
-                self.rebuild(t, &a)
+                let rewritten = self.rebuild(t, &scratch);
+                if BOUNDED && self.over_limit() {
+                    return None;
+                }
+                rewritten
             };
             memo.insert(t, new);
         }
-        memo[&root]
+        Some(memo[&root])
     }
 
     /// Every term reachable from `roots`, operands before their users.

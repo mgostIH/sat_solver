@@ -795,21 +795,23 @@ fn deep_refinement_guards_evaluate_in_bounded_stack() {
 }
 
 /// One candidate contradicts every product, but their equal results need no congruence
-/// lemmas. Each multiplier has only one nonconstant partial row besides `x` itself.
+/// lemmas. Each multiplier has just two nonconstant partial rows.
 #[test]
 fn wrong_products_leave_the_lazy_registry_in_one_pass() {
     let run = |count: u64| {
         let mut s = Solver::with_config(Config { cdcl: sat_cdcl::Config::baseline(), ..engine(8) });
         let wide = s.declare_bv("wide", 65);
-        let x = s.extract(wide, 7, 0);
+        let x = s.extract(wide, 8, 0);
         let zero = s.bv_u64(0, 65);
         let pinned = s.eq(wide, zero);
         s.assert(pinned);
-        let one = s.bv_u64(1, 8);
-        let high_and_low = s.bv_u64(129, 8);
+        let one = s.bv_u64(1, 9);
+        let middle = s.bv_u64(0, 7);
         for i in 0..count {
-            let high = s.declare_bool(&format!("high{i}"));
-            let y = s.ite(high, high_and_low, one);
+            let high = s.declare_bv(&format!("high{i}"), 1);
+            let low = s.declare_bv(&format!("low{i}"), 1);
+            let prefix = s.concat(high, middle);
+            let y = s.concat(prefix, low);
             let product = s.bvmul(x, y);
             let wrong = s.eq(product, one);
             s.assert(wrong);
@@ -865,4 +867,257 @@ fn lazy_products_are_zero_above_their_significant_width() {
     s.assert(set);
     let result = s.check_sat();
     assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}
+
+fn prove_offset_identity(declarations: &str, assertions: &str) {
+    let text = format!("(set-logic QF_BV)\n{declarations}\n{assertions}\n(check-sat)\n");
+    let config = Config { gate_limit: 64, tick_limit: Some(20_000), ..engine(1) };
+    let (_, results) = sat_smt::smtlib::run_script(&text, config).unwrap();
+    assert!(matches!(results.as_slice(), [SolveResult::Unsat(_)]), "{results:?}\n{text}");
+}
+
+#[test]
+fn nested_ites_factor_one_base_from_all_branches() {
+    for op in ["bvadd", "bvor"] {
+        let decls = "(declare-const x (_ BitVec 64)) (declare-const c Bool) (declare-const d Bool)";
+        let subtree = format!("(ite c ({op} x (_ bv8 64)) (ite d ({op} x (_ bv16 64)) x))");
+        let delta = "(ite c (_ bv8 64) (ite d (_ bv16 64) (_ bv0 64)))";
+        prove_offset_identity(decls, &format!("(assert (distinct {subtree} ({op} x {delta})))"));
+    }
+}
+
+#[test]
+fn constant_leaf_ite_products_split_into_shifts() {
+    let decls = "(declare-const x (_ BitVec 64)) (declare-const c Bool) (declare-const d Bool)";
+    prove_offset_identity(
+        decls,
+        "(assert (distinct
+            (bvmul (ite c (_ bv1 64) (ite d (_ bv8 64) (_ bv0 64))) x)
+            (ite c x (ite d (bvshl x (_ bv3 64)) (_ bv0 64)))))",
+    );
+}
+
+#[test]
+fn ite_offset_products_distribute_through_zero_extension() {
+    let decls = "(declare-const x (_ BitVec 24)) (declare-const y (_ BitVec 64)) (declare-const c Bool)";
+    for op in ["bvadd", "bvor"] {
+        let text = format!(
+            "(assert (distinct
+                (bvmul ((_ zero_extend 32) ({op} (concat (concat (_ bv0 4) x) (_ bv0 4))
+                                                 (ite c (_ bv8 32) (_ bv1 32)))) y)
+                (bvadd (bvmul ((_ zero_extend 32) (concat (concat (_ bv0 4) x) (_ bv0 4))) y)
+                       (ite c (bvshl y (_ bv3 64)) y))))"
+        );
+        prove_offset_identity(decls, &text);
+    }
+    // Not disjoint: this addition is carry-free because of its leading zeros.
+    prove_offset_identity(
+        decls,
+        "(assert (distinct
+            (bvmul ((_ zero_extend 32) (bvadd ((_ zero_extend 8) x) (ite c (_ bv8 32) (_ bv1 32)))) y)
+            (bvadd (bvmul ((_ zero_extend 40) x) y) (ite c (bvshl y (_ bv3 64)) y))))",
+    );
+}
+
+#[test]
+fn fixed_low_bits_from_assertions_expose_disjoint_offset_products() {
+    let decls = "(declare-const x (_ BitVec 32)) (declare-const y (_ BitVec 64)) (declare-const c Bool)";
+    prove_offset_identity(
+        decls,
+        "(assert (= (bvand x (_ bv15 32)) (_ bv1 32)))
+         (assert (bvult x (_ bv2147483648 32)))
+         (assert (distinct
+            (bvmul ((_ zero_extend 32) (bvor x (ite c (_ bv8 32) (_ bv2 32)))) y)
+            (bvadd (bvmul ((_ zero_extend 32) x) y)
+                   (ite c (bvshl y (_ bv3 64)) (bvshl y (_ bv1 64))))))",
+    );
+}
+
+#[test]
+fn fixed_low_bits_from_a_constant_split_mask_rewrite_products() {
+    let decls = "(declare-const x (_ BitVec 32)) (declare-const y (_ BitVec 64))
+                 (declare-const k (_ BitVec 32)) (declare-const c Bool)";
+    prove_offset_identity(
+        decls,
+        "(assert (= k (_ bv4 32)))
+         (assert (= (bvand x (bvsub (bvshl (_ bv1 32) k) (_ bv1 32))) (_ bv0 32)))
+         (assert (distinct
+            (bvmul ((_ zero_extend 32) (bvor x (ite c (_ bv8 32) (_ bv2 32)))) y)
+            (bvadd (bvmul ((_ zero_extend 32) x) y)
+                   (ite c (bvshl y (_ bv3 64)) (bvshl y (_ bv1 64))))))",
+    );
+}
+
+#[test]
+fn conditional_bit_updates_of_a_cleared_suffix_share_the_base_product() {
+    let decls = "(declare-const x (_ BitVec 29)) (declare-const y (_ BitVec 64))
+                 (declare-const c Bool) (declare-const d Bool)";
+    prove_offset_identity(
+        decls,
+        "(define-fun base () (_ BitVec 32) (concat x (_ bv0 3)))
+         (define-fun first () (_ BitVec 32) (ite c (bvor base (_ bv4 32)) base))
+         (define-fun second () (_ BitVec 32) (ite d (bvor first (_ bv2 32)) first))
+         (assert (distinct
+            (bvmul ((_ zero_extend 32) second) y)
+            (bvadd (bvmul ((_ zero_extend 32) base) y)
+                   (bvadd (ite d (bvshl y (_ bv1 64)) (_ bv0 64))
+                          (ite c (bvshl y (_ bv2 64)) (_ bv0 64))))))",
+    );
+}
+
+#[test]
+fn sparse_delta_product_shares_shifted_partial_rows() {
+    let decls = "(declare-const y (_ BitVec 64)) (declare-const c Bool) (declare-const d Bool)";
+    prove_offset_identity(
+        decls,
+        "(assert (distinct
+            (bvmul (ite c (ite d (_ bv6 64) (_ bv4 64)) (ite d (_ bv2 64) (_ bv0 64))) y)
+            (bvadd (ite d (bvshl y (_ bv1 64)) (_ bv0 64))
+                   (ite c (bvshl y (_ bv2 64)) (_ bv0 64)))))",
+    );
+}
+
+#[test]
+fn asserted_sum_cancels_the_shared_product_in_a_compared_sum() {
+    let decls = "(declare-const n (_ BitVec 32)) (declare-const x (_ BitVec 64)) (declare-const y (_ BitVec 64))
+                 (declare-const a (_ BitVec 64)) (declare-const b (_ BitVec 64))";
+    prove_offset_identity(
+        decls,
+        "(define-fun product () (_ BitVec 64) (bvmul x y))
+         (assert (= ((_ zero_extend 32) n) (bvadd product (bvadd a b))))
+         (assert (distinct ((_ zero_extend 32) n) (bvadd (bvadd product a) b)))",
+    );
+}
+
+#[test]
+fn sum_cancellation_keeps_the_assumed_anchor_opaque() {
+    let decls = "(declare-const n (_ BitVec 2)) (declare-const x (_ BitVec 2))";
+    prove_offset_identity(
+        decls,
+        "(define-fun t () Bool (= n (bvadd x #b01)))
+         (assert (= n (bvadd x (ite t #b10 #b01))))",
+    );
+}
+
+#[test]
+fn sum_cancellation_does_not_visit_anchor_only_comparisons() {
+    let mut s = Solver::with_config(engine(1));
+    let (n, x) = (s.declare_bv("n", 2), s.declare_bv("x", 2));
+    let (one, two) = (s.bv_u64(1, 2), s.bv_u64(2, 2));
+    let sum = s.bvadd(x, one);
+    let t = s.eq(n, sum);
+    let delta = s.ite(t, two, one);
+    let other_sum = s.bvadd(x, delta);
+    let anchor = s.eq(n, other_sum);
+    s.assert(anchor);
+    s.config_mut().term_limit = s.terms().len() as u64;
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
+}
+
+#[test]
+fn guarded_subtractions_cancel_the_widened_conditional_decrements() {
+    let decls = "(declare-const r (_ BitVec 32)) (declare-const a (_ BitVec 32)) (declare-const b (_ BitVec 32))";
+    prove_offset_identity(
+        decls,
+        "(define-fun underflow () Bool
+            (= ((_ extract 32 32) (bvsub ((_ zero_extend 1) r) ((_ zero_extend 1) a))) #b1))
+         (define-fun first () (_ BitVec 32) (ite underflow r (bvsub r a)))
+         (define-fun second () (_ BitVec 32) (ite (bvult first b) first (bvsub first b)))
+         (assert (distinct ((_ zero_extend 32) r)
+            (bvadd ((_ zero_extend 32) second)
+                   (bvadd (ite (bvult first b) (_ bv0 64) ((_ zero_extend 32) b))
+                          (ite underflow (_ bv0 64) ((_ zero_extend 32) a))))))",
+    );
+}
+
+#[test]
+fn wide_subtraction_top_bit_is_the_unsigned_borrow() {
+    let decls = "(declare-const a (_ BitVec 32)) (declare-const b (_ BitVec 32))";
+    prove_offset_identity(
+        decls,
+        "(assert (distinct
+            (= ((_ extract 32 32) (bvsub ((_ zero_extend 1) a) ((_ zero_extend 1) b))) #b1)
+            (bvult a b)))",
+    );
+}
+
+#[test]
+fn division_continues_from_a_bounded_residual_without_a_full_product() {
+    let text = |signed: bool, k: u32, range: bool| {
+        let signs = |x: &str| format!("(bvslt {x} (_ bv0 32))");
+        let mag = |x: &str| format!("(ite {} (bvneg {x}) {x})", signs(x));
+        let (n, d) = if signed { (mag("n"), mag("d")) } else { ("n".into(), "d".into()) };
+        let output =
+            if signed { format!("(ite (xor {} {}) (bvneg out) out)", signs("n"), signs("d")) } else { "out".into() };
+        let division = if signed { "bvsdiv" } else { "bvudiv" };
+        let mut steps = String::new();
+        let mut q = "q".to_string();
+        let mut r = "r".to_string();
+        for j in (k.saturating_sub(4)..k).rev() {
+            steps.push_str(&format!(
+                "(define-fun fit{j} () Bool (bvuge (bvlshr {r} (_ bv{j} 32)) denom))
+                 (define-fun q{j} () (_ BitVec 32) (ite fit{j} (bvadd {q} (_ bv{} 32)) {q}))
+                 (define-fun r{j} () (_ BitVec 32) (ite fit{j} (bvsub {r} (bvshl denom (_ bv{j} 32))) {r}))\n",
+                1 << j
+            ));
+            (q, r) = (format!("q{j}"), format!("r{j}"));
+        }
+        let residual =
+            if range { format!("(bvuge (bvlshr {r} (_ bv{} 32)) denom)", k - 4) } else { format!("(bvult {r} denom)") };
+        format!(
+            "(set-logic QF_BV)
+            (declare-const n (_ BitVec 32)) (declare-const d (_ BitVec 32))
+            (declare-const q (_ BitVec 32)) (declare-const r (_ BitVec 32))
+            (define-fun denom () (_ BitVec 32) {d})
+            {steps}
+            (define-fun out () (_ BitVec 32) {q})
+            (assert {residual})
+            (assert (bvult (bvlshr r (_ bv{k} 32)) denom))
+            (assert (= ((_ zero_extend 32) {n})
+                       (bvadd (bvmul ((_ zero_extend 32) q) ((_ zero_extend 32) denom)) ((_ zero_extend 32) r))))
+            (assert (distinct ({division} n d) {output}))
+            (check-sat)"
+        )
+    };
+    for (signed, k, range) in
+        [(false, 2, false), (true, 2, false), (false, 5, false), (true, 5, false), (false, 5, true)]
+    {
+        let config = Config { max_refinements: 0, tick_limit: Some(1_000_000), ..engine(16) };
+        let (_, results) = sat_smt::smtlib::run_script(&text(signed, k, range), config).unwrap();
+        assert!(
+            matches!(results.as_slice(), [SolveResult::Unsat(_)]),
+            "signed={signed}, k={k}, range={range}: {results:?}"
+        );
+    }
+}
+
+#[test]
+fn absent_residual_bounds_do_not_consume_the_term_budget() {
+    let mut s = Solver::new();
+    let (n, q, d, r) = (s.declare_bv("n", 64), s.declare_bv("q", 64), s.declare_bv("d", 64), s.declare_bv("r", 64));
+    let quotient = s.bvudiv(n, d);
+    let bound = s.bvule(r, quotient);
+    let (nn, qq, dd, rr) = (s.zext(n, 64), s.zext(q, 64), s.zext(d, 64), s.zext(r, 64));
+    let product = s.bvmul(qq, dd);
+    let sum = s.bvadd(product, rr);
+    let identity = s.eq(nn, sum);
+    s.assert(identity);
+    s.assert(bound);
+    // Keep both models explicit as alternatives, so the search is cheap without
+    // letting preprocessing substitute any variables into the identity.
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let d0 = s.eq(d, zero);
+    let mut model = |value| {
+        let (nn, qq, rr) = (s.eq(n, value), s.eq(q, value), s.eq(r, value));
+        s.and(&[d0, nn, qq, rr])
+    };
+    let (a, b) = (model(zero), model(one));
+    let alternatives = s.or2(a, b);
+    s.assert(alternatives);
+    s.config_mut().term_limit = s.terms().len() as u64 + 32;
+    s.set_tick_limit(Some(20_000_000));
+    let result = s.check_sat();
+    assert!(matches!(result, SolveResult::Sat(_)), "{result:?}");
 }
