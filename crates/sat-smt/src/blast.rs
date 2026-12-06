@@ -395,6 +395,17 @@ impl<S: Sink> Blaster<S> {
         out
     }
 
+    /// `a <u b` as the complemented carry out of `a + ~b + 1`: the chain [`Blaster::sub`]
+    /// builds, so a comparison and a subtraction of the same operands share their gates.
+    fn borrow(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
+        let mut carry = self.t;
+        for (&x, &y) in a.iter().zip(b) {
+            let d = self.xor(x, !y);
+            carry = self.ite(d, carry, x);
+        }
+        !carry
+    }
+
     fn neg(&mut self, a: &[Lit]) -> Vec<Lit> {
         let zero = vec![!self.t; a.len()];
         self.sub(&zero, a)
@@ -880,7 +891,16 @@ impl<S: Sink> Blaster<S> {
             }
             Kind::BvUlt => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
-                vec![self.less(&x, &y, false, false)]
+                // A comparison of operands that are also subtracted is that subtraction's
+                // borrow, as the top bit of a widened difference (which the rewriter turns
+                // into this comparison) was: sharing its carry chain keeps the link CDCL
+                // needs between a guard and the difference it guards.
+                let lit = if terms.find(Kind::BvSub, &[args[0], args[1]]).is_some() {
+                    self.borrow(&x, &y)
+                } else {
+                    self.less(&x, &y, false, false)
+                };
+                vec![lit]
             }
             Kind::BvSlt => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
@@ -965,5 +985,25 @@ mod tests {
         assert_eq!(bits_for(7), 3);
         assert_eq!(bits_for(8), 3);
         assert_eq!(bits_for(9), 4);
+    }
+
+    /// Round 6 regression: the rewriter turns a widened difference's top bit into
+    /// `bvult`; with its own comparison chain, a lifted division's mutant counterexample
+    /// took 15x the conflicts. A comparison of subtracted operands adds no gates to the
+    /// subtraction's; an unpaired one keeps the comparison chain.
+    #[test]
+    fn paired_comparison_shares_the_subtraction_carry_chain() {
+        let mut terms = Terms::new();
+        let (x, y, z) = (terms.declare_bv("x", 32), terms.declare_bv("y", 32), terms.declare_bv("z", 32));
+        let difference = terms.bvsub(x, y);
+        let paired = terms.bvult(x, y);
+        let unpaired = terms.bvult(x, z);
+        let mut blaster = Blaster::new(CnfSink::default(), u64::MAX, 0);
+        blaster.blast(&terms, difference).expect("no gate limit");
+        let subtraction = blaster.gate_count;
+        blaster.blast(&terms, paired).expect("no gate limit");
+        assert_eq!(blaster.gate_count, subtraction, "the borrow reuses the subtraction's carry chain");
+        blaster.blast(&terms, unpaired).expect("no gate limit");
+        assert!(blaster.gate_count > subtraction, "an unpaired comparison needs its own chain");
     }
 }
