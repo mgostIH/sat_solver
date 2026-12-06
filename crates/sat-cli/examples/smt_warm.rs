@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
-use sat_smt::{Config, SolveResult, smtlib::Driver};
+use sat_smt::{
+    Config, SolveResult,
+    smtlib::{Driver, Flow, parse},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,20 +41,26 @@ fn sample(config: &Config, script: &str, responses: &mut Vec<u8>) -> Result<(u12
     responses.clear();
     let start = Instant::now();
     let mut driver = Driver::new(config.clone());
-    driver.run(script, responses)?;
-    let elapsed = start.elapsed().as_nanos();
-
-    let stats = driver.solver().stats();
-    let verdict = match driver.results.as_slice() {
-        [SolveResult::Sat(_)] => "sat",
-        [SolveResult::Unsat(_)] => "unsat",
-        [SolveResult::Unknown(_)] => "unknown",
-        _ => return Err("expected one SMT-LIB check per obligation".into()),
-    };
-    let answers = responses.split(|&byte| byte == b'\n').filter(|line| matches!(*line, b"sat" | b"unsat" | b"unknown"));
-    if stats.checks != 1 || !answers.eq([verdict.as_bytes()]) {
-        return Err("expected one SMT-LIB check per obligation".into());
+    let mut check = None;
+    for command in parse(script)? {
+        let flow = driver.command(&command, responses)?;
+        if let Some(result) = driver.results.pop() {
+            if check.is_some() {
+                return Err("expected one SMT-LIB check per obligation".into());
+            }
+            let verdict = match result {
+                SolveResult::Sat(_) => "sat",
+                SolveResult::Unsat(_) => "unsat",
+                SolveResult::Unknown(_) => "unknown",
+            };
+            check = Some((verdict, driver.solver().stats().clone()));
+        }
+        if flow == Flow::Exit {
+            break;
+        }
     }
+    let elapsed = start.elapsed().as_nanos();
+    let (verdict, stats) = check.ok_or("expected one SMT-LIB check per obligation")?;
     let work = Work {
         verdict,
         conflicts: stats.conflicts,
@@ -112,6 +121,7 @@ mod tests {
         assert!(row["result"]["decisions"].as_u64().unwrap() > 0);
         assert!(row["result"]["cdcl_ticks"].as_u64().unwrap() > 0);
         assert_ne!(row["obligation_sha256"], measure(&config, &format!("{script}\n"), 1)?["obligation_sha256"]);
+        assert_eq!(row["result"], measure(&config, &format!("{script} (reset)"), 1)?["result"]);
         Ok(())
     }
 
