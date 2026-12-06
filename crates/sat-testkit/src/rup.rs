@@ -26,7 +26,7 @@ fn normalize(mut clause: Vec<i32>) -> Vec<i32> {
 
 /// Checks that `proof` (text DRAT, RUP lemmas only) derives the empty clause from `cnf`.
 pub fn check_drup(cnf: &Cnf, proof: &str) -> Result<DrupStats, String> {
-    replay(cnf, proof, false)
+    replay(cnf, proof, false, u64::MAX)
 }
 
 /// Like [`check_drup`], but a lemma that is not RUP may instead be RAT on its
@@ -34,10 +34,20 @@ pub fn check_drup(cnf: &Cnf, proof: &str) -> Result<DrupStats, String> {
 /// clause `D` of the current set that contains the negated pivot, the resolvent
 /// of the lemma with `D` must be RUP.
 pub fn check_drat(cnf: &Cnf, proof: &str) -> Result<DrupStats, String> {
-    replay(cnf, proof, true)
+    replay(cnf, proof, true, u64::MAX)
 }
 
-fn replay(cnf: &Cnf, proof: &str, allow_rat: bool) -> Result<DrupStats, String> {
+/// Like [`check_drat`], but gives up with an error (neither accepting nor refuting
+/// the proof) once it has visited `max_work` clause literals, so that a caller can
+/// bound this quadratic replay.
+pub fn check_drat_bounded(cnf: &Cnf, proof: &str, max_work: u64) -> Result<DrupStats, String> {
+    replay(cnf, proof, true, max_work)
+}
+
+/// The work bound of [`check_drat_bounded`] ran out.
+struct Exhausted;
+
+fn replay(cnf: &Cnf, proof: &str, allow_rat: bool, mut work: u64) -> Result<DrupStats, String> {
     let mut clauses: Vec<Option<Vec<i32>>> = Vec::new();
     let mut index: HashMap<Vec<i32>, Vec<usize>> = HashMap::new();
     fn add(clauses: &mut Vec<Option<Vec<i32>>>, index: &mut HashMap<Vec<i32>, Vec<usize>>, c: Vec<i32>) {
@@ -77,11 +87,16 @@ fn replay(cnf: &Cnf, proof: &str, allow_rat: bool) -> Result<DrupStats, String> 
             stats.deletions += 1;
             continue;
         }
-        if !is_rup(&clauses, &lemma, num_vars) {
+        let exhausted =
+            |_| format!("proof line {}: work bound exhausted after {} lemmas (not checked)", n + 1, stats.lemmas);
+        if !is_rup(&clauses, &lemma, num_vars, &mut work).map_err(exhausted)? {
             if !allow_rat {
                 return Err(format!("proof line {}: lemma {lemma:?} is not RUP", n + 1));
             }
-            let rat = pivot.is_some_and(|pivot| is_rat(&clauses, &lemma, pivot, num_vars));
+            let rat = match pivot {
+                Some(pivot) => is_rat(&clauses, &lemma, pivot, num_vars, &mut work).map_err(exhausted)?,
+                None => false,
+            };
             if !rat {
                 return Err(format!(
                     "proof line {}: lemma {lemma:?} is neither RUP nor RAT on its first literal",
@@ -100,12 +115,24 @@ fn replay(cnf: &Cnf, proof: &str, allow_rat: bool) -> Result<DrupStats, String> 
 }
 
 /// RAT on `pivot`: every resolvent of `lemma` with a current clause on `pivot` is RUP.
-fn is_rat(clauses: &[Option<Vec<i32>>], lemma: &[i32], pivot: i32, num_vars: usize) -> bool {
-    clauses.iter().flatten().filter(|clause| clause.contains(&-pivot)).all(|clause| {
+fn is_rat(
+    clauses: &[Option<Vec<i32>>],
+    lemma: &[i32],
+    pivot: i32,
+    num_vars: usize,
+    work: &mut u64,
+) -> Result<bool, Exhausted> {
+    for slot in clauses {
+        // Every visited slot costs work, a deleted one included.
+        *work = work.checked_sub(slot.as_ref().map_or(0, Vec::len) as u64 + 1).ok_or(Exhausted)?;
+        let Some(clause) = slot.as_ref().filter(|clause| clause.contains(&-pivot)) else { continue };
         let mut resolvent = lemma.to_vec();
         resolvent.extend(clause.iter().copied().filter(|&l| l != -pivot));
-        is_rup(clauses, &normalize(resolvent), num_vars)
-    })
+        if !is_rup(clauses, &normalize(resolvent), num_vars, work)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Parses a canonically spelled DIMACS integer (`0` or `-?[1-9][0-9]*`).
@@ -121,8 +148,9 @@ fn parse_literal(word: &str) -> Option<i32> {
     word.parse().ok().filter(|&n: &i32| n != i32::MIN)
 }
 
-fn is_rup(clauses: &[Option<Vec<i32>>], lemma: &[i32], num_vars: usize) -> bool {
+fn is_rup(clauses: &[Option<Vec<i32>>], lemma: &[i32], num_vars: usize, work: &mut u64) -> Result<bool, Exhausted> {
     // value[v]: 0 unassigned, 1 true, -1 false.
+    *work = work.checked_sub(num_vars as u64 + 1).ok_or(Exhausted)?;
     let mut value = vec![0i8; num_vars + 1];
     let val = |value: &[i8], l: i32| -> i8 {
         let v = value[l.unsigned_abs() as usize];
@@ -130,13 +158,15 @@ fn is_rup(clauses: &[Option<Vec<i32>>], lemma: &[i32], num_vars: usize) -> bool 
     };
     for &l in lemma {
         if val(&value, l) > 0 {
-            return true; // tautological lemma
+            return Ok(true); // tautological lemma
         }
         value[l.unsigned_abs() as usize] = if l > 0 { -1 } else { 1 };
     }
     loop {
         let mut changed = false;
-        for clause in clauses.iter().flatten() {
+        for slot in clauses {
+            *work = work.checked_sub(slot.as_ref().map_or(0, Vec::len) as u64 + 1).ok_or(Exhausted)?;
+            let Some(clause) = slot else { continue };
             let mut unassigned = None;
             let mut free = 0;
             let mut satisfied = false;
@@ -157,7 +187,7 @@ fn is_rup(clauses: &[Option<Vec<i32>>], lemma: &[i32], num_vars: usize) -> bool 
                 continue;
             }
             match free {
-                0 => return true,
+                0 => return Ok(true),
                 1 => {
                     let l = unassigned.expect("one free literal");
                     value[l.unsigned_abs() as usize] = if l > 0 { 1 } else { -1 };
@@ -167,7 +197,7 @@ fn is_rup(clauses: &[Option<Vec<i32>>], lemma: &[i32], num_vars: usize) -> bool 
             }
         }
         if !changed {
-            return false;
+            return Ok(false);
         }
     }
 }
@@ -197,6 +227,26 @@ mod tests {
         assert!(check_drup(&cnf, "02 0\n0\n").is_err());
         assert!(check_drup(&cnf, "+2 0\n0\n").is_err());
         assert!(check_drup(&cnf, "2 -0\n0\n").is_err());
+    }
+
+    /// A bounded check gives up (an error, not an acceptance) when its work runs out,
+    /// and otherwise agrees with the unbounded one.
+    #[test]
+    fn bounded_check_gives_up_without_accepting() {
+        let mut cnf = Cnf::new();
+        for c in [[1, 2], [-1, 2], [1, -2], [-1, -2]] {
+            cnf.add_dimacs_clause(&c);
+        }
+        let error = check_drat_bounded(&cnf, "2 0\n0\n", 3).expect_err("three literal visits cannot check a lemma");
+        assert!(error.contains("work bound exhausted"), "{error}");
+        assert_eq!(check_drat_bounded(&cnf, "2 0\n0\n", 1 << 20), check_drat(&cnf, "2 0\n0\n"));
+        assert!(check_drat_bounded(&cnf, "3 0\n", 1 << 20).is_err(), "an invalid proof stays invalid");
+        // Review regression: deleted clause slots are still scanned, so they cost work;
+        // otherwise add/delete churn made the bounded replay quadratic for free.
+        let churn = "5 0\nd 5 0\n".repeat(2_000) + "2 0\n0\n";
+        assert!(check_drat(&cnf, &churn).is_ok(), "vacuous RAT units are valid");
+        let error = check_drat_bounded(&cnf, &churn, 100_000).expect_err("tombstone scans exhaust the bound");
+        assert!(error.contains("work bound exhausted"), "{error}");
     }
 
     #[test]
