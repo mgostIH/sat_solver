@@ -32,7 +32,7 @@ Timing-only UNSAT results here are unchecked, not DRAT certificates.
 
 ## Reproduction
 
-Run from the solver checkout at `ccccba9f6a7a8e5d42ce8303ac647ed163573ec6`.
+Run from the solver checkout at `d92dd79efd18ecd6e52d55f7017ea99b38a4a9cc`.
 The sibling `custom_ir`'s `ir-passes` example `equiv_suite` emits the corpus
 stream (17 cases); alternatively, use `--corpus DIR` with one emitted,
 standalone single-check `.smt2` file per query. `--smoke` takes two corpus
@@ -80,12 +80,12 @@ an independent `sha256sum --check`.
 
 | Family | SAT / UNSAT | R7 warm | R7 cold | R6 cold | Z3 cold |
 |---|---:|---:|---:|---:|---:|
-| Corpus | 1 / 1 | 0.127 | 1.357 | 1.088 | 12.384 |
-| Division/product | 1 / 2 | 1.225 | 2.553 | 2.672 | 71.782 |
-| FP | 1 / 1 | 4.894 | 6.384 | 6.294 | 13.626 |
-| Generated SAT | 2 / 0 | 0.046 | 0.839 | 0.836 | 15.599 |
-| Mutants | 2 / 0 | 0.032 | 0.874 | 0.846 | 15.892 |
-| **Total** | **7 / 4** | **6.324** | **12.006** | **11.736** | **129.283** |
+| Corpus | 1 / 1 | 0.121 | 1.107 | 1.253 | 13.089 |
+| Division/product | 1 / 2 | 1.199 | 2.716 | 2.571 | 69.891 |
+| FP | 1 / 1 | 5.029 | 6.292 | 6.370 | 11.990 |
+| Generated SAT | 2 / 0 | 0.045 | 1.117 | 0.998 | 15.171 |
+| Mutants | 2 / 0 | 0.029 | 0.835 | 0.891 | 16.866 |
+| **Total** | **7 / 4** | **6.423** | **12.066** | **12.083** | **127.007** |
 
 For example, `sat_to_ubv_range_f32.smt2` (SHA-256
 `904f4bed00559a115c96b85f180cc3f4d0a0862365710360c62d3ded9150892d`)
@@ -94,7 +94,11 @@ reported zero CDCL work. The R7 warm and cold totals are different kinds of
 measurements, not a solver speedup. This panel is not the historical 1,096-query
 custom_ir corpus, and the built-in mutants are not native game helper obligations.
 
-Raw evidence: `/tmp/r7/solver-evidence/bench-smoke.jsonl` (SHA-256
-`54e534ce6983d834ea9b99ac33c14f28f2872fbecf8791fe59c5fccf466595c0`),
-`bench-smoke.tsv`, `smoke-obligations/`, `equiv-corpus.smt2`,
-`fingerprint-check.log`, and `scoped-checks.log` in the same directory.
+Frozen-run evidence: `solver-evidence/bench-final.jsonl`, SHA-256
+`a2d4cb4f2bc8b1457b7c92622b6a96b9ea2e59e8e719f7e4547c6d59ccb7cb5c`.
+The post-review worker snapshots counters at the check itself, before a trailing
+SMT-LIB `reset` can erase them. All 11 obligation fingerprints, verdicts and
+counter vectors matched the earlier worker. On the code freeze, offline fmt,
+Clippy and workspace tests passed. The separate 32-case Z3 differential smoke
+passed five BV tests and two FP tests; both sides had to decide to count as an
+agreement. Z3 accepted 14/14 returned FP models.
