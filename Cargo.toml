@@ -15,6 +15,7 @@ sat-smt = { path = "crates/sat-smt" }
 sat-testkit = { path = "crates/sat-testkit" }
 ctrlc = { version = "3", features = ["termination"] }
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 libc = "0.2"

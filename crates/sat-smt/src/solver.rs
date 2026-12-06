@@ -169,6 +169,8 @@ pub struct Stats {
     pub gates: u64,
     pub cdcl_ticks: u64,
     pub conflicts: u64,
+    /// CDCL decisions, excluding the word-level propagation probe.
+    pub decisions: u64,
     pub eliminated: u64,
     /// Lazy division terms whose divider was encoded after a contradicting model.
     pub div_refinements: u64,
@@ -1140,6 +1142,7 @@ impl Solver {
         self.stats.gates = engine.blaster.gate_count;
         self.stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
         self.stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
+        self.stats.decisions = engine.blaster.sink.solver.stats().decisions;
         self.stats.theory = engine.theory.stats;
         match result {
             SolveResult::Sat(model) => self.finish_model(model, original, &prepared.recover),
@@ -1275,6 +1278,7 @@ fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveRe
     stats.gates = engine.blaster.gate_count;
     stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
     stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
+    stats.decisions = engine.blaster.sink.solver.stats().decisions;
     SolveResult::Unknown(reason)
 }
 

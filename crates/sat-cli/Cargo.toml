@@ -22,4 +22,7 @@ libc.workspace = true
 
 [dev-dependencies]
 sat-testkit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
