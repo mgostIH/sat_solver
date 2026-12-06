@@ -38,8 +38,9 @@ pub fn check_drat(cnf: &Cnf, proof: &str) -> Result<DrupStats, String> {
 }
 
 /// Like [`check_drat`], but gives up with an error (neither accepting nor refuting
-/// the proof) once it has visited `max_work` clause literals, so that a caller can
-/// bound this quadratic replay.
+/// the proof) once it has visited `max_work` clause literals (input clauses indexed,
+/// one unit per literal and clause, included), so that a caller can bound this
+/// quadratic replay.
 pub fn check_drat_bounded(cnf: &Cnf, proof: &str, max_work: u64) -> Result<DrupStats, String> {
     replay(cnf, proof, true, max_work)
 }
@@ -55,6 +56,10 @@ fn replay(cnf: &Cnf, proof: &str, allow_rat: bool, mut work: u64) -> Result<Drup
         clauses.push(Some(c));
     }
     for clause in cnf.clauses() {
+        // Indexing the input is charged before the copy, so the bound covers it too.
+        work = work.checked_sub(clause.len() as u64 + 1).ok_or_else(|| {
+            format!("work bound exhausted while indexing input clause {} (not checked)", clauses.len() + 1)
+        })?;
         add(&mut clauses, &mut index, normalize(clause.iter().map(|l| l.to_dimacs()).collect()));
     }
     let mut stats = DrupStats { lemmas: 0, rat_lemmas: 0, deletions: 0 };
@@ -68,10 +73,14 @@ fn replay(cnf: &Cnf, proof: &str, allow_rat: bool, mut work: u64) -> Result<Drup
             Some(rest) => (true, rest),
             None => (false, line),
         };
-        let mut lits: Vec<i32> = body
-            .split_ascii_whitespace()
-            .map(|w| parse_literal(w).ok_or_else(|| format!("proof line {}: bad literal {w:?}", n + 1)))
-            .collect::<Result<_, _>>()?;
+        // Every proof literal (addition or deletion) is charged before it is collected.
+        let mut lits: Vec<i32> = Vec::new();
+        for w in body.split_ascii_whitespace() {
+            work = work.checked_sub(1).ok_or_else(|| {
+                format!("proof line {}: work bound exhausted after {} lemmas (not checked)", n + 1, stats.lemmas)
+            })?;
+            lits.push(parse_literal(w).ok_or_else(|| format!("proof line {}: bad literal {w:?}", n + 1))?);
+        }
         if lits.pop() != Some(0) || lits.contains(&0) {
             return Err(format!("proof line {}: not terminated by a single 0", n + 1));
         }
@@ -246,6 +255,27 @@ mod tests {
         let churn = "5 0\nd 5 0\n".repeat(2_000) + "2 0\n0\n";
         assert!(check_drat(&cnf, &churn).is_ok(), "vacuous RAT units are valid");
         let error = check_drat_bounded(&cnf, &churn, 100_000).expect_err("tombstone scans exhaust the bound");
+        assert!(error.contains("work bound exhausted"), "{error}");
+        // Review regression: indexing the input is charged, so a huge CNF whose first
+        // two clauses conflict cannot be indexed for free before the bound applies.
+        let mut big = Cnf::new();
+        big.add_dimacs_clause(&[1]);
+        big.add_dimacs_clause(&[-1]);
+        for _ in 0..10_000 {
+            big.add_dimacs_clause(&[1]);
+        }
+        assert!(check_drat(&big, "0\n").is_ok());
+        let error = check_drat_bounded(&big, "0\n", 8).expect_err("indexing 10,002 clauses costs work");
+        assert!(error.contains("work bound exhausted"), "{error}");
+        // Review regression: proof literals are charged too, so a deletion line of
+        // 10,000 repeated literals cannot be parsed and normalized for free.
+        let mut small = Cnf::new();
+        for c in [[1], [-1], [2]] {
+            small.add_dimacs_clause(&c);
+        }
+        let long = format!("d {}0\n0\n", "2 ".repeat(10_000));
+        assert!(check_drat(&small, &long).is_ok());
+        let error = check_drat_bounded(&small, &long, 16).expect_err("10,001 proof literals cost work");
         assert!(error.contains("work bound exhausted"), "{error}");
     }
 
