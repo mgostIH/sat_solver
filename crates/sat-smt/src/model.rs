@@ -94,7 +94,13 @@ impl Model {
         self.vars.get(&var)
     }
 
-    /// Declared constants with a value, in declaration order.
+    /// A witness is existential for the solver's lifetime. Exposing its
+    /// handle would let a later probe constrain the solver's choice.
+    pub(crate) fn discard_auxiliaries(&mut self, terms: &Terms) {
+        self.vars.retain(|&var, _| terms.var_name(var).is_some());
+    }
+
+    /// Publicly declared constants with a value, in declaration order.
     pub fn assigned(&self) -> Vec<Term> {
         let mut v: Vec<Term> = self.vars.keys().copied().chain(self.arrays.keys().copied()).collect();
         v.sort_unstable();

@@ -164,3 +164,129 @@ fn family_exhaustion_and_eager_proofs_have_separate_roots() {
     s.end_family();
     assert!(s.check_sat().model().is_some());
 }
+
+#[test]
+fn array_witnesses_are_not_public_probe_inputs() {
+    let mut s = engine();
+    let a = s.declare_array("a", 16, 8);
+    let b = s.declare_array("b", 16, 8);
+    // Internal-looking names are legal public declarations.
+    let i = s.declare_bv("ext!2", 16);
+    let j = s.declare_bv("generic!16", 16);
+    let apart = s.bvult(i, j);
+    let equal = s.eq(a, b);
+    let different = s.not(equal);
+    s.assert(apart);
+    s.begin_family();
+    let first = s.check_sat_assuming(&[equal]);
+    let inputs = first.model().expect("equal arrays").assigned();
+    let mut probes = vec![different];
+    for &k in &inputs {
+        if s.sort(k).is_bv() {
+            let (ak, bk) = (s.select(a, k), s.select(b, k));
+            probes.push(s.eq(ak, bk));
+        }
+    }
+    let second = s.check_sat_assuming(&probes);
+    let model = second.model().expect("arrays may differ at an unobserved index");
+    assert!(probes.iter().all(|&p| model.eval_bool(&s, p) == Some(true)));
+    assert_eq!(inputs, [a, b, i, j]);
+    assert_eq!(model.assigned(), inputs);
+}
+
+#[test]
+fn interrupted_store_discovery_and_cached_roots_respect_gate_limits() {
+    for lifetime in [true, false] {
+        let mut s = engine();
+        if lifetime {
+            s.config_mut().gate_limit = 0;
+        } else {
+            s.set_tick_limit(Some(2));
+        }
+        let a = s.declare_array("a", 16, 8);
+        let (i, j) = (s.declare_bv("i", 16), s.declare_bv("j", 16));
+        let (x, y) = (s.declare_bv("x", 8), s.declare_bv("y", 8));
+        let v = s.bvxor(x, y);
+        let updated = s.store(a, j, v);
+        let read = s.select(updated, i);
+        let zero = s.bv_zero(8);
+        let goal = s.eq(read, zero);
+        s.begin_family();
+        if lifetime {
+            for probes in [&[goal][..], &[goal], &[]] {
+                assert!(matches!(s.check_sat_assuming(probes), SolveResult::Unknown(Reason::GateLimit)));
+            }
+        } else {
+            assert!(matches!(s.check_sat_assuming(&[goal]), SolveResult::Unknown(Reason::TickLimit)));
+            s.set_tick_limit(None);
+            let hit = s.eq(i, j);
+            let same = s.eq(x, y);
+            let different = s.not(same);
+            assert!(matches!(s.check_sat_assuming(&[goal, hit, different]), SolveResult::Unsat(_)));
+            assert!(s.check_sat_assuming(&[goal, hit, same]).model().is_some());
+        }
+    }
+    let mut s = engine();
+    s.config_mut().gate_limit = 0;
+    let (a, b) = (s.declare_bool("a"), s.declare_bool("b"));
+    let root = s.xor(a, b);
+    s.begin_family();
+    for _ in 0..2 {
+        assert!(matches!(s.check_sat_assuming(&[root]), SolveResult::Unknown(Reason::GateLimit)));
+    }
+}
+
+#[test]
+fn an_interrupted_extensionality_lemma_is_completed_before_search() {
+    let mut s = engine();
+    let (a, b) = (s.declare_array("a", 16, 8), s.declare_array("b", 16, 8));
+    let equal = s.eq(a, b);
+    let different = s.not(equal);
+    s.begin_family();
+    s.set_tick_limit(Some(2));
+    assert!(matches!(s.check_sat_assuming(&[different]), SolveResult::Unknown(Reason::TickLimit)));
+    s.set_tick_limit(None);
+    let result = s.check_sat_assuming(&[different]);
+    let m = result.model().expect("completed witness");
+    assert_eq!(m.eval_bool(&s, equal), Some(false));
+    assert_eq!(m.assigned(), [a, b]);
+}
+
+#[test]
+fn initialization_is_part_of_the_first_check_budget() {
+    let mut s = engine();
+    let x = s.declare_bool("x");
+    let nx = s.not(x);
+    s.begin_family();
+    s.set_tick_limit(Some(2));
+    assert!(matches!(s.check_sat_assuming(&[x, nx]), SolveResult::Unknown(Reason::TickLimit)));
+    assert!(s.stats().cdcl_ticks > 2);
+    s.set_tick_limit(Some(1000));
+    assert!(matches!(s.check_sat_assuming(&[x, nx]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+}
+
+#[test]
+fn family_rewrites_preserve_the_base_and_do_not_leak() {
+    let mut s = engine();
+    s.config_mut().gate_limit = 31;
+    let (x, y, z) = (s.declare_bv("x", 32), s.declare_bv("y", 32), s.declare_bv("z", 32));
+    let (zero, one) = (s.bv_zero(32), s.bv_u64(1, 32));
+    let fixed = s.eq(x, zero);
+    let next = s.bvadd(y, one);
+    let definition = s.eq(z, next);
+    let prod = s.bvmul(x, y);
+    let impossible = s.eq(prod, one);
+    s.assert(fixed);
+    s.assert(definition);
+    s.begin_family();
+    assert!(matches!(s.check_sat_assuming(&[impossible]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    let back = s.bvsub(z, one);
+    prove(&mut s, back, y);
+    assert_eq!(s.assertions(), &[fixed, definition]);
+    s.reset_assertions();
+    s.begin_family();
+    // Reset must retire the cached zero and the definition as well.
+    let x_one = s.eq(x, one);
+    let result = s.check_sat_assuming(&[x_one]);
+    assert_eq!(result.model().expect("fresh base").eval_bool(&s, fixed), Some(false));
+}

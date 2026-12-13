@@ -176,24 +176,49 @@ fn difference(t: &Terms, eq: Term) -> Option<Row> {
     Some(row)
 }
 
-/// The positive equalities remain asserted. They can discharge a sibling
-/// disequality only when the two modular differences agree up to sign.
-pub(crate) fn contradiction(t: &Terms, roots: &[Term]) -> bool {
-    let mut anchors = Vec::new();
-    let need_anchors = roots.iter().any(|&r| t.kind(r) == Kind::Not && t.kind(t.arg(r, 0)) == Kind::Eq);
-    for &r in roots {
-        if let Some(row) = difference(t, r) {
-            if row.decided() == Some(false) {
-                return true;
-            }
-            if need_anchors && anchors.len() < 16 {
-                anchors.push(row);
+/// Both polarities matter: a probe can assert a difference that the base
+/// forbids, or negate one that the base requires. Only compare up to sign.
+#[derive(Default)]
+pub(crate) struct Anchors {
+    positive: Vec<Row>,
+    negative: Vec<Row>,
+}
+
+impl Anchors {
+    /// Normalize only `roots`. A prepared base keeps its rows; a sibling's
+    /// scratch rows never become assumptions of the next check.
+    pub(crate) fn contradiction(&self, t: &Terms, roots: &[Term], cache: Option<&mut Self>) -> bool {
+        const LIMIT: usize = 16;
+        let mut local = Self::default();
+        let need_positive =
+            cache.is_some() || roots.iter().any(|&r| t.kind(r) == Kind::Not && t.kind(t.arg(r, 0)) == Kind::Eq);
+        for &r in roots {
+            if let Some(row) = difference(t, r) {
+                if row.decided() == Some(false) || self.negative.iter().any(|a| row.same_equation(a)) {
+                    return true;
+                }
+                if need_positive && local.positive.len() < LIMIT {
+                    local.positive.push(row);
+                }
             }
         }
+        for &r in roots {
+            if t.kind(r) == Kind::Not
+                && let Some(row) = difference(t, t.arg(r, 0))
+            {
+                if row.decided() == Some(true)
+                    || self.positive.iter().chain(&local.positive).any(|a| row.same_equation(a))
+                {
+                    return true;
+                }
+                if cache.is_some() && local.negative.len() < LIMIT {
+                    local.negative.push(row);
+                }
+            }
+        }
+        if let Some(cache) = cache {
+            *cache = local;
+        }
+        false
     }
-    roots.iter().any(|&r| {
-        t.kind(r) == Kind::Not
-            && difference(t, t.arg(r, 0))
-                .is_some_and(|row| row.decided() == Some(true) || anchors.iter().any(|a| row.same_equation(a)))
-    })
 }

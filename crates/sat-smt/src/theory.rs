@@ -281,7 +281,7 @@ impl Theory {
             }
             let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
             let Sort::Array { index, .. } = terms.sort(a) else { continue };
-            let k = terms.declare_bv(&format!("ext!{}", e.index()), index);
+            let k = terms.auxiliary(Sort::BitVec(index));
             self.skolems.insert(e, k);
             let (ra, rb) = (terms.select(a, k), terms.select(b, k));
             let same = terms.eq(ra, rb);
@@ -467,8 +467,7 @@ impl Theory {
                 rom_spans(terms, b, index, &mut spans);
                 let spans = merge_spans(spans);
                 let mut set: Vec<Term> = indices.get(&index).map(|s| s.iter().copied().collect()).unwrap_or_default();
-                let u =
-                    *self.generic.entry(index).or_insert_with(|| terms.declare_bv(&format!("generic!{index}"), index));
+                let u = *self.generic.entry(index).or_insert_with(|| terms.auxiliary(Sort::BitVec(index)));
                 set.retain(|&i| i != u);
                 // `u` must avoid the index terms and the spans of all equalities, not
                 // just this one's: they share it.

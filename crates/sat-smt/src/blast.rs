@@ -103,7 +103,6 @@ pub(crate) struct Blaster<S> {
     pub rom_inline_limit: u64,
     /// Index terms of every store below a blasted read or array equality.
     pub store_indices: Vec<Term>,
-    arrays_seen: FxMap<Term, ()>,
     /// Divider outputs by operand bits: `bvudiv` and `bvurem` (and the signed operations,
     /// through their absolute values) on equal operands share one divider.
     divs: FxMap<WordPair, WordPair>,
@@ -134,7 +133,6 @@ impl<S: Sink> Blaster<S> {
             words: Vec::new(),
             selects: Vec::new(),
             store_indices: Vec::new(),
-            arrays_seen: FxMap::default(),
             applies: Vec::new(),
             lazy_roms: Vec::new(),
             array_eqs: Vec::new(),
@@ -736,12 +734,20 @@ impl<S: Sink> Blaster<S> {
             if !ready {
                 stack.push((t, true));
                 for &a in terms.args(t).iter().rev() {
-                    if terms.sort(a).is_array() {
-                        self.array_operands(terms, a, &mut stack);
-                    } else if !self.is_blasted(a) {
+                    if !self.is_blasted(a) {
                         stack.push((a, false));
                     }
                 }
+                continue;
+            }
+            // An empty slot marks an array complete only *after* every scalar
+            // operand is readable. A stopped traversal can safely resume at
+            // any parent; no half-discovered store is visible to the theory.
+            if terms.sort(t).is_array() {
+                if terms.kind(t) == Kind::Store {
+                    self.store_indices.push(terms.arg(t, 1));
+                }
+                self.set_bits(t, &[]);
                 continue;
             }
             let bits = self.encode(terms, t);
@@ -751,25 +757,6 @@ impl<S: Sink> Blaster<S> {
             }
         }
         Ok(())
-    }
-
-    fn array_operands(&mut self, terms: &Terms, array: Term, stack: &mut Vec<(Term, bool)>) {
-        let mut work = vec![array];
-        while let Some(a) = work.pop() {
-            if self.arrays_seen.insert(a, ()).is_some() {
-                continue;
-            }
-            if terms.kind(a) == Kind::Store {
-                self.store_indices.push(terms.arg(a, 1));
-            }
-            for &x in terms.args(a) {
-                if terms.sort(x).is_array() {
-                    work.push(x);
-                } else if !self.is_blasted(x) {
-                    stack.push((x, false));
-                }
-            }
-        }
     }
 
     fn encode(&mut self, terms: &Terms, t: Term) -> Vec<Lit> {

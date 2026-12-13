@@ -246,7 +246,9 @@ pub struct Terms {
     table: FxMap<u64, Slot>,
     consts: Vec<BvVal>,
     const_ids: FxMap<BvVal, u32>,
-    vars: Vec<(String, Sort)>,
+    /// Proof and recovery auxiliaries have no public name, even if a caller
+    /// declares a symbol with the spelling of an internal witness.
+    vars: Vec<Option<String>>,
     funs: Vec<FunDecl>,
     roms: Vec<RomTable>,
     /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
@@ -368,7 +370,7 @@ impl Terms {
 
     pub fn var_name(&self, t: Term) -> Option<&str> {
         match self.kind(t) {
-            Kind::Var(i) => Some(&self.vars[i as usize].0),
+            Kind::Var(i) => self.vars[i as usize].as_deref(),
             _ => None,
         }
     }
@@ -583,6 +585,16 @@ impl Terms {
 
     /// A fresh constant of `sort` (each call is a distinct symbol, whatever its name).
     pub fn declare(&mut self, name: &str, sort: Sort) -> Term {
+        self.variable(Some(name), sort)
+    }
+
+    /// Private scalar, used only inside the solver, never a model input.
+    pub(crate) fn auxiliary(&mut self, sort: Sort) -> Term {
+        debug_assert!(!sort.is_array());
+        self.variable(None, sort)
+    }
+
+    fn variable(&mut self, name: Option<&str>, sort: Sort) -> Term {
         match sort {
             Sort::BitVec(w) | Sort::Array { value: w, .. } => assert!((1..=MAX_WIDTH).contains(&w), "width {w}"),
             Sort::Fp(f) => assert_eq!(Format::new(f.eb, f.sb), Some(f), "floating-point format {f:?}"),
@@ -592,7 +604,7 @@ impl Terms {
             assert!((1..=64).contains(&index), "array index width {index} outside 1..=64");
         }
         let id = self.vars.len() as u32;
-        self.vars.push((name.to_owned(), sort));
+        self.vars.push(name.map(str::to_owned));
         self.intern(Kind::Var(id), sort, &[])
     }
 
@@ -2692,7 +2704,11 @@ impl Terms {
         roots.iter().map(|&r| self.substitute_one::<BOUNDED>(r, &mut memo)).collect()
     }
 
-    fn substitute_one<const BOUNDED: bool>(&mut self, root: Term, memo: &mut FxMap<Term, Term>) -> Option<Term> {
+    pub(crate) fn substitute_one<const BOUNDED: bool>(
+        &mut self,
+        root: Term,
+        memo: &mut FxMap<Term, Term>,
+    ) -> Option<Term> {
         let mut stack = vec![(root, false)];
         let mut scratch = Vec::new();
         while let Some((t, expanded)) = stack.pop() {

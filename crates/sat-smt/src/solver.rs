@@ -11,6 +11,7 @@
 //! - Any exhausted budget (ticks, refinements, gates, terms) is `Unknown`.
 //!   Exhausting the propagation probe only falls through to bit-blasting.
 
+use crate::affine::Anchors;
 use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
@@ -95,7 +96,8 @@ impl Default for Config {
 /// How an UNSAT answer was established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnsatCert {
-    /// Word-level rewriting, then CDCL over the bit-blasted formula and theory lemmas.
+    /// Trusted SMT verdict, from word-level rewriting alone or from CDCL
+    /// with theory lemmas. Not an independently replayable refutation.
     SmtUnsat,
     /// Every point of a sound over-approximation of the input domain was evaluated.
     Exhaustive { domain_size: u128 },
@@ -190,6 +192,11 @@ pub struct Stats {
 struct Engine {
     blaster: Blaster<CdclSink>,
     theory: Theory,
+    /// Fixed on construction. The blaster's effective cap is per check.
+    lifetime_gates: u64,
+    /// Theory registries mark lemmas seen before encoding. Finish a stopped
+    /// batch before any later search can rely on those registries.
+    pending: Vec<Term>,
     /// Lazy term pairs that already have a congruence lemma (see [`refine_lazy`]).
     congruent: FxMap<(Term, Term, bool), ()>,
     /// Division facts already added (see [`division_axioms`]).
@@ -226,11 +233,18 @@ struct Prepared {
     recover: Vec<Vec<Recover>>,
 }
 
+#[derive(Default)]
+struct Context {
+    /// Base-implied substitutions and their memoized applications only.
+    memo: FxMap<Term, Term>,
+    anchors: Anchors,
+}
+
 /// Only the assertion prefix survives a check. `lits` may be shorter than
 /// `roots` when word-level reasoning sufficed or a gate limit interrupted it.
 struct Family {
     original: Vec<Term>,
-    base: Option<Prepared>,
+    base: Option<(Prepared, Context)>,
     lits: Vec<Lit>,
 }
 
@@ -243,7 +257,6 @@ pub struct Solver {
     family: Option<Box<Family>>,
     evaluator: Box<dyn WordEvaluator>,
     stats: Stats,
-    fresh_counter: u64,
 }
 
 impl Default for Solver {
@@ -283,7 +296,6 @@ impl Solver {
             family: None,
             evaluator: Box::new(CpuWordEvaluator),
             stats: Stats::default(),
-            fresh_counter: 0,
         }
     }
 
@@ -409,7 +421,7 @@ impl Solver {
         let mut original = Vec::with_capacity(self.assertions.len() + assumptions.len());
         original.extend_from_slice(&self.assertions);
         original.extend_from_slice(assumptions);
-        let prepared = match self.prepare(&original, self.config.eliminate_unconstrained) {
+        let prepared = match self.prepare(&original, None) {
             Ok(p) => p,
             Err(result) => return result,
         };
@@ -421,23 +433,41 @@ impl Solver {
             self.stats.rewriter_unsat += 1;
             return SolveResult::Unsat(UnsatCert::SmtUnsat);
         }
-        let base = match &mut f.base {
-            Some(p) => p,
-            None => match self.prepare(&f.original, false) {
-                Ok(p) => f.base.insert(p),
-                Err(result) => return result,
-            },
+        let (base, context) = match &mut f.base {
+            Some(pair) => pair,
+            None => {
+                let mut context = Context::default();
+                match self.prepare(&f.original, Some(&mut context)) {
+                    Ok(p) => f.base.insert((p, context)),
+                    Err(result) => return result,
+                }
+            }
         };
+        let mut probes = std::borrow::Cow::Borrowed(assumptions);
+        if !assumptions.is_empty() {
+            if !context.memo.is_empty() {
+                for probe in probes.to_mut() {
+                    let Some(t) = self.terms.substitute_one::<true>(*probe, &mut context.memo) else {
+                        return SolveResult::Unknown(Reason::TermLimit);
+                    };
+                    *probe = t;
+                }
+            }
+            if !base.domains.is_empty() {
+                probes = std::borrow::Cow::Owned(self.simplify_in_context(&probes, &base.domains));
+            }
+            if probes.iter().any(|&a| self.terms.bool_value(a) == Some(false))
+                || context.anchors.contradiction(&self.terms, &probes, None)
+            {
+                self.stats.rewriter_unsat += 1;
+                return SolveResult::Unsat(UnsatCert::SmtUnsat);
+            }
+        }
         let (roots, evaluate) = (base.roots.len(), base.evaluate.len());
         f.original.extend_from_slice(assumptions);
-        base.roots.extend_from_slice(assumptions);
-        base.evaluate.extend_from_slice(assumptions);
-        let result = if !assumptions.is_empty() && crate::affine::contradiction(&self.terms, &base.roots) {
-            self.stats.rewriter_unsat += 1;
-            SolveResult::Unsat(UnsatCert::SmtUnsat)
-        } else {
-            self.search(&f.original, base, Some(&mut f.lits))
-        };
+        base.roots.extend_from_slice(&probes);
+        base.evaluate.extend_from_slice(&probes);
+        let result = self.search(&f.original, base, Some(&mut f.lits));
         // Even a limit or incomplete theory check must retire every probe.
         f.original.truncate(self.assertions.len());
         base.roots.truncate(roots);
@@ -602,7 +632,7 @@ impl Solver {
         }
     }
 
-    fn prepare(&mut self, original: &[Term], eliminate: bool) -> Result<Prepared, SolveResult> {
+    fn prepare(&mut self, original: &[Term], mut context: Option<&mut Context>) -> Result<Prepared, SolveResult> {
         let mut rest = self.conjuncts(original);
         if rest.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
             self.stats.rewriter_unsat += 1;
@@ -676,8 +706,9 @@ impl Solver {
         if !domains.is_empty() {
             rest = self.simplify_in_context(&rest, &domains);
         }
-        let rest = self.substitute_definitions(rest);
-        if crate::affine::contradiction(&self.terms, &rest) {
+        let (rest, definitions) = self.substitute_definitions(rest);
+        let anchors = context.as_deref_mut().map(|c| &mut c.anchors);
+        if Anchors::default().contradiction(&self.terms, &rest, anchors) {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
@@ -696,7 +727,12 @@ impl Solver {
         // One split for all roots: rewritten roots can share nested conjunctions.
         let mut evaluate = self.conjuncts(&undecided);
         let mut recover = Vec::new();
-        if eliminate {
+        if let Some(context) = context {
+            // Both maps are justified by retained base constraints. Never
+            // eliminate a variable a future probe could still reference.
+            subst.extend(definitions);
+            context.memo = subst;
+        } else if self.config.eliminate_unconstrained {
             let protected: Vec<Term> = domains.keys().copied().collect();
             evaluate = self.eliminate_unconstrained(&evaluate, &protected, &mut recover);
         }
@@ -796,7 +832,7 @@ impl Solver {
     /// `MAX_DEFINITIONS`); candidates are taken in order unless their values would
     /// mention their own constant through the taken ones, then resolved dependencies
     /// first, so each value is walked twice whatever the number of definitions.
-    fn substitute_definitions(&mut self, rest: Vec<Term>) -> Vec<Term> {
+    fn substitute_definitions(&mut self, rest: Vec<Term>) -> (Vec<Term>, FxMap<Term, Term>) {
         const MAX_DEFINITIONS: usize = 256;
         let rest = self.conjuncts(&rest);
         let mut candidates: Vec<(Term, Term, Term)> = Vec::new();
@@ -812,7 +848,7 @@ impl Solver {
             }
         }
         if candidates.is_empty() {
-            return others;
+            return (others, FxMap::default());
         }
         // The candidates each value mentions; one mentioning its own constant is out.
         let mut deps = vec![Vec::new(); candidates.len()];
@@ -881,7 +917,7 @@ impl Solver {
             if taken[i] { out.push(c) } else { others.push(c) }
         }
         out.extend(self.terms.substitute(&others, &resolved));
-        out
+        (out, resolved)
     }
 
     /// `c` as a definition `(x, t)` of a bit-vector constant `x` without a candidate
@@ -970,12 +1006,6 @@ impl Solver {
         }
     }
 
-    fn fresh_var(&mut self, sort: Sort) -> Term {
-        self.fresh_counter += 1;
-        let name = format!("unconstrained!{}", self.fresh_counter);
-        self.terms.declare(&name, sort)
-    }
-
     /// Replaces `op(x, t)` by a fresh variable when `x` is a declared bit-vector constant
     /// used exactly once and the operation can produce every value of its sort for
     /// some `x`. Each replacement is recorded for model reconstruction.
@@ -1021,7 +1051,7 @@ impl Solver {
                 }
                 taken.insert(var, ());
                 let other = args.get(1 - pos.min(1)).copied().filter(|_| args.len() == 2);
-                let fresh = self.fresh_var(self.terms.sort(t));
+                let fresh = self.terms.auxiliary(self.terms.sort(t));
                 let rec = match (kind, other) {
                     (Kind::BvAdd, Some(other)) => Recover::Add { var, fresh, other },
                     (Kind::BvSub, Some(other)) => Recover::Sub { var, fresh, other, var_first: pos == 0 },
@@ -1106,6 +1136,8 @@ impl Solver {
             Engine {
                 blaster,
                 theory: Theory::new(config.rom_group_after, config.rom_group_domain),
+                lifetime_gates: config.gate_limit,
+                pending: Vec::new(),
                 congruent: FxMap::default(),
                 axioms: FxMap::default(),
             }
@@ -1115,13 +1147,25 @@ impl Solver {
     fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
         let budget = self.config.tick_limit;
         let max_refinements = self.config.max_refinements;
+        // The distinguished true literal costs CDCL work on the first check.
+        let start_ticks = self.stats.cdcl_ticks;
         self.engine();
         let Some(engine) = self.engine.as_mut() else {
             return SolveResult::Unknown(Reason::Internal("no engine".into()));
         };
         let terms = &mut self.terms;
-        let start_ticks = engine.blaster.sink.solver.stats().work_ticks();
+        if engine.blaster.gate_count > engine.lifetime_gates {
+            return SolveResult::Unknown(Reason::GateLimit);
+        }
         let start_gates = engine.blaster.gate_count;
+        engine.blaster.gate_limit =
+            budget.map_or(engine.lifetime_gates, |b| engine.lifetime_gates.min(start_gates.saturating_add(b / 4)));
+        if !engine.pending.is_empty() {
+            let pending = std::mem::take(&mut engine.pending);
+            if let Err(reason) = add_lemmas(terms, engine, &pending) {
+                return finish_unknown(&mut self.stats, engine, reason);
+            }
+        }
         let spent = |e: &Engine| {
             e.blaster.sink.solver.stats().work_ticks().saturating_sub(start_ticks)
                 + 4 * e.blaster.gate_count.saturating_sub(start_gates)
@@ -1133,7 +1177,10 @@ impl Solver {
         let blasted = family.as_ref().map_or(0, |lits| lits.len());
         for &r in &prepared.roots[blasted..] {
             if engine.blaster.blast(terms, r).is_err() {
-                return finish_unknown(&mut self.stats, engine, Reason::GateLimit);
+                if let Some(act) = activation {
+                    engine.blaster.sink.add_clause(&[!act]);
+                }
+                return finish_unknown(&mut self.stats, engine, gate_stop(engine));
             }
             let l = engine.blaster.lit(r);
             if let Some(lits) = &mut family {
@@ -1167,7 +1214,11 @@ impl Solver {
             let now = cdcl.stats().work_ticks();
             cdcl.set_tick_limit(budget.map(|b| now.saturating_add(b - used)));
             self.stats.sat_calls += 1;
-            match cdcl.solve_with_assumptions(assumptions) {
+            let status = cdcl.solve_with_assumptions(assumptions);
+            if budget.is_some_and(|b| spent(engine) > b) {
+                break SolveResult::Unknown(Reason::TickLimit);
+            }
+            match status {
                 Status::Unsat => break SolveResult::Unsat(UnsatCert::SmtUnsat),
                 Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
                 Status::Sat => {}
@@ -1229,6 +1280,10 @@ impl Solver {
         self.stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
         self.stats.decisions = engine.blaster.sink.solver.stats().decisions;
         self.stats.theory = engine.theory.stats;
+        // Retirement also adds a clause. Never publish an over-budget verdict.
+        if budget.is_some_and(|b| spent(engine) > b) && !matches!(result, SolveResult::Unknown(_)) {
+            return SolveResult::Unknown(Reason::TickLimit);
+        }
         match result {
             SolveResult::Sat(model) => self.finish_model(model, original, &prepared.recover),
             other => other,
@@ -1266,6 +1321,7 @@ impl Solver {
             };
             model.vars.insert(var, Value::Bv(value));
         }
+        model.discard_auxiliaries(&self.terms);
         let mut memo = FxMap::default();
         for &r in original {
             if model.eval_memo(&self.terms, r, &mut memo).as_bool() != Some(true) {
@@ -1322,7 +1378,8 @@ impl Solver {
     /// The model of a satisfying assignment of [`CertifiedCnf::cnf`] (indexed by
     /// variable), validated against the assertions the CNF was built from.
     pub fn certified_model(&self, cnf: &CertifiedCnf, assignment: &[bool]) -> Result<Model, Reason> {
-        let model = build_model(&self.terms, &cnf.blaster, assignment, &cnf.theory);
+        let mut model = build_model(&self.terms, &cnf.blaster, assignment, &cnf.theory);
+        model.discard_auxiliaries(&self.terms);
         let mut memo = FxMap::default();
         for &r in &cnf.roots {
             if model.eval_memo(&self.terms, r, &mut memo).as_bool() != Some(true) {
@@ -1367,9 +1424,16 @@ fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveRe
     SolveResult::Unknown(reason)
 }
 
+fn gate_stop(engine: &Engine) -> Reason {
+    if engine.blaster.gate_count > engine.lifetime_gates { Reason::GateLimit } else { Reason::TickLimit }
+}
+
 fn add_lemmas(terms: &Terms, engine: &mut Engine, lemmas: &[Term]) -> Result<(), Reason> {
-    for &l in lemmas {
-        engine.blaster.blast(terms, l).map_err(|GateLimit| Reason::GateLimit)?;
+    for (i, &l) in lemmas.iter().enumerate() {
+        if engine.blaster.blast(terms, l).is_err() {
+            engine.pending.extend_from_slice(&lemmas[i..]);
+            return Err(gate_stop(engine));
+        }
         let lit = engine.blaster.lit(l);
         engine.blaster.sink.add_clause(&[lit]);
     }
@@ -1515,7 +1579,7 @@ fn refine_lazy(
             stats.div_refinements += 1;
         }
     }
-    refined.map_err(|(GateLimit, _)| Reason::GateLimit)?;
+    refined.map_err(|(GateLimit, _)| gate_stop(engine))?;
     Ok(Some(charged))
 }
 
