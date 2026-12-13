@@ -94,11 +94,19 @@ pub struct Instr {
 }
 
 /// A compiled conjunction of Boolean roots over input registers.
-#[derive(Clone, Debug)]
+///
+/// Slots can include private choices such as NaN encodings. Evaluators
+/// receive their indices and widths, not solver handles.
+/// ```compile_fail,E0616
+/// fn expose(program: &sat_smt::Program) {
+///     let _choice = program.inputs[0];
+/// }
+/// ```
+#[derive(Clone)]
 pub struct Program {
     pub instrs: Vec<Instr>,
-    /// Declared constants feeding `Op::Input` slots, by slot.
-    pub inputs: Vec<Term>,
+    /// Solver-side model reconstruction, including private choices.
+    pub(crate) inputs: Vec<Term>,
     /// `(instruction count, register)`: after that many instructions the register
     /// holds a root, which must be one.
     pub checks: Vec<(usize, u32)>,
@@ -107,7 +115,25 @@ pub struct Program {
     pub signatures: Vec<(Sort, Vec<Sort>)>,
 }
 
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("instrs", &self.instrs)
+            .field("num_inputs", &self.num_inputs())
+            .field("checks", &self.checks)
+            .field("tables", &self.tables)
+            .field("signatures", &self.signatures)
+            .finish()
+    }
+}
+
 impl Program {
+    /// Number of input slots in evaluator order. Each `Op::Input` instruction
+    /// specifies its slot and result width.
+    pub fn num_inputs(&self) -> usize {
+        self.inputs.len()
+    }
+
     /// Compiles `roots`, or `None` when a term is outside the word fragment (arrays,
     /// functions, or wider than 64 bits).
     pub fn compile(terms: &Terms, roots: &[Term]) -> Option<Program> {

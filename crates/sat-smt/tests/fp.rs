@@ -17,6 +17,22 @@ fn check(decls: &str, body: &str) -> String {
 const XY: &str = "(declare-const x Float32)\n(declare-const y Float32)";
 
 #[test]
+fn word_evaluator_searches_nan_slots_without_solver_handles() {
+    use sat_smt::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
+    let mut s = Solver::new();
+    let nan = s.fp_nan(Format::new(8, 24).expect("binary32"));
+    let bits = s.fp_to_ieee(nan);
+    let payload = s.bv_u64(0x7fc0_1234, 32);
+    let equal = s.eq(bits, payload);
+    let program = Program::compile(&s, &[equal]).expect("word fragment");
+    assert_eq!(program.num_inputs(), 1);
+    assert_eq!(
+        CpuWordEvaluator.search(&program, &[vec![0x7fc0_0000, 0x7fc0_1234]]),
+        WordSearch::Found(vec![0x7fc0_1234])
+    );
+}
+
+#[test]
 fn nan_encoding_is_private_but_replays_in_the_model() {
     let mut s = Solver::new();
     let public = s.declare_bv("fp.to_ieee_bv!nan!8!24", 32);
