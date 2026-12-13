@@ -20,15 +20,27 @@ const XY: &str = "(declare-const x Float32)\n(declare-const y Float32)";
 fn nan_encoding_is_private_but_replays_in_the_model() {
     let mut s = Solver::new();
     let public = s.declare_bv("fp.to_ieee_bv!nan!8!24", 32);
-    let nan = s.fp_nan(Format::new(8, 24).expect("binary32"));
+    let f = Format::new(8, 24).expect("binary32");
+    let nan = s.fp_nan(f);
     let bits = s.fp_to_ieee(nan);
+    let x = s.declare("x", Sort::Fp(f));
+    let symbolic = s.fp_to_ieee(x);
+    for (input, output) in [(x, symbolic), (nan, bits)] {
+        assert_eq!(s.arg(output, 0), input);
+        assert_eq!(s.args(output), [input]);
+        assert_eq!(s.topological(&[output]), [input, output]);
+    }
+    assert_eq!(s.substitute_pairs(&[symbolic], &[(x, nan)]), [bits]);
+    let is_nan = s.fp_is_nan(x);
+    s.assert(is_nan);
     let payload = s.bv_u64(0x7fc0_1234, 32);
     for t in [bits, public] {
         let pinned = s.eq(t, payload);
         s.assert(pinned);
     }
     let SolveResult::Sat(model) = s.check_sat() else { panic!("satisfiable") };
-    assert_eq!(model.assigned(), [public]);
+    assert_eq!(model.assigned(), [public, x]);
+    assert_eq!(model.eval_bv(&s, symbolic), Some(BvVal::from_u64(0x7fc0_1234, 32)));
     assert_eq!(model.eval_bv(&s, bits), Some(BvVal::from_u64(0x7fc0_1234, 32)));
 }
 

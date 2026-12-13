@@ -146,11 +146,12 @@ impl Program {
                     continue;
                 }
                 if !expanded {
-                    if BOUNDED && stack.len().saturating_add(terms.args(t).len()) >= limit {
+                    let args = terms.eval_args(t);
+                    if BOUNDED && stack.len().saturating_add(args.len()) >= limit {
                         return None;
                     }
                     stack.push((t, true));
-                    stack.extend(terms.args(t).iter().rev().filter(|a| !reg.contains_key(a)).map(|&a| (a, false)));
+                    stack.extend(args.iter().rev().filter(|a| !reg.contains_key(a)).map(|&a| (a, false)));
                     continue;
                 }
                 if BOUNDED {
@@ -182,7 +183,7 @@ impl Program {
             return None;
         }
         let out = terms.width(t);
-        let args = terms.args(t);
+        let args = terms.eval_args(t);
         if args.iter().any(|&a| !word(terms.sort(a))) {
             return None;
         }

@@ -733,7 +733,7 @@ impl<S: Sink> Blaster<S> {
             }
             if !ready {
                 stack.push((t, true));
-                for &a in terms.args(t).iter().rev() {
+                for &a in terms.eval_args(t).iter().rev() {
                     if !self.is_blasted(a) {
                         stack.push((a, false));
                     }

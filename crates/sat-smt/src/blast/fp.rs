@@ -747,7 +747,7 @@ impl<S: Sink> Blaster<S> {
 
     /// The circuit of a floating-point operator node.
     pub(super) fn encode_fp(&mut self, terms: &Terms, t: Term, op: FpOp) -> Vec<Lit> {
-        let args = terms.args(t);
+        let args = terms.eval_args(t);
         let a: Vec<Vec<Lit>> = args.iter().map(|&x| self.word(x)).collect();
         let format = |s: Sort| match s {
             Sort::Fp(f) => f,
@@ -1008,7 +1008,7 @@ mod tests {
         let to_u = terms.fp_to_int(rm, x, 3, false);
         let to_s = terms.fp_to_int(rm, x, 3, true);
         let ieee = terms.fp_to_ieee(x);
-        let ieee_nan = terms.arg(ieee, 1);
+        let ieee_nan = terms.eval_args(ieee)[1];
         let mut outputs: Vec<Term> =
             [sqrt, rti, to_narrow, to_wide, from_s, from_u].into_iter().map(|t| terms.fp_bits(t)).collect();
         let flags: Vec<(Rounded, Format)> = vec![

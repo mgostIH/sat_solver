@@ -325,7 +325,17 @@ impl Terms {
         self.sort(t).width()
     }
 
+    /// Expression operands, excluding solver-private encoding choices.
     pub fn args(&self, t: Term) -> &[Term] {
+        let args = self.eval_args(t);
+        match self.kind(t) {
+            Kind::Fp(FpOp::ToIeee) => &args[..1],
+            _ => args,
+        }
+    }
+
+    /// Full dependencies for interning, bit-blasting and concrete evaluation.
+    pub(crate) fn eval_args(&self, t: Term) -> &[Term] {
         let n = &self.nodes[t.index()];
         &self.args[n.start as usize..(n.start + n.len) as usize]
     }
@@ -405,7 +415,7 @@ impl Terms {
             Slot::One(t) => std::slice::from_ref(t),
             Slot::Many(v) => v,
         };
-        candidates.iter().copied().find(|&t| self.nodes[t.index()].kind == kind && self.args(t) == args)
+        candidates.iter().copied().find(|&t| self.nodes[t.index()].kind == kind && self.eval_args(t) == args)
     }
 
     fn intern(&mut self, kind: Kind, sort: Sort, args: &[Term]) -> Term {
@@ -417,7 +427,7 @@ impl Terms {
             };
             for &t in candidates {
                 let n = self.nodes[t.index()];
-                if n.kind == kind && n.sort == sort && self.args(t) == args {
+                if n.kind == kind && n.sort == sort && self.eval_args(t) == args {
                     return t;
                 }
             }
@@ -2675,6 +2685,7 @@ impl Terms {
             }
             Kind::Apply(f) => self.apply(f, a),
             Kind::RomRead { rom, bytes, endian } => self.rom_read(rom, a[0], bytes, endian),
+            Kind::Fp(FpOp::ToIeee) => self.fp_to_ieee(a[0]),
             Kind::Fp(op) => {
                 let sort = self.sort(t);
                 self.fp_make(op, sort, a)

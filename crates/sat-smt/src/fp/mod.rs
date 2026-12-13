@@ -219,8 +219,7 @@ pub enum FpOp {
     Eq,
     Lt,
     Leq,
-    /// `(x, nan)`: the encoding of `x`; for NaN, `nan` if it encodes a NaN, else the
-    /// canonical NaN (SMT-LIB2 leaves the NaN encoding unspecified).
+    /// `(x)`: the encoding of `x`, with one private NaN encoding per format.
     ToIeee,
     /// `(rm, x, other)`: `x` rounded to an integer of the node's width when it is in
     /// range, else `other` (SMT-LIB2 leaves those results unspecified).

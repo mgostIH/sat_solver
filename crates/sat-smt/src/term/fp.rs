@@ -387,14 +387,9 @@ impl Terms {
             }
             FpOp::ToIeee => {
                 let f = self.expect_fp(args[0]);
-                let x = self.fp_value(args[0])?.clone();
-                if !soft::is_nan(f, &x) {
-                    return Some(self.bv(x));
-                }
-                let nan = args[1];
-                let is_nan = self.bv_is_nan(f, nan);
-                let canonical = self.bv(f.nan());
-                return Some(self.ite(is_nan, nan, canonical));
+                let x = self.fp_value(args[0])?;
+                // Keep NaN as a conversion, never a public ite over the witness.
+                return (!soft::is_nan(f, x)).then(|| x.clone()).map(|bits| self.bv(bits));
             }
             FpOp::Min | FpOp::Max => {
                 let f = self.expect_fp(args[0]);
@@ -419,18 +414,6 @@ impl Terms {
             Sort::BitVec(_) => self.bv(v),
             Sort::RoundingMode | Sort::Array { .. } => unreachable!("no operator returns {sort:?}"),
         })
-    }
-
-    /// Whether a bit-vector encodes a NaN of format `f`.
-    pub(crate) fn bv_is_nan(&mut self, f: Format, bv: Term) -> Term {
-        let field = self.extract(bv, f.sign_bit() - 1, f.frac_bits());
-        let ones = self.bv_ones(f.eb);
-        let special = self.eq(field, ones);
-        let frac = self.extract(bv, f.frac_bits() - 1, 0);
-        let zero = self.bv_zero(f.frac_bits());
-        let empty = self.eq(frac, zero);
-        let payload = self.not(empty);
-        self.and2(special, payload)
     }
 
     /// Predicates and comparisons the operands' domains decide.

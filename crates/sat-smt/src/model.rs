@@ -145,14 +145,14 @@ impl Model {
             }
             if !ready {
                 stack.push((t, true));
-                for &a in terms.args(t).iter().rev() {
+                for &a in terms.eval_args(t).iter().rev() {
                     if !memo.contains_key(&a) {
                         stack.push((a, false));
                     }
                 }
                 continue;
             }
-            let args: Vec<Value> = terms.args(t).iter().map(|a| memo[a].clone()).collect();
+            let args: Vec<Value> = terms.eval_args(t).iter().map(|a| memo[a].clone()).collect();
             let v = self.apply(terms, t, &args);
             memo.insert(t, v);
         }
@@ -248,7 +248,7 @@ impl Model {
                 Value::Bv(terms.rom(rom).read(addr.low_u64(), bytes, endian, aw))
             }
             Kind::Fp(op) => {
-                let sorts: Vec<Sort> = terms.args(t).iter().map(|&x| terms.sort(x)).collect();
+                let sorts: Vec<Sort> = terms.eval_args(t).iter().map(|&x| terms.sort(x)).collect();
                 let values: Vec<BvVal> = a.iter().map(key_of).collect();
                 let refs: Vec<&BvVal> = values.iter().collect();
                 let sort = terms.sort(t);
