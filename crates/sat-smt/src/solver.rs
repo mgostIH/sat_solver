@@ -19,7 +19,7 @@ use crate::prop;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use crate::theory::{Assignment, Theory, TheoryStats, word_value};
 use crate::word_eval::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
-use sat_types::{Cnf, Status};
+use sat_types::{Cnf, Lit, Status};
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::ops::{Deref, DerefMut};
@@ -226,12 +226,21 @@ struct Prepared {
     recover: Vec<Vec<Recover>>,
 }
 
+/// Only the assertion prefix survives a check. `lits` may be shorter than
+/// `roots` when word-level reasoning sufficed or a gate limit interrupted it.
+struct Family {
+    original: Vec<Term>,
+    base: Option<Prepared>,
+    lits: Vec<Lit>,
+}
+
 pub struct Solver {
     terms: Terms,
     config: Config,
     assertions: Vec<Term>,
     scopes: Vec<usize>,
     engine: Option<Engine>,
+    family: Option<Box<Family>>,
     evaluator: Box<dyn WordEvaluator>,
     stats: Stats,
     fresh_counter: u64,
@@ -271,6 +280,7 @@ impl Solver {
             assertions: Vec::new(),
             scopes: Vec::new(),
             engine: None,
+            family: None,
             evaluator: Box::new(CpuWordEvaluator),
             stats: Stats::default(),
             fresh_counter: 0,
@@ -317,6 +327,7 @@ impl Solver {
 
     pub fn assert(&mut self, t: Term) {
         assert!(self.terms.sort(t).is_bool(), "assertions are Boolean");
+        self.end_family();
         self.assertions.push(t);
     }
 
@@ -332,6 +343,7 @@ impl Solver {
     pub fn pop(&mut self, n: usize) {
         for _ in 0..n {
             if let Some(len) = self.scopes.pop() {
+                self.end_family();
                 self.assertions.truncate(len);
             }
         }
@@ -343,8 +355,27 @@ impl Solver {
 
     /// Removes every assertion and scope (terms and learnt lemmas stay valid).
     pub fn reset_assertions(&mut self) {
+        self.end_family();
         self.assertions.clear();
         self.scopes.clear();
+    }
+
+    /// Prepare the current assertions once, lazily, for sibling calls to
+    /// [`Self::check_sat_assuming`]. Use this when probes share a large cone.
+    /// Variables stay visible to later probes: there is no single-use variable
+    /// elimination or probe-dependent rewriting of the base. The engine reuses
+    /// its blasted literals as temporary CDCL assumptions, not permanent units.
+    /// Each check retains its own tick limit and validates the original formula.
+    /// Adding or removing assertions ends the family, as does popping a scope.
+    pub fn begin_family(&mut self) {
+        self.family.get_or_insert_with(|| {
+            Box::new(Family { original: self.assertions.clone(), base: None, lits: Vec::new() })
+        });
+    }
+
+    /// Return to joint preprocessing of assertions and assumptions.
+    pub fn end_family(&mut self) {
+        self.family = None;
     }
 
     pub fn check_sat(&mut self) -> SolveResult {
@@ -367,19 +398,59 @@ impl Solver {
     }
 
     fn check_within_limit(&mut self, assumptions: &[Term]) -> SolveResult {
-        let mut original = self.assertions.clone();
         for &a in assumptions {
             assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
-            original.push(a);
         }
-        let prepared = match self.prepare(&original) {
+        if let Some(mut family) = self.family.take() {
+            let result = self.check_family(&mut family, assumptions);
+            self.family = Some(family);
+            return result;
+        }
+        let mut original = Vec::with_capacity(self.assertions.len() + assumptions.len());
+        original.extend_from_slice(&self.assertions);
+        original.extend_from_slice(assumptions);
+        let prepared = match self.prepare(&original, self.config.eliminate_unconstrained) {
             Ok(p) => p,
             Err(result) => return result,
         };
+        self.search(&original, &prepared, None)
+    }
+
+    fn check_family(&mut self, f: &mut Family, assumptions: &[Term]) -> SolveResult {
+        if assumptions.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
+            self.stats.rewriter_unsat += 1;
+            return SolveResult::Unsat(UnsatCert::SmtUnsat);
+        }
+        let base = match &mut f.base {
+            Some(p) => p,
+            None => match self.prepare(&f.original, false) {
+                Ok(p) => f.base.insert(p),
+                Err(result) => return result,
+            },
+        };
+        let (roots, evaluate) = (base.roots.len(), base.evaluate.len());
+        f.original.extend_from_slice(assumptions);
+        base.roots.extend_from_slice(assumptions);
+        base.evaluate.extend_from_slice(assumptions);
+        let result = if !assumptions.is_empty() && crate::affine::contradiction(&self.terms, &base.roots) {
+            self.stats.rewriter_unsat += 1;
+            SolveResult::Unsat(UnsatCert::SmtUnsat)
+        } else {
+            self.search(&f.original, base, Some(&mut f.lits))
+        };
+        // Even a limit or incomplete theory check must retire every probe.
+        f.original.truncate(self.assertions.len());
+        base.roots.truncate(roots);
+        base.evaluate.truncate(evaluate);
+        f.lits.truncate(roots);
+        result
+    }
+
+    fn search(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
         if self.terms.over_limit() {
             return SolveResult::Unknown(Reason::TermLimit);
         }
-        if let Some(result) = self.try_exhaustive(&original, &prepared) {
+        if let Some(result) = self.try_exhaustive(original, prepared) {
             return result;
         }
         if self.config.prop_steps != 0
@@ -388,13 +459,13 @@ impl Solver {
             self.stats.prop_runs += 1;
             self.stats.prop_steps += probe.steps;
             if let Some(model) = probe.model
-                && let result @ SolveResult::Sat(_) = self.finish_model(model, &original, &prepared.recover)
+                && let result @ SolveResult::Sat(_) = self.finish_model(model, original, &prepared.recover)
             {
                 self.stats.prop_sat += 1;
                 return result;
             }
         }
-        self.solve_engine(&original, &prepared)
+        self.solve_engine(original, prepared, family)
     }
 
     // ------------------------------------------------------------------
@@ -531,7 +602,7 @@ impl Solver {
         }
     }
 
-    fn prepare(&mut self, original: &[Term]) -> Result<Prepared, SolveResult> {
+    fn prepare(&mut self, original: &[Term], eliminate: bool) -> Result<Prepared, SolveResult> {
         let mut rest = self.conjuncts(original);
         if rest.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
             self.stats.rewriter_unsat += 1;
@@ -606,6 +677,10 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let rest = self.substitute_definitions(rest);
+        if crate::affine::contradiction(&self.terms, &rest) {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
         let rest = self.cancel_context_sums(rest)?;
         let mut undecided = Vec::with_capacity(rest.len());
         for t in rest {
@@ -621,7 +696,7 @@ impl Solver {
         // One split for all roots: rewritten roots can share nested conjunctions.
         let mut evaluate = self.conjuncts(&undecided);
         let mut recover = Vec::new();
-        if self.config.eliminate_unconstrained {
+        if eliminate {
             let protected: Vec<Term> = domains.keys().copied().collect();
             evaluate = self.eliminate_unconstrained(&evaluate, &protected, &mut recover);
         }
@@ -1037,7 +1112,7 @@ impl Solver {
         })
     }
 
-    fn solve_engine(&mut self, original: &[Term], prepared: &Prepared) -> SolveResult {
+    fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
         let budget = self.config.tick_limit;
         let max_refinements = self.config.max_refinements;
         self.engine();
@@ -1051,15 +1126,23 @@ impl Solver {
             e.blaster.sink.solver.stats().work_ticks().saturating_sub(start_ticks)
                 + 4 * e.blaster.gate_count.saturating_sub(start_gates)
         };
-        // Roots hold only under this check's activation literal.
-        let act = engine.blaster.sink.new_var().positive();
-        for &r in &prepared.roots {
+        // In a family, keep just the base literals and pass them directly on
+        // every solve. Ordinary checks use a single activation literal.
+        let activation = family.is_none().then(|| engine.blaster.sink.new_var().positive());
+        let mut family = family;
+        let blasted = family.as_ref().map_or(0, |lits| lits.len());
+        for &r in &prepared.roots[blasted..] {
             if engine.blaster.blast(terms, r).is_err() {
                 return finish_unknown(&mut self.stats, engine, Reason::GateLimit);
             }
             let l = engine.blaster.lit(r);
-            engine.blaster.sink.add_clause(&[!act, l]);
+            if let Some(lits) = &mut family {
+                lits.push(l);
+            } else if let Some(act) = activation {
+                engine.blaster.sink.add_clause(&[!act, l]);
+            }
         }
+        let assumptions = family.map_or(activation.as_slice(), |lits| lits.as_slice());
         let mut refinements = 0u64;
         // Terms below this check's roots, once a lazy term needs checking.
         let mut cone: Option<FxMap<Term, ()>> = None;
@@ -1082,9 +1165,9 @@ impl Solver {
             }
             let cdcl = &mut engine.blaster.sink.solver;
             let now = cdcl.stats().work_ticks();
-            cdcl.set_tick_limit(budget.map(|b| now + (b - used)));
+            cdcl.set_tick_limit(budget.map(|b| now.saturating_add(b - used)));
             self.stats.sat_calls += 1;
-            match cdcl.solve_with_assumptions(&[act]) {
+            match cdcl.solve_with_assumptions(assumptions) {
                 Status::Unsat => break SolveResult::Unsat(UnsatCert::SmtUnsat),
                 Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
                 Status::Sat => {}
@@ -1138,7 +1221,9 @@ impl Solver {
             }
         };
         // Retire this check's roots.
-        engine.blaster.sink.add_clause(&[!act]);
+        if let Some(act) = activation {
+            engine.blaster.sink.add_clause(&[!act]);
+        }
         self.stats.gates = engine.blaster.gate_count;
         self.stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
         self.stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
