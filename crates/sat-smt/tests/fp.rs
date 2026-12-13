@@ -17,6 +17,22 @@ fn check(decls: &str, body: &str) -> String {
 const XY: &str = "(declare-const x Float32)\n(declare-const y Float32)";
 
 #[test]
+fn nan_encoding_is_private_but_replays_in_the_model() {
+    let mut s = Solver::new();
+    let public = s.declare_bv("fp.to_ieee_bv!nan!8!24", 32);
+    let nan = s.fp_nan(Format::new(8, 24).expect("binary32"));
+    let bits = s.fp_to_ieee(nan);
+    let payload = s.bv_u64(0x7fc0_1234, 32);
+    for t in [bits, public] {
+        let pinned = s.eq(t, payload);
+        s.assert(pinned);
+    }
+    let SolveResult::Sat(model) = s.check_sat() else { panic!("satisfiable") };
+    assert_eq!(model.assigned(), [public]);
+    assert_eq!(model.eval_bv(&s, bits), Some(BvVal::from_u64(0x7fc0_1234, 32)));
+}
+
+#[test]
 fn structural_equality_has_one_nan_and_two_zeros() {
     assert_eq!(check(XY, "(assert (fp.isNaN x)) (assert (fp.isNaN y)) (assert (not (= x y)))"), "unsat");
     assert_eq!(check(XY, "(assert (fp.isNaN x)) (assert (fp.eq x x))"), "unsat");

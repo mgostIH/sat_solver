@@ -61,6 +61,8 @@ pub struct ArrayModel {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     pub(crate) vars: FxMap<Term, Value>,
+    // Private choices needed to evaluate fp.to_ieee_bv, not declared inputs.
+    nan_encodings: Vec<(Term, Value)>,
     pub(crate) arrays: FxMap<Term, ArrayModel>,
     pub(crate) funs: FxMap<FunId, BTreeMap<Vec<BvVal>, Value>>,
 }
@@ -97,6 +99,11 @@ impl Model {
     /// A witness is existential for the solver's lifetime. Exposing its
     /// handle would let a later probe constrain the solver's choice.
     pub(crate) fn discard_auxiliaries(&mut self, terms: &Terms) {
+        for var in terms.nan_encodings() {
+            if let Some(value) = self.vars.remove(&var) {
+                self.nan_encodings.push((var, value));
+            }
+        }
         self.vars.retain(|&var, _| terms.var_name(var).is_some());
     }
 
@@ -166,7 +173,10 @@ impl Model {
                         default: m.and_then(|m| m.default.clone()).unwrap_or_else(|| BvVal::zero(value)),
                     }))
                 }
-                sort => self.vars.get(&t).cloned().unwrap_or_else(|| default_value(sort)),
+                sort => self.vars.get(&t)
+                    .or_else(|| self.nan_encodings.iter().find_map(|(id, v)| (*id == t).then_some(v)))
+                    .cloned()
+                    .unwrap_or_else(|| default_value(sort)),
             },
             Kind::Not => Value::Bool(!b(0)),
             Kind::And => Value::Bool((0..a.len()).all(b)),

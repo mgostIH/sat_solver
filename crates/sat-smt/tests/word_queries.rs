@@ -290,3 +290,39 @@ fn family_rewrites_preserve_the_base_and_do_not_leak() {
     let result = s.check_sat_assuming(&[x_one]);
     assert_eq!(result.model().expect("fresh base").eval_bool(&s, fixed), Some(false));
 }
+
+#[test]
+fn family_caches_residual_products_after_cancellation() {
+    let mut s = engine();
+    s.config_mut().gate_limit = 0;
+    let [a, b, c, d, e, k] = ["a", "b", "c", "d", "e", "k"].map(|name| s.declare_bv(name, 32));
+    let sort = sat_smt::Sort::BitVec(32);
+    let f = s.declare_fun("f", &[sort], sort);
+    let fk = s.apply(f, &[k]);
+    let (bc, de) = (s.bvmul(b, c), s.bvmul(d, e));
+    for product in [bc, de] {
+        let sum = s.bvadd(a, product);
+        let root = s.eq(fk, sum);
+        s.assert(root);
+    }
+    s.begin_family();
+    prove(&mut s, bc, de);
+}
+
+#[test]
+fn family_matches_before_expanding_a_large_definition() {
+    let mut s = engine();
+    s.config_mut().gate_limit = 0;
+    let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 32));
+    let mut sum = s.bv_zero(32);
+    for _ in 0..40 {
+        let v = s.declare_bv("v", 32);
+        sum = s.bvadd(sum, v);
+    }
+    let root = s.eq(x, sum);
+    s.assert(root);
+    s.begin_family();
+    let (xz, yz) = (s.bvadd(x, z), s.bvsub(y, z));
+    let (lhs, rhs) = (s.bvadd(xz, yz), s.bvadd(sum, y));
+    prove(&mut s, lhs, rhs);
+}

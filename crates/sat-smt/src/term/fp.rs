@@ -187,12 +187,16 @@ impl Terms {
         let nan = match self.fp_nans.get(&f) {
             Some(&v) => v,
             None => {
-                let v = self.declare(&format!("fp.to_ieee_bv!nan!{}!{}", f.eb, f.sb), Sort::BitVec(f.width()));
+                let v = self.auxiliary(Sort::BitVec(f.width()));
                 self.fp_nans.insert(f, v);
                 v
             }
         };
         self.fp_make(FpOp::ToIeee, Sort::BitVec(f.width()), &[x, nan])
+    }
+
+    pub(crate) fn nan_encodings(&self) -> impl Iterator<Item = Term> + '_ {
+        self.fp_nans.values().copied()
     }
 
     /// `x` rounded into format `to`.

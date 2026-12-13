@@ -445,6 +445,12 @@ impl Solver {
         };
         let mut probes = std::borrow::Cow::Borrowed(assumptions);
         if !assumptions.is_empty() {
+            // A definition can expand a short probe past the affine work bound.
+            // Its original form is just as valid under the retained base.
+            if context.anchors.contradiction(&self.terms, assumptions, None) {
+                self.stats.rewriter_unsat += 1;
+                return SolveResult::Unsat(UnsatCert::SmtUnsat);
+            }
             if !context.memo.is_empty() {
                 for probe in probes.to_mut() {
                     let Some(t) = self.terms.substitute_one::<true>(*probe, &mut context.memo) else {
@@ -457,7 +463,7 @@ impl Solver {
                 probes = std::borrow::Cow::Owned(self.simplify_in_context(&probes, &base.domains));
             }
             if probes.iter().any(|&a| self.terms.bool_value(a) == Some(false))
-                || context.anchors.contradiction(&self.terms, &probes, None)
+                || (probes != assumptions && context.anchors.contradiction(&self.terms, &probes, None))
             {
                 self.stats.rewriter_unsat += 1;
                 return SolveResult::Unsat(UnsatCert::SmtUnsat);
@@ -707,8 +713,7 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let (rest, definitions) = self.substitute_definitions(rest);
-        let anchors = context.as_deref_mut().map(|c| &mut c.anchors);
-        if Anchors::default().contradiction(&self.terms, &rest, anchors) {
+        if context.is_none() && Anchors::default().contradiction(&self.terms, &rest, None) {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
@@ -727,7 +732,7 @@ impl Solver {
         // One split for all roots: rewritten roots can share nested conjunctions.
         let mut evaluate = self.conjuncts(&undecided);
         let mut recover = Vec::new();
-        if let Some(context) = context {
+        if let Some(context) = context.as_deref_mut() {
             // Both maps are justified by retained base constraints. Never
             // eliminate a variable a future probe could still reference.
             subst.extend(definitions);
@@ -741,6 +746,14 @@ impl Solver {
         let lemmas = euclidean_uniqueness(&mut self.terms, &evaluate);
         self.stats.euclid_lemmas += lemmas.len() as u64;
         roots.extend(lemmas);
+        // Cancellation can expose new equalities between residuals. Cache the
+        // actual family roots, not the pre-cancellation forms.
+        if let Some(context) = context
+            && Anchors::default().contradiction(&self.terms, &roots, Some(&mut context.anchors))
+        {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
         Ok(Prepared { roots, domains, evaluate, recover })
     }
 
