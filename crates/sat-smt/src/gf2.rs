@@ -31,10 +31,14 @@ const MAX_ATOMS_PER_BIT: usize = 256;
 const MAX_TOTAL_ATOMS: usize = 1_048_576;
 /// Hard cap on cumulative sorted-merge work across one normalizer.
 const MAX_XOR_WORK: usize = 2_097_152;
+/// Hard cap on cumulative bit-pair comparisons across one normalizer.
+const MAX_BIT_COMPARISONS: usize = 65_536;
 /// Hard cap on Boolean nodes visited per `forced_bool` query.
 const MAX_BOOL_NODES: usize = 256;
 /// Hard cap on top-level conjuncts expanded from asserted roots.
 const MAX_CONJUNCTS: usize = 4_096;
+/// Hard cap on root/node visits performed while splitting top-level conjunctions.
+const MAX_CONJUNCT_VISITS: usize = 16_384;
 /// Hard cap on retained base anchors per polarity.
 const MAX_ANCHORS: usize = 16;
 /// Hard cap on bit width stored in an equality anchor.
@@ -138,12 +142,15 @@ struct Normalizer<'a> {
     memo: FxMap<Key, AffineBit>,
     stack: Vec<Frame>,
     scratch: Vec<BitAtom>,
+    eq_memo: FxMap<(Term, Term), bool>,
+    neq_memo: FxMap<(Term, Term), bool>,
     node_limit: usize,
     step_limit: usize,
     visited: usize,
     steps: usize,
     total_atoms: usize,
     xor_work: usize,
+    bit_comparisons: usize,
 }
 
 impl<'a> Normalizer<'a> {
@@ -153,13 +160,24 @@ impl<'a> Normalizer<'a> {
             memo: FxMap::default(),
             stack: Vec::new(),
             scratch: Vec::new(),
+            eq_memo: FxMap::default(),
+            neq_memo: FxMap::default(),
             node_limit,
             step_limit: node_limit.saturating_mul(STEP_FACTOR),
             visited: 0,
             steps: 0,
             total_atoms: 0,
             xor_work: 0,
+            bit_comparisons: 0,
         }
+    }
+
+    fn charge_cmp(&mut self, amount: usize) -> Result<(), Limit> {
+        self.bit_comparisons = self.bit_comparisons.checked_add(amount).ok_or(Limit)?;
+        if self.bit_comparisons > MAX_BIT_COMPARISONS {
+            return Err(Limit);
+        }
+        Ok(())
     }
 
     fn charge_work(&mut self, amount: usize) -> Result<(), Limit> {
@@ -549,15 +567,24 @@ impl<'a> Normalizer<'a> {
         if sa != self.terms.sort(b) || (!sa.is_bool() && !sa.is_bv()) {
             return Ok(false);
         }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&cached) = self.eq_memo.get(&pair) {
+            self.charge_cmp(1)?;
+            return Ok(cached);
+        }
         let w = sa.width();
         // Check MSB down to LSB so nonlinear arithmetic mismatches bail out on bit w-1.
         for bit in (0..w).rev() {
+            self.charge_cmp(1)?;
             let na = self.normalize_bit(a, bit)?;
             let nb = self.normalize_bit(b, bit)?;
+            self.charge_work(na.atoms.len() + nb.atoms.len())?;
             if na != nb {
+                self.eq_memo.insert(pair, false);
                 return Ok(false);
             }
         }
+        self.eq_memo.insert(pair, true);
         Ok(true)
     }
 
@@ -566,14 +593,23 @@ impl<'a> Normalizer<'a> {
         if sa != self.terms.sort(b) || (!sa.is_bool() && !sa.is_bv()) {
             return Ok(false);
         }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&cached) = self.neq_memo.get(&pair) {
+            self.charge_cmp(1)?;
+            return Ok(cached);
+        }
         let w = sa.width();
         for bit in (0..w).rev() {
+            self.charge_cmp(1)?;
             let na = self.normalize_bit(a, bit)?;
             let nb = self.normalize_bit(b, bit)?;
+            self.charge_work(na.atoms.len() + nb.atoms.len())?;
             if na.differs_by_one(&nb) {
+                self.neq_memo.insert(pair, true);
                 return Ok(true);
             }
         }
+        self.neq_memo.insert(pair, false);
         Ok(false)
     }
 
@@ -610,9 +646,11 @@ impl<'a> Normalizer<'a> {
         }
         let w = sa.width();
         for bit in (0..w).rev() {
+            self.charge_cmp(1)?;
             let na = self.normalize_bit(a, bit)?;
             let nb = self.normalize_bit(b, bit)?;
             let diff = self.xor_bits(&na, &nb, false)?;
+            self.charge_work(candidates.len())?;
             candidates.retain(|&idx| anchors[idx].bits[bit as usize] == diff);
             if candidates.is_empty() {
                 return Ok(false);
@@ -741,7 +779,6 @@ impl Anchors {
         let mut local_atoms = 0usize;
         let need_positive = cache.is_some()
             || conjuncts.iter().any(|&r| matches!(terms.kind(r), Kind::Not | Kind::Or | Kind::Ite | Kind::Xor));
-        let need_negative = cache.is_some() || conjuncts.iter().any(|&r| terms.kind(r) == Kind::Eq);
 
         for &root in &conjuncts {
             if terms.kind(root) != Kind::Eq {
@@ -796,7 +833,7 @@ impl Anchors {
             if self.positive.contains(&anchor) || local.positive.contains(&anchor) {
                 return true;
             }
-            if need_negative && cache.is_some() && local.negative.len() < MAX_ANCHORS {
+            if cache.is_some() && local.negative.len() < MAX_ANCHORS {
                 let cost = anchor.atom_count();
                 if local_atoms + cost <= MAX_ANCHOR_TOTAL_ATOMS {
                     local_atoms += cost;
@@ -832,28 +869,41 @@ impl Anchors {
     }
 }
 
-/// Splits top-level `Kind::And` conjuncts iteratively with deduplication and a hard cap.
+/// Splits top-level `Kind::And` conjuncts lazily and iteratively with deduplication
+/// and hard caps on both collected conjuncts and total traversal visits.
 fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<Term> {
     let mut out = Vec::new();
     let mut seen: FxMap<Term, ()> = FxMap::default();
-    let mut stack: Vec<Term> = roots.iter().rev().copied().collect();
-    while let Some(t) = stack.pop() {
-        if out.len() >= MAX_CONJUNCTS {
-            out.push(t);
+    let mut stack = Vec::new();
+    let mut visits = 0usize;
+    for &root in roots {
+        if out.len() >= MAX_CONJUNCTS || visits >= MAX_CONJUNCT_VISITS {
             break;
         }
-        if terms.kind(t) == Kind::And {
-            if seen.insert(t, ()).is_none() {
-                if stack.len() + terms.args(t).len() > MAX_CONJUNCTS {
+        stack.push(root);
+        while let Some(t) = stack.pop() {
+            if out.len() >= MAX_CONJUNCTS || visits >= MAX_CONJUNCT_VISITS {
+                stack.clear();
+                break;
+            }
+            visits += 1;
+            if seen.insert(t, ()).is_some() {
+                continue;
+            }
+            if terms.kind(t) == Kind::And {
+                let args = terms.args(t);
+                let room = MAX_CONJUNCT_VISITS.saturating_sub(visits).saturating_sub(stack.len());
+                if args.len() > room || stack.len() + args.len() > MAX_CONJUNCTS {
                     out.push(t);
                 } else {
-                    stack.extend(terms.args(t).iter().rev().copied());
+                    stack.extend(args.iter().rev().copied());
                 }
+            } else {
+                out.push(t);
             }
-        } else if seen.insert(t, ()).is_none() {
-            out.push(t);
         }
     }
+    debug_assert!(out.len() <= MAX_CONJUNCTS);
     out
 }
 
@@ -932,6 +982,10 @@ fn forced_bool(
                     Kind::Not => {
                         let inner = terms.arg(term, 0);
                         if let Some(&val) = memo.get(&(inner, !target)) {
+                            visits += 1;
+                            if visits > MAX_BOOL_NODES {
+                                return false;
+                            }
                             memo.insert((term, target), val);
                         } else {
                             stack.push(BoolFrame::Not { term, target, inner });
@@ -983,24 +1037,38 @@ fn forced_bool(
                         } else if target {
                             match norm.prove_equal(a, b) {
                                 Ok(true) => true,
-                                Ok(false) => {
-                                    matches!(norm.matches_any_anchor(pos_a, a, b), Ok(true))
-                                        || matches!(norm.matches_any_anchor(pos_b, a, b), Ok(true))
-                                }
+                                Ok(false) => match norm.matches_any_anchor(pos_a, a, b) {
+                                    Ok(true) => true,
+                                    Ok(false) => match norm.matches_any_anchor(pos_b, a, b) {
+                                        Ok(v) => v,
+                                        Err(Limit) => return false,
+                                    },
+                                    Err(Limit) => return false,
+                                },
                                 Err(Limit) => return false,
                             }
                         } else if allow_unequal || sa.width() == 1 {
                             match norm.prove_unequal(a, b) {
                                 Ok(true) => true,
-                                Ok(false) => {
-                                    matches!(norm.matches_any_anchor(neg_a, a, b), Ok(true))
-                                        || matches!(norm.matches_any_anchor(neg_b, a, b), Ok(true))
-                                }
+                                Ok(false) => match norm.matches_any_anchor(neg_a, a, b) {
+                                    Ok(true) => true,
+                                    Ok(false) => match norm.matches_any_anchor(neg_b, a, b) {
+                                        Ok(v) => v,
+                                        Err(Limit) => return false,
+                                    },
+                                    Err(Limit) => return false,
+                                },
                                 Err(Limit) => return false,
                             }
                         } else {
-                            matches!(norm.matches_any_anchor(neg_a, a, b), Ok(true))
-                                || matches!(norm.matches_any_anchor(neg_b, a, b), Ok(true))
+                            match norm.matches_any_anchor(neg_a, a, b) {
+                                Ok(true) => true,
+                                Ok(false) => match norm.matches_any_anchor(neg_b, a, b) {
+                                    Ok(v) => v,
+                                    Err(Limit) => return false,
+                                },
+                                Err(Limit) => return false,
+                            }
                         };
                         memo.insert((term, target), ok);
                     }
@@ -1037,6 +1105,10 @@ fn forced_bool(
                 }
                 let child = args[next];
                 if let Some(&val) = memo.get(&(child, child_target)) {
+                    visits += 1;
+                    if visits > MAX_BOOL_NODES {
+                        return false;
+                    }
                     if is_all && !val {
                         memo.insert((term, target), false);
                     } else if !is_all && val {

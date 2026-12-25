@@ -379,6 +379,32 @@ fn boolean_connective_wrappers_and_polarity_soundness() {
     let impossible = s.eq(a, b_flipped);
     assert!(matches!(s.check_sat_assuming(&[impossible]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
     assert_eq!(s.stats().gates, 0);
+
+    // Boolean `Kind::Xor`: `xor(a == b, a == c)` is validly false (UNSAT), while
+    // `xor(a == b, p)` is SAT with `p = false`.
+    let mut s = zero_gate_solver();
+    let crc = s.declare_bv("crc", 32);
+    let data = s.declare_bv("data", 8);
+    let a = crc32c_lifted_byte_ite(&mut s, crc, data, 8, CRC32C_POLY);
+    let b = crc32c_linear_map(&mut s, crc, data, 8, CRC32C_POLY, false);
+    let c = crc32c_lifted_extract_ite(&mut s, crc, data, 8, CRC32C_POLY);
+    let eq_ab = s.eq(a, b);
+    let eq_ac = s.eq(a, c);
+    let xor_unsat = s.xor(eq_ab, eq_ac);
+    assert!(matches!(s.check_sat_assuming(&[xor_unsat]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert_eq!(s.stats().gates, 0);
+    let mut s = engine_solver();
+    let crc = s.declare_bv("crc", 32);
+    let data = s.declare_bv("data", 8);
+    let p = s.declare_bool("p");
+    let a = crc32c_lifted_byte_ite(&mut s, crc, data, 8, CRC32C_POLY);
+    let b = crc32c_linear_map(&mut s, crc, data, 8, CRC32C_POLY, false);
+    let eq_ab = s.eq(a, b);
+    let xor_sat = s.xor(eq_ab, p);
+    let res = s.check_sat_assuming(&[xor_sat]);
+    let m = res.model().expect("xor(a == b, p) must be SAT");
+    assert_eq!(m.eval_bool(&s, p), Some(false));
+    assert_eq!(m.eval_bool(&s, xor_sat), Some(true));
 }
 
 #[test]
@@ -454,8 +480,12 @@ fn exhaustive_small_width_differential_checks() {
     //    identical nonlinear subterms cancel in XOR, while distinct ones NEVER falsely match.
     let nl1 = s.bvmul(x, y);
     let nl2 = s.bvadd(x, y);
-    let lhs = s.bvxor(nl1, nl2);
-    let rhs = s.bvxor(nl2, nl1);
+    let nl3 = s.bvand(x, y);
+    let inner_l = s.bvxor(nl1, nl2);
+    let lhs = s.bvxor(inner_l, nl3);
+    let inner_r = s.bvxor(nl2, nl3);
+    let rhs = s.bvxor(nl1, inner_r);
+    assert_ne!(lhs, rhs, "distinct XOR parenthesizations must not be pre-folded by Terms");
     prove_zero_gates(&mut s, lhs, rhs, "opaque_nonlinear_xor_cancel");
 
     // Verify exhaustively on all (x, y, c) assignments that non-constant-diff Ite and
@@ -472,19 +502,55 @@ fn exhaustive_small_width_differential_checks() {
     let m = res.model().expect("non-const-diff ite != xor");
     assert_eq!(m.eval_bool(&s, neq), Some(true));
 
-    // Check `bvxor(x, y)` vs `bvand(x, y)` across all 256 pairs via `bvadd` vs `bvxor`.
-    for xv in 0..16u64 {
-        for yv in 0..16u64 {
-            let mut cs = zero_gate_solver();
-            let a = cs.bv_u64(xv, 4);
-            let b = cs.bv_u64(yv, 4);
-            let m = cs.bv_u64(0b1100, 4);
-            let masked = cs.bvand(a, m);
-            let lhs = cs.extract(masked, 3, 2);
-            let rhs = cs.extract(a, 3, 2);
-            assert_eq!(cs.eq(lhs, rhs), cs.tt());
-            let _ = b;
+    // Exhaustive width-4 constant-mask `bvand`/`bvor` with `extract` at `lo > 0`
+    // and `bvadd`/`bvsub` upper-bit nonlinearity check.
+    let mut s = zero_gate_solver();
+    let x = s.declare_bv("x", 4);
+    let x_mid = s.extract(x, 2, 1);
+    for mask in 0..16u64 {
+        let m_t = s.bv_u64(mask, 4);
+        let and_t = s.bvand(x, m_t);
+        let or_t = s.bvor(x, m_t);
+        let and_mid = s.extract(and_t, 2, 1);
+        let or_mid = s.extract(or_t, 2, 1);
+        let mm = s.bv_u64((mask >> 1) & 0b11, 2);
+        let and_ref = s.bvand(x_mid, mm);
+        let or_ref = s.bvor(x_mid, mm);
+        let and_eq = s.eq(and_mid, and_ref);
+        let or_eq = s.eq(or_mid, or_ref);
+        let bad_and = s.not(and_eq);
+        let bad_or = s.not(or_eq);
+        assert!(matches!(s.check_sat_assuming(&[bad_and]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+        assert!(matches!(s.check_sat_assuming(&[bad_or]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+        for xv in 0..16u64 {
+            assert_eq!(((xv & mask) >> 1) & 0b11, ((xv >> 1) & 0b11) & ((mask >> 1) & 0b11));
+            assert_eq!(((xv | mask) >> 1) & 0b11, ((xv >> 1) & 0b11) | ((mask >> 1) & 0b11));
         }
+    }
+    assert_eq!(s.stats().gates, 0);
+
+    // Upper bits of `bvadd` and `bvsub` have carries and must remain SAT against `bvxor`.
+    let mut s = engine_solver();
+    let x = s.declare_bv("x", 4);
+    let y = s.declare_bv("y", 4);
+    let add_hi = {
+        let sum = s.bvadd(x, y);
+        s.extract(sum, 3, 1)
+    };
+    let sub_hi = {
+        let diff = s.bvsub(x, y);
+        s.extract(diff, 3, 1)
+    };
+    let xor_hi = {
+        let xr = s.bvxor(x, y);
+        s.extract(xr, 3, 1)
+    };
+    for (hi, name) in [(add_hi, "bvadd_hi"), (sub_hi, "bvsub_hi")] {
+        let eq = s.eq(hi, xor_hi);
+        let neq = s.not(eq);
+        let res = s.check_sat_assuming(&[neq]);
+        let m = res.model().unwrap_or_else(|| panic!("{name} != bvxor_hi must be SAT"));
+        assert_eq!(m.eval_bool(&s, neq), Some(true));
     }
     // Check mixed GF(2) equality with nonlinear opaque atom: `ite(c, x*y, ~(x*y))` vs `(x*y) ^ sext(c_bv1, 3)`.
     let mut s = zero_gate_solver();
@@ -589,7 +655,25 @@ fn exhaustive_small_width_differential_checks() {
     let one1 = s.bv_u64(1, 1);
     let z1 = s.bv_zero(1);
     let left = s.ite(cond, one1, z1);
+    assert_ne!(left, b70);
     prove_zero_gates(&mut s, left, b70, "wide128_single_varying_bit");
+    // Wide (> 64-bit) `Concat(0, bv1)` single-varying-bit condition.
+    let y128 = s.declare_bv("y128", 128);
+    let bit0_xor = {
+        let x0 = s.extract(w128, 0, 0);
+        let y0 = s.extract(y128, 0, 0);
+        s.bvxor(x0, y0)
+    };
+    let zext_b1 = s.zext(bit0_xor, 127);
+    let one128 = s.bv_u64(1, 128);
+    let is_one = s.eq(zext_b1, one128);
+    let is_zero = s.eq(zext_b1, z128);
+    let back_one = s.ite(is_one, one1, z1);
+    let back_zero = s.ite(is_zero, z1, one1);
+    assert_ne!(back_one, bit0_xor);
+    assert_ne!(back_zero, bit0_xor);
+    prove_zero_gates(&mut s, back_one, bit0_xor, "wide128_concat_zero_bv1_eq_one");
+    prove_zero_gates(&mut s, back_zero, bit0_xor, "wide128_concat_zero_bv1_eq_zero");
     let huge = s.bv(BvVal::from_u128(1u128 << 100, 128));
     let shl_huge = s.bvshl(w128, huge);
     let lshr_huge = s.bvlshr(w128, huge);
@@ -602,28 +686,34 @@ fn exhaustive_small_width_differential_checks() {
     prove_zero_gates(&mut s, lshr_huge, z128, "wide128_lshr_huge_overshift");
     prove_zero_gates(&mut s, ashr_huge, sign128, "wide128_ashr_huge_overshift");
 
-    // All constant masks and shifts at width 4 against concrete semantics.
-    for k in 0..=6u64 {
-        let mut s = zero_gate_solver();
-        let x = s.declare_bv("x", 4);
-        let shift = s.bv_u64(k, 4);
-        let shl = s.bvshl(x, shift);
-        let lshr = s.bvlshr(x, shift);
-        let ashr = s.bvashr(x, shift);
-        for v in 0..16u64 {
-            let mut cs = zero_gate_solver();
-            let xv = cs.bv_u64(v, 4);
-            let sv = cs.bv_u64(k, 4);
-            let bv = BvVal::from_u64(v, 4);
-            let shl_v = cs.bvshl(xv, sv);
-            let lshr_v = cs.bvlshr(xv, sv);
-            let ashr_v = cs.bvashr(xv, sv);
-            assert_eq!(cs.bv_value(shl_v), Some(&bv.shl_const(k as u32)));
-            assert_eq!(cs.bv_value(lshr_v), Some(&bv.lshr_const(k as u32)));
-            assert_eq!(cs.bv_value(ashr_v), Some(&bv.ashr_const(k as u32)));
-        }
-        let _ = (shl, lshr, ashr);
-    }
+    // Non-trivial shift equivalence vs overshift and symbolic-shift opacity at width 4.
+    let mut s = zero_gate_solver();
+    let x = s.declare_bv("x", 4);
+    let shift_amt = s.declare_bv("shift_amt", 4);
+    let one4 = s.bv_u64(1, 4);
+    let two4 = s.bv_u64(2, 4);
+    let three4 = s.bv_u64(3, 4);
+    let four4 = s.bv_u64(4, 4);
+    // Double shift by 1 and 2 equals shift by 3; shift by 4 overshifts `ashr` to sign bit.
+    let l1 = s.bvlshr(x, one4);
+    let l12 = s.bvlshr(l1, two4);
+    let l3 = s.bvlshr(x, three4);
+    prove_zero_gates(&mut s, l12, l3, "lshr_compose_1_2_eq_3");
+    let a1 = s.bvashr(x, one4);
+    let a13 = s.bvashr(a1, three4);
+    let a4 = s.bvashr(x, four4);
+    prove_zero_gates(&mut s, a13, a4, "ashr_compose_overshift");
+    // Symbolic shift must remain opaque (SAT against `lshr(x, 1)` and `lshr(x, shift_amt) != ashr(x, shift_amt)`).
+    let mut s = engine_solver();
+    let x = s.declare_bv("x", 4);
+    let sh = s.declare_bv("sh", 4);
+    let sym_lshr = s.bvlshr(x, sh);
+    let sym_ashr = s.bvashr(x, sh);
+    let eq = s.eq(sym_lshr, sym_ashr);
+    let neq = s.not(eq);
+    let res = s.check_sat_assuming(&[neq]);
+    let m = res.model().expect("symbolic lshr != ashr must be SAT");
+    assert_eq!(m.eval_bool(&s, neq), Some(true));
 
     // Floating-point soundness: distinct NaN bit patterns are structurally equal (`=`),
     // while `-0.0` and `+0.0` are structurally distinct under `=` (and equal under `fp.eq`).
@@ -646,6 +736,32 @@ fn exhaustive_small_width_differential_checks() {
     assert!(matches!(s.check_sat_assuming(&[fp_eq]), SolveResult::Unsat(UnsatCert::SmtUnsat)));
     let fp_neq = s.not(fp_eq);
     assert!(s.check_sat_assuming(&[fp_neq]).model().is_some(), "SMT-LIB2 `=` distinguishes -0.0 and +0.0");
+
+    // Symbolic FP regression: `x` and `x ^ 1` both constrained to NaN, requiring both
+    // structural FP equality (`=`) AND equal `fp.to_ieee_bv` outputs (witness `x = 0x7fc00000`).
+    let mut s = engine_solver();
+    let x = s.declare_bv("fp_sym_x", 32);
+    let one32 = s.bv_u64(1, 32);
+    let x1 = s.bvxor(x, one32);
+    let fx = s.fp_from_ieee(f, x);
+    let fx1 = s.fp_from_ieee(f, x1);
+    let is_nan_x = s.fp_is_nan(fx);
+    let is_nan_x1 = s.fp_is_nan(fx1);
+    let same_fp = s.eq(fx, fx1);
+    let ieee_x = s.fp_to_ieee(fx);
+    let ieee_x1 = s.fp_to_ieee(fx1);
+    let same_ieee = s.eq(ieee_x, ieee_x1);
+    let diff_bv = {
+        let e = s.eq(x, x1);
+        s.not(e)
+    };
+    let reqs = [is_nan_x, is_nan_x1, same_fp, same_ieee, diff_bv];
+    let res = s.check_sat_assuming(&reqs);
+    let m = res.model().expect("symbolic NaN pair (x, x^1) must be SAT");
+    for &r in &reqs {
+        assert_eq!(m.eval_bool(&s, r), Some(true));
+    }
+    let _ = shift_amt;
 }
 
 #[test]
@@ -738,7 +854,9 @@ fn family_isolation_order_reversal_and_push_pop_reset() {
     assert_eq!(m.eval_bool(&s, neq_xy), Some(true));
     assert_eq!(m.eval_bool(&s, eq_uv), Some(false));
 
-    // Zero-gate proof through family `context.memo` definition expansion.
+    // Zero-gate proof through family `context.memo` definition expansion: compare
+    // narrower 16-bit slices (with `lo > 0`) so the 32-bit `out ^ a` anchor cannot
+    // short-circuit before `context.memo` substitutes `out -> a`.
     let mut s = zero_gate_solver();
     let crc = s.declare_bv("crc", 32);
     let data = s.declare_bv("data", 8);
@@ -748,7 +866,10 @@ fn family_isolation_order_reversal_and_push_pop_reset() {
     let def_out = s.eq(out, a);
     s.assert(def_out);
     s.begin_family();
-    prove_zero_gates(&mut s, out, b, "family_memo_def_expansion");
+    let out_slice = s.extract(out, 23, 8);
+    let b_slice = s.extract(b, 23, 8);
+    assert_ne!(out_slice, b_slice);
+    prove_zero_gates(&mut s, out_slice, b_slice, "family_memo_def_expansion");
 
     // Negative base anchor: `base` asserts `f(data) != a`, probe asserts `f(data) == b` or
     // `or(f(data) == b, a != b)` -> UNSAT at 0 gates.
@@ -846,23 +967,99 @@ fn over_cap_and_unrelated_nonlinear_fallback_safely() {
     eprintln!("[gf2] unrelated_nonlinear_miss: gates={} elapsed={:?}", s.stats().gates, t0.elapsed());
     assert_eq!(m.eval_bool(&s, bad), Some(true));
 
-    // Deep chain on a small 256 KiB thread stack must stay strictly iterative (no overflow).
+    // Pin `MAX_ATOMS_PER_BIT = 256` directly with BV1 parity pairs:
+    // 256 atoms fits and proves UNSAT at 0 gates; 257 atoms hits MAX_ATOMS_PER_BIT
+    // (well below MAX_NODES / MAX_TOTAL_ATOMS / MAX_XOR_WORK) and falls back to GateLimit.
+    for (count, expect_unsat) in [(256usize, true), (257usize, false)] {
+        let mut s = zero_gate_solver();
+        let xs: Vec<Term> = (0..count).map(|i| s.declare_bv(&format!("p{i}"), 1)).collect();
+        let mut left = xs[0];
+        for &v in &xs[1..] {
+            left = s.bvxor(left, v);
+        }
+        let mut right = xs[count - 1];
+        for &v in xs[..count - 1].iter().rev() {
+            right = s.bvxor(right, v);
+        }
+        assert_ne!(left, right);
+        let eq = s.eq(left, right);
+        let bad = s.not(eq);
+        let t0 = Instant::now();
+        let res = s.check_sat_assuming(&[bad]);
+        eprintln!("[gf2] atom_cap_{count}: status={:?} elapsed={:?}", res.status(), t0.elapsed());
+        if expect_unsat {
+            assert!(
+                matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)),
+                "256 atoms should prove UNSAT, got {res:?}"
+            );
+            assert_eq!(s.stats().gates, 0);
+        } else {
+            assert!(
+                matches!(res, SolveResult::Unknown(Reason::GateLimit)),
+                "257 atoms must fail closed to Unknown(GateLimit), got {res:?}"
+            );
+        }
+    }
+
+    // Repeated 4,096-root `!E || p_i` over 4,096-bit XOR parenthesizations must memoize
+    // and charge word comparisons rather than executing 4,096 * 4,096 bit checks.
+    let mut s = zero_gate_solver();
+    let (w0, w1, w2) = (s.declare_bv("w0", 4096), s.declare_bv("w1", 4096), s.declare_bv("w2", 4096));
+    let lhs = {
+        let t = s.bvxor(w0, w1);
+        s.bvxor(t, w2)
+    };
+    let rhs = {
+        let t = s.bvxor(w1, w2);
+        s.bvxor(w0, t)
+    };
+    assert_ne!(lhs, rhs);
+    let e = s.eq(lhs, rhs);
+    let ne = s.not(e);
+    let roots: Vec<Term> = (0..4096)
+        .map(|i| {
+            let p = s.declare_bool(&format!("rp{i}"));
+            s.or2(ne, p)
+        })
+        .collect();
+    let t0 = Instant::now();
+    let res = s.check_sat_assuming(&roots);
+    let elapsed = t0.elapsed();
+    eprintln!("[gf2] repeated_word_eq_4096: status={:?} elapsed={elapsed:?}", res.status());
+    assert!(matches!(res, SolveResult::Unknown(Reason::GateLimit)));
+
+    // 100,000 duplicate roots must stay tightly bounded in `split_conjuncts`.
+    let mut s = zero_gate_solver();
+    let dup = s.declare_bool("dup");
+    let dups = vec![dup; 100_000];
+    let t0 = Instant::now();
+    let res = s.check_sat_assuming(&dups);
+    let elapsed = t0.elapsed();
+    eprintln!("[gf2] split_conjuncts_100k_dups: status={:?} elapsed={elapsed:?}", res.status());
+    assert!(matches!(res, SolveResult::Sat(_) | SolveResult::Unknown(Reason::GateLimit)));
+
+    // Deep chain on a small 256 KiB thread stack with <= 3 atoms per node, forcing DFS
+    // traversal all the way to `MAX_NODES = 32_768` (never stopping early at 256 atoms).
     let handle = std::thread::Builder::new()
         .stack_size(256 << 10)
         .spawn(|| {
             let mut s = zero_gate_solver();
-            let xs: Vec<Term> = (0..40_000).map(|i| s.declare_bv(&format!("x{i}"), 1)).collect();
-            let mut a = xs[0];
-            let mut b = xs[40_000 - 1];
-            for i in 1..40_000 {
-                a = s.bvxor(a, xs[i]);
-                b = s.bvxor(b, xs[40_000 - 1 - i]);
+            let x0 = s.declare_bv("x0", 1);
+            let c0 = s.declare_bool("c0");
+            let c1 = s.declare_bool("c1");
+            let mut a = x0;
+            for i in 0..40_000usize {
+                let c = if i % 2 == 0 { c0 } else { c1 };
+                let na = s.bvnot(a);
+                a = s.ite(c, na, a);
             }
-            let eq = s.eq(a, b);
+            assert!(a.index() >= 40_000, "deep alternating ite chain must not collapse (idx={})", a.index());
+            let eq = s.eq(a, x0);
             let bad = s.not(eq);
+            let t0 = Instant::now();
             let res = s.check_sat_assuming(&[bad]);
-            // Either proved UNSAT or gracefully hit the cap (GateLimit); never panics/overflows.
-            matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat) | SolveResult::Unknown(Reason::GateLimit))
+            eprintln!("[gf2] deep_dfs_40k_3atoms: status={:?} elapsed={:?}", res.status(), t0.elapsed());
+            matches!(res, SolveResult::Unknown(Reason::GateLimit))
         })
         .expect("spawn");
     assert!(handle.join().expect("deep chain thread must not overflow stack"));
