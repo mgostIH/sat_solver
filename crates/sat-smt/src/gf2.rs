@@ -646,17 +646,49 @@ impl<'a> Normalizer<'a> {
         }
         let w = sa.width();
         for bit in (0..w).rev() {
-            self.charge_cmp(1)?;
+            self.charge_cmp(candidates.len())?;
             let na = self.normalize_bit(a, bit)?;
             let nb = self.normalize_bit(b, bit)?;
             let diff = self.xor_bits(&na, &nb, false)?;
-            self.charge_work(candidates.len())?;
-            candidates.retain(|&idx| anchors[idx].bits[bit as usize] == diff);
+            let mut write = 0usize;
+            for read in 0..candidates.len() {
+                let idx = candidates[read];
+                let target = &anchors[idx].bits[bit as usize];
+                self.charge_work(diff.atoms.len() + target.atoms.len())?;
+                if *target == diff {
+                    candidates[write] = idx;
+                    write += 1;
+                }
+            }
+            candidates.truncate(write);
             if candidates.is_empty() {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Budgeted membership check charging every anchor bit comparison and atom scan.
+    fn contains_anchor(&mut self, anchors: &[Anchor], target: &Anchor) -> Result<bool, Limit> {
+        for anc in anchors {
+            if anc.sort != target.sort || anc.bits.len() != target.bits.len() {
+                self.charge_cmp(1)?;
+                continue;
+            }
+            let mut equal = true;
+            for (a, b) in anc.bits.iter().zip(&target.bits) {
+                self.charge_cmp(1)?;
+                self.charge_work(a.atoms.len() + b.atoms.len())?;
+                if a != b {
+                    equal = false;
+                    break;
+                }
+            }
+            if equal {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -797,8 +829,10 @@ impl Anchors {
                 continue;
             }
             let anchor = Anchor { sort: diff.0, bits: diff.1 };
-            if self.negative.contains(&anchor) {
-                return true;
+            match anorm.contains_anchor(&self.negative, &anchor) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(Limit) => break,
             }
             if need_positive && local.positive.len() < MAX_ANCHORS {
                 let cost = anchor.atom_count();
@@ -830,8 +864,15 @@ impl Anchors {
                 continue;
             }
             let anchor = Anchor { sort: diff.0, bits: diff.1 };
-            if self.positive.contains(&anchor) || local.positive.contains(&anchor) {
-                return true;
+            match anorm.contains_anchor(&self.positive, &anchor) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(Limit) => break,
+            }
+            match anorm.contains_anchor(&local.positive, &anchor) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(Limit) => break,
             }
             if cache.is_some() && local.negative.len() < MAX_ANCHORS {
                 let cost = anchor.atom_count();
@@ -1140,4 +1181,91 @@ fn forced_bool(
         }
     }
     memo.get(&(root, root_target)).copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_varying_bit_wide_concat_and_mask_branches() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 128);
+        let y = t.declare_bv("y", 128);
+        let b1 = {
+            let x0 = t.extract(x, 0, 0);
+            let y0 = t.extract(y, 0, 0);
+            t.bvxor(x0, y0)
+        };
+        let zext_b1 = t.zext(b1, 127);
+        let zero128 = t.bv_zero(128);
+        let one128 = t.bv_u64(1, 128);
+        let two128 = t.bv_u64(2, 128);
+        assert_eq!(single_varying_bit(&t, zext_b1, zero128), Some(0));
+        assert_eq!(single_varying_bit(&t, zext_b1, one128), Some(0));
+        assert_eq!(single_varying_bit(&t, one128, zext_b1), Some(0));
+        assert_eq!(single_varying_bit(&t, zext_b1, two128), None);
+
+        let bit70 = t.bv(BvVal::from_u128(1u128 << 70, 128));
+        let bit69 = t.bv(BvVal::from_u128(1u128 << 69, 128));
+        let masked = t.bvand(x, bit70);
+        assert_eq!(single_varying_bit(&t, masked, zero128), Some(70));
+        assert_eq!(single_varying_bit(&t, masked, bit70), Some(70));
+        assert_eq!(single_varying_bit(&t, bit70, masked), Some(70));
+        assert_eq!(single_varying_bit(&t, masked, bit69), None);
+    }
+
+    #[test]
+    fn bv256_anchor_comparisons_are_charged() {
+        let mut t = Terms::new();
+        let w = MAX_ANCHOR_WIDTH;
+        let a = t.declare_bv("a", w);
+        let b = t.declare_bv("b", w);
+        let sort = Sort::BitVec(w);
+        // 16 distinct 256-bit anchors sharing the same upper 255 bits (`b[i]`) and
+        // differing only in bit 0 (`a[0] ^ b[0]` vs constant flip / distinct atoms).
+        let mut anchors = Vec::with_capacity(MAX_ANCHORS);
+        let probe_eq = t.bv_zero(w);
+        let mut norm = Normalizer::new(&t, MAX_ANCHOR_NODES);
+        for i in 0..MAX_ANCHORS {
+            let mut bits = Vec::with_capacity(w as usize);
+            for bit in 0..w {
+                let ab = if bit == 0 {
+                    let atom = if i == 0 { BitAtom { term: a, bit: 0 } } else { BitAtom { term: b, bit: i as u32 } };
+                    AffineBit { constant: (i & 1) == 1, atoms: AtomSet::One(atom) }
+                } else {
+                    AffineBit::atom(a, bit)
+                };
+                bits.push(ab);
+            }
+            anchors.push(Anchor { sort, bits });
+        }
+        // Check `matches_any_anchor` charges all 16 candidates per surviving bit (255 * 16 = 4,080+).
+        let _ = norm.matches_any_anchor(&anchors, a, probe_eq).expect("within budget");
+        let cmp_after_match = norm.bit_comparisons;
+        let work_after_match = norm.xor_work;
+        eprintln!("[gf2-unit] bv256 matches_any_anchor: cmps={cmp_after_match} work={work_after_match}");
+        assert_eq!(cmp_after_match, MAX_ANCHORS * w as usize);
+        assert!(work_after_match >= MAX_ANCHORS * w as usize * 2);
+
+        // Check `contains_anchor` charges every bit comparison and atom scan on a miss
+        // (matching `anchors[15]` on bits `0..255` and differing only at bit `255`).
+        let mut target_bits = anchors[MAX_ANCHORS - 1].bits.clone();
+        target_bits[(w - 1) as usize].constant = !target_bits[(w - 1) as usize].constant;
+        let target = Anchor { sort, bits: target_bits };
+        let mut cnorm = Normalizer::new(&t, MAX_ANCHOR_NODES);
+        let found = cnorm.contains_anchor(&anchors, &target).expect("within budget");
+        assert!(!found);
+        eprintln!("[gf2-unit] bv256 contains_anchor miss: cmps={} work={}", cnorm.bit_comparisons, cnorm.xor_work);
+        assert_eq!(cnorm.bit_comparisons, (MAX_ANCHORS - 1) + w as usize);
+        assert!(cnorm.xor_work >= ((MAX_ANCHORS - 1) + w as usize) * 2);
+
+        // Verify exhausting `MAX_BIT_COMPARISONS` fails closed with `Err(Limit)`.
+        let mut exhausted = Normalizer::new(&t, MAX_ANCHOR_NODES);
+        exhausted.bit_comparisons = MAX_BIT_COMPARISONS - 10;
+        assert!(exhausted.matches_any_anchor(&anchors, a, probe_eq).is_err());
+        let mut exhausted_c = Normalizer::new(&t, MAX_ANCHOR_NODES);
+        exhausted_c.bit_comparisons = MAX_BIT_COMPARISONS - 10;
+        assert!(exhausted_c.contains_anchor(&anchors, &target).is_err());
+    }
 }

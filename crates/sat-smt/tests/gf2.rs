@@ -503,19 +503,38 @@ fn exhaustive_small_width_differential_checks() {
     assert_eq!(m.eval_bool(&s, neq), Some(true));
 
     // Exhaustive width-4 constant-mask `bvand`/`bvor` with `extract` at `lo > 0`
-    // and `bvadd`/`bvsub` upper-bit nonlinearity check.
+    // over a symbolic `ite`, compared against branch-pushed form so `Terms` cannot
+    // pre-fold them into identical term IDs.
     let mut s = zero_gate_solver();
     let x = s.declare_bv("x", 4);
-    let x_mid = s.extract(x, 2, 1);
+    let c_mask_flag = s.declare_bool("c_mask_flag");
+    let nx = s.bvnot(x);
+    let x_ite = s.ite(c_mask_flag, x, nx);
+    let x_mid_t = s.extract(x, 2, 1);
+    let nx_mid_t = s.extract(nx, 2, 1);
     for mask in 0..16u64 {
         let m_t = s.bv_u64(mask, 4);
-        let and_t = s.bvand(x, m_t);
-        let or_t = s.bvor(x, m_t);
+        let and_t = s.bvand(x_ite, m_t);
+        let or_t = s.bvor(x_ite, m_t);
         let and_mid = s.extract(and_t, 2, 1);
         let or_mid = s.extract(or_t, 2, 1);
         let mm = s.bv_u64((mask >> 1) & 0b11, 2);
-        let and_ref = s.bvand(x_mid, mm);
-        let or_ref = s.bvor(x_mid, mm);
+        let and_ref = {
+            let t = s.bvand(x_mid_t, mm);
+            let e = s.bvand(nx_mid_t, mm);
+            s.ite(c_mask_flag, t, e)
+        };
+        let or_ref = {
+            let t = s.bvor(x_mid_t, mm);
+            let e = s.bvor(nx_mid_t, mm);
+            s.ite(c_mask_flag, t, e)
+        };
+        if (mask >> 1) & 0b11 != 0 {
+            assert_ne!(and_mid, and_ref, "mask {mask:#b}: Terms pre-folded bvand extract");
+        }
+        if (mask >> 1) & 0b11 != 0b11 {
+            assert_ne!(or_mid, or_ref, "mask {mask:#b}: Terms pre-folded bvor extract");
+        }
         let and_eq = s.eq(and_mid, and_ref);
         let or_eq = s.eq(or_mid, or_ref);
         let bad_and = s.not(and_eq);
@@ -686,23 +705,37 @@ fn exhaustive_small_width_differential_checks() {
     prove_zero_gates(&mut s, lshr_huge, z128, "wide128_lshr_huge_overshift");
     prove_zero_gates(&mut s, ashr_huge, sign128, "wide128_ashr_huge_overshift");
 
-    // Non-trivial shift equivalence vs overshift and symbolic-shift opacity at width 4.
+    // Non-trivial shift equivalence vs overshift over `ite(c, x, ~x)` (so `Terms`
+    // cannot pre-fold shifts into equal term IDs) plus symbolic-shift opacity.
     let mut s = zero_gate_solver();
     let x = s.declare_bv("x", 4);
-    let shift_amt = s.declare_bv("shift_amt", 4);
+    let c_sh = s.declare_bool("c_sh");
+    let nx = s.bvnot(x);
+    let x_ite = s.ite(c_sh, x, nx);
     let one4 = s.bv_u64(1, 4);
     let two4 = s.bv_u64(2, 4);
     let three4 = s.bv_u64(3, 4);
     let four4 = s.bv_u64(4, 4);
-    // Double shift by 1 and 2 equals shift by 3; shift by 4 overshifts `ashr` to sign bit.
-    let l1 = s.bvlshr(x, one4);
+    // Double shift by 1 and 2 equals branch-pushed shift by 3; shift by 4 overshifts
+    // `ashr` to sign bit (branch-pushed form keeps distinct term IDs from `Terms`).
+    let l1 = s.bvlshr(x_ite, one4);
     let l12 = s.bvlshr(l1, two4);
-    let l3 = s.bvlshr(x, three4);
-    prove_zero_gates(&mut s, l12, l3, "lshr_compose_1_2_eq_3");
-    let a1 = s.bvashr(x, one4);
+    let l3_ref = {
+        let t = s.bvlshr(x, three4);
+        let e = s.bvlshr(nx, three4);
+        s.ite(c_sh, t, e)
+    };
+    assert_ne!(l12, l3_ref, "Terms must not pre-fold composed lshr against branch-pushed ite");
+    prove_zero_gates(&mut s, l12, l3_ref, "lshr_compose_1_2_eq_3");
+    let a1 = s.bvashr(x_ite, one4);
     let a13 = s.bvashr(a1, three4);
-    let a4 = s.bvashr(x, four4);
-    prove_zero_gates(&mut s, a13, a4, "ashr_compose_overshift");
+    let a4_ref = {
+        let t = s.bvashr(x, four4);
+        let e = s.bvashr(nx, four4);
+        s.ite(c_sh, t, e)
+    };
+    assert_ne!(a13, a4_ref, "Terms must not pre-fold composed ashr overshift against branch-pushed ite");
+    prove_zero_gates(&mut s, a13, a4_ref, "ashr_compose_overshift");
     // Symbolic shift must remain opaque (SAT against `lshr(x, 1)` and `lshr(x, shift_amt) != ashr(x, shift_amt)`).
     let mut s = engine_solver();
     let x = s.declare_bv("x", 4);
@@ -761,7 +794,6 @@ fn exhaustive_small_width_differential_checks() {
     for &r in &reqs {
         assert_eq!(m.eval_bool(&s, r), Some(true));
     }
-    let _ = shift_amt;
 }
 
 #[test]
@@ -1028,15 +1060,40 @@ fn over_cap_and_unrelated_nonlinear_fallback_safely() {
     eprintln!("[gf2] repeated_word_eq_4096: status={:?} elapsed={elapsed:?}", res.status());
     assert!(matches!(res, SolveResult::Unknown(Reason::GateLimit)));
 
-    // 100,000 duplicate roots must stay tightly bounded in `split_conjuncts`.
-    let mut s = zero_gate_solver();
-    let dup = s.declare_bool("dup");
-    let dups = vec![dup; 100_000];
-    let t0 = Instant::now();
-    let res = s.check_sat_assuming(&dups);
-    let elapsed = t0.elapsed();
-    eprintln!("[gf2] split_conjuncts_100k_dups: status={:?} elapsed={elapsed:?}", res.status());
-    assert!(matches!(res, SolveResult::Sat(_) | SolveResult::Unknown(Reason::GateLimit)));
+    // Pin `MAX_CONJUNCT_VISITS = 16_384` directly using raw family probes (bypassing
+    // standalone `conjuncts` deduplication): a GF(2)-only contradiction placed just
+    // before the cap is proved UNSAT at 0 gates, while just after the cap it stops
+    // cleanly at `Unknown(GateLimit)`.
+    for (dup_count, expect_unsat) in [(16_383usize, true), (16_384usize, false)] {
+        let mut s = zero_gate_solver();
+        let dup = s.declare_bool("dup");
+        let crc = s.declare_bv("crc", 32);
+        let data = s.declare_bv("data", 8);
+        let a = crc32c_lifted_byte_ite(&mut s, crc, data, 8, CRC32C_POLY);
+        let b = crc32c_linear_map(&mut s, crc, data, 8, CRC32C_POLY, false);
+        let eq = s.eq(a, b);
+        let bad = s.not(eq);
+        let mut probes = vec![dup; dup_count];
+        probes.push(bad);
+        s.begin_family();
+        let t0 = Instant::now();
+        let res = s.check_sat_assuming(&probes);
+        let elapsed = t0.elapsed();
+        eprintln!("[gf2] split_conjuncts_dups_{dup_count}: status={:?} elapsed={elapsed:?}", res.status());
+        if expect_unsat {
+            assert!(
+                matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)),
+                "dup_count={dup_count} should reach GF(2) contradiction, got {res:?}"
+            );
+            assert_eq!(s.stats().gates, 0);
+            assert_eq!(s.stats().sat_calls, 0);
+        } else {
+            assert!(
+                matches!(res, SolveResult::Unknown(Reason::GateLimit)),
+                "dup_count={dup_count} should stop at MAX_CONJUNCT_VISITS, got {res:?}"
+            );
+        }
+    }
 
     // Deep chain on a small 256 KiB thread stack with <= 3 atoms per node, forcing DFS
     // traversal all the way to `MAX_NODES = 32_768` (never stopping early at 256 atoms).
