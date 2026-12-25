@@ -341,6 +341,12 @@ impl<'a> Normalizer<'a> {
                     self.memo.insert(key, value);
                 }
                 Phase::IteBranches { cond, then_key, else_key } => {
+                    let a_len = self.memo[&then_key].atoms.len();
+                    let b_len = self.memo[&else_key].atoms.len();
+                    if let Err(err) = self.charge_cmp(1).and_then(|()| self.charge_work(a_len + b_len)) {
+                        self.stack.clear();
+                        return Err(err);
+                    }
                     let same_atoms = self.memo[&then_key].atoms == self.memo[&else_key].atoms;
                     if !same_atoms {
                         self.memo.insert(key, AffineBit::atom(key.0, key.1));
@@ -489,35 +495,13 @@ impl<'a> Normalizer<'a> {
                 let src = if bit < xw { bit } else { xw - 1 };
                 self.push_unary(key, Key(x, src), false);
             }
-            Kind::BvShl => match self.terms.bv_value(args[1]) {
-                Some(c) => match c.to_u64() {
-                    Some(k) if k <= u64::from(bit) => {
-                        self.push_unary(key, Key(args[0], bit - k as u32), false);
-                    }
-                    _ => self.insert_const(key, false),
-                },
-                None => self.insert_opaque(key),
-            },
-            Kind::BvLshr => match self.terms.bv_value(args[1]) {
+            Kind::BvShl | Kind::BvLshr | Kind::BvAshr => match self.terms.bv_value(args[1]) {
                 Some(c) => {
                     let w = self.terms.width(args[0]);
-                    match c.to_u64().and_then(|k| u64::from(bit).checked_add(k)) {
-                        Some(src) if src < u64::from(w) => {
-                            self.push_unary(key, Key(args[0], src as u32), false);
-                        }
-                        _ => self.insert_const(key, false),
+                    match const_shift_source(self.terms.kind(t), w, bit, c) {
+                        Some(src) => self.push_unary(key, Key(args[0], src), false),
+                        None => self.insert_const(key, false),
                     }
-                }
-                None => self.insert_opaque(key),
-            },
-            Kind::BvAshr => match self.terms.bv_value(args[1]) {
-                Some(c) => {
-                    let w = self.terms.width(args[0]);
-                    let src = match c.to_u64().and_then(|k| u64::from(bit).checked_add(k)) {
-                        Some(s) if s < u64::from(w) => s as u32,
-                        _ => w - 1,
-                    };
-                    self.push_unary(key, Key(args[0], src), false);
                 }
                 None => self.insert_opaque(key),
             },
@@ -625,8 +609,10 @@ impl<'a> Normalizer<'a> {
         }
         let mut bits = Vec::with_capacity(w as usize);
         for bit in 0..w {
+            self.charge_cmp(1)?;
             let na = self.normalize_bit(a, bit)?;
             let nb = self.normalize_bit(b, bit)?;
+            self.charge_work(na.atoms.len() + nb.atoms.len())?;
             bits.push(self.xor_bits(&na, &nb, false)?);
         }
         Ok(Some((sa, bits)))
@@ -689,6 +675,26 @@ impl<'a> Normalizer<'a> {
             }
         }
         Ok(false)
+    }
+}
+
+/// Source bit index for a constant-shift bit-vector operator (`None` means constant `0`).
+fn const_shift_source(kind: Kind, w: u32, bit: u32, shift: &BvVal) -> Option<u32> {
+    match kind {
+        Kind::BvShl => shift.to_u64().filter(|&k| k <= u64::from(bit)).map(|k| bit - k as u32),
+        Kind::BvLshr => shift
+            .to_u64()
+            .and_then(|k| u64::from(bit).checked_add(k))
+            .filter(|&src| src < u64::from(w))
+            .map(|src| src as u32),
+        Kind::BvAshr => {
+            let src = match shift.to_u64().and_then(|k| u64::from(bit).checked_add(k)) {
+                Some(s) if s < u64::from(w) => s as u32,
+                _ => w - 1,
+            };
+            Some(src)
+        }
+        _ => None,
     }
 }
 
@@ -998,9 +1004,23 @@ fn forced_bool(
     neg_b: &[Anchor],
     allow_unequal: bool,
 ) -> bool {
+    forced_bool_counted(norm, root, root_target, pos_a, pos_b, neg_a, neg_b, allow_unequal).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forced_bool_counted(
+    norm: &mut Normalizer<'_>,
+    root: Term,
+    root_target: bool,
+    pos_a: &[Anchor],
+    pos_b: &[Anchor],
+    neg_a: &[Anchor],
+    neg_b: &[Anchor],
+    allow_unequal: bool,
+) -> (bool, usize) {
     let terms = norm.terms;
     if !terms.sort(root).is_bool() {
-        return false;
+        return (false, 0);
     }
     let mut memo: FxMap<(Term, bool), bool> = FxMap::default();
     let mut stack = vec![BoolFrame::Enter { term: root, target: root_target }];
@@ -1009,12 +1029,12 @@ fn forced_bool(
     while let Some(frame) = stack.pop() {
         match frame {
             BoolFrame::Enter { term, target } => {
-                if memo.contains_key(&(term, target)) {
-                    continue;
-                }
                 visits += 1;
                 if visits > MAX_BOOL_NODES {
-                    return false;
+                    return (false, visits);
+                }
+                if memo.contains_key(&(term, target)) {
+                    continue;
                 }
                 match terms.kind(term) {
                     Kind::Bool(b) => {
@@ -1025,7 +1045,7 @@ fn forced_bool(
                         if let Some(&val) = memo.get(&(inner, !target)) {
                             visits += 1;
                             if visits > MAX_BOOL_NODES {
-                                return false;
+                                return (false, visits);
                             }
                             memo.insert((term, target), val);
                         } else {
@@ -1082,11 +1102,11 @@ fn forced_bool(
                                     Ok(true) => true,
                                     Ok(false) => match norm.matches_any_anchor(pos_b, a, b) {
                                         Ok(v) => v,
-                                        Err(Limit) => return false,
+                                        Err(Limit) => return (false, visits),
                                     },
-                                    Err(Limit) => return false,
+                                    Err(Limit) => return (false, visits),
                                 },
-                                Err(Limit) => return false,
+                                Err(Limit) => return (false, visits),
                             }
                         } else if allow_unequal || sa.width() == 1 {
                             match norm.prove_unequal(a, b) {
@@ -1095,20 +1115,20 @@ fn forced_bool(
                                     Ok(true) => true,
                                     Ok(false) => match norm.matches_any_anchor(neg_b, a, b) {
                                         Ok(v) => v,
-                                        Err(Limit) => return false,
+                                        Err(Limit) => return (false, visits),
                                     },
-                                    Err(Limit) => return false,
+                                    Err(Limit) => return (false, visits),
                                 },
-                                Err(Limit) => return false,
+                                Err(Limit) => return (false, visits),
                             }
                         } else {
                             match norm.matches_any_anchor(neg_a, a, b) {
                                 Ok(true) => true,
                                 Ok(false) => match norm.matches_any_anchor(neg_b, a, b) {
                                     Ok(v) => v,
-                                    Err(Limit) => return false,
+                                    Err(Limit) => return (false, visits),
                                 },
-                                Err(Limit) => return false,
+                                Err(Limit) => return (false, visits),
                             }
                         };
                         memo.insert((term, target), ok);
@@ -1148,7 +1168,7 @@ fn forced_bool(
                 if let Some(&val) = memo.get(&(child, child_target)) {
                     visits += 1;
                     if visits > MAX_BOOL_NODES {
-                        return false;
+                        return (false, visits);
                     }
                     if is_all && !val {
                         memo.insert((term, target), false);
@@ -1180,7 +1200,7 @@ fn forced_bool(
             }
         }
     }
-    memo.get(&(root, root_target)).copied().unwrap_or(false)
+    (memo.get(&(root, root_target)).copied().unwrap_or(false), visits)
 }
 
 #[cfg(test)]
@@ -1267,5 +1287,115 @@ mod tests {
         let mut exhausted_c = Normalizer::new(&t, MAX_ANCHOR_NODES);
         exhausted_c.bit_comparisons = MAX_BIT_COMPARISONS - 10;
         assert!(exhausted_c.contains_anchor(&anchors, &target).is_err());
+    }
+
+    #[test]
+    fn const_shift_source_semantics_including_overshift() {
+        let s = |v: u64| BvVal::from_u64(v, 8);
+        let huge64 = BvVal::from_u128(1u128 << 64, 128);
+        let huge100 = BvVal::from_u128(1u128 << 100, 128);
+
+        assert_eq!(const_shift_source(Kind::BvShl, 8, 5, &s(0)), Some(5));
+        assert_eq!(const_shift_source(Kind::BvShl, 8, 5, &s(5)), Some(0));
+        assert_eq!(const_shift_source(Kind::BvShl, 8, 5, &s(6)), None);
+        assert_eq!(const_shift_source(Kind::BvShl, 8, 7, &s(8)), None);
+        assert_eq!(const_shift_source(Kind::BvShl, 128, 127, &huge64), None);
+        assert_eq!(const_shift_source(Kind::BvShl, 128, 127, &huge100), None);
+        assert_eq!(const_shift_source(Kind::BvShl, 1, 0, &BvVal::from_u64(0, 1)), Some(0));
+        assert_eq!(const_shift_source(Kind::BvShl, 1, 0, &BvVal::from_u64(1, 1)), None);
+
+        assert_eq!(const_shift_source(Kind::BvLshr, 8, 2, &s(0)), Some(2));
+        assert_eq!(const_shift_source(Kind::BvLshr, 8, 2, &s(5)), Some(7));
+        assert_eq!(const_shift_source(Kind::BvLshr, 8, 2, &s(6)), None);
+        assert_eq!(const_shift_source(Kind::BvLshr, 8, 0, &s(8)), None);
+        assert_eq!(const_shift_source(Kind::BvLshr, 128, 0, &huge64), None);
+        assert_eq!(const_shift_source(Kind::BvLshr, 128, 0, &huge100), None);
+        assert_eq!(const_shift_source(Kind::BvLshr, 1, 0, &BvVal::from_u64(0, 1)), Some(0));
+        assert_eq!(const_shift_source(Kind::BvLshr, 1, 0, &BvVal::from_u64(1, 1)), None);
+
+        assert_eq!(const_shift_source(Kind::BvAshr, 8, 2, &s(0)), Some(2));
+        assert_eq!(const_shift_source(Kind::BvAshr, 8, 2, &s(5)), Some(7));
+        assert_eq!(const_shift_source(Kind::BvAshr, 8, 2, &s(6)), Some(7));
+        assert_eq!(const_shift_source(Kind::BvAshr, 8, 0, &s(8)), Some(7));
+        assert_eq!(const_shift_source(Kind::BvAshr, 128, 0, &huge64), Some(127));
+        assert_eq!(const_shift_source(Kind::BvAshr, 128, 0, &huge100), Some(127));
+        assert_eq!(const_shift_source(Kind::BvAshr, 1, 0, &BvVal::from_u64(0, 1)), Some(0));
+        assert_eq!(const_shift_source(Kind::BvAshr, 1, 0, &BvVal::from_u64(1, 1)), Some(0));
+    }
+
+    #[test]
+    fn ite_branch_comparison_is_charged() {
+        let mut t = Terms::new();
+        let vars: Vec<Term> = (0..256).map(|i| t.declare_bv(&format!("p{i}"), 1)).collect();
+        let mut p = vars[0];
+        for &v in &vars[1..] {
+            p = t.bvxor(p, v);
+        }
+        // Build `T_9000 = ite(c_i, P, T_{i-1})` where each branch compare sees a 256-atom `P`.
+        let mut acc = t.declare_bv("seed", 1);
+        for i in 0..9_000 {
+            let c = t.declare_bool(&format!("ic{i}"));
+            acc = t.ite(c, p, acc);
+        }
+        let mut norm = Normalizer::new(&t, MAX_NODES);
+        let res = norm.normalize_bit(acc, 0);
+        eprintln!(
+            "[gf2-unit] ite_9000_256atoms: err={} visited={} cmps={} work={}",
+            res.is_err(),
+            norm.visited,
+            norm.bit_comparisons,
+            norm.xor_work
+        );
+        assert!(res.is_err(), "9,000 ITE compares against 256-atom branch must hit MAX_XOR_WORK");
+        assert!(norm.xor_work > MAX_XOR_WORK);
+        assert!(norm.bit_comparisons > 0);
+    }
+
+    #[test]
+    fn anchor_extraction_bit_pairs_are_charged() {
+        let mut t = Terms::new();
+        let w = MAX_ANCHOR_WIDTH;
+        let bit255 = t.bv(BvVal::from_limbs(w, &[0, 0, 0, 1u64 << 63]));
+        let us: Vec<Term> = (0..40)
+            .map(|i| {
+                let x = t.declare_bv(&format!("x{i}"), w);
+                t.bvand(x, bit255)
+            })
+            .collect();
+        let mut anorm = Normalizer::new(&t, MAX_ANCHOR_NODES);
+        let mut pairs = 0usize;
+        let mut stopped = false;
+        'outer: for i in 0..us.len() {
+            for j in (i + 1)..us.len() {
+                pairs += 1;
+                if anorm.difference(us[i], us[j]).is_err() {
+                    stopped = true;
+                    break 'outer;
+                }
+            }
+        }
+        eprintln!(
+            "[gf2-unit] bv256_780_pairs: stopped={stopped} pairs={pairs}/780 cmps={} work={}",
+            anorm.bit_comparisons, anorm.xor_work
+        );
+        assert!(stopped, "780 BV256 pairs (199,680 bits) must stop at MAX_BIT_COMPARISONS");
+        assert!(pairs < 780);
+        assert!(anorm.bit_comparisons > MAX_BIT_COMPARISONS);
+    }
+
+    #[test]
+    fn bool_enter_memo_hits_are_charged() {
+        let mut t = Terms::new();
+        let (a, b) = (t.declare_bv("a", 8), t.declare_bv("b", 8));
+        let k = t.declare_bool("k");
+        let mut x = t.eq(a, b);
+        for _ in 1..=99 {
+            x = t.xor(x, k);
+        }
+        let mut norm = Normalizer::new(&t, MAX_NODES);
+        let (proved, visits) = forced_bool_counted(&mut norm, x, false, &[], &[], &[], &[], false);
+        eprintln!("[gf2-unit] bool_xor_99_enter_hits: proved={proved} visits={visits}");
+        assert!(!proved);
+        assert_eq!(visits, MAX_BOOL_NODES + 1);
     }
 }
