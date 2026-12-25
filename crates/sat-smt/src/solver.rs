@@ -15,6 +15,7 @@ use crate::affine::Anchors;
 use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
+use crate::gf2;
 use crate::model::{ArrayModel, Model, Value};
 use crate::prop;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
@@ -238,6 +239,7 @@ struct Context {
     /// Base-implied substitutions and their memoized applications only.
     memo: FxMap<Term, Term>,
     anchors: Anchors,
+    gf2_anchors: gf2::Anchors,
 }
 
 /// Only the assertion prefix survives a check. `lits` may be shorter than
@@ -447,7 +449,9 @@ impl Solver {
         if !assumptions.is_empty() {
             // A definition can expand a short probe past the affine work bound.
             // Its original form is just as valid under the retained base.
-            if context.anchors.contradiction(&self.terms, assumptions, None) {
+            if context.anchors.contradiction(&self.terms, assumptions, None)
+                || context.gf2_anchors.contradiction(&self.terms, assumptions, None)
+            {
                 self.stats.rewriter_unsat += 1;
                 return SolveResult::Unsat(UnsatCert::SmtUnsat);
             }
@@ -463,7 +467,9 @@ impl Solver {
                 probes = std::borrow::Cow::Owned(self.simplify_in_context(&probes, &base.domains));
             }
             if probes.iter().any(|&a| self.terms.bool_value(a) == Some(false))
-                || (probes != assumptions && context.anchors.contradiction(&self.terms, &probes, None))
+                || (probes != assumptions
+                    && (context.anchors.contradiction(&self.terms, &probes, None)
+                        || context.gf2_anchors.contradiction(&self.terms, &probes, None)))
             {
                 self.stats.rewriter_unsat += 1;
                 return SolveResult::Unsat(UnsatCert::SmtUnsat);
@@ -713,7 +719,10 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let (rest, definitions) = self.substitute_definitions(rest);
-        if context.is_none() && Anchors::default().contradiction(&self.terms, &rest, None) {
+        if context.is_none()
+            && (Anchors::default().contradiction(&self.terms, &rest, None)
+                || gf2::Anchors::default().contradiction(&self.terms, &rest, None))
+        {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
@@ -749,7 +758,8 @@ impl Solver {
         // Cancellation can expose new equalities between residuals. Cache the
         // actual family roots, not the pre-cancellation forms.
         if let Some(context) = context
-            && Anchors::default().contradiction(&self.terms, &roots, Some(&mut context.anchors))
+            && (Anchors::default().contradiction(&self.terms, &roots, Some(&mut context.anchors))
+                || gf2::Anchors::default().contradiction(&self.terms, &roots, Some(&mut context.gf2_anchors)))
         {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));

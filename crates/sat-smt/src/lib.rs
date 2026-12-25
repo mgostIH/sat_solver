@@ -22,6 +22,7 @@ mod blast;
 pub mod bv;
 pub mod domain;
 pub mod fp;
+mod gf2;
 mod model;
 mod prop;
 mod rom;

@@ -1,0 +1,1071 @@
+//! Bounded, iterative GF(2)-linear bit-level identity proving.
+//!
+//! Normalizes individual bits of Bool and bit-vector expressions into canonical
+//! affine forms over opaque bit atoms (`c ^ a_1 ^ ... ^ a_k` with strictly sorted,
+//! duplicate-free atoms). Nonlinear operations remain opaque `BitAtom(term, bit)`.
+//!
+//! Soundness contract:
+//! - Read-only over [`Terms`]; never mutates the term store or affects certified CNF
+//!   generation or model validation.
+//! - Exhausting any traversal, atom-set, memory, or Boolean cap fails closed
+//!   (`Err(Limit)` / `false`) so the caller falls back to the ordinary solver.
+//! - Two expressions are proved equal only when every bit has an identical normalized
+//!   [`AffineBit`]; differing normalized forms never imply inequality (except when
+//!   identical atom sets differ only in their constant bit).
+//! - Positive/negative anchors store only top-level asserted `(dis)equalities` of a
+//!   prepared base; sibling probe checks pass `cache: None` so nothing leaks.
+
+use crate::bv::{BvVal, mask64};
+use crate::term::{FxMap, Kind, Sort, Term, Terms};
+use std::rc::Rc;
+
+/// Hard cap on distinct `(Term, bit)` nodes entered per tautology pass.
+const MAX_NODES: usize = 32_768;
+/// Hard cap on distinct `(Term, bit)` nodes entered per anchor/equality pass.
+const MAX_ANCHOR_NODES: usize = 16_384;
+/// Hard cap on DFS loop iterations relative to `node_limit`.
+const STEP_FACTOR: usize = 4;
+/// Hard cap on opaque atoms in a single normalized [`AffineBit`].
+const MAX_ATOMS_PER_BIT: usize = 256;
+/// Hard cap on cumulative newly allocated atom entries across one normalizer.
+const MAX_TOTAL_ATOMS: usize = 1_048_576;
+/// Hard cap on cumulative sorted-merge work across one normalizer.
+const MAX_XOR_WORK: usize = 2_097_152;
+/// Hard cap on Boolean nodes visited per `forced_bool` query.
+const MAX_BOOL_NODES: usize = 256;
+/// Hard cap on top-level conjuncts expanded from asserted roots.
+const MAX_CONJUNCTS: usize = 4_096;
+/// Hard cap on retained base anchors per polarity.
+const MAX_ANCHORS: usize = 16;
+/// Hard cap on bit width stored in an equality anchor.
+const MAX_ANCHOR_WIDTH: u32 = 256;
+/// Hard cap on cumulative atom entries retained across all anchors in one [`Anchors`].
+const MAX_ANCHOR_TOTAL_ATOMS: usize = 16_384;
+
+#[derive(Copy, Clone, Debug)]
+struct Limit;
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+struct BitAtom {
+    term: Term,
+    bit: u32,
+}
+
+/// Strictly sorted, duplicate-free set of opaque atoms with GF(2) coefficient 1.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum AtomSet {
+    Empty,
+    One(BitAtom),
+    /// Invariant: length >= 2, strictly ascending.
+    Many(Rc<[BitAtom]>),
+}
+
+impl AtomSet {
+    fn len(&self) -> usize {
+        match self {
+            AtomSet::Empty => 0,
+            AtomSet::One(_) => 1,
+            AtomSet::Many(items) => items.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, AtomSet::Empty)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct AffineBit {
+    constant: bool,
+    atoms: AtomSet,
+}
+
+impl AffineBit {
+    fn constant(value: bool) -> AffineBit {
+        AffineBit { constant: value, atoms: AtomSet::Empty }
+    }
+
+    fn atom(term: Term, bit: u32) -> AffineBit {
+        AffineBit { constant: false, atoms: AtomSet::One(BitAtom { term, bit }) }
+    }
+
+    fn flipped(&self, flip: bool) -> AffineBit {
+        if !flip { self.clone() } else { AffineBit { constant: !self.constant, atoms: self.atoms.clone() } }
+    }
+
+    fn constant_value(&self) -> Option<bool> {
+        self.atoms.is_empty().then_some(self.constant)
+    }
+
+    fn is_false(&self) -> bool {
+        !self.constant && self.atoms.is_empty()
+    }
+
+    fn is_true(&self) -> bool {
+        self.constant && self.atoms.is_empty()
+    }
+
+    fn differs_by_one(&self, other: &AffineBit) -> bool {
+        self.constant != other.constant && self.atoms == other.atoms
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct Key(Term, u32);
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+enum Phase {
+    Enter,
+    Unary { child: Key, flip: bool },
+    Xor2 { a: Key, b: Key, flip: bool },
+    IteBranches { cond: Term, then_key: Key, else_key: Key },
+    IteCond { else_key: Key, cond_key: Key },
+}
+
+struct Frame {
+    key: Key,
+    phase: Phase,
+}
+
+struct Normalizer<'a> {
+    terms: &'a Terms,
+    memo: FxMap<Key, AffineBit>,
+    stack: Vec<Frame>,
+    scratch: Vec<BitAtom>,
+    node_limit: usize,
+    step_limit: usize,
+    visited: usize,
+    steps: usize,
+    total_atoms: usize,
+    xor_work: usize,
+}
+
+impl<'a> Normalizer<'a> {
+    fn new(terms: &'a Terms, node_limit: usize) -> Normalizer<'a> {
+        Normalizer {
+            terms,
+            memo: FxMap::default(),
+            stack: Vec::new(),
+            scratch: Vec::new(),
+            node_limit,
+            step_limit: node_limit.saturating_mul(STEP_FACTOR),
+            visited: 0,
+            steps: 0,
+            total_atoms: 0,
+            xor_work: 0,
+        }
+    }
+
+    fn charge_work(&mut self, amount: usize) -> Result<(), Limit> {
+        self.xor_work = self.xor_work.checked_add(amount).ok_or(Limit)?;
+        if self.xor_work > MAX_XOR_WORK {
+            return Err(Limit);
+        }
+        Ok(())
+    }
+
+    fn charge_atoms(&mut self, amount: usize) -> Result<(), Limit> {
+        self.total_atoms = self.total_atoms.checked_add(amount).ok_or(Limit)?;
+        if self.total_atoms > MAX_TOTAL_ATOMS {
+            return Err(Limit);
+        }
+        Ok(())
+    }
+
+    fn xor_atoms(&mut self, a: &AtomSet, b: &AtomSet) -> Result<AtomSet, Limit> {
+        match (a, b) {
+            (AtomSet::Empty, other) | (other, AtomSet::Empty) => Ok(other.clone()),
+            (AtomSet::One(x), AtomSet::One(y)) => {
+                self.charge_work(2)?;
+                if x == y {
+                    return Ok(AtomSet::Empty);
+                }
+                self.charge_atoms(2)?;
+                let pair = if x < y { [*x, *y] } else { [*y, *x] };
+                Ok(AtomSet::Many(Rc::from(pair)))
+            }
+            (AtomSet::One(x), AtomSet::Many(items)) | (AtomSet::Many(items), AtomSet::One(x)) => {
+                self.charge_work(items.len() + 1)?;
+                match items.binary_search(x) {
+                    Ok(idx) => {
+                        if items.len() == 2 {
+                            return Ok(AtomSet::One(items[1 - idx]));
+                        }
+                        let new_len = items.len() - 1;
+                        self.charge_atoms(new_len)?;
+                        self.scratch.clear();
+                        self.scratch.extend_from_slice(&items[..idx]);
+                        self.scratch.extend_from_slice(&items[idx + 1..]);
+                        Ok(AtomSet::Many(Rc::from(self.scratch.as_slice())))
+                    }
+                    Err(idx) => {
+                        let new_len = items.len() + 1;
+                        if new_len > MAX_ATOMS_PER_BIT {
+                            return Err(Limit);
+                        }
+                        self.charge_atoms(new_len)?;
+                        self.scratch.clear();
+                        self.scratch.extend_from_slice(&items[..idx]);
+                        self.scratch.push(*x);
+                        self.scratch.extend_from_slice(&items[idx..]);
+                        Ok(AtomSet::Many(Rc::from(self.scratch.as_slice())))
+                    }
+                }
+            }
+            (AtomSet::Many(sa), AtomSet::Many(sb)) => {
+                if Rc::ptr_eq(sa, sb) {
+                    self.charge_work(1)?;
+                    return Ok(AtomSet::Empty);
+                }
+                self.charge_work(sa.len() + sb.len())?;
+                self.scratch.clear();
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < sa.len() && j < sb.len() {
+                    match sa[i].cmp(&sb[j]) {
+                        std::cmp::Ordering::Less => {
+                            if self.scratch.len() == MAX_ATOMS_PER_BIT {
+                                return Err(Limit);
+                            }
+                            self.scratch.push(sa[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            if self.scratch.len() == MAX_ATOMS_PER_BIT {
+                                return Err(Limit);
+                            }
+                            self.scratch.push(sb[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                let rem_a = sa.len() - i;
+                let rem_b = sb.len() - j;
+                if self.scratch.len() + rem_a + rem_b > MAX_ATOMS_PER_BIT {
+                    return Err(Limit);
+                }
+                self.scratch.extend_from_slice(&sa[i..]);
+                self.scratch.extend_from_slice(&sb[j..]);
+                debug_assert!(self.scratch.windows(2).all(|w| w[0] < w[1]));
+                match self.scratch.len() {
+                    0 => Ok(AtomSet::Empty),
+                    1 => Ok(AtomSet::One(self.scratch[0])),
+                    len => {
+                        self.charge_atoms(len)?;
+                        Ok(AtomSet::Many(Rc::from(self.scratch.as_slice())))
+                    }
+                }
+            }
+        }
+    }
+
+    fn xor_bits(&mut self, a: &AffineBit, b: &AffineBit, flip: bool) -> Result<AffineBit, Limit> {
+        let constant = a.constant ^ b.constant ^ flip;
+        let atoms = self.xor_atoms(&a.atoms, &b.atoms)?;
+        Ok(AffineBit { constant, atoms })
+    }
+
+    fn push_enter(&mut self, key: Key) {
+        if !self.memo.contains_key(&key) {
+            self.stack.push(Frame { key, phase: Phase::Enter });
+        }
+    }
+
+    fn normalize_bit(&mut self, term: Term, bit: u32) -> Result<AffineBit, Limit> {
+        let root = Key(term, bit);
+        if let Some(cached) = self.memo.get(&root) {
+            return Ok(cached.clone());
+        }
+        self.stack.clear();
+        self.stack.push(Frame { key: root, phase: Phase::Enter });
+        while let Some(frame) = self.stack.pop() {
+            self.steps += 1;
+            if self.steps > self.step_limit {
+                self.stack.clear();
+                return Err(Limit);
+            }
+            let key = frame.key;
+            match frame.phase {
+                Phase::Enter => {
+                    if self.memo.contains_key(&key) {
+                        continue;
+                    }
+                    if self.visited >= self.node_limit {
+                        self.stack.clear();
+                        return Err(Limit);
+                    }
+                    self.visited += 1;
+                    self.enter(key);
+                }
+                Phase::Unary { child, flip } => {
+                    let value = self.memo[&child].flipped(flip);
+                    self.memo.insert(key, value);
+                }
+                Phase::Xor2 { a, b, flip } => {
+                    let va = self.memo[&a].clone();
+                    let vb = self.memo[&b].clone();
+                    let value = match self.xor_bits(&va, &vb, flip) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.stack.clear();
+                            return Err(err);
+                        }
+                    };
+                    self.memo.insert(key, value);
+                }
+                Phase::IteBranches { cond, then_key, else_key } => {
+                    let same_atoms = self.memo[&then_key].atoms == self.memo[&else_key].atoms;
+                    if !same_atoms {
+                        self.memo.insert(key, AffineBit::atom(key.0, key.1));
+                        continue;
+                    }
+                    let same_const = self.memo[&then_key].constant == self.memo[&else_key].constant;
+                    if same_const {
+                        let value = self.memo[&else_key].clone();
+                        self.memo.insert(key, value);
+                        continue;
+                    }
+                    // `d_i == 1`, so `ite(cond, a, b)_i = b_i ^ cond`.
+                    let cond_key = Key(cond, 0);
+                    if let Some(cv) = self.memo.get(&cond_key).cloned() {
+                        let bv = self.memo[&else_key].clone();
+                        let value = match self.xor_bits(&bv, &cv, false) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.stack.clear();
+                                return Err(err);
+                            }
+                        };
+                        self.memo.insert(key, value);
+                    } else {
+                        self.stack.push(Frame { key, phase: Phase::IteCond { else_key, cond_key } });
+                        self.push_enter(cond_key);
+                    }
+                }
+                Phase::IteCond { else_key, cond_key } => {
+                    let bv = self.memo[&else_key].clone();
+                    let cv = self.memo[&cond_key].clone();
+                    let value = match self.xor_bits(&bv, &cv, false) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.stack.clear();
+                            return Err(err);
+                        }
+                    };
+                    self.memo.insert(key, value);
+                }
+            }
+        }
+        Ok(self.memo[&root].clone())
+    }
+
+    fn insert_const(&mut self, key: Key, value: bool) {
+        self.memo.insert(key, AffineBit::constant(value));
+    }
+
+    fn insert_opaque(&mut self, key: Key) {
+        self.memo.insert(key, AffineBit::atom(key.0, key.1));
+    }
+
+    fn push_unary(&mut self, key: Key, child: Key, flip: bool) {
+        debug_assert!(child.0.index() < key.0.index());
+        if let Some(cached) = self.memo.get(&child) {
+            let value = cached.flipped(flip);
+            self.memo.insert(key, value);
+            return;
+        }
+        self.stack.push(Frame { key, phase: Phase::Unary { child, flip } });
+        self.push_enter(child);
+    }
+
+    fn push_xor2(&mut self, key: Key, a: Key, b: Key, flip: bool) {
+        debug_assert!(a.0.index() < key.0.index());
+        debug_assert!(b.0.index() < key.0.index());
+        if a == b {
+            self.insert_const(key, flip);
+            return;
+        }
+        self.stack.push(Frame { key, phase: Phase::Xor2 { a, b, flip } });
+        self.push_enter(b);
+        self.push_enter(a);
+    }
+
+    fn enter(&mut self, key: Key) {
+        let Key(t, bit) = key;
+        let sort = self.terms.sort(t);
+        if !sort.is_bool() && !sort.is_bv() {
+            self.insert_opaque(key);
+            return;
+        }
+        debug_assert!(bit < sort.width());
+        let args = self.terms.args(t);
+        match self.terms.kind(t) {
+            Kind::Bool(b) => self.insert_const(key, b),
+            Kind::Const(_) => {
+                let value = self.terms.bv_value(t).expect("bv const").bit(bit);
+                self.insert_const(key, value);
+            }
+            Kind::Not => self.push_unary(key, Key(args[0], 0), true),
+            Kind::Xor => self.push_xor2(key, Key(args[0], 0), Key(args[1], 0), false),
+            Kind::BvNot => self.push_unary(key, Key(args[0], bit), true),
+            Kind::BvXor => self.push_xor2(key, Key(args[0], bit), Key(args[1], bit), false),
+            Kind::BvAnd => {
+                let mask_pair = self
+                    .terms
+                    .bv_value(args[1])
+                    .map(|c| (args[0], c))
+                    .or_else(|| self.terms.bv_value(args[0]).map(|c| (args[1], c)));
+                match mask_pair {
+                    Some((x, c)) => {
+                        if !c.bit(bit) {
+                            self.insert_const(key, false);
+                        } else {
+                            self.push_unary(key, Key(x, bit), false);
+                        }
+                    }
+                    None => self.insert_opaque(key),
+                }
+            }
+            Kind::BvOr => {
+                let mask_pair = self
+                    .terms
+                    .bv_value(args[1])
+                    .map(|c| (args[0], c))
+                    .or_else(|| self.terms.bv_value(args[0]).map(|c| (args[1], c)));
+                match mask_pair {
+                    Some((x, c)) => {
+                        if c.bit(bit) {
+                            self.insert_const(key, true);
+                        } else {
+                            self.push_unary(key, Key(x, bit), false);
+                        }
+                    }
+                    None => self.insert_opaque(key),
+                }
+            }
+            Kind::Extract { hi, lo } => {
+                debug_assert!(lo + bit <= hi && hi < self.terms.width(args[0]));
+                self.push_unary(key, Key(args[0], lo + bit), false);
+            }
+            Kind::Concat => {
+                let (high, low) = (args[0], args[1]);
+                let lw = self.terms.width(low);
+                if bit < lw {
+                    self.push_unary(key, Key(low, bit), false);
+                } else {
+                    self.push_unary(key, Key(high, bit - lw), false);
+                }
+            }
+            Kind::SignExt(_) => {
+                let x = args[0];
+                let xw = self.terms.width(x);
+                let src = if bit < xw { bit } else { xw - 1 };
+                self.push_unary(key, Key(x, src), false);
+            }
+            Kind::BvShl => match self.terms.bv_value(args[1]) {
+                Some(c) => match c.to_u64() {
+                    Some(k) if k <= u64::from(bit) => {
+                        self.push_unary(key, Key(args[0], bit - k as u32), false);
+                    }
+                    _ => self.insert_const(key, false),
+                },
+                None => self.insert_opaque(key),
+            },
+            Kind::BvLshr => match self.terms.bv_value(args[1]) {
+                Some(c) => {
+                    let w = self.terms.width(args[0]);
+                    match c.to_u64().and_then(|k| u64::from(bit).checked_add(k)) {
+                        Some(src) if src < u64::from(w) => {
+                            self.push_unary(key, Key(args[0], src as u32), false);
+                        }
+                        _ => self.insert_const(key, false),
+                    }
+                }
+                None => self.insert_opaque(key),
+            },
+            Kind::BvAshr => match self.terms.bv_value(args[1]) {
+                Some(c) => {
+                    let w = self.terms.width(args[0]);
+                    let src = match c.to_u64().and_then(|k| u64::from(bit).checked_add(k)) {
+                        Some(s) if s < u64::from(w) => s as u32,
+                        _ => w - 1,
+                    };
+                    self.push_unary(key, Key(args[0], src), false);
+                }
+                None => self.insert_opaque(key),
+            },
+            Kind::BvAdd | Kind::BvSub if bit == 0 => {
+                // Bit 0 has no carry-in (also covers width-1 add/sub completely).
+                self.push_xor2(key, Key(args[0], 0), Key(args[1], 0), false);
+            }
+            Kind::BvNeg if bit == 0 || is_bool_valued_bv(self.terms, args[0]) => {
+                // For any value in {0, 1}, `-0 = 0` and `-1 = ~0` across every bit.
+                self.push_unary(key, Key(args[0], 0), false);
+            }
+            Kind::BvSlt if self.terms.bv_value(args[1]).is_some_and(BvVal::is_zero) => {
+                // `a <s 0` iff the sign bit of `a` is set.
+                let msb = self.terms.width(args[0]) - 1;
+                self.push_unary(key, Key(args[0], msb), false);
+            }
+            Kind::Eq => {
+                let (a, b) = (args[0], args[1]);
+                if let Some(k) = single_varying_bit(self.terms, a, b) {
+                    self.push_xor2(key, Key(a, k), Key(b, k), true);
+                } else {
+                    self.insert_opaque(key);
+                }
+            }
+            Kind::Ite => {
+                let (cond, then_t, else_t) = (args[0], args[1], args[2]);
+                if let Some(b) = self.terms.bool_value(cond) {
+                    self.push_unary(key, Key(if b { then_t } else { else_t }, bit), false);
+                    return;
+                }
+                let then_key = Key(then_t, bit);
+                let else_key = Key(else_t, bit);
+                if then_key == else_key {
+                    self.push_unary(key, else_key, false);
+                    return;
+                }
+                self.stack.push(Frame { key, phase: Phase::IteBranches { cond, then_key, else_key } });
+                self.push_enter(else_key);
+                self.push_enter(then_key);
+            }
+            _ => self.insert_opaque(key),
+        }
+    }
+
+    fn prove_equal(&mut self, a: Term, b: Term) -> Result<bool, Limit> {
+        let sa = self.terms.sort(a);
+        if sa != self.terms.sort(b) || (!sa.is_bool() && !sa.is_bv()) {
+            return Ok(false);
+        }
+        let w = sa.width();
+        // Check MSB down to LSB so nonlinear arithmetic mismatches bail out on bit w-1.
+        for bit in (0..w).rev() {
+            let na = self.normalize_bit(a, bit)?;
+            let nb = self.normalize_bit(b, bit)?;
+            if na != nb {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn prove_unequal(&mut self, a: Term, b: Term) -> Result<bool, Limit> {
+        let sa = self.terms.sort(a);
+        if sa != self.terms.sort(b) || (!sa.is_bool() && !sa.is_bv()) {
+            return Ok(false);
+        }
+        let w = sa.width();
+        for bit in (0..w).rev() {
+            let na = self.normalize_bit(a, bit)?;
+            let nb = self.normalize_bit(b, bit)?;
+            if na.differs_by_one(&nb) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Computes `a ^ b` bit-by-bit (`[0..w]`) for Bool or bounded-width BitVec terms.
+    fn difference(&mut self, a: Term, b: Term) -> Result<Option<(Sort, Vec<AffineBit>)>, Limit> {
+        let sa = self.terms.sort(a);
+        if sa != self.terms.sort(b) || (!sa.is_bool() && !sa.is_bv()) {
+            return Ok(None);
+        }
+        let w = sa.width();
+        if w > MAX_ANCHOR_WIDTH {
+            return Ok(None);
+        }
+        let mut bits = Vec::with_capacity(w as usize);
+        for bit in 0..w {
+            let na = self.normalize_bit(a, bit)?;
+            let nb = self.normalize_bit(b, bit)?;
+            bits.push(self.xor_bits(&na, &nb, false)?);
+        }
+        Ok(Some((sa, bits)))
+    }
+
+    /// Checks whether `a ^ b` matches any anchor in `anchors` without allocating
+    /// a full difference vector when no anchor shares the same sort.
+    fn matches_any_anchor(&mut self, anchors: &[Anchor], a: Term, b: Term) -> Result<bool, Limit> {
+        let sa = self.terms.sort(a);
+        if sa != self.terms.sort(b) || (!sa.is_bool() && !sa.is_bv()) {
+            return Ok(false);
+        }
+        let mut candidates: Vec<usize> =
+            anchors.iter().enumerate().filter_map(|(i, anc)| (anc.sort == sa).then_some(i)).collect();
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let w = sa.width();
+        for bit in (0..w).rev() {
+            let na = self.normalize_bit(a, bit)?;
+            let nb = self.normalize_bit(b, bit)?;
+            let diff = self.xor_bits(&na, &nb, false)?;
+            candidates.retain(|&idx| anchors[idx].bits[bit as usize] == diff);
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// True when every concrete value of `t` is guaranteed to lie in `{0, 1}`.
+fn is_bool_valued_bv(terms: &Terms, t: Term) -> bool {
+    let w = terms.width(t);
+    if w == 1 {
+        return true;
+    }
+    if w <= 64 && terms.domain(t).is_some_and(|d| !d.is_empty() && d.hi <= 1) {
+        return true;
+    }
+    match terms.kind(t) {
+        Kind::Concat => {
+            terms.bv_value(terms.arg(t, 0)).is_some_and(BvVal::is_zero) && terms.width(terms.arg(t, 1)) == 1
+        }
+        Kind::BvAnd => {
+            terms.bv_value(terms.arg(t, 0)).is_some_and(BvVal::is_one)
+                || terms.bv_value(terms.arg(t, 1)).is_some_and(BvVal::is_one)
+        }
+        _ => false,
+    }
+}
+
+/// If `a` and `b` (same Bool or BitVec sort) are statically known equal at every bit
+/// position except exactly one position `k`, returns `Some(k)`.
+fn single_varying_bit(terms: &Terms, a: Term, b: Term) -> Option<u32> {
+    let sa = terms.sort(a);
+    if sa != terms.sort(b) {
+        return None;
+    }
+    if sa.is_bool() || sa == Sort::BitVec(1) {
+        return Some(0);
+    }
+    if !sa.is_bv() {
+        return None;
+    }
+    let w = terms.width(a);
+    if w <= 64 {
+        let da = terms.raw_domain(a);
+        let db = terms.raw_domain(b);
+        let fixed_equal = (da.zeros & db.zeros) | (da.ones & db.ones);
+        let varying = !fixed_equal & mask64(w);
+        if varying.is_power_of_two() {
+            return Some(varying.trailing_zeros());
+        }
+        return None;
+    }
+    // Wide terms lack `Domain` tracking; handle single-bit masks and `zext(bv1)`.
+    for (x, y) in [(a, b), (b, a)] {
+        let Some(k) = terms.bv_value(y) else { continue };
+        match terms.kind(x) {
+            Kind::Concat
+                if terms.bv_value(terms.arg(x, 0)).is_some_and(BvVal::is_zero)
+                    && terms.width(terms.arg(x, 1)) == 1
+                    && (k.is_zero() || k.is_one()) =>
+            {
+                return Some(0);
+            }
+            Kind::BvAnd => {
+                let mask = terms.bv_value(terms.arg(x, 1)).or_else(|| terms.bv_value(terms.arg(x, 0)));
+                if let Some(m) = mask
+                    && let Some(bit) = m.power_of_two()
+                    && (k.is_zero() || k == m)
+                {
+                    return Some(bit);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A normalized equality constraint `diff == 0` (positive) or `diff != 0` (negative).
+/// Over GF(2), `a ^ b == b ^ a`, so there is no sign ambiguity.
+#[derive(Clone, PartialEq, Eq)]
+struct Anchor {
+    sort: Sort,
+    bits: Vec<AffineBit>,
+}
+
+impl Anchor {
+    fn atom_count(&self) -> usize {
+        self.bits.iter().map(|b| b.atoms.len()).sum()
+    }
+}
+
+/// Cached GF(2) equality/disequality anchors from a prepared base.
+#[derive(Default)]
+pub(crate) struct Anchors {
+    positive: Vec<Anchor>,
+    negative: Vec<Anchor>,
+}
+
+impl Anchors {
+    /// Checks whether `roots` (together with base anchors in `self`) are provably
+    /// unsatisfiable via bounded GF(2) reasoning. When `cache` is `Some`, saves the
+    /// prepared base's anchors into `*cache`; sibling probe checks pass `None`.
+    pub(crate) fn contradiction(&self, terms: &Terms, roots: &[Term], cache: Option<&mut Self>) -> bool {
+        let conjuncts = split_conjuncts(terms, roots);
+        if conjuncts.is_empty() {
+            if let Some(cache) = cache {
+                *cache = Self::default();
+            }
+            return false;
+        }
+        // Pass 1: fast tautology / base-anchor refutation on each root (stops at the
+        // first mismatching bit; allocates zero anchor storage on hits).
+        let mut norm = Normalizer::new(terms, MAX_NODES);
+        for &root in &conjuncts {
+            if forced_bool(&mut norm, root, false, &self.positive, &[], &self.negative, &[], false) {
+                return true;
+            }
+        }
+        // Pass 2: bounded anchor extraction, base-vs-probe cross-matching, and
+        // constant-1 equality refutation (e.g. `eq(a, a ^ 1)`).
+        let mut anorm = Normalizer::new(terms, MAX_ANCHOR_NODES);
+        let mut local = Self::default();
+        let mut local_atoms = 0usize;
+        let need_positive = cache.is_some()
+            || conjuncts.iter().any(|&r| matches!(terms.kind(r), Kind::Not | Kind::Or | Kind::Ite | Kind::Xor));
+        let need_negative = cache.is_some() || conjuncts.iter().any(|&r| terms.kind(r) == Kind::Eq);
+
+        for &root in &conjuncts {
+            if terms.kind(root) != Kind::Eq {
+                continue;
+            }
+            let (a, b) = (terms.arg(root, 0), terms.arg(root, 1));
+            let diff = match anorm.difference(a, b) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(Limit) => break,
+            };
+            if diff.1.iter().any(AffineBit::is_true) {
+                return true;
+            }
+            if diff.1.iter().all(AffineBit::is_false) {
+                continue;
+            }
+            let anchor = Anchor { sort: diff.0, bits: diff.1 };
+            if self.negative.contains(&anchor) {
+                return true;
+            }
+            if need_positive && local.positive.len() < MAX_ANCHORS {
+                let cost = anchor.atom_count();
+                if local_atoms + cost <= MAX_ANCHOR_TOTAL_ATOMS {
+                    local_atoms += cost;
+                    local.positive.push(anchor);
+                }
+            }
+        }
+
+        for &root in &conjuncts {
+            if terms.kind(root) != Kind::Not {
+                continue;
+            }
+            let inner = terms.arg(root, 0);
+            if terms.kind(inner) != Kind::Eq {
+                continue;
+            }
+            let (a, b) = (terms.arg(inner, 0), terms.arg(inner, 1));
+            let diff = match anorm.difference(a, b) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(Limit) => break,
+            };
+            if diff.1.iter().all(AffineBit::is_false) {
+                return true;
+            }
+            if diff.1.iter().any(AffineBit::is_true) {
+                continue;
+            }
+            let anchor = Anchor { sort: diff.0, bits: diff.1 };
+            if self.positive.contains(&anchor) || local.positive.contains(&anchor) {
+                return true;
+            }
+            if need_negative && cache.is_some() && local.negative.len() < MAX_ANCHORS {
+                let cost = anchor.atom_count();
+                if local_atoms + cost <= MAX_ANCHOR_TOTAL_ATOMS {
+                    local_atoms += cost;
+                    local.negative.push(anchor);
+                }
+            }
+        }
+
+        // Handle compound mismatch roots that reference local positive anchors.
+        if !local.positive.is_empty() {
+            for &root in &conjuncts {
+                if matches!(terms.kind(root), Kind::Or | Kind::Not | Kind::Ite | Kind::Xor)
+                    && forced_bool(
+                        &mut anorm,
+                        root,
+                        false,
+                        &self.positive,
+                        &local.positive,
+                        &self.negative,
+                        &local.negative,
+                        false,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+
+        if let Some(cache) = cache {
+            *cache = local;
+        }
+        false
+    }
+}
+
+/// Splits top-level `Kind::And` conjuncts iteratively with deduplication and a hard cap.
+fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut seen: FxMap<Term, ()> = FxMap::default();
+    let mut stack: Vec<Term> = roots.iter().rev().copied().collect();
+    while let Some(t) = stack.pop() {
+        if out.len() >= MAX_CONJUNCTS {
+            out.push(t);
+            break;
+        }
+        if terms.kind(t) == Kind::And {
+            if seen.insert(t, ()).is_none() {
+                if stack.len() + terms.args(t).len() > MAX_CONJUNCTS {
+                    out.push(t);
+                } else {
+                    stack.extend(terms.args(t).iter().rev().copied());
+                }
+            }
+        } else if seen.insert(t, ()).is_none() {
+            out.push(t);
+        }
+    }
+    out
+}
+
+enum BoolFrame {
+    Enter {
+        term: Term,
+        target: bool,
+    },
+    /// Waiting for `inner == !target`.
+    Not {
+        term: Term,
+        target: bool,
+        inner: Term,
+    },
+    /// Short-circuiting `All` (`And` at `true`, `Or` at `false`) or `Any`
+    /// (`And` at `false`, `Or` at `true`).
+    List {
+        term: Term,
+        target: bool,
+        child_target: bool,
+        is_all: bool,
+        next: usize,
+    },
+    /// Waiting for `(x, true)`, `(x, false)`, `(y, true)`, `(y, false)`.
+    Xor {
+        term: Term,
+        target: bool,
+        x: Term,
+        y: Term,
+    },
+    /// Waiting for `(c, true)`, `(c, false)`, `(tb, target)`, `(eb, target)`.
+    Ite {
+        term: Term,
+        target: bool,
+        c: Term,
+        tb: Term,
+        eb: Term,
+    },
+}
+
+/// Sound one-sided Boolean prover: returns `true` only when `root == target` is forced
+/// under all assignments consistent with `pos_a ∪ pos_b` and `neg_a ∪ neg_b`.
+#[allow(clippy::too_many_arguments)]
+fn forced_bool(
+    norm: &mut Normalizer<'_>,
+    root: Term,
+    root_target: bool,
+    pos_a: &[Anchor],
+    pos_b: &[Anchor],
+    neg_a: &[Anchor],
+    neg_b: &[Anchor],
+    allow_unequal: bool,
+) -> bool {
+    let terms = norm.terms;
+    if !terms.sort(root).is_bool() {
+        return false;
+    }
+    let mut memo: FxMap<(Term, bool), bool> = FxMap::default();
+    let mut stack = vec![BoolFrame::Enter { term: root, target: root_target }];
+    let mut visits = 0usize;
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            BoolFrame::Enter { term, target } => {
+                if memo.contains_key(&(term, target)) {
+                    continue;
+                }
+                visits += 1;
+                if visits > MAX_BOOL_NODES {
+                    return false;
+                }
+                match terms.kind(term) {
+                    Kind::Bool(b) => {
+                        memo.insert((term, target), b == target);
+                    }
+                    Kind::Not => {
+                        let inner = terms.arg(term, 0);
+                        if let Some(&val) = memo.get(&(inner, !target)) {
+                            memo.insert((term, target), val);
+                        } else {
+                            stack.push(BoolFrame::Not { term, target, inner });
+                            stack.push(BoolFrame::Enter { term: inner, target: !target });
+                        }
+                    }
+                    Kind::And => {
+                        let is_all = target;
+                        stack.push(BoolFrame::List { term, target, child_target: target, is_all, next: 0 });
+                    }
+                    Kind::Or => {
+                        let is_all = !target;
+                        stack.push(BoolFrame::List { term, target, child_target: target, is_all, next: 0 });
+                    }
+                    Kind::Xor => {
+                        if let Ok(bit) = norm.normalize_bit(term, 0)
+                            && let Some(val) = bit.constant_value()
+                        {
+                            memo.insert((term, target), val == target);
+                            continue;
+                        }
+                        let (x, y) = (terms.arg(term, 0), terms.arg(term, 1));
+                        stack.push(BoolFrame::Xor { term, target, x, y });
+                        stack.push(BoolFrame::Enter { term: y, target: false });
+                        stack.push(BoolFrame::Enter { term: y, target: true });
+                        stack.push(BoolFrame::Enter { term: x, target: false });
+                        stack.push(BoolFrame::Enter { term: x, target: true });
+                    }
+                    Kind::Ite => {
+                        if let Ok(bit) = norm.normalize_bit(term, 0)
+                            && let Some(val) = bit.constant_value()
+                        {
+                            memo.insert((term, target), val == target);
+                            continue;
+                        }
+                        let (c, tb, eb) = (terms.arg(term, 0), terms.arg(term, 1), terms.arg(term, 2));
+                        stack.push(BoolFrame::Ite { term, target, c, tb, eb });
+                        stack.push(BoolFrame::Enter { term: eb, target });
+                        stack.push(BoolFrame::Enter { term: tb, target });
+                        stack.push(BoolFrame::Enter { term: c, target: false });
+                        stack.push(BoolFrame::Enter { term: c, target: true });
+                    }
+                    Kind::Eq => {
+                        let (a, b) = (terms.arg(term, 0), terms.arg(term, 1));
+                        let sa = terms.sort(a);
+                        let is_bit_sort = sa == terms.sort(b) && (sa.is_bool() || sa.is_bv());
+                        let ok = if !is_bit_sort {
+                            false
+                        } else if target {
+                            match norm.prove_equal(a, b) {
+                                Ok(true) => true,
+                                Ok(false) => {
+                                    matches!(norm.matches_any_anchor(pos_a, a, b), Ok(true))
+                                        || matches!(norm.matches_any_anchor(pos_b, a, b), Ok(true))
+                                }
+                                Err(Limit) => return false,
+                            }
+                        } else if allow_unequal || sa.width() == 1 {
+                            match norm.prove_unequal(a, b) {
+                                Ok(true) => true,
+                                Ok(false) => {
+                                    matches!(norm.matches_any_anchor(neg_a, a, b), Ok(true))
+                                        || matches!(norm.matches_any_anchor(neg_b, a, b), Ok(true))
+                                }
+                                Err(Limit) => return false,
+                            }
+                        } else {
+                            matches!(norm.matches_any_anchor(neg_a, a, b), Ok(true))
+                                || matches!(norm.matches_any_anchor(neg_b, a, b), Ok(true))
+                        };
+                        memo.insert((term, target), ok);
+                    }
+                    _ => {
+                        let ok = norm
+                            .normalize_bit(term, 0)
+                            .ok()
+                            .and_then(|bit| bit.constant_value())
+                            .is_some_and(|val| val == target);
+                        memo.insert((term, target), ok);
+                    }
+                }
+            }
+            BoolFrame::Not { term, target, inner } => {
+                let val = memo.get(&(inner, !target)).copied().unwrap_or(false);
+                memo.insert((term, target), val);
+            }
+            BoolFrame::List { term, target, child_target, is_all, next } => {
+                let args = terms.args(term);
+                if next > 0 {
+                    let prev = memo.get(&(args[next - 1], child_target)).copied().unwrap_or(false);
+                    if is_all && !prev {
+                        memo.insert((term, target), false);
+                        continue;
+                    }
+                    if !is_all && prev {
+                        memo.insert((term, target), true);
+                        continue;
+                    }
+                }
+                if next >= args.len() {
+                    memo.insert((term, target), is_all);
+                    continue;
+                }
+                let child = args[next];
+                if let Some(&val) = memo.get(&(child, child_target)) {
+                    if is_all && !val {
+                        memo.insert((term, target), false);
+                    } else if !is_all && val {
+                        memo.insert((term, target), true);
+                    } else {
+                        stack.push(BoolFrame::List { term, target, child_target, is_all, next: next + 1 });
+                    }
+                } else {
+                    stack.push(BoolFrame::List { term, target, child_target, is_all, next: next + 1 });
+                    stack.push(BoolFrame::Enter { term: child, target: child_target });
+                }
+            }
+            BoolFrame::Xor { term, target, x, y } => {
+                let xt = memo.get(&(x, true)).copied().unwrap_or(false);
+                let xf = memo.get(&(x, false)).copied().unwrap_or(false);
+                let yt = memo.get(&(y, true)).copied().unwrap_or(false);
+                let yf = memo.get(&(y, false)).copied().unwrap_or(false);
+                let ok = if target { (xt && yf) || (xf && yt) } else { (xt && yt) || (xf && yf) };
+                memo.insert((term, target), ok);
+            }
+            BoolFrame::Ite { term, target, c, tb, eb } => {
+                let ct = memo.get(&(c, true)).copied().unwrap_or(false);
+                let cf = memo.get(&(c, false)).copied().unwrap_or(false);
+                let tt = memo.get(&(tb, target)).copied().unwrap_or(false);
+                let ee = memo.get(&(eb, target)).copied().unwrap_or(false);
+                let ok = (ct && tt) || (cf && ee) || (tt && ee);
+                memo.insert((term, target), ok);
+            }
+        }
+    }
+    memo.get(&(root, root_target)).copied().unwrap_or(false)
+}
