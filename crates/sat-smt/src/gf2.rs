@@ -846,6 +846,17 @@ pub(crate) struct Anchors {
     negative: Vec<Anchor>,
 }
 
+fn apply_norm_budget(budget: &mut Gf2WorkBudget, norm: &Normalizer<'_>, hit_limit: bool) {
+    budget.nodes = budget.nodes.saturating_sub(norm.visited.max(1));
+    budget.steps = budget.steps.saturating_sub(norm.steps);
+    budget.total_atoms = budget.total_atoms.saturating_sub(norm.total_atoms);
+    budget.xor_work = budget.xor_work.saturating_sub(norm.xor_work);
+    budget.bit_comparisons = budget.bit_comparisons.saturating_sub(norm.bit_comparisons);
+    if hit_limit {
+        budget.cap_hit = true;
+    }
+}
+
 /// Bounded, read-only GF(2) equality classification against immutable base anchors.
 /// Deducts actual spent nodes, steps, atoms, XOR work, and bit comparisons from
 /// `budget` even when a limit is hit.
@@ -870,17 +881,33 @@ pub(crate) fn classify_equality(
     }
     let mut norm = Normalizer::with_budget(terms, budget);
     let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
-    budget.nodes = budget.nodes.saturating_sub(norm.visited.max(1));
-    budget.steps = budget.steps.saturating_sub(norm.steps);
-    budget.total_atoms = budget.total_atoms.saturating_sub(norm.total_atoms);
-    budget.xor_work = budget.xor_work.saturating_sub(norm.xor_work);
-    budget.bit_comparisons = budget.bit_comparisons.saturating_sub(norm.bit_comparisons);
+    apply_norm_budget(budget, &norm, outcome.is_err());
     match outcome {
         Ok(eq) => eq,
-        Err(Limit) => {
-            budget.cap_hit = true;
-            ExactEq::Unknown
-        }
+        Err(Limit) => ExactEq::Unknown,
+    }
+}
+
+/// Bounded, read-only GF(2) constant classification for a Boolean term.
+/// Deducts spent work identically to [`classify_equality`].
+pub(crate) fn classify_bool_constant(terms: &Terms, term: Term, budget: &mut Gf2WorkBudget) -> Option<bool> {
+    budget.cap_hit = false;
+    if let Some(b) = terms.bool_value(term) {
+        return Some(b);
+    }
+    if !terms.sort(term).is_bool() {
+        return None;
+    }
+    if budget.exhausted() {
+        budget.cap_hit = true;
+        return None;
+    }
+    let mut norm = Normalizer::with_budget(terms, budget);
+    let outcome = norm.normalize_bit(term, 0);
+    apply_norm_budget(budget, &norm, outcome.is_err());
+    match outcome {
+        Ok(bit) => bit.constant_value(),
+        Err(Limit) => None,
     }
 }
 

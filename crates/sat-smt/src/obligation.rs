@@ -131,6 +131,7 @@ enum Frame {
     List { orig: Term, is_and: bool, next: usize, kept: Vec<Term>, changed: bool },
     BinaryBool { orig: Term, lhs: Term, rhs: Term, is_eq: bool },
     IteCond { orig: Term, cond: Term, then_t: Term, else_t: Term },
+    IteSelected { orig: Term, selected: Term },
     IteBranches { orig: Term, cond: Term, cond_res: Term, then_t: Term, else_t: Term },
 }
 
@@ -242,6 +243,23 @@ impl<'a> Simplifier<'a> {
             self.telemetry.gf2_cap_exits += 1;
         }
         if result != ExactEq::Unknown {
+            self.telemetry.gf2_proved += 1;
+        }
+        result
+    }
+
+    fn try_gf2_bool_const(&mut self, terms: &Terms, term: Term) -> Option<bool> {
+        if self.budget.eq_calls_used >= self.budget.max_eq_calls {
+            self.telemetry.budget_exits += 1;
+            return None;
+        }
+        self.budget.eq_calls_used += 1;
+        self.telemetry.gf2_attempts += 1;
+        let result = gf2::classify_bool_constant(terms, term, &mut self.budget.gf2);
+        if self.budget.gf2.cap_hit {
+            self.telemetry.gf2_cap_exits += 1;
+        }
+        if result.is_some() {
             self.telemetry.gf2_proved += 1;
         }
         result
@@ -477,13 +495,7 @@ impl<'a> Simplifier<'a> {
                                 }
                                 self.finish(orig, tv);
                             } else {
-                                self.stack.push(Frame::IteBranches {
-                                    orig,
-                                    cond,
-                                    cond_res: terms.tt(),
-                                    then_t,
-                                    else_t,
-                                });
+                                self.stack.push(Frame::IteSelected { orig, selected: then_t });
                                 self.stack.push(Frame::Enter(then_t));
                             }
                         }
@@ -494,13 +506,7 @@ impl<'a> Simplifier<'a> {
                                 }
                                 self.finish(orig, ev);
                             } else {
-                                self.stack.push(Frame::IteBranches {
-                                    orig,
-                                    cond,
-                                    cond_res: terms.ff(),
-                                    then_t,
-                                    else_t,
-                                });
+                                self.stack.push(Frame::IteSelected { orig, selected: else_t });
                                 self.stack.push(Frame::Enter(else_t));
                             }
                         }
@@ -523,31 +529,39 @@ impl<'a> Simplifier<'a> {
                         }
                     }
                 }
+                Frame::IteSelected { orig, selected } => {
+                    let res = self.memo[&selected];
+                    self.finish(orig, res);
+                }
                 Frame::IteBranches { orig, cond, cond_res, then_t, else_t } => {
-                    let res = match terms.bool_value(cond_res) {
-                        Some(true) => self.memo[&then_t],
-                        Some(false) => self.memo[&else_t],
-                        None => {
-                            let tv = self.memo[&then_t];
-                            let ev = self.memo[&else_t];
-                            if tv == ev {
-                                tv
-                            } else if tv == SimplifiedObligation::True && ev == SimplifiedObligation::False {
-                                SimplifiedObligation::Term(cond_res)
-                            } else if tv == SimplifiedObligation::False && ev == SimplifiedObligation::True {
-                                let flipped = terms.not(cond_res);
-                                SimplifiedObligation::from_term(terms, flipped)
-                            } else if cond_res == cond
-                                && tv == SimplifiedObligation::Term(then_t)
-                                && ev == SimplifiedObligation::Term(else_t)
-                            {
-                                SimplifiedObligation::Term(orig)
-                            } else {
-                                let tt = tv.into_term(terms);
-                                let ee = ev.into_term(terms);
-                                let rebuilt = terms.ite(cond_res, tt, ee);
-                                SimplifiedObligation::from_term(terms, rebuilt)
-                            }
+                    let tv = self.memo[&then_t];
+                    let ev = self.memo[&else_t];
+                    let res = if tv == ev {
+                        tv
+                    } else if tv == SimplifiedObligation::True && ev == SimplifiedObligation::False {
+                        SimplifiedObligation::Term(cond_res)
+                    } else if tv == SimplifiedObligation::False && ev == SimplifiedObligation::True {
+                        let flipped = terms.not(cond_res);
+                        SimplifiedObligation::from_term(terms, flipped)
+                    } else if cond_res == cond
+                        && tv == SimplifiedObligation::Term(then_t)
+                        && ev == SimplifiedObligation::Term(else_t)
+                    {
+                        match self.try_gf2_bool_const(terms, orig) {
+                            Some(true) => SimplifiedObligation::True,
+                            Some(false) => SimplifiedObligation::False,
+                            None => SimplifiedObligation::Term(orig),
+                        }
+                    } else {
+                        let tt = tv.into_term(terms);
+                        let ee = ev.into_term(terms);
+                        let rebuilt = terms.ite(cond_res, tt, ee);
+                        if !terms.over_limit()
+                            && let Some(val) = self.try_gf2_bool_const(terms, rebuilt)
+                        {
+                            if val { SimplifiedObligation::True } else { SimplifiedObligation::False }
+                        } else {
+                            SimplifiedObligation::from_term(terms, rebuilt)
                         }
                     };
                     self.finish(orig, res);

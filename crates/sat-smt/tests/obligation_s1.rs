@@ -732,19 +732,6 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
             cap_exits_seen += 1;
         }
 
-        if hit_tick_limit {
-            persist.set_tick_limit(None);
-            family.set_tick_limit(None);
-            if matches!(p_res, SolveResult::Unknown(Reason::TickLimit))
-                || matches!(f_res, SolveResult::Unknown(Reason::TickLimit))
-            {
-                tick_unknowns += 1;
-            }
-        } else {
-            assert!(!matches!(p_res, SolveResult::Unknown(_)), "unexpected persist Unknown at step {step}: {p_res:?}");
-            assert!(!matches!(f_res, SolveResult::Unknown(_)), "unexpected family Unknown at step {step}: {f_res:?}");
-        }
-
         // Fresh solver Oracle for the exact active formula of this step.
         let mut fresh = engine_solver();
         let (rx, ry, rcrc, rdata, rp, rq, rsel, rfx, _ridx, _rarr) = build_handles(&mut fresh);
@@ -752,6 +739,9 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
         let rbase = fresh.bvult(rx, rlim);
         fresh.assert(rbase);
         let r_assump = mk_step(&mut fresh, rx, ry, rcrc, rdata, rp, rq, rsel, rfx, step);
+        if hit_tick_limit {
+            fresh.set_tick_limit(Some(0));
+        }
         let r_res = fresh.check_sat_assuming(&r_assump);
         let rt = fresh.last_check_telemetry().clone();
         fresh_sum.fresh_gates += rt.fresh_gates;
@@ -762,8 +752,28 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
         fresh_sum.gf2_proved += rt.gf2_proved;
         fresh_sum.obligation_budget_exits += rt.obligation_budget_exits;
 
+        if hit_tick_limit {
+            assert!(
+                matches!(p_res, SolveResult::Unknown(Reason::TickLimit)),
+                "step {step} expected persist Unknown(TickLimit), got {p_res:?}"
+            );
+            assert!(
+                matches!(f_res, SolveResult::Unknown(Reason::TickLimit)),
+                "step {step} expected family Unknown(TickLimit), got {f_res:?}"
+            );
+            assert!(
+                matches!(r_res, SolveResult::Unknown(Reason::TickLimit)),
+                "step {step} expected fresh Unknown(TickLimit), got {r_res:?}"
+            );
+            tick_unknowns += 1;
+        } else {
+            assert!(!matches!(p_res, SolveResult::Unknown(_)), "unexpected persist Unknown at step {step}: {p_res:?}");
+            assert!(!matches!(f_res, SolveResult::Unknown(_)), "unexpected family Unknown at step {step}: {f_res:?}");
+            assert!(!matches!(r_res, SolveResult::Unknown(_)), "unexpected fresh Unknown at step {step}: {r_res:?}");
+        }
+
         // Compare family vs fresh (exact same active base + assumptions).
-        if !matches!(f_res, SolveResult::Unknown(_)) {
+        if !hit_tick_limit {
             assert_eq!(outcome_of(&f_res), outcome_of(&r_res), "step {step} family vs fresh mismatch");
             if matches!(f_res, SolveResult::Sat(_)) {
                 let mut f_orig = vec![base_f];
@@ -772,14 +782,14 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
             }
         }
         // Compare persist vs fresh (when no extra pushed assertion is active).
-        if !use_push && !matches!(p_res, SolveResult::Unknown(_)) {
+        if !use_push && !hit_tick_limit {
             assert_eq!(outcome_of(&p_res), outcome_of(&r_res), "step {step} persist vs fresh mismatch");
             if matches!(p_res, SolveResult::Sat(_)) {
                 let mut p_orig = vec![base_p];
                 p_orig.extend_from_slice(&p_assump);
                 assert_model_satisfies(&persist, &p_res, &p_orig);
             }
-        } else if use_push && !matches!(p_res, SolveResult::Unknown(_)) {
+        } else if use_push && !hit_tick_limit {
             let mut p_fresh = engine_solver();
             let (ux, uy, ucrc, udata, up, uq, usel, ufx, _uidx, _uarr) = build_handles(&mut p_fresh);
             let ulim = p_fresh.bv_u64(0x8000, 16);
@@ -797,6 +807,34 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
             }
         }
 
+        // Unrestricted retry immediately after each injected TickLimit must agree with fresh.
+        let (mut p_extra, mut f_extra) = (CheckTelemetry::default(), CheckTelemetry::default());
+        if hit_tick_limit {
+            persist.set_tick_limit(None);
+            family.set_tick_limit(None);
+            fresh.set_tick_limit(None);
+            let p_retry = persist.check_sat_assuming(&p_assump);
+            let f_retry = family.check_sat_assuming(&f_assump);
+            let r_retry = fresh.check_sat_assuming(&r_assump);
+            p_extra = persist.last_check_telemetry().clone();
+            f_extra = family.last_check_telemetry().clone();
+            assert!(!matches!(p_retry, SolveResult::Unknown(_)), "step {step} persist retry Unknown: {p_retry:?}");
+            assert!(!matches!(f_retry, SolveResult::Unknown(_)), "step {step} family retry Unknown: {f_retry:?}");
+            assert!(!matches!(r_retry, SolveResult::Unknown(_)), "step {step} fresh retry Unknown: {r_retry:?}");
+            assert_eq!(outcome_of(&p_retry), outcome_of(&r_retry), "step {step} persist retry mismatch");
+            assert_eq!(outcome_of(&f_retry), outcome_of(&r_retry), "step {step} family retry mismatch");
+            if matches!(p_retry, SolveResult::Sat(_)) {
+                let mut p_orig = vec![base_p];
+                p_orig.extend_from_slice(&p_assump);
+                assert_model_satisfies(&persist, &p_retry, &p_orig);
+            }
+            if matches!(f_retry, SolveResult::Sat(_)) {
+                let mut f_orig = vec![base_f];
+                f_orig.extend_from_slice(&f_assump);
+                assert_model_satisfies(&family, &f_retry, &f_orig);
+            }
+        }
+
         if use_push {
             persist.pop(1);
         }
@@ -804,12 +842,12 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
         persist_steps.push(StreamStep {
             kind: if use_push { "push" } else { "ord" },
             outcome: outcome_of(&p_res),
-            fresh_gates: pt.fresh_gates,
-            cdcl_calls: pt.cdcl_calls,
-            rewrites: pt.obligation_rewrites,
-            affine_proved: pt.affine_proved,
-            gf2_proved: pt.gf2_proved,
-            ob_budget_exits: pt.obligation_budget_exits,
+            fresh_gates: pt.fresh_gates + p_extra.fresh_gates,
+            cdcl_calls: pt.cdcl_calls + p_extra.cdcl_calls,
+            rewrites: pt.obligation_rewrites + p_extra.obligation_rewrites,
+            affine_proved: pt.affine_proved + p_extra.affine_proved,
+            gf2_proved: pt.gf2_proved + p_extra.gf2_proved,
+            ob_budget_exits: pt.obligation_budget_exits + p_extra.obligation_budget_exits,
             family_active: pt.family_active,
             active_selects: pt.active_selects,
             historical_selects: pt.historical_selects,
@@ -819,12 +857,12 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
         family_steps.push(StreamStep {
             kind: "fam",
             outcome: outcome_of(&f_res),
-            fresh_gates: ft.fresh_gates,
-            cdcl_calls: ft.cdcl_calls,
-            rewrites: ft.obligation_rewrites,
-            affine_proved: ft.affine_proved,
-            gf2_proved: ft.gf2_proved,
-            ob_budget_exits: ft.obligation_budget_exits,
+            fresh_gates: ft.fresh_gates + f_extra.fresh_gates,
+            cdcl_calls: ft.cdcl_calls + f_extra.cdcl_calls,
+            rewrites: ft.obligation_rewrites + f_extra.obligation_rewrites,
+            affine_proved: ft.affine_proved + f_extra.affine_proved,
+            gf2_proved: ft.gf2_proved + f_extra.gf2_proved,
+            ob_budget_exits: ft.obligation_budget_exits + f_extra.obligation_budget_exits,
             family_active: ft.family_active,
             active_selects: ft.active_selects,
             historical_selects: ft.historical_selects,
@@ -836,7 +874,7 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
     assert_eq!(persist_steps.len(), 100);
     assert_eq!(family_steps.len(), 100);
     assert!(cap_exits_seen >= 1, "expected cap exits in 100-step stream");
-    assert!(tick_unknowns >= 1, "expected tick-limit Unknown hits in 100-step stream");
+    assert_eq!(tick_unknowns, 2, "expected exact TickLimit hits on steps 17 and 57");
     assert!(persist_steps.iter().any(|s| s.kind == "push" && s.outcome == Outcome::Unsat));
     assert!(family_steps.iter().all(|s| s.family_active));
     assert!(
@@ -1033,6 +1071,55 @@ fn bool_xor_simplified_by_gf2_at_zero_gates() {
     telemetry_assert_zero_gate_unsat(t_lim);
     assert_eq!(t_lim.obligation_budget_exits, 0, "expected 0 budget exits: {t_lim:?}");
     assert!(t_lim.gf2_proved >= 1, "expected GF(2) proof: {t_lim:?}");
+}
+
+#[test]
+fn bool_ite_avoids_const_interning_and_classifies_via_gf2() {
+    let false_pair = |s: &mut Solver, a: Term, b: Term| {
+        let ab = s.xor(a, b);
+        let bab = s.xor(b, ab);
+        s.xor(a, bab)
+    };
+
+    // 1) `ite(F(p, q), r, F(u, v))` at exact `term_limit = terms.len()` returns Unsat
+    //    without interning `tt`/`ff`.
+    let mut s = zero_gate_solver();
+    let p = s.declare_bool("p");
+    let q = s.declare_bool("q");
+    let r = s.declare_bool("r");
+    let u = s.declare_bool("u");
+    let v = s.declare_bool("v");
+    let cond = false_pair(&mut s, p, q);
+    let el = false_pair(&mut s, u, v);
+    let ite = s.ite(cond, r, el);
+    s.assert(ite);
+    s.config_mut().term_limit = s.terms().len() as u64;
+
+    let res = s.check_sat();
+    assert!(matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)), "got {res:?}");
+    let t = s.last_check_telemetry();
+    telemetry_assert_zero_gate_unsat(t);
+    assert_eq!(t.obligation_budget_exits, 0, "expected 0 budget exits: {t:?}");
+    assert!(t.gf2_proved >= 2, "expected GF(2) proofs on cond and else branch: {t:?}");
+
+    // 2) `g | ite(p, !x, x)` where `x = q ^ (q ^ p)` simplifies via GF(2) Bool ITE
+    //    classification to `g` (`Sat` with 0 gates and `gf2_proved >= 1`).
+    let mut s2 = zero_gate_solver();
+    let g2 = s2.declare_bool("g");
+    let p2 = s2.declare_bool("p");
+    let q2 = s2.declare_bool("q");
+    let qp2 = s2.xor(q2, p2);
+    let x2 = s2.xor(q2, qp2);
+    let nx2 = s2.not(x2);
+    let ite2 = s2.ite(p2, nx2, x2);
+    let root2 = s2.or2(g2, ite2);
+    s2.assert(root2);
+
+    let res2 = s2.check_sat();
+    assert_model_satisfies(&s2, &res2, &[root2]);
+    let t2 = s2.last_check_telemetry();
+    assert_eq!(t2.fresh_gates, 0, "expected 0 fresh gates, got {t2:?}");
+    assert!(t2.gf2_proved >= 1, "expected GF(2) proof on Bool ITE: {t2:?}");
 }
 
 #[test]
