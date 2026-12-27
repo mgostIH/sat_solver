@@ -214,7 +214,13 @@ impl ForwardContext {
     /// same context remain isolated.
     pub fn select_with_stop(&mut self, terms: &mut Terms, array: Term, index: Term, stop: Option<Term>) -> Term {
         self.bind_arena(terms);
-        debug_assert!(terms.sort(array).is_array());
+        let Sort::Array { index: iw, .. } = terms.sort(array) else {
+            panic!("expected an array term, got {:?}", terms.sort(array));
+        };
+        let Sort::BitVec(actual_iw) = terms.sort(index) else {
+            panic!("expected a bit-vector term, got {:?}", terms.sort(index));
+        };
+        assert_eq!(actual_iw, iw, "select index width");
         if let Some(&cached) = self.memo.get(&(array, index, stop)) {
             self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
             return cached;
@@ -703,8 +709,8 @@ pub fn visible_ram_diff_or_witness(
                 return VisibleDiffFormula::Exact { term: terms.ff(), stats };
             }
             let k = terms.declare_bv(witness_name, index);
-            let va = terms.select(a, k);
-            let vb = terms.select(b, k);
+            let va = terms.select_unexpanded(a, k);
+            let vb = terms.select_unexpanded(b, k);
             let eq = terms.eq(va, vb);
             let neq = terms.not(eq);
             let vis = visible(terms, k);

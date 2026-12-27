@@ -2615,23 +2615,36 @@ impl Terms {
     }
 
     /// Reads `array[index]` without expanding `Store` or `Ite` nodes, while preserving
-    /// normal lowering for `ConstArray` and `RomArray`.
+    /// normal lowering for `ConstArray` and `RomArray` (iteratively over nested overlays).
     pub(crate) fn select_unexpanded(&mut self, array: Term, index: Term) -> Term {
         let (iw, vw) = self.expect_array(array);
         assert_eq!(self.expect_bv(index), iw, "select index width");
-        match self.kind(array) {
-            Kind::ConstArray => self.arg(array, 0),
-            Kind::RomArray { values, free } => {
-                let fixed = self.rom_read(values, index, 1, Endian::Little);
-                let Some(free) = free else { return fixed };
-                let base = self.arg(array, 0);
-                let sym = self.select_unexpanded(base, index);
-                let mask = self.rom_read(free, index, 1, Endian::Little);
-                let overlay = self.bvand(sym, mask);
-                self.bvor(fixed, overlay)
+        let mut overlays: Vec<(RomId, RomId)> = Vec::new();
+        let mut cur = array;
+        let mut acc = loop {
+            match self.kind(cur) {
+                Kind::ConstArray => break self.arg(cur, 0),
+                Kind::RomArray { values, free: None } => break self.rom_read(values, index, 1, Endian::Little),
+                Kind::RomArray { values, free: Some(free) } => {
+                    if self.over_limit() {
+                        return self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]);
+                    }
+                    overlays.push((values, free));
+                    cur = self.arg(cur, 0);
+                }
+                _ => break self.intern(Kind::Select, Sort::BitVec(vw), &[cur, index]),
             }
-            _ => self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]),
+        };
+        for (values, free) in overlays.into_iter().rev() {
+            if self.over_limit() {
+                return self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]);
+            }
+            let fixed = self.rom_read(values, index, 1, Endian::Little);
+            let mask = self.rom_read(free, index, 1, Endian::Little);
+            let overlay = self.bvand(acc, mask);
+            acc = self.bvor(fixed, overlay);
         }
+        acc
     }
 
     pub fn store(&mut self, array: Term, index: Term, value: Term) -> Term {

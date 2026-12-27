@@ -1148,3 +1148,86 @@ fn review_regressions_mixed_stops_guarded_tails_boundaries_and_rom_tails() {
         t_ov.args(masked).iter().copied().find(|&x| t_ov.kind(x) == Kind::Select).expect("unexpanded read");
     assert_eq!(t_ov.arg(inner_read, 0), deep_ov);
 }
+
+#[test]
+fn witness_fallback_deep_guarded_chain_stays_unexpanded() {
+    let mut s = engine_solver();
+    let m = s.declare_array("m", 64, 8);
+    let p = s.declare_bv("p", 64);
+    let mut cur = m;
+    for step in 0..4_000u64 {
+        let g = s.declare_bool(&format!("gw_{step}"));
+        let val = s.bv_u64(step & 0xff, 8);
+        let wr = s.store(cur, p, val);
+        cur = s.ite(g, wr, cur);
+    }
+    let cfg = ForwardConfig { max_chain_depth: 128, ..ForwardConfig::default() };
+    let formula = s.visible_ram_diff_or_witness(cur, m, "kw_deep", &cfg, |t, _| t.tt());
+    let VisibleDiffFormula::PositiveWitness { term, witness, stats } = formula else {
+        panic!("expected PositiveWitness when deep chain exceeds max_chain_depth");
+    };
+    assert_eq!(stats.last_fallback, Some(RamDiffFallback::DepthLimit));
+    assert_eq!(s.terms().kind(term), Kind::Not);
+    let eq = s.terms().arg(term, 0);
+    assert_eq!(s.terms().kind(eq), Kind::Eq);
+    let reads = [s.terms().arg(eq, 0), s.terms().arg(eq, 1)];
+    for r in reads {
+        assert_eq!(s.terms().kind(r), Kind::Select, "witness read must stay unexpanded");
+        assert_eq!(s.terms().arg(r, 1), witness);
+    }
+    assert!(reads.iter().any(|&r| s.terms().arg(r, 0) == cur));
+    assert!(reads.iter().any(|&r| s.terms().arg(r, 0) == m));
+}
+
+#[test]
+fn deep_nested_rom_overlay_reads_iteratively() {
+    let mut t = Terms::new();
+    let base = t.declare_array("base_rom_ov", 64, 8);
+    let idx = t.declare_bv("idx_rom_ov", 64);
+    let vals = t.add_rom(RomTable::new(0x1000, vec![0x5a]));
+    let free = t.add_rom(RomTable::new(0x1000, vec![0xff]));
+    let mut cur = base;
+    for _ in 0..4_000 {
+        cur = t.rom_array(vals, 64, Some((free, cur)));
+    }
+    // ForwardContext::select with max_dag_nodes = 0 delegates to iterative select_unexpanded.
+    let cap0 = ForwardConfig { max_dag_nodes: 0, max_chain_depth: 128, ..ForwardConfig::default() };
+    let (read, stats) = array::forward_select(&mut t, cur, idx, &cap0);
+    assert_eq!(stats.forward_nodes, 0);
+    // Verify the outermost overlay lowered cleanly (`BvOr`) without overflowing the stack,
+    // and check the `over_limit()` path returns an unexpanded `Select` on the outermost overlay.
+    assert_eq!(t.kind(read), Kind::BvOr);
+    let mut t_lim = Terms::new();
+    let base_l = t_lim.declare_array("base_l", 64, 8);
+    let idx_l = t_lim.declare_bv("idx_l", 64);
+    let vals_l = t_lim.add_rom(RomTable::new(0x1000, vec![0x5a]));
+    let free_l = t_lim.add_rom(RomTable::new(0x1000, vec![0xff]));
+    let mut cur_l = base_l;
+    for _ in 0..4_000 {
+        cur_l = t_lim.rom_array(vals_l, 64, Some((free_l, cur_l)));
+    }
+    t_lim.set_limit(Some(0));
+    let (raw_l, _) = array::forward_select(&mut t_lim, cur_l, idx_l, &cap0);
+    assert_eq!(t_lim.kind(raw_l), Kind::Select);
+    assert_eq!(t_lim.arg(raw_l, 0), cur_l);
+}
+
+#[test]
+#[should_panic(expected = "expected a bit-vector term")]
+fn forward_select_const_array_rejects_bool_index() {
+    let mut t = Terms::new();
+    let v = t.declare_bv("v", 8);
+    let ca = t.const_array(8, v);
+    let b = t.declare_bool("b");
+    let _ = array::forward_select(&mut t, ca, b, &ForwardConfig::default());
+}
+
+#[test]
+#[should_panic(expected = "select index width")]
+fn forward_select_const_array_rejects_mismatched_bv_index_width() {
+    let mut t = Terms::new();
+    let v = t.declare_bv("v", 8);
+    let ca = t.const_array(8, v);
+    let idx16 = t.declare_bv("idx16", 16);
+    let _ = array::forward_select(&mut t, ca, idx16, &ForwardConfig::default());
+}
