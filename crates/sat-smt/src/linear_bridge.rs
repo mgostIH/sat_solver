@@ -53,7 +53,9 @@ pub struct Exchange {
 pub struct BridgeOptions {
     pub max_rounds: usize,
     pub max_facts: usize,
-    /// Aggregate additional proof, query, coverage and recovery work.
+    /// Aggregate additional proof, query, coverage and recovery work. Includes
+    /// the modular limb charges for prefix discovery and verification, not the
+    /// domain solves themselves (which have their own per-round limits).
     pub max_work: usize,
     pub gf2: Gf2Options,
     pub modular: ModOptions,
@@ -247,6 +249,7 @@ impl Queries<'_> {
         let mut sum = Gf2Vector::from_indices(cols, indices);
         // equation_bit(a, None) represents a XOR true.
         let mut value = form.constant ^ b.is_none();
+        work.charge(row_words + col_words)?;
         for i in lambda.ones() {
             work.charge(col_words + 1)?;
             sum.xor_assign(&system.matrix()[i]);
@@ -257,6 +260,7 @@ impl Queries<'_> {
 
     fn publish(&mut self, terms: &Terms, modular: &ModBlock, work: &mut Work) -> Result<(), BridgeLimit> {
         for (&w, group) in modular.groups() {
+            work.charge(group.columns().len())?;
             for (i, &term) in group.columns().iter().enumerate() {
                 if terms.width(term) != w {
                     continue;
@@ -273,6 +277,7 @@ impl Queries<'_> {
                 if bits != 0 {
                     work.publish(Direction::Gf2ToMod, WordFact::Constant { term, value: value.resize(bits) })?;
                 }
+                work.charge(group.columns().len() - i - 1)?;
                 for &right in &group.columns()[i + 1..] {
                     if terms.width(right) != w {
                         continue;
@@ -325,16 +330,24 @@ fn closed(
     gf2: &Gf2Block,
     work: &mut Work,
 ) -> Result<bool, BridgeLimit> {
+    work.charge(modular.unextracted().len())?;
     let outside = modular.unextracted().iter().copied().collect::<BTreeSet<_>>();
     let needs_gf2 = |t: &Term| outside.contains(t) || modular.opaque_sources.contains(t);
-    if gf2.unextracted().iter().any(needs_gf2) {
-        return Ok(false);
+    for t in gf2.unextracted() {
+        work.charge(1)?;
+        if needs_gf2(t) {
+            return Ok(false);
+        }
     }
     for (row, (t, _)) in gf2.system().matrix().iter().zip(gf2.sources()) {
+        work.charge(1)?;
         if needs_gf2(t) {
-            work.charge(row.words().len() + row.weight())?;
-            if row.ones().any(|i| !assignable(terms, gf2.columns()[i].term)) {
-                return Ok(false);
+            work.charge(row.words().len())?;
+            for i in row.ones() {
+                work.charge(1)?;
+                if !assignable(terms, gf2.columns()[i].term) {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -403,20 +416,26 @@ fn recovery(
 fn run(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
     for round in 1..=work.options.max_rounds {
         work.stats.rounds = round;
-        let mut from_mod = Vec::new();
-        let modular = mod_linear::solve_linked(terms, roots, work.options.modular, &work.to_mod, Some(&mut from_mod))
-            .map_err(|e| {
+        let mut modular = mod_linear::solve_linked(terms, roots, work.options.modular, &work.to_mod).map_err(|e| {
             work.stats.modular.push(e.work);
             BridgeLimit::Modular(e.reason)
         })?;
-        work.stats.modular.push(modular.work);
         if modular.groups().values().any(|g| matches!(g.factorization().status, ModStatus::Inconsistent { .. })) {
+            work.stats.modular.push(modular.work);
             let witness = BridgeWitness::Modular(Box::new(modular));
             if !witness.verify() {
                 return Err(BridgeLimit::Verification);
             }
             return Ok((BridgeOutcome::Unsat(witness), None));
         }
+        // The modular meter enforces this allowance at each proof step. Debit
+        // the delta even on failure, before GF(2) can return a verdict.
+        let before = modular.work.limb_work;
+        let remaining = work.options.max_work - work.stats.work;
+        let from_mod = modular.consequences(terms, work.options.modular, remaining);
+        work.stats.modular.push(modular.work);
+        work.charge(modular.work.limb_work - before)?;
+        let from_mod = from_mod.map_err(BridgeLimit::Modular)?;
         let mut proofs = Vec::new();
         let gf2 =
             gf2_linear::solve_linked(terms, roots, work.options.gf2, &work.to_gf2, Some(&mut proofs)).map_err(|e| {

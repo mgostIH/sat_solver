@@ -358,6 +358,65 @@ fn all_three_bit_models_respect_every_published_fact() {
 }
 
 #[test]
+fn modular_prefix_budget_precedes_gf2_refutation() {
+    let mut t = Terms::new();
+    let x = t.declare_bv("x", 5);
+    let three = t.bv_u64(3, 5);
+    let roots = [t.eq(x, three), t.ff()];
+    let opts = BridgeOptions::default();
+    let capped = solve_assertions(&t, &roots, BridgeOptions { max_work: 0, ..opts });
+    assert!(matches!(capped.outcome, BridgeOutcome::Fallback(BridgeLimit::Work)));
+    assert!(capped.stats.work > 0 && capped.stats.gf2.is_empty());
+    assert!(capped.exchanges.is_empty() && capped.recovery.is_none());
+
+    let full = solve_assertions(&t, &roots, opts);
+    assert!(matches!(&full.outcome, BridgeOutcome::Unsat(w) if w.verify()));
+    // With only x = 3, the same allowance pays for the prefix, but not the
+    // subsequent GF query. Even the already published fact must disappear.
+    let opt = BridgeOptions { max_work: full.stats.work, ..opts };
+    let capped = solve_assertions(&t, &roots[..1], opt);
+    assert!(matches!(capped.outcome, BridgeOutcome::Fallback(BridgeLimit::Work)));
+    assert!(capped.stats.mod_to_gf2 > 0);
+    assert!(capped.exchanges.is_empty() && capped.recovery.is_none());
+}
+
+#[test]
+fn aggregate_work_interrupts_proofs_within_one_width_group() {
+    let mut t = Terms::new();
+    let three = t.bv_u64(3, 5);
+    let mut roots = vec![t.ff()];
+    for i in 0..16 {
+        let x = t.declare_bv(&format!("x{i}"), 5);
+        roots.push(t.eq(x, three));
+    }
+    let opts = BridgeOptions::default();
+    let base = mod_linear::solve_assertions(&t, &roots, opts.modular).unwrap().work.limb_work;
+    let full = solve_assertions(&t, &roots, opts);
+    assert!(matches!(&full.outcome, BridgeOutcome::Unsat(w) if w.verify()));
+    let proof_work = full.stats.modular[0].limb_work - base;
+    assert_eq!(full.stats.work, proof_work);
+    let max_work = proof_work / 2;
+    let capped = solve_assertions(&t, &roots, BridgeOptions { max_work, ..opts });
+    assert!(matches!(capped.outcome, BridgeOutcome::Fallback(BridgeLimit::Work)));
+    assert!(capped.stats.work > max_work && capped.stats.work < proof_work);
+    assert_eq!(capped.stats.modular[0].limb_work, base + capped.stats.work);
+    assert!(capped.stats.gf2.is_empty() && capped.exchanges.is_empty() && capped.recovery.is_none());
+}
+
+#[test]
+fn coverage_checks_also_require_work_on_an_open_scope() {
+    let mut t = Terms::new();
+    let x = t.declare_bv("x", 5);
+    let y = t.declare_bv("y", 5);
+    let roots = [t.bvult(x, y)];
+    let opts = BridgeOptions::default();
+    let capped = solve_assertions(&t, &roots, BridgeOptions { max_work: 0, ..opts });
+    assert!(matches!(capped.outcome, BridgeOutcome::Fallback(BridgeLimit::Work)));
+    assert!(capped.exchanges.is_empty() && capped.recovery.is_none());
+    assert!(matches!(solve_assertions(&t, &roots, opts).outcome, BridgeOutcome::Simplified));
+}
+
+#[test]
 fn bridge_caps_fail_closed() {
     let mut t = Terms::new();
     let x = t.declare_bv("x", 5);

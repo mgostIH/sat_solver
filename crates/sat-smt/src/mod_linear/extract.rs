@@ -100,6 +100,7 @@ impl ModGroup {
     }
 
     fn consequences(&self, terms: &Terms, work: &mut Work, out: &mut Vec<WordFact>) -> Result<(), ModFallback> {
+        work.charge(self.columns.len())?;
         for (i, &left) in self.columns.iter().enumerate() {
             if terms.width(left) != self.system.width {
                 continue;
@@ -107,6 +108,7 @@ impl ModGroup {
             if let Some(fact) = self.prefix(i, None, work)? {
                 out.push(fact);
             }
+            work.charge(self.columns.len() - i - 1)?;
             for (j, &right) in self.columns.iter().enumerate().skip(i + 1) {
                 if terms.width(right) == self.system.width
                     && let Some(fact) = self.prefix(i, Some(j), work)?
@@ -132,6 +134,24 @@ pub struct ModBlock {
 }
 
 impl ModBlock {
+    /// Optional bridge work only. Tighten the existing limb meter *before*
+    /// scanning any group, so each candidate and its verification must fit
+    /// both caps. Preserve the rejected charge for the caller on failure.
+    pub(crate) fn consequences(
+        &mut self,
+        terms: &Terms,
+        mut options: ModOptions,
+        remaining: usize,
+    ) -> Result<Vec<WordFact>, ModLimit> {
+        options.max_limb_work = options.max_limb_work.min(self.work.limb_work.saturating_add(remaining));
+        let mut work = Work { options, stats: self.work };
+        let mut out = Vec::new();
+        let result = self.groups.values().try_for_each(|group| group.consequences(terms, &mut work, &mut out));
+        self.work = work.stats;
+        result.map_err(|e| e.reason)?;
+        Ok(out)
+    }
+
     pub fn groups(&self) -> &BTreeMap<u32, ModGroup> {
         &self.groups
     }
@@ -298,7 +318,7 @@ impl GroupBuilder {
 /// Only positive conjunctions are split. A term with a non-ring interpretation
 /// is one shared opaque column, never an independently assignable model input.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: ModOptions) -> Result<ModBlock, ModFallback> {
-    solve_linked(terms, roots, options, &[], None)
+    solve_linked(terms, roots, options, &[])
 }
 
 pub(crate) fn solve_linked(
@@ -306,7 +326,6 @@ pub(crate) fn solve_linked(
     roots: &[Term],
     options: ModOptions,
     facts: &[WordFact],
-    consequences: Option<&mut Vec<WordFact>>,
 ) -> Result<ModBlock, ModFallback> {
     let mut work = Work::new(options);
     work.visit(roots.len())?;
@@ -367,13 +386,6 @@ pub(crate) fn solve_linked(
     let mut groups = BTreeMap::new();
     for (w, builder) in builders {
         groups.insert(w, builder.build(w, &mut work)?);
-    }
-    if let Some(out) = consequences
-        && groups.values().all(|g| matches!(g.factorization.status, ModStatus::Consistent { .. }))
-    {
-        for group in groups.values() {
-            group.consequences(terms, &mut work, out)?;
-        }
     }
     Ok(ModBlock {
         arena_id: terms.arena_id(),
