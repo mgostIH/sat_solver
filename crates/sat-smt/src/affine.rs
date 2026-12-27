@@ -47,7 +47,7 @@ impl Row {
     }
 }
 
-fn trailing_zeros(v: &BvVal) -> u32 {
+pub(crate) fn trailing_zeros(v: &BvVal) -> u32 {
     v.limbs()
         .iter()
         .enumerate()

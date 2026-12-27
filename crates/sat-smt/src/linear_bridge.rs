@@ -1,0 +1,471 @@
+//! Bounded, scope-local exchange between modular and GF(2) linear systems.
+//!
+//! Round n uses only consequences checked in earlier rounds. No assertion is
+//! rewritten or cached in the arena. On the GF side each exported bit is checked
+//! by XORing *original* rows. On the modular side each prefix is checked by a
+//! linear combination of *original* rows, scaled to the appropriate precision.
+//! Neither a particular solution nor an opaque column is evidence of a fact.
+
+use crate::gf2::Normalizer;
+use crate::gf2_linear::{
+    self, BitAtom, Gf2Block, Gf2Limit, Gf2Options, Gf2Recovery, Gf2Status, Gf2Vector, Gf2WorkStats, assignable,
+};
+use crate::mod_linear::{self, ModBlock, ModLimit, ModOptions, ModStatus, ModWorkStats};
+use crate::{BvVal, Model, Term, Terms, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The low `value.width()` or `bits` bits, never higher bits. `term` may
+/// itself be an extract, so this also represents a constant interior slice.
+/// A one-bit prefix is parity. The terms of an equality have the same sort.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WordFact {
+    Constant { term: Term, value: BvVal },
+    Equal { left: Term, right: Term, bits: u32 },
+}
+
+impl WordFact {
+    pub(crate) fn parts(&self) -> (Term, Option<Term>, Option<&BvVal>, u32) {
+        match self {
+            Self::Constant { term, value } => (*term, None, Some(value), value.width()),
+            Self::Equal { left, right, bits } => (*left, Some(*right), None, *bits),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    ModToGf2,
+    Gf2ToMod,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchange {
+    /// One-based round in which this fact was proved.
+    pub round: usize,
+    pub direction: Direction,
+    pub fact: WordFact,
+}
+
+/// Domain limits apply per round. Each GF normalizer also retains the hard
+/// MAX_TOTAL_ATOMS, MAX_XOR_WORK and MAX_BIT_COMPARISONS sub-caps in gf2.rs;
+/// hitting one propagates as Gf2(Normalization), never a truncated extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeOptions {
+    pub max_rounds: usize,
+    pub max_facts: usize,
+    /// Aggregate additional proof, query, coverage and recovery work.
+    pub max_work: usize,
+    pub gf2: Gf2Options,
+    pub modular: ModOptions,
+}
+
+impl Default for BridgeOptions {
+    fn default() -> Self {
+        Self {
+            max_rounds: 3,
+            max_facts: 4096,
+            max_work: 1 << 24,
+            gf2: Gf2Options::default(),
+            modular: ModOptions::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeLimit {
+    Rounds,
+    Facts,
+    Work,
+    Gf2(Gf2Limit),
+    Modular(ModLimit),
+    Verification,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BridgeStats {
+    pub rounds: usize,
+    pub mod_to_gf2: usize,
+    pub gf2_to_mod: usize,
+    /// Per attempted call, including the first rejected charge on failure.
+    pub gf2: Vec<Gf2WorkStats>,
+    pub modular: Vec<ModWorkStats>,
+    pub work: usize,
+}
+
+/// The refuted matrix includes only the original scope and earlier proved
+/// imports. The trace in [`BridgeResult::exchanges`] records their provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeWitness {
+    Modular(Box<ModBlock>),
+    Gf2(Box<Gf2Block>),
+}
+
+impl BridgeWitness {
+    pub fn verify(&self) -> bool {
+        match self {
+            Self::Modular(block) => block.verified_contradiction(),
+            Self::Gf2(block) => block.verified_contradiction(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BridgeOutcome {
+    Unsat(BridgeWitness),
+    ClosedSat(Model),
+    /// Only consequences and a recovery plan, never a verdict.
+    Simplified,
+    Fallback(BridgeLimit),
+}
+
+#[derive(Debug)]
+pub struct BridgeResult {
+    pub outcome: BridgeOutcome,
+    pub stats: BridgeStats,
+    pub exchanges: Vec<Exchange>,
+    pub recovery: Option<BridgeRecovery>,
+}
+
+/// `target = constant + sum(coefficient * input)` modulo the target width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordSubstitution {
+    pub target: Term,
+    pub constant: BvVal,
+    pub inputs: Vec<(Term, BvVal)>,
+}
+
+/// Word RHSs use only unmodified declared inputs. Apply those words first,
+/// then the GF simultaneous substitutions. The two target sets are disjoint;
+/// GF inputs (including opaque cones) may read the reconstructed words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeRecovery {
+    arena_id: u64,
+    roots: Vec<Term>,
+    words: Vec<WordSubstitution>,
+    bits: Gf2Recovery,
+}
+
+impl BridgeRecovery {
+    pub fn words(&self) -> &[WordSubstitution] {
+        &self.words
+    }
+
+    pub fn bits(&self) -> &Gf2Recovery {
+        &self.bits
+    }
+
+    /// Use only with a residual rewritten for these substitutions in this
+    /// scope. On failure no partially modified model is returned.
+    pub fn checked_model(&self, terms: &Terms, mut model: Model) -> Option<Model> {
+        if self.arena_id != terms.arena_id() {
+            return None;
+        }
+        for word in &self.words {
+            let mut value = word.constant.clone();
+            for (term, coefficient) in &word.inputs {
+                value = value.add(&coefficient.mul(&model.eval_bv(terms, *term)?));
+            }
+            model.vars.insert(word.target, Value::Bv(value));
+        }
+        self.bits.apply(terms, &mut model);
+        let mut evaluator = model.evaluator(terms);
+        self.roots.iter().all(|&root| evaluator.eval_bool(root) == Some(true)).then_some(model)
+    }
+}
+
+struct Work {
+    options: BridgeOptions,
+    stats: BridgeStats,
+    exchanges: Vec<Exchange>,
+    to_mod: Vec<WordFact>,
+    to_gf2: Vec<WordFact>,
+    seen: BTreeSet<WordFact>,
+}
+
+impl Work {
+    fn charge(&mut self, n: usize) -> Result<(), BridgeLimit> {
+        self.stats.work = self.stats.work.saturating_add(n);
+        if self.stats.work > self.options.max_work || self.stats.work == usize::MAX {
+            return Err(BridgeLimit::Work);
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, direction: Direction, fact: WordFact) -> Result<(), BridgeLimit> {
+        if !self.seen.insert(fact.clone()) {
+            return Ok(());
+        }
+        if self.exchanges.len() >= self.options.max_facts {
+            return Err(BridgeLimit::Facts);
+        }
+        match direction {
+            Direction::ModToGf2 => {
+                self.stats.mod_to_gf2 += 1;
+                self.to_gf2.push(fact.clone());
+            }
+            Direction::Gf2ToMod => {
+                self.stats.gf2_to_mod += 1;
+                self.to_mod.push(fact.clone());
+            }
+        }
+        self.exchanges.push(Exchange { round: self.stats.rounds, direction, fact });
+        Ok(())
+    }
+}
+
+struct Queries<'a> {
+    norm: Normalizer<'a>,
+    block: &'a Gf2Block,
+    indices: BTreeMap<BitAtom, usize>,
+    proofs: &'a [Gf2Vector],
+}
+
+impl Queries<'_> {
+    // Propose the XOR of the pivot combinations for all pivot columns in
+    // this expression. Verify that XOR on the unreduced matrix: every input
+    // coefficient must cancel, including any opaque/free bit. Unknown atoms
+    // cannot be set to their value in one particular solution.
+    fn bit(&mut self, a: Term, b: Option<Term>, bit: u32, work: &mut Work) -> Result<Option<bool>, BridgeLimit> {
+        work.charge(1)?;
+        let form = self.norm.equation_bit(a, b, bit).map_err(|_| BridgeLimit::Gf2(Gf2Limit::Normalization))?;
+        let system = self.block.system();
+        let rows = system.rhs().len();
+        let cols = system.columns();
+        let row_words = rows.div_ceil(64);
+        let col_words = cols.div_ceil(64);
+        work.charge(row_words + col_words + form.atoms().len())?;
+        let mut lambda = Gf2Vector::zero(rows);
+        let mut indices = Vec::with_capacity(form.atoms().len());
+        for atom in form.atoms() {
+            let Some(&j) = self.indices.get(atom) else { return Ok(None) };
+            indices.push(j);
+            if let Some(i) = self.block.factorization().pivot_row(j) {
+                work.charge(row_words)?;
+                lambda.xor_assign(&self.proofs[i]);
+            }
+        }
+        let mut sum = Gf2Vector::from_indices(cols, indices);
+        // equation_bit(a, None) represents a XOR true.
+        let mut value = form.constant ^ b.is_none();
+        for i in lambda.ones() {
+            work.charge(col_words + 1)?;
+            sum.xor_assign(&system.matrix()[i]);
+            value ^= system.rhs()[i];
+        }
+        Ok((sum.weight() == 0).then_some(value))
+    }
+
+    fn publish(&mut self, terms: &Terms, modular: &ModBlock, work: &mut Work) -> Result<(), BridgeLimit> {
+        for (&w, group) in modular.groups() {
+            for (i, &term) in group.columns().iter().enumerate() {
+                if terms.width(term) != w {
+                    continue;
+                }
+                work.charge((w as usize).div_ceil(64))?;
+                let mut value = BvVal::zero(w);
+                let mut bits = 0;
+                while bits < w
+                    && let Some(v) = self.bit(term, None, bits, work)?
+                {
+                    value.set_bit(bits, v);
+                    bits += 1;
+                }
+                if bits != 0 {
+                    work.publish(Direction::Gf2ToMod, WordFact::Constant { term, value: value.resize(bits) })?;
+                }
+                for &right in &group.columns()[i + 1..] {
+                    if terms.width(right) != w {
+                        continue;
+                    }
+                    let mut bits = 0;
+                    while bits < w && self.bit(term, Some(right), bits, work)? == Some(false) {
+                        bits += 1;
+                    }
+                    if bits != 0 {
+                        work.publish(Direction::Gf2ToMod, WordFact::Equal { left: term, right, bits })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn gf2_consequences(
+    terms: &Terms,
+    gf2: &Gf2Block,
+    proofs: &[Gf2Vector],
+    modular: &ModBlock,
+    work: &mut Work,
+) -> Result<(), BridgeLimit> {
+    let nodes = work.options.gf2.max_nodes - gf2.factorization().work.normalized_nodes;
+    work.charge(gf2.columns().len())?;
+    let mut queries = Queries {
+        norm: Normalizer::for_system(terms, nodes),
+        block: gf2,
+        indices: gf2.columns().iter().copied().enumerate().map(|(i, a)| (a, i)).collect(),
+        proofs,
+    };
+    let result = queries.publish(terms, modular, work);
+    let (nodes, entries, xor) = queries.norm.system_work();
+    let stats = work.stats.gf2.last_mut().unwrap();
+    stats.normalized_nodes += nodes;
+    stats.atom_entries += entries;
+    stats.xor_work += xor;
+    result
+}
+
+// A conjunct must be fully represented by at least one domain. In particular
+// a satisfiable relaxation of a nonlinear atom is not a closed block. Also
+// check hidden evaluation operands, even if a private variable cancelled.
+fn closed(
+    terms: &Terms,
+    roots: &[Term],
+    modular: &ModBlock,
+    gf2: &Gf2Block,
+    work: &mut Work,
+) -> Result<bool, BridgeLimit> {
+    let outside = modular.unextracted().iter().copied().collect::<BTreeSet<_>>();
+    let needs_gf2 = |t: &Term| outside.contains(t) || modular.opaque_sources.contains(t);
+    if gf2.unextracted().iter().any(needs_gf2) {
+        return Ok(false);
+    }
+    for (row, (t, _)) in gf2.system().matrix().iter().zip(gf2.sources()) {
+        if needs_gf2(t) {
+            work.charge(row.words().len() + row.weight())?;
+            if row.ones().any(|i| !assignable(terms, gf2.columns()[i].term)) {
+                return Ok(false);
+            }
+        }
+    }
+    work.charge(roots.len())?;
+    let mut stack = roots.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(t) = stack.pop() {
+        if seen.insert(t) {
+            if terms.is_var(t) && !assignable(terms, t) {
+                return Ok(false);
+            }
+            let args = terms.eval_args(t);
+            work.charge(args.len())?;
+            stack.extend_from_slice(args);
+        }
+    }
+    Ok(true)
+}
+
+fn recovery(
+    terms: &Terms,
+    roots: &[Term],
+    modular: &ModBlock,
+    mut bits: Gf2Recovery,
+    work: &mut Work,
+) -> Result<BridgeRecovery, BridgeLimit> {
+    let mut words = Vec::new();
+    let mut reserved = BTreeSet::new();
+    // Full constants first; a partial prefix must not overwrite free high bits.
+    for exchange in &work.exchanges {
+        if let WordFact::Constant { term, value } = &exchange.fact
+            && assignable(terms, *term)
+            && terms.width(*term) == value.width()
+            && reserved.insert(*term)
+        {
+            words.push(WordSubstitution { target: *term, constant: value.clone(), inputs: Vec::new() });
+        }
+    }
+    // Use unit-coefficient input equations with independent, named supports.
+    // Reserve the entire support, not just the target: no later word or bit
+    // substitution can change an input behind the first substitution's back.
+    for (&w, group) in modular.groups() {
+        let system = group.system();
+        for (row, rhs) in system.matrix().iter().zip(system.rhs()) {
+            work.charge((row.len() + 1) * (w as usize).div_ceil(64))?;
+            let support = || group.columns().iter().copied().zip(row).filter(|(_, c)| !c.is_zero());
+            if support().any(|(t, _)| reserved.contains(&t) || !assignable(terms, t) || terms.width(t) != w) {
+                continue;
+            }
+            let Some((target, c)) = support().find(|(_, c)| c.is_one() || c.is_ones()) else { continue };
+            let positive = c.is_one();
+            let mut inputs = Vec::new();
+            for (t, coefficient) in support() {
+                reserved.insert(t);
+                if t != target {
+                    inputs.push((t, if positive { coefficient.neg() } else { coefficient.clone() }));
+                }
+            }
+            words.push(WordSubstitution { target, constant: if positive { rhs.clone() } else { rhs.neg() }, inputs });
+        }
+    }
+    bits.exclude_targets(&reserved);
+    Ok(BridgeRecovery { arena_id: terms.arena_id(), roots: roots.to_vec(), words, bits })
+}
+
+fn run(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
+    for round in 1..=work.options.max_rounds {
+        work.stats.rounds = round;
+        let mut from_mod = Vec::new();
+        let modular = mod_linear::solve_linked(terms, roots, work.options.modular, &work.to_mod, Some(&mut from_mod))
+            .map_err(|e| {
+            work.stats.modular.push(e.work);
+            BridgeLimit::Modular(e.reason)
+        })?;
+        work.stats.modular.push(modular.work);
+        if modular.groups().values().any(|g| matches!(g.factorization().status, ModStatus::Inconsistent { .. })) {
+            let witness = BridgeWitness::Modular(Box::new(modular));
+            if !witness.verify() {
+                return Err(BridgeLimit::Verification);
+            }
+            return Ok((BridgeOutcome::Unsat(witness), None));
+        }
+        let mut proofs = Vec::new();
+        let gf2 =
+            gf2_linear::solve_linked(terms, roots, work.options.gf2, &work.to_gf2, Some(&mut proofs)).map_err(|e| {
+                work.stats.gf2.push(e.work);
+                BridgeLimit::Gf2(e.reason)
+            })?;
+        work.stats.gf2.push(gf2.factorization().work);
+        if matches!(gf2.factorization().status, Gf2Status::Inconsistent { .. }) {
+            let witness = BridgeWitness::Gf2(Box::new(gf2));
+            if !witness.verify() {
+                return Err(BridgeLimit::Verification);
+            }
+            return Ok((BridgeOutcome::Unsat(witness), None));
+        }
+        let previous = work.exchanges.len();
+        for fact in from_mod {
+            work.publish(Direction::ModToGf2, fact)?;
+        }
+        gf2_consequences(terms, &gf2, &proofs, &modular, work)?;
+        if previous == work.exchanges.len() || round == work.options.max_rounds {
+            let covered = closed(terms, roots, &modular, &gf2, work)?;
+            let model = if covered { modular.closed_model(terms).or_else(|| gf2.closed_model(terms)) } else { None };
+            let plan = recovery(terms, roots, &modular, gf2.into_recovery(), work)?;
+            let model = model.or_else(|| covered.then(|| plan.checked_model(terms, Model::default())).flatten());
+            let outcome = model.map_or(BridgeOutcome::Simplified, BridgeOutcome::ClosedSat);
+            return Ok((outcome, Some(plan)));
+        }
+    }
+    Err(BridgeLimit::Rounds)
+}
+
+/// Alternate on one immutable set of roots. At a positive round horizon the
+/// proved facts remain useful even if the fixed point has not been reached.
+/// A hard resource failure returns no partial facts or recovery plan.
+pub fn solve_assertions(terms: &Terms, roots: &[Term], options: BridgeOptions) -> BridgeResult {
+    let mut work = Work {
+        options,
+        stats: BridgeStats::default(),
+        exchanges: Vec::new(),
+        to_mod: Vec::new(),
+        to_gf2: Vec::new(),
+        seen: BTreeSet::new(),
+    };
+    let (outcome, recovery) = run(terms, roots, &mut work).unwrap_or_else(|limit| {
+        work.exchanges.clear();
+        (BridgeOutcome::Fallback(limit), None)
+    });
+    BridgeResult { outcome, stats: work.stats, exchanges: work.exchanges, recovery }
+}
+
+#[cfg(test)]
+mod tests;
