@@ -343,7 +343,7 @@ impl Theory {
         let val = |t: Term| word_value(blaster, assignment, t);
         for &s in &blaster.selects {
             let (array, i) = (terms.arg(s, 0), terms.arg(s, 1));
-            if terms.kind(array) != Kind::Store && terms.kind(array) != Kind::Ite {
+            if !matches!(terms.kind(array), Kind::Store | Kind::Ite | Kind::RomArray { .. } | Kind::ConstArray) {
                 continue;
             }
             let iv = val(i);
@@ -372,6 +372,9 @@ impl Theory {
                     _ => {
                         // A declared, constant or ROM-backed array: its read at `i`.
                         let read = terms.select_unexpanded(cur, i);
+                        if terms.over_limit() {
+                            return;
+                        }
                         let consistent = blaster.is_blasted(read) && val(read) == sv;
                         break (read, consistent);
                     }
@@ -714,10 +717,16 @@ impl Theory {
                         self.stats.row_lemmas += u64::from(self.push(&mut out, lemma, terms));
                     }
                     _ => {
-                        if cur == array && !matches!(terms.kind(array), Kind::Store | Kind::Ite) {
+                        if cur == array
+                            && !matches!(
+                                terms.kind(array),
+                                Kind::Store | Kind::Ite | Kind::RomArray { .. } | Kind::ConstArray
+                            )
+                        {
                             continue;
                         }
                         let read = terms.select_unexpanded(cur, i);
+                        over(terms)?;
                         let premise = terms.and(&premises);
                         let conclusion = terms.eq(s, read);
                         let lemma = terms.implies(premise, conclusion);
@@ -895,5 +904,53 @@ mod tests {
         };
         let (small, large) = (run(2_048), run(16_384));
         assert!(large < small * 24, "{large:?} for 16,384 per family vs {small:?} for 2,048");
+    }
+
+    #[test]
+    fn direct_rom_select_is_refined_and_respects_term_limit() {
+        use crate::blast::CnfSink;
+        use crate::rom::RomTable;
+
+        let mut terms = Terms::new();
+        let base = terms.declare_array("base_rom", 64, 8);
+        let vals = terms.add_rom(RomTable::new(0x1000, vec![0x5a]));
+        let free = terms.add_rom(RomTable::new(0x1000, vec![0x00]));
+        let rom = terms.rom_array(vals, 64, Some((free, base)));
+        let addr = terms.bv_u64(0x1000, 64);
+
+        terms.set_limit(Some(0));
+        let raw_read = terms.select_unexpanded(rom, addr);
+        assert_eq!(terms.kind(raw_read), Kind::Select);
+        let zero = terms.bv_u64(0, 8);
+        let eq_zero = terms.eq(raw_read, zero);
+
+        let mut blaster = Blaster::new(CnfSink::default(), u64::MAX, 0);
+        blaster.blast(&terms, eq_zero).expect("blast direct rom select");
+        assert!(blaster.selects.contains(&raw_read));
+
+        // Under term limit, both read_over_write and saturate fail closed instead of leaving raw_read free.
+        let mut theory_lim = Theory::default();
+        let mut out_lim = Vec::new();
+        theory_lim.read_over_write(&mut terms, &blaster, &[][..], &mut out_lim);
+        assert!(out_lim.is_empty());
+        assert_eq!(theory_lim.stats.row_lemmas, 0);
+        assert!(terms.over_limit());
+        let mut theory_sat_lim = Theory::default();
+        assert!(matches!(theory_sat_lim.saturate(&mut terms, &blaster, 16), Err(Reason::TermLimit)));
+
+        // Once the limit is lifted, both paths emit `raw_read == 0x5a`.
+        terms.set_limit(None);
+        let mut theory = Theory::default();
+        let mut out = Vec::new();
+        theory.read_over_write(&mut terms, &blaster, &[][..], &mut out);
+        let expected = terms.bv_u64(0x5a, 8);
+        let want = terms.eq(raw_read, expected);
+        assert_eq!(out, vec![want]);
+        assert_eq!(theory.stats.row_lemmas, 1);
+
+        let mut theory_sat = Theory::default();
+        let sat_lemmas = theory_sat.saturate(&mut terms, &blaster, 16).expect("saturate direct rom select");
+        assert!(sat_lemmas.contains(&want));
+        assert_eq!(theory_sat.stats.row_lemmas, 1);
     }
 }

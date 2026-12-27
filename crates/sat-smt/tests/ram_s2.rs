@@ -1231,3 +1231,36 @@ fn forward_select_const_array_rejects_mismatched_bv_index_width() {
     let idx16 = t.declare_bv("idx16", 16);
     let _ = array::forward_select(&mut t, ca, idx16, &ForwardConfig::default());
 }
+
+#[test]
+fn masked_rom_select_created_under_term_limit_is_unsat_after_recovery() {
+    let cap0 = ForwardConfig { max_dag_nodes: 0, max_chain_depth: 128, ..ForwardConfig::default() };
+    let mut s = engine_solver();
+    let base = s.declare_array("base_rom_rec", 64, 8);
+    let vals = s.add_rom(RomTable::new(0x1000, vec![0x5a]));
+    let free = s.add_rom(RomTable::new(0x1000, vec![0x00]));
+    let rom = s.rom_array(vals, 64, Some((free, base)));
+    let addr = s.bv_u64(0x1000, 64);
+
+    // Construct the masked ROM read while over the term limit so it stays a raw Kind::Select.
+    s.terms_mut().set_limit(Some(0));
+    let (read, _) = array::forward_select(s.terms_mut(), rom, addr, &cap0);
+    assert_eq!(s.terms().kind(read), Kind::Select);
+    assert_eq!(s.terms().arg(read, 0), rom);
+
+    // Recover by raising the term limit, assert read == 0, and verify both paths prove Unsat.
+    s.config_mut().term_limit = Config::default().term_limit;
+    s.terms_mut().set_limit(None);
+    let zero = s.bv_u64(0, 8);
+    let eq_zero = s.eq(read, zero);
+    s.assert(eq_zero);
+
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)), "solve() must not return Sat or error");
+    let cert = s.certified_cnf(16).expect("certified_cnf succeeds after raising term limit");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+    cdcl.ensure_vars(cert.cnf().num_vars());
+    for cl in cert.cnf().clauses() {
+        cdcl.add_clause(cl);
+    }
+    assert_eq!(cdcl.solve(), sat_types::Status::Unsat, "certified CNF must be Unsat");
+}
