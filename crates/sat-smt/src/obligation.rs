@@ -250,7 +250,6 @@ impl<'a> Simplifier<'a> {
     fn simplify_root(&mut self, terms: &mut Terms, root: Term) -> SimplifiedObligation {
         debug_assert!(terms.sort(root).is_bool());
         if terms.over_limit() {
-            self.telemetry.budget_exits += 1;
             return SimplifiedObligation::Term(root);
         }
         if !self.charge_node() {
@@ -265,7 +264,6 @@ impl<'a> Simplifier<'a> {
         let mut root_entered = false;
         'frames: while let Some(frame) = self.stack.pop() {
             if terms.over_limit() {
-                self.telemetry.budget_exits += 1;
                 return self.fallback_root(root);
             }
             match frame {
@@ -572,7 +570,7 @@ impl<'a> Simplifier<'a> {
     }
 
     fn eval_xor(
-        &self,
+        &mut self,
         terms: &mut Terms,
         orig: Term,
         lhs: Term,
@@ -593,12 +591,16 @@ impl<'a> Simplifier<'a> {
             (SimplifiedObligation::False, SimplifiedObligation::Term(y))
             | (SimplifiedObligation::Term(y), SimplifiedObligation::False) => SimplifiedObligation::Term(y),
             (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) if x == y => SimplifiedObligation::False,
-            (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) if x == lhs && y == rhs => {
-                SimplifiedObligation::Term(orig)
-            }
             (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) => {
-                let rebuilt = terms.xor(x, y);
-                SimplifiedObligation::from_term(terms, rebuilt)
+                match self.classify_bool_eq(terms, x, y) {
+                    ExactEq::Equal => SimplifiedObligation::False,
+                    ExactEq::Different => SimplifiedObligation::True,
+                    ExactEq::Unknown if x == lhs && y == rhs => SimplifiedObligation::Term(orig),
+                    ExactEq::Unknown => {
+                        let rebuilt = terms.xor(x, y);
+                        SimplifiedObligation::from_term(terms, rebuilt)
+                    }
+                }
             }
         }
     }
@@ -648,8 +650,17 @@ pub(crate) fn simplify_obligation(
     budget: &mut ObligationBudget,
     telemetry: &mut ObligationTelemetry,
 ) -> SimplifiedObligation {
+    if terms.over_limit() {
+        telemetry.budget_exits += 1;
+        return SimplifiedObligation::Term(root);
+    }
     let mut simplifier = Simplifier::new(ctx, budget, telemetry);
-    simplifier.simplify_root(terms, root)
+    let res = simplifier.simplify_root(terms, root);
+    if terms.over_limit() {
+        telemetry.budget_exits += 1;
+        return SimplifiedObligation::Term(root);
+    }
+    res
 }
 
 /// Simplifies a conjunction of Boolean roots using one shared memo table and budget.
@@ -661,15 +672,24 @@ pub(crate) fn simplify_obligations(
     budget: &mut ObligationBudget,
     telemetry: &mut ObligationTelemetry,
 ) -> (Vec<Term>, bool) {
+    if roots.is_empty() {
+        return (Vec::new(), false);
+    }
+    if terms.over_limit() {
+        telemetry.budget_exits += 1;
+        return (roots.to_vec(), false);
+    }
     let mut simplifier = Simplifier::new(ctx, budget, telemetry);
     let mut out = Vec::with_capacity(roots.len());
     for (i, &root) in roots.iter().enumerate() {
+        let simplified = simplifier.simplify_root(terms, root);
         if terms.over_limit() {
             telemetry.budget_exits += 1;
-            out.extend_from_slice(&roots[i..]);
-            break;
+            out.push(root);
+            out.extend_from_slice(&roots[i + 1..]);
+            return (out, false);
         }
-        match simplifier.simplify_root(terms, root) {
+        match simplified {
             SimplifiedObligation::True => {}
             SimplifiedObligation::False => {
                 out.push(terms.ff());
@@ -697,14 +717,25 @@ mod tests {
             let right = terms.or2(node, p);
             node = terms.xor(left, right);
         }
+        let distinct_bool_nodes = terms.topological(&[node]).into_iter().filter(|&t| terms.sort(t).is_bool()).count();
         let aff = affine::Anchors::default();
         let gf2 = gf2::Anchors::default();
         let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
-        let mut budget = ObligationBudget { max_nodes: 12, ..ObligationBudget::default() };
+        let mut full_budget = ObligationBudget::default();
+        let mut full_tel = ObligationTelemetry::default();
+        let _ = simplify_obligation(&mut terms, node, ctx, &mut full_budget, &mut full_tel);
+        assert!(
+            full_budget.nodes_used > distinct_bool_nodes,
+            "expected charged visits {} > distinct Bool nodes {}",
+            full_budget.nodes_used,
+            distinct_bool_nodes
+        );
+        // Pick a cap strictly above distinct nodes so this fails if memo hits are free.
+        let mut budget = ObligationBudget { max_nodes: distinct_bool_nodes, ..ObligationBudget::default() };
         let mut tel = ObligationTelemetry::default();
         let res = simplify_obligation(&mut terms, node, ctx, &mut budget, &mut tel);
         assert_eq!(res, SimplifiedObligation::Term(node));
-        assert!(tel.budget_exits >= 1);
+        assert_eq!(tel.budget_exits, 1);
         assert!(budget.nodes_used > budget.max_nodes);
     }
 
@@ -789,5 +820,37 @@ mod tests {
         assert!(!unsat);
         assert_eq!(out, roots);
         assert_eq!(tel.budget_exits, 1, "expected a single budget exit on term limit: {tel:?}");
+    }
+
+    #[test]
+    fn final_rebuild_crossing_term_limit_records_single_budget_exit() {
+        let mut terms = Terms::new();
+        let p = terms.declare_bool("p");
+        let q = terms.declare_bool("q");
+        let x = terms.declare_bv("x", 16);
+        let y = terms.declare_bv("y", 16);
+        let xy_xor = terms.bvxor(x, y);
+        let xy_and = terms.bvand(x, y);
+        let two = terms.bv_u64(2, 16);
+        let two_and = terms.bvmul(two, xy_and);
+        let lhs = terms.bvadd(xy_xor, two_and);
+        let rhs = terms.bvadd(x, y);
+        let eq = terms.eq(lhs, rhs);
+        let neq = terms.not(eq);
+        let root = terms.or(&[p, q, neq]);
+
+        // Set limit exactly at current store size so the final `or(&[p, q])` rebuild
+        // crosses `over_limit()` on the last frame of the only root.
+        terms.set_limit(Some(terms.len()));
+        let aff = affine::Anchors::default();
+        let gf2 = gf2::Anchors::default();
+        let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
+        let mut budget = ObligationBudget::default();
+        let mut tel = ObligationTelemetry::default();
+        let (out, unsat) = simplify_obligations(&mut terms, &[root], ctx, &mut budget, &mut tel);
+        assert!(terms.over_limit(), "expected final rebuild to cross term limit");
+        assert!(!unsat);
+        assert_eq!(out, [root]);
+        assert_eq!(tel.budget_exits, 1, "expected exactly one budget exit: {tel:?}");
     }
 }

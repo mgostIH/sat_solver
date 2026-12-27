@@ -233,6 +233,7 @@ struct TelemetrySnapshot {
     cdcl_ticks: u64,
     exhaustive_points: u128,
     theory: TheoryStats,
+    extensionality_exclusions: u64,
     arith: u64,
 }
 
@@ -288,12 +289,21 @@ struct Context {
     gf2_anchors: gf2::Anchors,
 }
 
+/// Cached active-formula cone counts for a [`Family`]'s immutable assertions.
+struct BaseCone {
+    seen: FxMap<Term, ()>,
+    active_terms: usize,
+    active_selects: usize,
+    active_uapps: usize,
+}
+
 /// Only the assertion prefix survives a check. `lits` may be shorter than
 /// `roots` when word-level reasoning sufficed or a gate limit interrupted it.
 struct Family {
     original: Vec<Term>,
     base: Option<(Prepared, Context)>,
     lits: Vec<Lit>,
+    cone: Option<BaseCone>,
 }
 
 pub struct Solver {
@@ -380,11 +390,14 @@ impl Solver {
     }
 
     fn telemetry_snapshot(&self) -> TelemetrySnapshot {
-        let (gates, cdcl_ticks, theory) = match &self.engine {
-            Some(engine) => {
-                (engine.blaster.gate_count, engine.blaster.sink.solver.stats().work_ticks(), engine.theory.stats)
-            }
-            None => (0, 0, TheoryStats::default()),
+        let (gates, cdcl_ticks, theory, extensionality_exclusions) = match &self.engine {
+            Some(engine) => (
+                engine.blaster.gate_count,
+                engine.blaster.sink.solver.stats().work_ticks(),
+                engine.theory.stats,
+                engine.theory.extensionality_exclusions,
+            ),
+            None => (0, 0, TheoryStats::default(), 0),
         };
         let arith = self
             .stats
@@ -400,13 +413,28 @@ impl Solver {
             cdcl_ticks,
             exhaustive_points: self.stats.exhaustive_points,
             theory,
+            extensionality_exclusions,
             arith,
         }
     }
 
-    fn finalize_telemetry(&mut self, before: TelemetrySnapshot, assumptions: &[Term], family_active: bool) {
+    fn finalize_telemetry(
+        &mut self,
+        before: TelemetrySnapshot,
+        assumptions: &[Term],
+        family_active: bool,
+        preflight_over_limit: bool,
+    ) {
         let after = self.telemetry_snapshot();
-        let (active_terms, active_selects, active_uapps) = count_active(&self.terms, &self.assertions, assumptions);
+        let (active_terms, active_selects, active_uapps) = if preflight_over_limit {
+            (0, 0, 0)
+        } else if let Some(family) = self.family.as_deref_mut() {
+            debug_assert_eq!(family.original.len(), self.assertions.len());
+            let cone = family.cone.get_or_insert_with(|| build_base_cone(&self.terms, &self.assertions));
+            count_probe_delta(&self.terms, cone, assumptions)
+        } else {
+            count_active(&self.terms, &self.assertions, assumptions)
+        };
         let (historical_selects, historical_uapps) = match &self.engine {
             Some(engine) => (engine.blaster.selects.len(), engine.blaster.applies.len()),
             None => (0, 0),
@@ -415,12 +443,14 @@ impl Solver {
             .theory
             .row_lemmas
             .saturating_add(before.theory.congruence_lemmas)
-            .saturating_add(before.theory.extensionality_lemmas);
+            .saturating_add(before.theory.extensionality_lemmas)
+            .saturating_add(before.extensionality_exclusions);
         let array_after = after
             .theory
             .row_lemmas
             .saturating_add(after.theory.congruence_lemmas)
-            .saturating_add(after.theory.extensionality_lemmas);
+            .saturating_add(after.theory.extensionality_lemmas)
+            .saturating_add(after.extensionality_exclusions);
         let exh_delta = after.exhaustive_points.saturating_sub(before.exhaustive_points);
 
         let last = &mut self.last_telemetry;
@@ -530,7 +560,7 @@ impl Solver {
     /// Adding or removing assertions ends the family, as does popping a scope.
     pub fn begin_family(&mut self) {
         self.family.get_or_insert_with(|| {
-            Box::new(Family { original: self.assertions.clone(), base: None, lits: Vec::new() })
+            Box::new(Family { original: self.assertions.clone(), base: None, lits: Vec::new(), cone: None })
         });
     }
 
@@ -553,7 +583,8 @@ impl Solver {
         let mut ob_budget = ObligationBudget::default();
         // The configuration may have changed since the last check.
         self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
-        let result = if self.terms.over_limit() {
+        let preflight_over_limit = self.terms.over_limit();
+        let result = if preflight_over_limit {
             SolveResult::Unknown(Reason::TermLimit)
         } else {
             let result = self.check_within_limit(assumptions, &mut ob_budget);
@@ -561,7 +592,7 @@ impl Solver {
             // no answer stands, whichever phase crossed it.
             if self.terms.over_limit() { SolveResult::Unknown(Reason::TermLimit) } else { result }
         };
-        self.finalize_telemetry(before, assumptions, family_active);
+        self.finalize_telemetry(before, assumptions, family_active, preflight_over_limit);
         result
     }
 
@@ -1669,6 +1700,45 @@ fn simplify_obligation_roots(
     telemetry.gf2_proved = telemetry.gf2_proved.saturating_add(ob_tel.gf2_proved);
     telemetry.gf2_cap_exits = telemetry.gf2_cap_exits.saturating_add(ob_tel.gf2_cap_exits);
     (simplified, unsat)
+}
+
+fn build_base_cone(terms: &Terms, assertions: &[Term]) -> BaseCone {
+    let mut seen: FxMap<Term, ()> = FxMap::default();
+    let mut stack = assertions.to_vec();
+    let (mut active_terms, mut active_selects, mut active_uapps) = (0usize, 0usize, 0usize);
+    while let Some(t) = stack.pop() {
+        if seen.insert(t, ()).is_some() {
+            continue;
+        }
+        active_terms += 1;
+        match terms.kind(t) {
+            Kind::Select => active_selects += 1,
+            Kind::Apply(_) => active_uapps += 1,
+            _ => {}
+        }
+        stack.extend_from_slice(terms.args(t));
+    }
+    BaseCone { seen, active_terms, active_selects, active_uapps }
+}
+
+fn count_probe_delta(terms: &Terms, base: &BaseCone, assumptions: &[Term]) -> (usize, usize, usize) {
+    let mut probe_seen: FxMap<Term, ()> = FxMap::default();
+    let mut stack = assumptions.to_vec();
+    let (mut active_terms, mut active_selects, mut active_uapps) =
+        (base.active_terms, base.active_selects, base.active_uapps);
+    while let Some(t) = stack.pop() {
+        if base.seen.contains_key(&t) || probe_seen.insert(t, ()).is_some() {
+            continue;
+        }
+        active_terms += 1;
+        match terms.kind(t) {
+            Kind::Select => active_selects += 1,
+            Kind::Apply(_) => active_uapps += 1,
+            _ => {}
+        }
+        stack.extend_from_slice(terms.args(t));
+    }
+    (active_terms, active_selects, active_uapps)
 }
 
 fn count_active(terms: &Terms, assertions: &[Term], assumptions: &[Term]) -> (usize, usize, usize) {

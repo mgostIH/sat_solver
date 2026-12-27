@@ -244,6 +244,9 @@ pub(crate) struct Theory {
     pub ackermann_pairs: Vec<(Term, Term)>,
     pub other_lemmas: usize,
     pub stats: TheoryStats,
+    /// Generic-index exclusion lemmas pushed for `CheckTelemetry::refinements_array`
+    /// without altering `TheoryStats`.
+    pub extensionality_exclusions: u64,
     pub rom_group_after: u32,
     pub rom_group_domain: u64,
     /// How many of the blaster's applications the last certified Ackermann join paired:
@@ -492,14 +495,14 @@ impl Theory {
                     for i in outside {
                         let same = terms.eq(u, i);
                         let apart = terms.not(same);
-                        self.push(out, apart, terms);
+                        self.extensionality_exclusions += u64::from(self.push(out, apart, terms));
                     }
                     for &(lo, hi) in &spans {
                         let (lo_t, hi_t) = (terms.bv_u64(lo, index), terms.bv_u64(hi, index));
                         let below = terms.bvult(u, lo_t);
                         let above = terms.bvult(hi_t, u);
                         let outside = terms.or2(below, above);
-                        self.push(out, outside, terms);
+                        self.extensionality_exclusions += u64::from(self.push(out, outside, terms));
                     }
                     for c in spans.iter().flat_map(|&(lo, hi)| lo..=hi) {
                         if terms.over_limit() {

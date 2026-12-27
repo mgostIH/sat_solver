@@ -151,7 +151,10 @@ impl<'a> ModelEvaluator<'a> {
     }
 
     pub fn eval_bv(&mut self, t: Term) -> Option<BvVal> {
-        self.eval(t).as_bv().cloned()
+        match self.eval(t) {
+            Value::Bv(v) => Some(v),
+            Value::Bool(_) | Value::Array(_) => None,
+        }
     }
 
     pub fn eval_many_bool(&mut self, terms: impl IntoIterator<Item = Term>) -> Vec<Option<bool>> {

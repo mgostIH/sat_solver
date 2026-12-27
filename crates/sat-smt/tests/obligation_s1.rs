@@ -972,3 +972,137 @@ fn shared_model_evaluator_parity_and_memo_hits() {
         naive_visits
     );
 }
+
+#[test]
+fn bool_xor_simplified_by_gf2_at_zero_gates() {
+    // 1) Zero-gate solver with exhaustive & prop disabled: `cancels` vanishes so `g`
+    //    stays a 0-gate Sat residual (with 1 CDCL call solely to assign `g = true`;
+    //    before the fix this hit `GateLimit`).
+    let mut s = zero_gate_solver();
+    let g = s.declare_bool("g");
+    let p = s.declare_bool("p");
+    let q = s.declare_bool("q");
+    let qp = s.xor(q, p);
+    let qqp = s.xor(q, qp);
+    let cancels = s.xor(p, qqp);
+    let root = s.or2(g, cancels);
+    s.assert(root);
+
+    let res = s.check_sat();
+    assert_model_satisfies(&s, &res, &[root]);
+    let t = s.last_check_telemetry();
+    assert_eq!(t.fresh_gates, 0, "expected 0 fresh gates, got {t:?}");
+    assert!(t.gf2_proved >= 1, "expected GF(2) to simplify Bool Xor: {t:?}");
+    assert!(t.obligation_rewrites >= 2, "expected rewrites: {t:?}");
+
+    // 2) With `not(g)` or exhaustive enabled (default), CDCL is never called at all.
+    let ng = s.not(g);
+    let unsat = s.check_sat_assuming(&[ng]);
+    assert!(matches!(unsat, SolveResult::Unsat(UnsatCert::SmtUnsat)), "got {unsat:?}");
+    let tu = s.last_check_telemetry();
+    telemetry_assert_zero_gate_unsat(tu);
+    assert!(tu.gf2_proved >= 1, "expected GF(2) proof: {tu:?}");
+
+    let mut s_ex = Solver::with_config(Config { gate_limit: 0, prop_steps: 0, ..Config::default() });
+    let ge = s_ex.declare_bool("g");
+    let pe = s_ex.declare_bool("p");
+    let qe = s_ex.declare_bool("q");
+    let qpe = s_ex.xor(qe, pe);
+    let qqpe = s_ex.xor(qe, qpe);
+    let cancels_e = s_ex.xor(pe, qqpe);
+    let root_e = s_ex.or2(ge, cancels_e);
+    s_ex.assert(root_e);
+    let res_e = s_ex.check_sat();
+    assert_model_satisfies(&s_ex, &res_e, &[root_e]);
+    let te = s_ex.last_check_telemetry();
+    telemetry_assert_zero_gate_unsat(te);
+    assert!(te.gf2_proved >= 1, "expected GF(2) to simplify Bool Xor: {te:?}");
+}
+
+#[test]
+fn cached_family_telemetry_matches_fresh_and_preflight_term_limit_skips_scan() {
+    let mut fam = engine_solver();
+    let x = fam.declare_bv("x", 16);
+    let arr = fam.declare_array("arr", 9, 8);
+    let idx = fam.extract(x, 8, 0);
+    let sel = fam.select(arr, idx);
+    let lim = fam.bv_u64(0x100, 16);
+    let base = fam.bvult(x, lim);
+    let zero8 = fam.bv_zero(8);
+    let sel_eq = fam.eq(sel, zero8);
+    let sel_nz = fam.not(sel_eq);
+    fam.assert(base);
+    fam.assert(sel_nz);
+    fam.begin_family();
+
+    let ff = fam.ff();
+    let _ = fam.check_sat_assuming(&[ff]);
+    let ft_ff = fam.last_check_telemetry().clone();
+
+    let mut fresh = engine_solver();
+    let fx = fresh.declare_bv("x", 16);
+    let farr = fresh.declare_array("arr", 9, 8);
+    let fidx = fresh.extract(fx, 8, 0);
+    let fsel = fresh.select(farr, fidx);
+    let flim = fresh.bv_u64(0x100, 16);
+    let fbase = fresh.bvult(fx, flim);
+    let fzero8 = fresh.bv_zero(8);
+    let fsel_eq = fresh.eq(fsel, fzero8);
+    let fsel_nz = fresh.not(fsel_eq);
+    fresh.assert(fbase);
+    fresh.assert(fsel_nz);
+    let fff = fresh.ff();
+    let _ = fresh.check_sat_assuming(&[fff]);
+    let rt_ff = fresh.last_check_telemetry().clone();
+
+    assert_eq!(ft_ff.active_terms, rt_ff.active_terms);
+    assert_eq!(ft_ff.active_selects, rt_ff.active_selects);
+    assert_eq!(ft_ff.active_uapps, rt_ff.active_uapps);
+
+    // Cached family check with a distinct probe term matches fresh counts.
+    let extra = fam.declare_bool("extra");
+    let fextra = fresh.declare_bool("extra");
+    let _ = fam.check_sat_assuming(&[extra]);
+    let _ = fresh.check_sat_assuming(&[fextra]);
+    assert_eq!(fam.last_check_telemetry().active_terms, fresh.last_check_telemetry().active_terms);
+    assert_eq!(fam.last_check_telemetry().active_selects, fresh.last_check_telemetry().active_selects);
+    assert_eq!(fam.last_check_telemetry().active_uapps, fresh.last_check_telemetry().active_uapps);
+
+    // Preflight TermLimit skips full DAG scan and reports active_* == 0.
+    fam.config_mut().term_limit = 0;
+    let over = fam.check_sat_assuming(&[extra]);
+    assert!(matches!(over, SolveResult::Unknown(Reason::TermLimit)));
+    let over_t = fam.last_check_telemetry();
+    assert_eq!(over_t.active_terms, 0);
+    assert_eq!(over_t.active_selects, 0);
+    assert_eq!(over_t.active_uapps, 0);
+    assert!(over_t.historical_terms > 0);
+}
+
+#[test]
+fn generic_index_exclusions_counted_in_refinements_array() {
+    let mut s = engine_solver();
+    let a = s.declare_array("a", 9, 8);
+    let b = s.declare_array("b", 9, 8);
+    let i = s.declare_bv("i", 9);
+    let v = s.declare_bv("v", 8);
+    let w = s.bv_u64(0x5a, 8);
+    let a1 = s.store(a, i, v);
+    let b1 = s.store(b, i, w);
+    let eq_ab = s.eq(a1, b1);
+    let eq_vw = s.eq(v, w);
+    let neq_vw = s.not(eq_vw);
+    let bad = s.and2(eq_ab, neq_vw);
+    s.assert(bad);
+
+    let res = s.check_sat();
+    assert!(matches!(res, SolveResult::Unsat(_)), "got {res:?}");
+    let t = s.last_check_telemetry();
+    let base_array_lemmas =
+        s.stats().theory.row_lemmas + s.stats().theory.congruence_lemmas + s.stats().theory.extensionality_lemmas;
+    assert!(
+        t.refinements_array > base_array_lemmas,
+        "expected generic-index exclusions counted in refinements_array: {} vs {base_array_lemmas}",
+        t.refinements_array
+    );
+}
