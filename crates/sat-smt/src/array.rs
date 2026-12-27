@@ -1,0 +1,693 @@
+//! Bounded memoized selected-byte forwarding and exact finite-support
+//! visible-memory-difference construction.
+//!
+//! Soundness invariants:
+//! - Forwarding only simplifies a store read when [`address::classify_address_pair`]
+//!   proves `Same` or `Different`; every `MayAlias` emits a shared `ite(pred, v, rest)`
+//!   using a canonicalized modular equality predicate, and hitting any depth, DAG, or
+//!   term limit falls back cleanly to `terms.select(cur, index)` (lazy array theory).
+//! - Finite-support difference fires only when `a` and `b` share a proven common
+//!   post-dominating tail array `T`, every path from `a` and `b` to `T` consists solely
+//!   of `Store` nodes (and `Ite` nodes when `allow_guarded_stores` is enabled), and the
+//!   exact deduplicated write support `W` fits within `max_support`.
+//! - Any violation of those preconditions returns [`RamDiffOutcome::Fallback`] with an
+//!   explicit [`RamDiffFallback`] reason so callers fall back without ever dropping an
+//!   index.
+//! - All iteration uses `BTreeMap` / `BTreeSet` / `Vec` for deterministic output.
+
+use crate::address::{self, AddressRelation, AliasStats, CanonicalEqKey};
+use crate::term::{Kind, Sort, Term, Terms};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Hard cap on nodes processed by the `Ite`-aware post-dominator pass.
+const MAX_POSTDOM_NODES: usize = 512;
+
+/// Bounds for memoized store forwarding and finite-support visible-RAM differencing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardConfig {
+    /// Maximum `Store` / `Ite` nodes walked per side during tail search or forwarding.
+    pub max_chain_depth: usize,
+    /// Maximum new forwarding `ite` nodes created within one [`ForwardContext`].
+    pub max_dag_nodes: usize,
+    /// Maximum deduplicated candidate write indices `|W|` allowed in finite-support diff.
+    pub max_support: usize,
+    /// Whether `Ite` nodes over arrays are allowed above the common tail.
+    pub allow_guarded_stores: bool,
+}
+
+impl Default for ForwardConfig {
+    fn default() -> ForwardConfig {
+        ForwardConfig { max_chain_depth: 128, max_dag_nodes: 512, max_support: 256, allow_guarded_stores: true }
+    }
+}
+
+/// Explicit reason why finite-support visible-RAM differencing declined.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RamDiffFallback {
+    /// No single common tail array exists for both sides.
+    UnrelatedBases,
+    /// Encountered an array operator outside `Store` (and `Ite` when enabled), such as `Apply`.
+    NonStoreNode,
+    /// Encountered an `Ite` array above the tail while `allow_guarded_stores` was `false`.
+    GuardedArray,
+    /// Store / `Ite` traversal exceeded `max_chain_depth` (or the post-dominator cap).
+    DepthLimit,
+    /// Deduplicated write support `|W|` exceeded `max_support`.
+    SupportLimit,
+    /// Term store exceeded its configured term limit.
+    TermLimit,
+}
+
+/// Deterministic telemetry for forwarding and finite-support visible-RAM differencing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RamDiffStats {
+    /// Number of calls where finite-support differencing succeeded.
+    pub finite_diff_fired: u64,
+    /// Number of calls that declined and fell back.
+    pub fallback_count: u64,
+    /// Most recent fallback reason, if the latest call declined.
+    pub last_fallback: Option<RamDiffFallback>,
+    /// Deduplicated support size `|W|` from the latest finite-support build (or before cap hit).
+    pub support_size: usize,
+    /// Sum of deduplicated support sizes across finite-support builds.
+    pub total_support_indices: u64,
+    /// Address-pair alias classification counts.
+    pub alias: AliasStats,
+    /// Canonical alias predicates reused from cache across neighboring accesses.
+    pub alias_pred_reused: u64,
+    /// Forwarding memo hits on `(array, index)`.
+    pub forward_memo_hits: u64,
+    /// Forwarding `ite` nodes emitted (bounded by `max_dag_nodes` per context).
+    pub forward_nodes: u64,
+    /// Times forwarding fell back cleanly to `terms.select(cur, index)`.
+    pub forward_fallbacks: u64,
+}
+
+impl RamDiffStats {
+    pub fn accumulate(&mut self, other: &RamDiffStats) {
+        self.finite_diff_fired = self.finite_diff_fired.saturating_add(other.finite_diff_fired);
+        self.fallback_count = self.fallback_count.saturating_add(other.fallback_count);
+        self.last_fallback = other.last_fallback;
+        self.support_size = other.support_size;
+        self.total_support_indices = self.total_support_indices.saturating_add(other.total_support_indices);
+        self.alias.accumulate(&other.alias);
+        self.alias_pred_reused = self.alias_pred_reused.saturating_add(other.alias_pred_reused);
+        self.forward_memo_hits = self.forward_memo_hits.saturating_add(other.forward_memo_hits);
+        self.forward_nodes = self.forward_nodes.saturating_add(other.forward_nodes);
+        self.forward_fallbacks = self.forward_fallbacks.saturating_add(other.forward_fallbacks);
+    }
+}
+
+/// Result of attempting an exact finite-support visible-memory difference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RamDiffOutcome {
+    /// Exact formula `OR_{i in W} (visible(i) && A[i] != B[i])`.
+    Finite { diff: Term, stats: RamDiffStats },
+    /// Declined cleanly; caller must fall back to a witness or extensional encoding.
+    Fallback { reason: RamDiffFallback, stats: RamDiffStats },
+}
+
+enum ForwardFrame {
+    Enter { arr: Term, depth: usize },
+    StoreWrap { arr: Term, cond: Term, value: Term, base: Term },
+    IteWrap { arr: Term, cond: Term, then_arr: Term, else_arr: Term },
+}
+
+/// Shared memoization state for selected-byte forwarding and alias-predicate reuse.
+pub struct ForwardContext {
+    config: ForwardConfig,
+    memo: BTreeMap<(Term, Term), Term>,
+    aliases: BTreeMap<CanonicalEqKey, Term>,
+    forward_nodes_used: usize,
+    stats: RamDiffStats,
+}
+
+impl ForwardContext {
+    pub fn new(config: ForwardConfig) -> ForwardContext {
+        ForwardContext {
+            config,
+            memo: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            forward_nodes_used: 0,
+            stats: RamDiffStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> &RamDiffStats {
+        &self.stats
+    }
+
+    pub fn into_stats(self) -> RamDiffStats {
+        self.stats
+    }
+
+    /// Reads `array[index]` using bounded memoized forwarding over `Store` and `Ite`.
+    pub fn select(&mut self, terms: &mut Terms, array: Term, index: Term) -> Term {
+        self.select_with_stop(terms, array, index, None)
+    }
+
+    /// Like [`ForwardContext::select`], stopping at `stop` via `terms.select(stop, index)`.
+    pub fn select_with_stop(&mut self, terms: &mut Terms, array: Term, index: Term, stop: Option<Term>) -> Term {
+        debug_assert!(terms.sort(array).is_array());
+        if let Some(&cached) = self.memo.get(&(array, index)) {
+            self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
+            return cached;
+        }
+        let mut stack = vec![ForwardFrame::Enter { arr: array, depth: 0 }];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                ForwardFrame::Enter { arr, depth } => {
+                    if self.memo.contains_key(&(arr, index)) {
+                        self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
+                        continue;
+                    }
+                    if stop == Some(arr) {
+                        let leaf = terms.select(arr, index);
+                        self.memo.insert((arr, index), leaf);
+                        continue;
+                    }
+                    if terms.over_limit() || depth >= self.config.max_chain_depth {
+                        self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
+                        let leaf = terms.select(arr, index);
+                        self.memo.insert((arr, index), leaf);
+                        continue;
+                    }
+                    match terms.kind(arr) {
+                        Kind::ConstArray => {
+                            let val = terms.arg(arr, 0);
+                            self.memo.insert((arr, index), val);
+                        }
+                        Kind::Store => {
+                            let (base, j, val) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
+                            let rel = address::classify_address_pair(terms, index, j);
+                            match rel {
+                                AddressRelation::Same => {
+                                    self.stats.alias.record(rel);
+                                    self.memo.insert((arr, index), val);
+                                }
+                                AddressRelation::Different => {
+                                    self.stats.alias.record(rel);
+                                    if let Some(&base_val) = self.memo.get(&(base, index)) {
+                                        self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
+                                        self.memo.insert((arr, index), base_val);
+                                    } else {
+                                        stack.push(ForwardFrame::StoreWrap { arr, cond: terms.ff(), value: val, base });
+                                        stack.push(ForwardFrame::Enter { arr: base, depth: depth + 1 });
+                                    }
+                                }
+                                AddressRelation::MayAlias => {
+                                    if self.forward_nodes_used >= self.config.max_dag_nodes {
+                                        self.stats.alias.record(rel);
+                                        self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
+                                        let leaf = terms.select(arr, index);
+                                        self.memo.insert((arr, index), leaf);
+                                        continue;
+                                    }
+                                    let cond = address::canonical_eq_with_cache(
+                                        terms,
+                                        index,
+                                        j,
+                                        &mut self.aliases,
+                                        &mut self.stats.alias,
+                                        &mut self.stats.alias_pred_reused,
+                                    );
+                                    self.forward_nodes_used += 1;
+                                    self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
+                                    stack.push(ForwardFrame::StoreWrap { arr, cond, value: val, base });
+                                    stack.push(ForwardFrame::Enter { arr: base, depth: depth + 1 });
+                                }
+                            }
+                        }
+                        Kind::Ite if self.config.allow_guarded_stores => {
+                            if self.forward_nodes_used >= self.config.max_dag_nodes {
+                                self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
+                                let leaf = terms.select(arr, index);
+                                self.memo.insert((arr, index), leaf);
+                                continue;
+                            }
+                            let (cond, then_arr, else_arr) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
+                            self.forward_nodes_used += 1;
+                            self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
+                            stack.push(ForwardFrame::IteWrap { arr, cond, then_arr, else_arr });
+                            stack.push(ForwardFrame::Enter { arr: else_arr, depth: depth + 1 });
+                            stack.push(ForwardFrame::Enter { arr: then_arr, depth: depth + 1 });
+                        }
+                        _ => {
+                            let leaf = terms.select(arr, index);
+                            self.memo.insert((arr, index), leaf);
+                        }
+                    }
+                }
+                ForwardFrame::StoreWrap { arr, cond, value, base } => {
+                    let base_val = self.memo[&(base, index)];
+                    let res = if terms.bool_value(cond) == Some(false) {
+                        base_val
+                    } else if terms.over_limit() {
+                        self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
+                        terms.select(arr, index)
+                    } else {
+                        terms.ite(cond, value, base_val)
+                    };
+                    self.memo.insert((arr, index), res);
+                }
+                ForwardFrame::IteWrap { arr, cond, then_arr, else_arr } => {
+                    let tv = self.memo[&(then_arr, index)];
+                    let ev = self.memo[&(else_arr, index)];
+                    let res = if tv == ev {
+                        tv
+                    } else if terms.over_limit() {
+                        self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
+                        terms.select(arr, index)
+                    } else {
+                        terms.ite(cond, tv, ev)
+                    };
+                    self.memo.insert((arr, index), res);
+                }
+            }
+        }
+        self.memo[&(array, index)]
+    }
+}
+
+/// Convenience helper for one-shot bounded forwarding over `array[index]`.
+pub fn forward_select(terms: &mut Terms, array: Term, index: Term, config: &ForwardConfig) -> (Term, RamDiffStats) {
+    let mut ctx = ForwardContext::new(config.clone());
+    let value = ctx.select(terms, array, index);
+    (value, ctx.into_stats())
+}
+
+fn is_transparent_leaf(kind: Kind) -> bool {
+    matches!(kind, Kind::Var(_) | Kind::ConstArray | Kind::RomArray { .. })
+}
+
+/// Linear `Store`-only common-tail lookup. Returns `Ok(Some(tail))` when found without
+/// traversing any `Ite` node, `Ok(None)` when no linear common tail exists, or `Err` on
+/// depth-limit exhaustion.
+fn find_linear_tail(
+    terms: &Terms,
+    a: Term,
+    b: Term,
+    max_depth: usize,
+) -> Result<(Option<Term>, bool, bool), RamDiffFallback> {
+    let mut anc_a = BTreeSet::new();
+    let mut saw_ite = false;
+    let mut saw_non_store = false;
+    let mut cur = a;
+    for step in 0..=max_depth {
+        anc_a.insert(cur);
+        match terms.kind(cur) {
+            Kind::Store => {
+                if step == max_depth {
+                    return Err(RamDiffFallback::DepthLimit);
+                }
+                cur = terms.arg(cur, 0);
+            }
+            Kind::Ite => {
+                saw_ite = true;
+                break;
+            }
+            kind => {
+                if !is_transparent_leaf(kind) {
+                    saw_non_store = true;
+                }
+                break;
+            }
+        }
+    }
+    let mut cur = b;
+    for step in 0..=max_depth {
+        if anc_a.contains(&cur) {
+            return Ok((Some(cur), saw_ite, saw_non_store));
+        }
+        match terms.kind(cur) {
+            Kind::Store => {
+                if step == max_depth {
+                    return Err(RamDiffFallback::DepthLimit);
+                }
+                cur = terms.arg(cur, 0);
+            }
+            Kind::Ite => {
+                saw_ite = true;
+                break;
+            }
+            kind => {
+                if !is_transparent_leaf(kind) {
+                    saw_non_store = true;
+                }
+                break;
+            }
+        }
+    }
+    Ok((None, saw_ite, saw_non_store))
+}
+
+/// Exact nearest common post-dominator across `Store` and `Ite` array DAGs.
+///
+/// For any node `u`:
+/// - `Store(base, _, _)`: `must_hit(u) = {u} U must_hit(base)`
+/// - `Ite(_, t, e)`: `must_hit(u) = {u} U (must_hit(t) ∩ must_hit(e))`
+/// - any other leaf `l`: `must_hit(l) = {l}`
+///
+/// Every valid common tail lies in `must_hit(a) ∩ must_hit(b)`. Because `Terms` is
+/// hash-consed with child IDs strictly less than parent IDs, the largest `Term` in the
+/// intersection is the unique nearest common tail.
+fn find_common_tail(terms: &Terms, a: Term, b: Term, config: &ForwardConfig) -> Result<Term, RamDiffFallback> {
+    let (linear, saw_ite, saw_non_store) = find_linear_tail(terms, a, b, config.max_chain_depth)?;
+    if let Some(tail) = linear {
+        return Ok(tail);
+    }
+    if saw_ite && !config.allow_guarded_stores {
+        return Err(RamDiffFallback::GuardedArray);
+    }
+    if !saw_ite {
+        return Err(if saw_non_store { RamDiffFallback::NonStoreNode } else { RamDiffFallback::UnrelatedBases });
+    }
+    let cap = config.max_chain_depth.min(MAX_POSTDOM_NODES);
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::new();
+    let mut stack = vec![(a, false), (b, false)];
+    let mut unknown_leaf = false;
+    while let Some((t, ready)) = stack.pop() {
+        if ready {
+            order.push(t);
+            continue;
+        }
+        if !visited.insert(t) {
+            continue;
+        }
+        if visited.len() > cap {
+            return Err(RamDiffFallback::DepthLimit);
+        }
+        stack.push((t, true));
+        match terms.kind(t) {
+            Kind::Store => {
+                stack.push((terms.arg(t, 0), false));
+            }
+            Kind::Ite => {
+                stack.push((terms.arg(t, 2), false));
+                stack.push((terms.arg(t, 1), false));
+            }
+            kind => {
+                if !is_transparent_leaf(kind) {
+                    unknown_leaf = true;
+                }
+            }
+        }
+    }
+    let mut must_hit: BTreeMap<Term, BTreeSet<Term>> = BTreeMap::new();
+    for t in order {
+        let mut set = match terms.kind(t) {
+            Kind::Store => must_hit[&terms.arg(t, 0)].clone(),
+            Kind::Ite => {
+                let left = &must_hit[&terms.arg(t, 1)];
+                let right = &must_hit[&terms.arg(t, 2)];
+                left.intersection(right).copied().collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        set.insert(t);
+        must_hit.insert(t, set);
+    }
+    let common = must_hit[&a].intersection(&must_hit[&b]).last().copied();
+    common.ok_or(if unknown_leaf { RamDiffFallback::NonStoreNode } else { RamDiffFallback::UnrelatedBases })
+}
+
+struct SupportCollector<'a> {
+    tail: Term,
+    config: &'a ForwardConfig,
+    seen_nodes: BTreeSet<Term>,
+    seen_raw_indices: BTreeSet<Term>,
+    support: Vec<Term>,
+    alias_stats: AliasStats,
+}
+
+impl<'a> SupportCollector<'a> {
+    fn new(tail: Term, config: &'a ForwardConfig) -> SupportCollector<'a> {
+        SupportCollector {
+            tail,
+            config,
+            seen_nodes: BTreeSet::new(),
+            seen_raw_indices: BTreeSet::new(),
+            support: Vec::new(),
+            alias_stats: AliasStats::default(),
+        }
+    }
+
+    /// Collects every `Store` index along all paths from `root` down to `tail`.
+    fn visit(&mut self, terms: &Terms, root: Term) -> Result<(), RamDiffFallback> {
+        let mut stack = vec![root];
+        while let Some(t) = stack.pop() {
+            if t == self.tail || !self.seen_nodes.insert(t) {
+                continue;
+            }
+            if self.seen_nodes.len() > self.config.max_chain_depth.saturating_mul(2) {
+                return Err(RamDiffFallback::DepthLimit);
+            }
+            match terms.kind(t) {
+                Kind::Store => {
+                    let (base, idx) = (terms.arg(t, 0), terms.arg(t, 1));
+                    if self.seen_raw_indices.insert(idx) {
+                        let mut duplicate = false;
+                        for &kept in &self.support {
+                            if address::classify_address_pair(terms, idx, kept) == AddressRelation::Same {
+                                self.alias_stats.record(AddressRelation::Same);
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                        if !duplicate {
+                            if self.support.len() >= self.config.max_support {
+                                return Err(RamDiffFallback::SupportLimit);
+                            }
+                            self.support.push(idx);
+                        }
+                    }
+                    stack.push(base);
+                }
+                Kind::Ite if self.config.allow_guarded_stores => {
+                    stack.push(terms.arg(t, 2));
+                    stack.push(terms.arg(t, 1));
+                }
+                Kind::Ite => return Err(RamDiffFallback::GuardedArray),
+                _ => return Err(RamDiffFallback::NonStoreNode),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fallback_outcome(reason: RamDiffFallback, mut stats: RamDiffStats) -> RamDiffOutcome {
+    stats.fallback_count = stats.fallback_count.saturating_add(1);
+    stats.last_fallback = Some(reason);
+    RamDiffOutcome::Fallback { reason, stats }
+}
+
+/// Builds an exact finite-support visible-memory-difference predicate with default bounds.
+pub fn visible_ram_diff(
+    terms: &mut Terms,
+    a: Term,
+    b: Term,
+    visible: impl FnMut(&mut Terms, Term) -> Term,
+) -> RamDiffOutcome {
+    visible_ram_diff_with_config(terms, a, b, &ForwardConfig::default(), visible)
+}
+
+/// Builds `OR_{i in W} (visible(i) && A[i] != B[i])` when `a` and `b` share a strict
+/// common tail with exact finite write support `W`, falling back cleanly otherwise.
+pub fn visible_ram_diff_with_config(
+    terms: &mut Terms,
+    a: Term,
+    b: Term,
+    config: &ForwardConfig,
+    mut visible: impl FnMut(&mut Terms, Term) -> Term,
+) -> RamDiffOutcome {
+    let sort = terms.sort(a);
+    assert!(matches!(sort, Sort::Array { .. }), "expected an array term, got {sort:?}");
+    assert_eq!(terms.sort(b), sort, "array sorts differ");
+    let mut stats = RamDiffStats::default();
+    if terms.over_limit() {
+        return fallback_outcome(RamDiffFallback::TermLimit, stats);
+    }
+    if a == b {
+        stats.finite_diff_fired = 1;
+        stats.support_size = 0;
+        return RamDiffOutcome::Finite { diff: terms.ff(), stats };
+    }
+    let tail = match find_common_tail(terms, a, b, config) {
+        Ok(tail) => tail,
+        Err(reason) => return fallback_outcome(reason, stats),
+    };
+    let mut collector = SupportCollector::new(tail, config);
+    for root in [a, b] {
+        if let Err(reason) = collector.visit(terms, root) {
+            stats.support_size = collector.support.len();
+            stats.alias.accumulate(&collector.alias_stats);
+            return fallback_outcome(reason, stats);
+        }
+    }
+    let support = collector.support;
+    stats.support_size = support.len();
+    stats.alias.accumulate(&collector.alias_stats);
+    let mut ctx = ForwardContext::new(config.clone());
+    ctx.stats.alias.accumulate(&stats.alias);
+    ctx.stats.support_size = support.len();
+    let mut disjuncts = Vec::with_capacity(support.len());
+    for i in support {
+        if terms.over_limit() {
+            return fallback_outcome(RamDiffFallback::TermLimit, ctx.into_stats());
+        }
+        let va = ctx.select_with_stop(terms, a, i, Some(tail));
+        if terms.over_limit() {
+            return fallback_outcome(RamDiffFallback::TermLimit, ctx.into_stats());
+        }
+        let vb = ctx.select_with_stop(terms, b, i, Some(tail));
+        if terms.over_limit() {
+            return fallback_outcome(RamDiffFallback::TermLimit, ctx.into_stats());
+        }
+        if va == vb {
+            continue;
+        }
+        let eq = terms.eq(va, vb);
+        if terms.bool_value(eq) == Some(true) {
+            continue;
+        }
+        let neq = terms.not(eq);
+        let vis = visible(terms, i);
+        if terms.over_limit() {
+            return fallback_outcome(RamDiffFallback::TermLimit, ctx.into_stats());
+        }
+        assert!(terms.sort(vis).is_bool(), "visibility predicate must return Bool");
+        let diff_at_i = terms.and2(vis, neq);
+        if terms.bool_value(diff_at_i) == Some(true) {
+            ctx.stats.finite_diff_fired = 1;
+            ctx.stats.total_support_indices = ctx.stats.support_size as u64;
+            return RamDiffOutcome::Finite { diff: terms.tt(), stats: ctx.into_stats() };
+        }
+        if terms.bool_value(diff_at_i) != Some(false) {
+            disjuncts.push(diff_at_i);
+        }
+    }
+    let diff = terms.or(&disjuncts);
+    if terms.over_limit() {
+        return fallback_outcome(RamDiffFallback::TermLimit, ctx.into_stats());
+    }
+    ctx.stats.finite_diff_fired = 1;
+    ctx.stats.total_support_indices = ctx.stats.support_size as u64;
+    RamDiffOutcome::Finite { diff, stats: ctx.into_stats() }
+}
+
+/// Like [`visible_ram_diff_with_config`], falling back to the legacy witness encoding
+/// `visible(k) && a[k] != b[k]` on decline.
+pub fn visible_ram_diff_or_witness(
+    terms: &mut Terms,
+    a: Term,
+    b: Term,
+    witness_name: &str,
+    config: &ForwardConfig,
+    mut visible: impl FnMut(&mut Terms, Term) -> Term,
+) -> (Term, RamDiffStats) {
+    let Sort::Array { index, .. } = terms.sort(a) else {
+        panic!("expected an array term, got {:?}", terms.sort(a));
+    };
+    match visible_ram_diff_with_config(terms, a, b, config, &mut visible) {
+        RamDiffOutcome::Finite { diff, stats } => (diff, stats),
+        RamDiffOutcome::Fallback { stats, .. } => {
+            if a == b {
+                return (terms.ff(), stats);
+            }
+            let k = terms.declare_bv(witness_name, index);
+            let va = terms.select(a, k);
+            let vb = terms.select(b, k);
+            let eq = terms.eq(va, vb);
+            let neq = terms.not(eq);
+            let vis = visible(terms, k);
+            assert!(terms.sort(vis).is_bool(), "visibility predicate must return Bool");
+            (terms.and2(vis, neq), stats)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_tail_handles_linear_guarded_and_unrelated_arrays() {
+        let mut t = Terms::new();
+        let m1 = t.declare_array("m1", 64, 8);
+        let m2 = t.declare_array("m2", 64, 8);
+        let p = t.declare_bv("p", 64);
+        let q = t.declare_bv("q", 64);
+        let r = t.declare_bv("r", 64);
+        let v1 = t.bv_u64(1, 8);
+        let v2 = t.bv_u64(2, 8);
+        let v3 = t.bv_u64(3, 8);
+        let g = t.declare_bool("g");
+        let h = t.declare_bool("h");
+        let cfg = ForwardConfig::default();
+
+        // Shared non-base store tail.
+        let base = t.store(m1, p, v1);
+        let a = t.store(base, q, v2);
+        let b = t.store(base, r, v3);
+        assert_eq!(find_common_tail(&t, a, b, &cfg), Ok(base));
+
+        // Guarded store over common tail.
+        let s_p = t.store(m1, p, v1);
+        let ga = t.ite(g, s_p, m1);
+        let gb = t.store(m1, q, v2);
+        assert_eq!(find_common_tail(&t, ga, gb, &cfg), Ok(m1));
+        let no_guard = ForwardConfig { allow_guarded_stores: false, ..cfg.clone() };
+        assert_eq!(find_common_tail(&t, ga, gb, &no_guard), Err(RamDiffFallback::GuardedArray));
+
+        // Guarded store over a shared nested ite tail (even with two bases below the tail).
+        let shared_ite = t.ite(h, m1, m2);
+        let s_shared = t.store(shared_ite, p, v1);
+        let sa = t.ite(g, s_shared, shared_ite);
+        let sb = t.store(shared_ite, q, v2);
+        assert_eq!(find_common_tail(&t, sa, sb, &cfg), Ok(shared_ite));
+
+        // Guarded mixed bases must decline.
+        let bad_a = t.ite(g, s_p, m2);
+        assert_eq!(find_common_tail(&t, bad_a, gb, &cfg), Err(RamDiffFallback::UnrelatedBases));
+
+        // Distinct ite trees over same leaves must decline.
+        let i1 = t.ite(g, m1, m2);
+        let i2 = t.ite(h, m1, m2);
+        assert_eq!(find_common_tail(&t, i1, i2, &cfg), Err(RamDiffFallback::UnrelatedBases));
+
+        // Nested common node on one branch only must fall back to the true post-dominator `m1`.
+        let s_q = t.store(m1, q, v2);
+        let branch_a = t.ite(g, base, s_q);
+        assert_eq!(find_common_tail(&t, branch_a, base, &cfg), Ok(m1));
+        assert_eq!(find_common_tail(&t, base, branch_a, &cfg), Ok(m1));
+
+        // Unrelated bases.
+        let u1 = t.store(m1, p, v1);
+        let u2 = t.store(m2, p, v1);
+        assert_eq!(find_common_tail(&t, u1, u2, &cfg), Err(RamDiffFallback::UnrelatedBases));
+    }
+
+    #[test]
+    fn forward_select_reuses_memo_and_falls_back_cleanly() {
+        let mut t = Terms::new();
+        let m = t.declare_array("m", 64, 8);
+        let p = t.declare_bv("p", 64);
+        let q = t.declare_bv("q", 64);
+        let v1 = t.bv_u64(0x11, 8);
+        let v2 = t.bv_u64(0x22, 8);
+        let s1 = t.store(m, p, v1);
+        let s2 = t.store(s1, q, v2);
+        let mut ctx = ForwardContext::new(ForwardConfig::default());
+        let r1 = ctx.select(&mut t, s2, p);
+        let r2 = ctx.select(&mut t, s2, p);
+        assert_eq!(r1, r2);
+        assert_eq!(ctx.stats().forward_memo_hits, 1);
+        assert_eq!(ctx.stats().forward_nodes, 1);
+
+        let capped = ForwardConfig { max_dag_nodes: 0, ..ForwardConfig::default() };
+        let (r_cap, cap_stats) = forward_select(&mut t, s2, p, &capped);
+        assert_eq!(t.kind(r_cap), Kind::Select);
+        assert_eq!(cap_stats.forward_fallbacks, 1);
+    }
+}

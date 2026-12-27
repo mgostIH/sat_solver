@@ -12,6 +12,7 @@
 //!   Exhausting the propagation probe only falls through to bit-blasting.
 
 use crate::affine::Anchors;
+use crate::array::{self, ForwardConfig, RamDiffOutcome, RamDiffStats};
 use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
@@ -71,6 +72,9 @@ pub struct Config {
     /// `u32::MAX` disables it. The default equals `lazy_division_width`'s, so the
     /// product of a Euclidean fact is never an eager multiplier.
     pub lazy_mul_width: u32,
+    /// Demand-slice narrow `extract(hi, lo, shift(src, sh))` cones in the bit-blaster
+    /// instead of blasting the entire barrel shifter.
+    pub slice_shifts: bool,
     /// Configuration of the CDCL core.
     pub cdcl: sat_cdcl::Config,
 }
@@ -90,6 +94,7 @@ impl Default for Config {
             eliminate_unconstrained: true,
             lazy_division_width: 8,
             lazy_mul_width: 8,
+            slice_shifts: true,
             cdcl: sat_cdcl::Config::default(),
         }
     }
@@ -188,6 +193,8 @@ pub struct Stats {
     pub mul_congruence_lemmas: u64,
     /// Euclidean uniqueness lemmas added from quotient/remainder identities.
     pub euclid_lemmas: u64,
+    /// Narrow extracted shifts encoded via demand-sliced mux cones.
+    pub sliced_shifts: u64,
     pub theory: TheoryStats,
 }
 
@@ -317,6 +324,8 @@ pub struct Solver {
     stats: Stats,
     last_telemetry: CheckTelemetry,
     cumulative_telemetry: CheckTelemetry,
+    last_ram_diff: RamDiffStats,
+    cumulative_ram_diff: RamDiffStats,
 }
 
 impl Default for Solver {
@@ -358,6 +367,8 @@ impl Solver {
             stats: Stats::default(),
             last_telemetry: CheckTelemetry::default(),
             cumulative_telemetry: CheckTelemetry::default(),
+            last_ram_diff: RamDiffStats::default(),
+            cumulative_ram_diff: RamDiffStats::default(),
         }
     }
 
@@ -387,6 +398,61 @@ impl Solver {
 
     pub fn telemetry(&self) -> &CheckTelemetry {
         &self.cumulative_telemetry
+    }
+
+    /// Telemetry from the most recent finite-support visible-RAM difference call.
+    pub fn last_ram_diff_stats(&self) -> &RamDiffStats {
+        &self.last_ram_diff
+    }
+
+    /// Cumulative telemetry across finite-support visible-RAM difference calls.
+    pub fn ram_diff_stats(&self) -> &RamDiffStats {
+        &self.cumulative_ram_diff
+    }
+
+    /// Builds an exact finite-support visible-memory-difference formula for `a` and `b`
+    /// using [`ForwardConfig::default`], recording telemetry on this solver.
+    pub fn visible_ram_diff(
+        &mut self,
+        a: Term,
+        b: Term,
+        visible: impl FnMut(&mut Terms, Term) -> Term,
+    ) -> RamDiffOutcome {
+        self.visible_ram_diff_with_config(a, b, &ForwardConfig::default(), visible)
+    }
+
+    /// Builds an exact finite-support visible-memory-difference formula for `a` and `b`
+    /// under `config`, recording telemetry on this solver.
+    pub fn visible_ram_diff_with_config(
+        &mut self,
+        a: Term,
+        b: Term,
+        config: &ForwardConfig,
+        visible: impl FnMut(&mut Terms, Term) -> Term,
+    ) -> RamDiffOutcome {
+        let outcome = array::visible_ram_diff_with_config(&mut self.terms, a, b, config, visible);
+        let stats = match &outcome {
+            RamDiffOutcome::Finite { stats, .. } | RamDiffOutcome::Fallback { stats, .. } => stats,
+        };
+        self.last_ram_diff = stats.clone();
+        self.cumulative_ram_diff.accumulate(stats);
+        outcome
+    }
+
+    /// Like [`Solver::visible_ram_diff_with_config`], falling back cleanly to the legacy
+    /// witness encoding `visible(k) && a[k] != b[k]` on decline.
+    pub fn visible_ram_diff_or_witness(
+        &mut self,
+        a: Term,
+        b: Term,
+        witness_name: &str,
+        config: &ForwardConfig,
+        visible: impl FnMut(&mut Terms, Term) -> Term,
+    ) -> Term {
+        let (term, stats) = array::visible_ram_diff_or_witness(&mut self.terms, a, b, witness_name, config, visible);
+        self.last_ram_diff = stats.clone();
+        self.cumulative_ram_diff.accumulate(&stats);
+        term
     }
 
     fn telemetry_snapshot(&self) -> TelemetrySnapshot {
@@ -1400,6 +1466,7 @@ impl Solver {
             );
             blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
             blaster.lazy_mul_width = usize::try_from(config.lazy_mul_width).unwrap_or(usize::MAX);
+            blaster.slice_shifts = config.slice_shifts;
             Engine {
                 blaster,
                 theory: Theory::new(config.rom_group_after, config.rom_group_domain),
@@ -1543,6 +1610,7 @@ impl Solver {
             engine.blaster.sink.add_clause(&[!act]);
         }
         self.stats.gates = engine.blaster.gate_count;
+        self.stats.sliced_shifts = engine.blaster.sliced_shifts;
         self.stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
         self.stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
         self.stats.decisions = engine.blaster.sink.solver.stats().decisions;
@@ -1613,6 +1681,7 @@ impl Solver {
         }
         let roots = self.assertions.clone();
         let mut blaster = Blaster::new(CnfSink::default(), self.config.gate_limit, self.config.rom_inline_limit);
+        blaster.slice_shifts = self.config.slice_shifts;
         let mut theory = Theory::new(u32::MAX, 0);
         let mut units = Vec::new();
         for &r in &roots {
@@ -1766,6 +1835,7 @@ fn count_active(terms: &Terms, assertions: &[Term], assumptions: &[Term]) -> (us
 /// the clauses blasted so far (adding them may already have cost CDCL work).
 fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveResult {
     stats.gates = engine.blaster.gate_count;
+    stats.sliced_shifts = engine.blaster.sliced_shifts;
     stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
     stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
     stats.decisions = engine.blaster.sink.solver.stats().decisions;

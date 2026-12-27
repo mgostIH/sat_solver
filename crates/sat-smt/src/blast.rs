@@ -115,6 +115,11 @@ pub(crate) struct Blaster<S> {
     /// Division, remainder and multiplication terms with fresh result bits whose
     /// circuit is not encoded yet.
     pub lazy: Vec<Term>,
+    /// Demand-slice narrow `extract(hi, lo, shift(src, sh))` cones instead of
+    /// blasting the full barrel shifter.
+    pub slice_shifts: bool,
+    /// Number of narrow extracted shifts encoded via demand-slicing.
+    pub sliced_shifts: u64,
 }
 
 impl<S: Sink> Blaster<S> {
@@ -141,6 +146,8 @@ impl<S: Sink> Blaster<S> {
             lazy_div_width: usize::MAX,
             lazy_mul_width: usize::MAX,
             lazy: Vec::new(),
+            slice_shifts: true,
+            sliced_shifts: 0,
         }
     }
 
@@ -681,6 +688,123 @@ impl<S: Sink> Blaster<S> {
         value.into_iter().map(|bit| self.ite(overflow, fill, bit)).collect()
     }
 
+    /// Returns `(src, amount, lo, hi, left, is_ashr)` when `t` is a strictly narrower
+    /// extract of an unblasted variable shift that should be encoded as a demand-driven
+    /// mux cone without populating the full shift term's blast slot.
+    fn slice_shift_target(&self, terms: &Terms, t: Term) -> Option<(Term, Term, usize, usize, bool, bool)> {
+        if !self.slice_shifts {
+            return None;
+        }
+        let Kind::Extract { hi, lo } = terms.kind(t) else {
+            return None;
+        };
+        let inner = terms.arg(t, 0);
+        if self.is_blasted(inner) {
+            return None;
+        }
+        let width = terms.width(inner) as usize;
+        let (lo, hi) = (lo as usize, hi as usize);
+        if hi - lo + 1 >= width {
+            return None;
+        }
+        let (left, is_ashr) = match terms.kind(inner) {
+            Kind::BvLshr => (false, false),
+            Kind::BvShl => (true, false),
+            Kind::BvAshr => (false, true),
+            _ => return None,
+        };
+        Some((terms.arg(inner, 0), terms.arg(inner, 1), lo, hi, left, is_ashr))
+    }
+
+    /// Demand-driven mux cone for bits `lo..=hi` of `shift(src, amount)`.
+    ///
+    /// Runs stages in MSB-to-LSB order (`stages - 1` down to `0`) so demanded indices
+    /// grow from the bottom instead of sweeping the full word across every stage.
+    /// Out-of-range positions and `amount >= src.len()` preserve `fill`.
+    fn shift_slice(
+        &mut self,
+        src: &[Lit],
+        amount: &[Lit],
+        lo: usize,
+        hi: usize,
+        left: bool,
+        fill: Lit,
+    ) -> Result<Vec<Lit>, GateLimit> {
+        let n = src.len();
+        let out_len = hi - lo + 1;
+        let stages = bits_for(n);
+        let split = stages.min(amount.len());
+        let (low, high) = amount.split_at(split);
+        let overflow = self.or_all(high);
+        if self.as_const(overflow) == Some(true) {
+            return Ok(vec![fill; out_len]);
+        }
+        let mut demanded: Vec<usize> = (lo..=hi).collect();
+        let mut plan: Vec<(usize, Lit, bool, Vec<usize>)> = Vec::with_capacity(low.len());
+        for (stage, &sel) in low.iter().enumerate() {
+            match self.as_const(sel) {
+                Some(false) => continue,
+                Some(true) => {
+                    let step = 1usize << stage;
+                    let mut next = Vec::with_capacity(demanded.len());
+                    for &j in &demanded {
+                        if let Some(k) = shift_source(j, step, n, left) {
+                            next.push(k);
+                        }
+                    }
+                    plan.push((stage, sel, true, demanded));
+                    demanded = next;
+                }
+                None => {
+                    let step = 1usize << stage;
+                    let next = merge_shifted_indices(&demanded, step, n, left);
+                    plan.push((stage, sel, false, demanded));
+                    demanded = next;
+                }
+            }
+            if demanded.is_empty() {
+                return Ok(vec![fill; out_len]);
+            }
+        }
+        let mut cur_indices = demanded;
+        let mut cur_values: Vec<Lit> = cur_indices.iter().map(|&j| src[j]).collect();
+        for (stage, sel, always_shift, out_indices) in plan.into_iter().rev() {
+            let step = 1usize << stage;
+            let mut next_values = Vec::with_capacity(out_indices.len());
+            let mut keep_cursor = 0usize;
+            let mut shift_cursor = 0usize;
+            for &j in &out_indices {
+                let shifted = match shift_source(j, step, n, left) {
+                    None => fill,
+                    Some(k) => {
+                        while cur_indices[shift_cursor] < k {
+                            shift_cursor += 1;
+                        }
+                        debug_assert_eq!(cur_indices[shift_cursor], k);
+                        cur_values[shift_cursor]
+                    }
+                };
+                let bit = if always_shift {
+                    shifted
+                } else {
+                    while cur_indices[keep_cursor] < j {
+                        keep_cursor += 1;
+                    }
+                    debug_assert_eq!(cur_indices[keep_cursor], j);
+                    self.ite(sel, shifted, cur_values[keep_cursor])
+                };
+                next_values.push(bit);
+            }
+            cur_indices = out_indices;
+            cur_values = next_values;
+            if self.gate_count > self.gate_limit {
+                return Err(GateLimit);
+            }
+        }
+        debug_assert_eq!(cur_values.len(), out_len);
+        Ok(cur_values.into_iter().map(|bit| self.ite(overflow, fill, bit)).collect())
+    }
+
     /// `amount mod n` in `bits_for(n)` bits.
     fn amount_mod(&mut self, amount: &[Lit], n: usize) -> Vec<Lit> {
         let stages = bits_for(n);
@@ -733,6 +857,15 @@ impl<S: Sink> Blaster<S> {
             }
             if !ready {
                 stack.push((t, true));
+                if let Some((src, sh, ..)) = self.slice_shift_target(terms, t) {
+                    if !self.is_blasted(sh) {
+                        stack.push((sh, false));
+                    }
+                    if !self.is_blasted(src) {
+                        stack.push((src, false));
+                    }
+                    continue;
+                }
                 for &a in terms.eval_args(t).iter().rev() {
                     if !self.is_blasted(a) {
                         stack.push((a, false));
@@ -748,6 +881,18 @@ impl<S: Sink> Blaster<S> {
                     self.store_indices.push(terms.arg(t, 1));
                 }
                 self.set_bits(t, &[]);
+                continue;
+            }
+            if let Some((src, sh, lo, hi, left, is_ashr)) = self.slice_shift_target(terms, t) {
+                let src_bits = self.word(src);
+                let sh_bits = self.word(sh);
+                let fill = if is_ashr { src_bits[src_bits.len() - 1] } else { !self.t };
+                let bits = self.shift_slice(&src_bits, &sh_bits, lo, hi, left, fill)?;
+                self.sliced_shifts += 1;
+                self.set_bits(t, &bits);
+                if self.gate_count > self.gate_limit {
+                    return Err(GateLimit);
+                }
                 continue;
             }
             let bits = self.encode(terms, t);
@@ -961,6 +1106,51 @@ fn bits_for(n: usize) -> usize {
     if n <= 1 { 0 } else { (usize::BITS - (n - 1).leading_zeros()) as usize }
 }
 
+fn shift_source(dest: usize, step: usize, width: usize, left: bool) -> Option<usize> {
+    if left { dest.checked_sub(step) } else { dest.checked_add(step).filter(|&k| k < width) }
+}
+
+/// Linear sorted-union of `demanded` and `{shift_source(j, step, width, left) | j in demanded}`.
+fn merge_shifted_indices(demanded: &[usize], step: usize, width: usize, left: bool) -> Vec<usize> {
+    let mut out = Vec::with_capacity(demanded.len() * 2);
+    let mut i = 0usize;
+    let mut s = 0usize;
+    let push_unique = |out: &mut Vec<usize>, v: usize| {
+        if out.last() != Some(&v) {
+            out.push(v);
+        }
+    };
+    while i < demanded.len() || s < demanded.len() {
+        while s < demanded.len() && shift_source(demanded[s], step, width, left).is_none() {
+            s += 1;
+        }
+        match (demanded.get(i).copied(), demanded.get(s).and_then(|&j| shift_source(j, step, width, left))) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    push_unique(&mut out, a);
+                    i += 1;
+                    if a == b {
+                        s += 1;
+                    }
+                } else {
+                    push_unique(&mut out, b);
+                    s += 1;
+                }
+            }
+            (Some(a), None) => {
+                push_unique(&mut out, a);
+                i += 1;
+            }
+            (None, Some(b)) => {
+                push_unique(&mut out, b);
+                s += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1182,33 @@ mod tests {
         assert_eq!(blaster.gate_count, subtraction, "the borrow reuses the subtraction's carry chain");
         blaster.blast(&terms, unpaired).expect("no gate limit");
         assert!(blaster.gate_count > subtraction, "an unpaired comparison needs its own chain");
+    }
+
+    #[test]
+    fn sliced_shift_does_not_populate_full_shift_slot_until_demanded() {
+        let mut terms = Terms::new();
+        let src = terms.declare_bv("src", 256);
+        let idx = terms.declare_bv("idx", 8);
+        let idx_wide = terms.zext(idx, 248);
+        let three = terms.bv_u64(3, 256);
+        let sh = terms.bvshl(idx_wide, three);
+        let shifted = terms.bvlshr(src, sh);
+        let byte = terms.extract(shifted, 7, 0);
+
+        let mut sliced = Blaster::new(CnfSink::default(), u64::MAX, 0);
+        sliced.blast(&terms, byte).expect("no gate limit");
+        assert_eq!(sliced.sliced_shifts, 1);
+        assert!(!sliced.is_blasted(shifted), "partial slice must not cache under full shift term");
+        let sliced_gates = sliced.gate_count;
+
+        sliced.blast(&terms, shifted).expect("no gate limit");
+        assert!(sliced.is_blasted(shifted), "later full-word demand must blast full shift term");
+
+        let mut full = Blaster::new(CnfSink::default(), u64::MAX, 0);
+        full.slice_shifts = false;
+        full.blast(&terms, byte).expect("no gate limit");
+        assert_eq!(full.sliced_shifts, 0);
+        assert!(full.is_blasted(shifted));
+        assert!(sliced_gates < full.gate_count, "{sliced_gates} should be < {}", full.gate_count);
     }
 }

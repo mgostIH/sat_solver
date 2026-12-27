@@ -17,7 +17,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod address;
 mod affine;
+pub mod array;
 mod blast;
 pub mod bv;
 pub mod domain;
@@ -33,6 +35,8 @@ mod term;
 mod theory;
 pub mod word_eval;
 
+pub use address::{AddressRelation, AliasStats, CanonicalEqKey, CanonicalEqResult};
+pub use array::{ForwardConfig, ForwardContext, RamDiffFallback, RamDiffOutcome, RamDiffStats};
 pub use bv::{BvVal, MAX_WIDTH};
 pub use domain::Domain;
 pub use fp::{Format, FpOp, Rounded, RoundingMode};
