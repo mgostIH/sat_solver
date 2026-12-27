@@ -150,7 +150,8 @@ impl BvVal {
         self.limbs[(index / 64) as usize] >> (index % 64) & 1 == 1
     }
 
-    fn set_bit(&mut self, index: u32, value: bool) {
+    pub(crate) fn set_bit(&mut self, index: u32, value: bool) {
+        debug_assert!(index < self.width);
         let limb = &mut self.limbs[(index / 64) as usize];
         let mask = 1u64 << (index % 64);
         if value { *limb |= mask } else { *limb &= !mask }

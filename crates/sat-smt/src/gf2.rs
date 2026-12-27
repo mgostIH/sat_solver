@@ -48,12 +48,13 @@ const MAX_ANCHOR_WIDTH: u32 = 256;
 const MAX_ANCHOR_TOTAL_ATOMS: usize = 16_384;
 
 #[derive(Copy, Clone, Debug)]
-struct Limit;
+pub(crate) struct Limit;
 
+/// A Boolean or one little-endian bit of a bit-vector in its originating term store.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-struct BitAtom {
-    term: Term,
-    bit: u32,
+pub struct BitAtom {
+    pub term: Term,
+    pub bit: u32,
 }
 
 /// Strictly sorted, duplicate-free set of opaque atoms with GF(2) coefficient 1.
@@ -80,12 +81,20 @@ impl AtomSet {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct AffineBit {
-    constant: bool,
+pub(crate) struct AffineBit {
+    pub(crate) constant: bool,
     atoms: AtomSet,
 }
 
 impl AffineBit {
+    pub(crate) fn atoms(&self) -> &[BitAtom] {
+        match &self.atoms {
+            AtomSet::Empty => &[],
+            AtomSet::One(atom) => std::slice::from_ref(atom),
+            AtomSet::Many(atoms) => atoms,
+        }
+    }
+
     fn constant(value: bool) -> AffineBit {
         AffineBit { constant: value, atoms: AtomSet::Empty }
     }
@@ -166,7 +175,7 @@ impl Gf2WorkBudget {
     }
 }
 
-struct Normalizer<'a> {
+pub(crate) struct Normalizer<'a> {
     terms: &'a Terms,
     memo: FxMap<Key, AffineBit>,
     stack: Vec<Frame>,
@@ -175,6 +184,7 @@ struct Normalizer<'a> {
     neq_memo: FxMap<(Term, Term), bool>,
     node_limit: usize,
     step_limit: usize,
+    atoms_per_bit_limit: usize,
     total_atoms_limit: usize,
     xor_work_limit: usize,
     bit_comparisons_limit: usize,
@@ -196,6 +206,7 @@ impl<'a> Normalizer<'a> {
             neq_memo: FxMap::default(),
             node_limit,
             step_limit: node_limit.saturating_mul(STEP_FACTOR),
+            atoms_per_bit_limit: MAX_ATOMS_PER_BIT,
             total_atoms_limit: MAX_TOTAL_ATOMS,
             xor_work_limit: MAX_XOR_WORK,
             bit_comparisons_limit: MAX_BIT_COMPARISONS,
@@ -205,6 +216,28 @@ impl<'a> Normalizer<'a> {
             xor_work: 0,
             bit_comparisons: 0,
         }
+    }
+
+    /// System rows need not fit the small anchor width. Cumulative atom and
+    /// merge limits still apply even when a very wide form later cancels.
+    pub(crate) fn for_system(terms: &'a Terms, node_limit: usize) -> Self {
+        let mut norm = Self::new(terms, node_limit);
+        norm.atoms_per_bit_limit = MAX_TOTAL_ATOMS;
+        norm
+    }
+
+    pub(crate) fn system_work(&self) -> (usize, usize, usize) {
+        (self.visited, self.total_atoms, self.xor_work)
+    }
+
+    /// One bit of `a ^ b` (or `a ^ true` for a Boolean assertion).
+    pub(crate) fn equation_bit(&mut self, a: Term, b: Option<Term>, bit: u32) -> Result<AffineBit, Limit> {
+        let lhs = self.normalize_bit(a, bit)?;
+        let Some(b) = b else {
+            return Ok(lhs.flipped(true));
+        };
+        let rhs = self.normalize_bit(b, bit)?;
+        self.xor_bits(&lhs, &rhs, false)
     }
 
     fn with_budget(terms: &'a Terms, budget: &Gf2WorkBudget) -> Normalizer<'a> {
@@ -280,7 +313,7 @@ impl<'a> Normalizer<'a> {
                     }
                     Err(idx) => {
                         let new_len = items.len() + 1;
-                        if new_len > MAX_ATOMS_PER_BIT {
+                        if new_len > self.atoms_per_bit_limit {
                             return Err(Limit);
                         }
                         self.charge_atoms(new_len)?;
@@ -303,14 +336,14 @@ impl<'a> Normalizer<'a> {
                 while i < sa.len() && j < sb.len() {
                     match sa[i].cmp(&sb[j]) {
                         std::cmp::Ordering::Less => {
-                            if self.scratch.len() == MAX_ATOMS_PER_BIT {
+                            if self.scratch.len() == self.atoms_per_bit_limit {
                                 return Err(Limit);
                             }
                             self.scratch.push(sa[i]);
                             i += 1;
                         }
                         std::cmp::Ordering::Greater => {
-                            if self.scratch.len() == MAX_ATOMS_PER_BIT {
+                            if self.scratch.len() == self.atoms_per_bit_limit {
                                 return Err(Limit);
                             }
                             self.scratch.push(sb[j]);
@@ -324,7 +357,7 @@ impl<'a> Normalizer<'a> {
                 }
                 let rem_a = sa.len() - i;
                 let rem_b = sb.len() - j;
-                if self.scratch.len() + rem_a + rem_b > MAX_ATOMS_PER_BIT {
+                if self.scratch.len() + rem_a + rem_b > self.atoms_per_bit_limit {
                     return Err(Limit);
                 }
                 self.scratch.extend_from_slice(&sa[i..]);

@@ -25,6 +25,7 @@ pub mod bv;
 pub mod domain;
 pub mod fp;
 mod gf2;
+pub mod gf2_linear;
 mod model;
 mod obligation;
 mod prop;
