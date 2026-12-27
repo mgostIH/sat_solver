@@ -634,7 +634,7 @@ impl Solver {
         self.config.tick_limit = limit;
     }
 
-    /// Interrupt checks, including algebraic work and the underlying SAT search.
+    /// Interrupt algebraic work, exhaustive evaluation and the underlying SAT search.
     /// Clear the flag before retrying. Cancellation reports `Incomplete("cancelled")`.
     pub fn set_terminate_flag(&mut self, flag: Arc<AtomicBool>) {
         if let Some(engine) = &mut self.engine {
@@ -1532,6 +1532,8 @@ impl Solver {
             return None;
         }
         let program = Program::compile(&self.terms, &prepared.evaluate)?;
+        let flag = self.terminate.as_deref();
+        let cancelled = || flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let mut domains = Vec::with_capacity(program.inputs.len());
         let mut size: u128 = 1;
         for &x in &program.inputs {
@@ -1545,13 +1547,24 @@ impl Solver {
             if size > self.config.exhaustive_limit {
                 return None;
             }
-            domains.push(d.values(w, u64::try_from(count).ok()?)?);
+            let Some(values) = d.collect_values(w, u64::try_from(count).ok()?, cancelled) else {
+                return Some(Self::interrupted());
+            };
+            domains.push(values);
         }
         self.stats.exhaustive_checks += 1;
-        self.stats.exhaustive_points += size;
         self.last_telemetry.word_program_ops =
             self.last_telemetry.word_program_ops.saturating_add(program.instrs.len() as u64);
-        match self.evaluator.search(&program, &domains) {
+        let outcome = self.evaluator.search(&program, &domains, &cancelled);
+        // Keep the existing domain-size charge for completed queries. An
+        // interrupted evaluation only visited the reported prefix.
+        let points = match outcome {
+            WordSearch::Interrupted { points } => points,
+            _ => size,
+        };
+        self.stats.exhaustive_points = self.stats.exhaustive_points.saturating_add(points);
+        match outcome {
+            WordSearch::Interrupted { .. } => Some(Self::interrupted()),
             WordSearch::Exhausted { .. } => Some(SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: size })),
             WordSearch::Found(values) => {
                 let mut model = Model::default();

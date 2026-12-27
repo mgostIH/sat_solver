@@ -146,6 +146,61 @@ fn sibling_probes_share_gates_not_assumptions() {
 }
 
 #[test]
+fn cancelled_exhaustive_search_is_not_a_refutation() {
+    use sat_smt::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Cancel during the real CPU search, deterministically after a batch.
+    // Clear the flag before returning so the solver's postflight check
+    // cannot mask a mistaken Interrupted -> Exhausted conversion.
+    struct CancelAfterBatch(Arc<AtomicBool>);
+    impl WordEvaluator for CancelAfterBatch {
+        fn name(&self) -> &'static str {
+            "cancel-after-batch"
+        }
+
+        fn search(&mut self, program: &Program, domains: &[Vec<u64>], cancelled: &dyn Fn() -> bool) -> WordSearch {
+            let started = Cell::new(false);
+            let result = CpuWordEvaluator.search(program, domains, &|| {
+                if started.replace(true) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+                cancelled()
+            });
+            self.0.store(false, Ordering::Relaxed);
+            assert!(matches!(result, WordSearch::Interrupted { points: 1..65_536 }));
+            result
+        }
+    }
+
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", 32);
+    let square = s.bvmul(x, x);
+    let two = s.bv_u64(2, 32);
+    let impossible = s.eq(square, two);
+    let bound = s.bv_u64(65_536, 32);
+    let small = s.bvult(x, bound);
+    s.assert(small);
+    let flag = Arc::new(AtomicBool::new(false));
+    s.set_terminate_flag(flag.clone());
+    s.set_word_evaluator(Box::new(CancelAfterBatch(flag)));
+    assert!(matches!(
+        s.check_sat_assuming(&[impossible]),
+        SolveResult::Unknown(Reason::Incomplete(reason)) if reason == "cancelled"
+    ));
+    assert!((1..65_536).contains(&s.last_check_telemetry().exhaustive_points));
+    assert_eq!(s.stats().sat_calls, 0);
+
+    s.set_word_evaluator(Box::new(CpuWordEvaluator));
+    assert!(matches!(
+        s.check_sat_assuming(&[impossible]),
+        SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: 65_536 })
+    ));
+}
+
+#[test]
 fn family_exhaustion_and_eager_proofs_have_separate_roots() {
     let mut s = Solver::new();
     let x = s.declare_bv("x", 4);

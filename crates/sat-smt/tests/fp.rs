@@ -27,7 +27,7 @@ fn word_evaluator_searches_nan_slots_without_solver_handles() {
     let program = Program::compile(&s, &[equal]).expect("word fragment");
     assert_eq!(program.num_inputs(), 1);
     assert_eq!(
-        CpuWordEvaluator.search(&program, &[vec![0x7fc0_0000, 0x7fc0_1234]]),
+        CpuWordEvaluator.search(&program, &[vec![0x7fc0_0000, 0x7fc0_1234]], &|| false),
         WordSearch::Found(vec![0x7fc0_1234])
     );
 }

@@ -191,9 +191,23 @@ impl Domain {
         if count > u128::from(limit) {
             return None;
         }
-        let mut out = Vec::with_capacity(count as usize);
+        self.collect_values(width, count as u64, || false)
+    }
+
+    /// The exhaustive solver already counted the members. Avoid reserving
+    /// the entire domain (32 GiB for BV32) before cancellation can be polled.
+    pub(crate) fn collect_values(
+        &self,
+        width: u32,
+        count: u64,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Vec<u64>> {
+        let mut out = Vec::with_capacity(count.min(65_536) as usize);
         let mut next = self.min_member(width);
         while let Some(v) = next {
+            if out.len().is_multiple_of(1024) && cancelled() {
+                return None;
+            }
             out.push(v);
             next = match v.checked_add(1) {
                 Some(lo) if v < self.hi => Domain { lo, ..*self }.min_member(width),
@@ -514,6 +528,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cancelled_bv32_enumeration_does_not_publish_a_partial_domain() {
+        let d = Domain::top(32);
+        let mut started = false;
+        let values = d.collect_values(32, 1 << 32, || std::mem::replace(&mut started, true));
+        assert!(values.is_none());
     }
 
     #[test]

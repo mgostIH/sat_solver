@@ -5,7 +5,7 @@
 //! registers. A [`WordEvaluator`] runs the program on every point of the inputs'
 //! domains (each a sound over-approximation of the values the assertions allow) and
 //! returns the first point that satisfies every root, or reports the whole domain
-//! exhausted. Exhaustion of a sound over-approximation is an UNSAT proof
+//! exhausted unless interrupted. Exhaustion of a sound over-approximation is an UNSAT proof
 //! ([`crate::UnsatCert::Exhaustive`]).
 //!
 //! Floating-point operators of formats of at most 64 bits run on the reference
@@ -412,13 +412,16 @@ pub enum WordSearch {
     Found(Vec<u64>),
     /// No point of the domain satisfies the roots.
     Exhausted { points: u128 },
+    /// The search stopped before covering the domain. This proves nothing.
+    Interrupted { points: u128 },
 }
 
 /// A back end that searches a program's input domain exhaustively.
 pub trait WordEvaluator {
     fn name(&self) -> &'static str;
-    /// `domains[slot]` lists every value input `slot` may take.
-    fn search(&mut self, program: &Program, domains: &[Vec<u64>]) -> WordSearch;
+    /// `domains[slot]` lists every value input `slot` may take. Poll `cancelled`
+    /// between batches; a partial search must return [`WordSearch::Interrupted`].
+    fn search(&mut self, program: &Program, domains: &[Vec<u64>], cancelled: &dyn Fn() -> bool) -> WordSearch;
 }
 
 /// Single-threaded reference evaluator.
@@ -430,15 +433,19 @@ impl WordEvaluator for CpuWordEvaluator {
         "cpu"
     }
 
-    fn search(&mut self, program: &Program, domains: &[Vec<u64>]) -> WordSearch {
-        let points = domains.iter().fold(1u128, |p, d| p.saturating_mul(d.len() as u128));
+    fn search(&mut self, program: &Program, domains: &[Vec<u64>], cancelled: &dyn Fn() -> bool) -> WordSearch {
         if domains.iter().any(Vec::is_empty) {
             return WordSearch::Exhausted { points: 0 };
         }
         let mut regs = vec![0u64; program.instrs.len()];
         let mut digits = vec![0usize; domains.len()];
         let mut inputs: Vec<u64> = domains.iter().map(|d| d[0]).collect();
+        let mut points = 0u128;
         loop {
+            if points.is_multiple_of(256) && cancelled() {
+                return WordSearch::Interrupted { points };
+            }
+            points += 1;
             if program.run(&inputs, &mut regs) {
                 return WordSearch::Found(inputs);
             }
