@@ -692,8 +692,7 @@ pub(crate) fn simplify_obligations(
         match simplified {
             SimplifiedObligation::True => {}
             SimplifiedObligation::False => {
-                out.push(terms.ff());
-                return (out, true);
+                return (Vec::new(), true);
             }
             SimplifiedObligation::Term(t) => out.push(t),
         }

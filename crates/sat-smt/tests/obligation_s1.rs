@@ -1017,6 +1017,22 @@ fn bool_xor_simplified_by_gf2_at_zero_gates() {
     let te = s_ex.last_check_telemetry();
     telemetry_assert_zero_gate_unsat(te);
     assert!(te.gf2_proved >= 1, "expected GF(2) to simplify Bool Xor: {te:?}");
+
+    // 3) Contradiction at exact term limit must return Unsat without interning `false`.
+    let mut s_lim = zero_gate_solver();
+    let pl = s_lim.declare_bool("p");
+    let ql = s_lim.declare_bool("q");
+    let qpl = s_lim.xor(ql, pl);
+    let qqpl = s_lim.xor(ql, qpl);
+    let false_xor = s_lim.xor(pl, qqpl);
+    s_lim.assert(false_xor);
+    s_lim.config_mut().term_limit = s_lim.terms().len() as u64;
+    let res_lim = s_lim.check_sat();
+    assert!(matches!(res_lim, SolveResult::Unsat(UnsatCert::SmtUnsat)), "got {res_lim:?}");
+    let t_lim = s_lim.last_check_telemetry();
+    telemetry_assert_zero_gate_unsat(t_lim);
+    assert_eq!(t_lim.obligation_budget_exits, 0, "expected 0 budget exits: {t_lim:?}");
+    assert!(t_lim.gf2_proved >= 1, "expected GF(2) proof: {t_lim:?}");
 }
 
 #[test]
