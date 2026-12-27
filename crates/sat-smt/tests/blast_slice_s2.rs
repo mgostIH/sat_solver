@@ -230,9 +230,7 @@ fn wide_shift_sharing_with_overlapping_slices_and_full_word_consumer() {
     assert!(matches!(r1, SolveResult::Sat(_)));
     assert!(s.stats().sliced_shifts >= 2, "expected narrow slices to be demand-sliced");
 
-    let b1_lo = s.extract(b1, 3, 0);
-    let b0_hi = s.extract(b0, 7, 4);
-    let expected_overlap = s.concat(b1_lo, b0_hi);
+    let expected_overlap = s.bv_u64(0xbc, 8);
     s.push();
     let same_ov = s.eq(overlap, expected_overlap);
     let bad_ov = s.not(same_ov);
@@ -319,4 +317,166 @@ fn gate_count_table_demand_sliced_vs_full_blast() {
         let ratio = fg as f64 / sg.max(1) as f64;
         eprintln!("S2.2 table: {:<20} | {:>8} {:>8} {:>6.2}x | {:>7} {:>7}", label, sg, fg, ratio, st, ft);
     }
+}
+
+#[test]
+fn symbolic_shl_ashr_one_bit_full_width_and_certified_cnf() {
+    // Symbolic BvAshr with explicit msb = 1 and msb = 0, plus wide-shift overflow.
+    for &msb_one in &[false, true] {
+        let mut s = blast_solver(true);
+        let src = s.declare_bv("src", 128);
+        let sh = s.declare_bv("sh", 128);
+        let msb_bit = s.extract(src, 127, 127);
+        let msb_target = s.bv_u64(u64::from(msb_one), 1);
+        let msb_ok = s.eq(msb_bit, msb_target);
+        s.assert(msb_ok);
+        let shifted = s.bvashr(src, sh);
+        let slice = s.extract(shifted, 7, 0);
+        let c128 = s.bv_u64(128, 128);
+        let overflow = s.bvuge(sh, c128);
+        let expected_fill = if msb_one { s.bv_u64(0xff, 8) } else { s.bv_zero(8) };
+        let same_fill = s.eq(slice, expected_fill);
+        let bad_fill = s.not(same_fill);
+        s.push();
+        s.assert(overflow);
+        s.assert(bad_fill);
+        let res = s.check_sat();
+        assert!(matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)), "ashr overflow msb={msb_one}: {res:?}");
+        assert!(s.stats().sliced_shifts >= 1);
+        s.pop(1);
+
+        // Non-overflow symbolic check against shifted-by-1 slice.
+        let one = s.bv_u64(1, 128);
+        let is_one = s.eq(sh, one);
+        let ref_slice = s.extract(src, 8, 1);
+        let same_ref = s.eq(slice, ref_slice);
+        let bad_ref = s.not(same_ref);
+        s.assert(is_one);
+        s.assert(bad_ref);
+        let res_one = s.check_sat();
+        assert!(matches!(res_one, SolveResult::Unsat(UnsatCert::SmtUnsat)), "ashr sh=1 msb={msb_one}: {res_one:?}");
+    }
+
+    // Symbolic BvShl narrow demand at LSB vs MSB, plus wide-shift overflow zeroing.
+    let mut s = blast_solver(true);
+    let src = s.declare_bv("src", 128);
+    let sh = s.declare_bv("sh", 128);
+    let shifted = s.bvshl(src, sh);
+    let lsb = s.extract(shifted, 7, 0);
+    let msb = s.extract(shifted, 127, 120);
+    let c128 = s.bv_u64(128, 128);
+    let overflow = s.bvuge(sh, c128);
+    let zero8 = s.bv_zero(8);
+    let lsb_z = s.eq(lsb, zero8);
+    let lsb_ne = s.not(lsb_z);
+    let msb_z = s.eq(msb, zero8);
+    let msb_ne = s.not(msb_z);
+    let any_ne = s.or2(lsb_ne, msb_ne);
+    s.push();
+    s.assert(overflow);
+    s.assert(any_ne);
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert!(s.stats().sliced_shifts >= 2);
+    s.pop(1);
+
+    let c120 = s.bv_u64(120, 128);
+    let sh120 = s.eq(sh, c120);
+    let src_lo = s.extract(src, 7, 0);
+    let msb_eq = s.eq(msb, src_lo);
+    let msb_bad = s.not(msb_eq);
+    s.assert(sh120);
+    s.assert(msb_bad);
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+
+    // 1-bit demand (lo == hi) uses shift_slice.
+    let mut s = blast_solver(true);
+    let src = s.declare_bv("src", 256);
+    let sh = s.declare_bv("sh", 256);
+    let shifted = s.bvlshr(src, sh);
+    let bit = s.extract(shifted, 17, 17);
+    let one1 = s.bv_u64(1, 1);
+    let eq_bit = s.eq(bit, one1);
+    s.assert(eq_bit);
+    let res = s.check_sat();
+    assert!(matches!(res, SolveResult::Sat(_)));
+    assert!(s.stats().sliced_shifts >= 1);
+
+    // width == 1 / full-width extract does NOT invoke shift_slice.
+    let mut s = blast_solver(true);
+    let src1 = s.declare_bv("src1", 1);
+    let sh1 = s.declare_bv("sh1", 1);
+    let shifted1 = s.bvlshr(src1, sh1);
+    let one1 = s.bv_u64(1, 1);
+    let eq1 = s.eq(shifted1, one1);
+    s.assert(eq1);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+    assert_eq!(s.stats().sliced_shifts, 0);
+
+    // All-fill slice: (x << concat(h, 1))[0:0] emits 0 overflow gates even under certified_cnf(gate_limit = 0).
+    let mut s = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        prop_steps: 0,
+        gate_limit: 0,
+        slice_shifts: true,
+        ..Config::default()
+    });
+    let x = s.declare_bv("x", 256);
+    let h = s.declare_bv("h", 255);
+    let one1 = s.bv_u64(1, 1);
+    let sh_odd = s.concat(h, one1);
+    let shl = s.bvshl(x, sh_odd);
+    let bit0 = s.extract(shl, 0, 0);
+    let zero1 = s.bv_zero(1);
+    let is_zero = s.eq(bit0, zero1);
+    let bad = s.not(is_zero);
+    s.assert(bad);
+    let cert = s.certified_cnf(16).expect("all-fill slice must emit 0 gates");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+    cdcl.ensure_vars(cert.cnf().num_vars());
+    for cl in cert.cnf().clauses() {
+        cdcl.add_clause(cl);
+    }
+    assert_eq!(cdcl.solve(), sat_types::Status::Unsat);
+
+    // Gate limit mid-shift_slice cleanly returns Reason::GateLimit.
+    let mut s = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        prop_steps: 0,
+        gate_limit: 16,
+        slice_shifts: true,
+        ..Config::default()
+    });
+    let x = s.declare_bv("x", 256);
+    let sh = s.declare_bv("sh", 256);
+    let shifted = s.bvlshr(x, sh);
+    let b0 = s.extract(shifted, 7, 0);
+    let target = s.bv_u64(0x55, 8);
+    let eq_t = s.eq(b0, target);
+    s.assert(eq_t);
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(sat_smt::Reason::GateLimit)));
+
+    // certified_cnf() with slice_shifts = true produces a sound SAT encoding.
+    let mut s = blast_solver(true);
+    let x = s.declare_bv("x", 128);
+    let sh = s.declare_bv("sh", 128);
+    let shifted = s.bvlshr(x, sh);
+    let b0 = s.extract(shifted, 7, 0);
+    let target = s.bv_u64(0x3c, 8);
+    let eq_t = s.eq(b0, target);
+    let c4 = s.bv_u64(4, 128);
+    let eq_sh = s.eq(sh, c4);
+    s.assert(eq_t);
+    s.assert(eq_sh);
+    let cert = s.certified_cnf(16).expect("certified cnf succeeds");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+    cdcl.ensure_vars(cert.cnf().num_vars());
+    for cl in cert.cnf().clauses() {
+        cdcl.add_clause(cl);
+    }
+    assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+    let assignment: Vec<bool> = (0..cert.cnf().num_vars())
+        .map(|v| cdcl.model_value(sat_types::Var::from_index(v).positive()).unwrap_or(false))
+        .collect();
+    let model = s.certified_model(&cert, &assignment).expect("certified model validates");
+    assert_eq!(model.eval_bv(s.terms(), b0).and_then(|v| v.to_u64()), Some(0x3c));
 }

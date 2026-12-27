@@ -718,9 +718,11 @@ impl<S: Sink> Blaster<S> {
 
     /// Demand-driven mux cone for bits `lo..=hi` of `shift(src, amount)`.
     ///
-    /// Runs stages in MSB-to-LSB order (`stages - 1` down to `0`) so demanded indices
-    /// grow from the bottom instead of sweeping the full word across every stage.
-    /// Out-of-range positions and `amount >= src.len()` preserve `fill`.
+    /// Plans demanded index sets LSB-to-MSB (`0..stages`), then materializes mux stages
+    /// MSB-to-LSB (`stages - 1` down to `0`) so demanded indices expand from the output
+    /// slice instead of sweeping the full word across every stage. Overflow checking
+    /// (`or_all(high)`) is deferred until planning confirms at least one non-fill bit
+    /// survives. Out-of-range positions and `amount >= src.len()` preserve `fill`.
     fn shift_slice(
         &mut self,
         src: &[Lit],
@@ -735,10 +737,6 @@ impl<S: Sink> Blaster<S> {
         let stages = bits_for(n);
         let split = stages.min(amount.len());
         let (low, high) = amount.split_at(split);
-        let overflow = self.or_all(high);
-        if self.as_const(overflow) == Some(true) {
-            return Ok(vec![fill; out_len]);
-        }
         let mut demanded: Vec<usize> = (lo..=hi).collect();
         let mut plan: Vec<(usize, Lit, bool, Vec<usize>)> = Vec::with_capacity(low.len());
         for (stage, &sel) in low.iter().enumerate() {
@@ -765,6 +763,13 @@ impl<S: Sink> Blaster<S> {
             if demanded.is_empty() {
                 return Ok(vec![fill; out_len]);
             }
+        }
+        let overflow = self.or_all(high);
+        if self.gate_count > self.gate_limit {
+            return Err(GateLimit);
+        }
+        if self.as_const(overflow) == Some(true) {
+            return Ok(vec![fill; out_len]);
         }
         let mut cur_indices = demanded;
         let mut cur_values: Vec<Lit> = cur_indices.iter().map(|&j| src[j]).collect();

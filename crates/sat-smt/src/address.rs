@@ -11,7 +11,7 @@ use crate::domain;
 use crate::term::{Kind, Sort, Term, Terms};
 use std::collections::BTreeMap;
 
-/// Maximum wrapping-arithmetic nodes peeled from one side of an address pair.
+/// Shared budget of wrapping-arithmetic nodes peeled across both sides (`MAX_PEEL_NODES * 2`).
 const MAX_PEEL_NODES: usize = 64;
 
 /// Static aliasing relation between two bit-vector address terms of equal width.
@@ -81,6 +81,45 @@ pub enum CanonicalEqResult {
     Same,
     Different,
     Key(CanonicalEqKey),
+}
+
+/// Arena-bound cache of canonical modular equality predicates.
+///
+/// Every lookup and insertion asserts that `terms.arena_id()` matches the arena this
+/// cache was created for, failing closed if term IDs from another store are passed.
+#[derive(Clone, Debug)]
+pub struct AliasCache {
+    arena_id: u64,
+    entries: BTreeMap<CanonicalEqKey, Term>,
+}
+
+impl AliasCache {
+    /// Creates an empty cache bound to `terms`'s arena.
+    pub fn new(terms: &Terms) -> AliasCache {
+        AliasCache { arena_id: terms.arena_id(), entries: BTreeMap::new() }
+    }
+
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, terms: &Terms, key: &CanonicalEqKey) -> Option<Term> {
+        assert_eq!(self.arena_id, terms.arena_id(), "AliasCache used across distinct Terms arenas");
+        self.entries.get(key).copied()
+    }
+
+    pub fn insert(&mut self, terms: &Terms, key: CanonicalEqKey, pred: Term) {
+        assert_eq!(self.arena_id, terms.arena_id(), "AliasCache used across distinct Terms arenas");
+        self.entries.insert(key, pred);
+    }
 }
 
 /// Peels same-width wrapping `BvAdd`, `BvSub`, `BvNeg`, and `Const` nodes into
@@ -191,68 +230,104 @@ fn normalize_sign(width: u32, coeffs: BTreeMap<Term, BvVal>, mut rhs: BvVal) -> 
     CanonicalEqKey { width, coeffs: out, rhs }
 }
 
-/// Classifies the static relation between two bit-vector address terms of equal width.
-pub fn classify_address_pair(terms: &Terms, lhs: Term, rhs: Term) -> AddressRelation {
+/// Classifies `(lhs, rhs)` while computing `canonical_eq_key` at most once.
+fn classify_and_key(terms: &Terms, lhs: Term, rhs: Term) -> (AddressRelation, Option<CanonicalEqKey>) {
     let Sort::BitVec(width) = terms.sort(lhs) else {
         panic!("expected bit-vector address sort, got {:?}", terms.sort(lhs));
     };
     assert_eq!(terms.sort(rhs), Sort::BitVec(width), "address widths differ");
     if lhs == rhs {
-        return AddressRelation::Same;
+        return (AddressRelation::Same, None);
     }
     if let (Some(a), Some(b)) = (terms.bv_value(lhs), terms.bv_value(rhs)) {
-        return if a == b { AddressRelation::Same } else { AddressRelation::Different };
+        let rel = if a == b { AddressRelation::Same } else { AddressRelation::Different };
+        return (rel, None);
     }
-    match canonical_eq_key(terms, lhs, rhs) {
-        CanonicalEqResult::Same => return AddressRelation::Same,
-        CanonicalEqResult::Different => return AddressRelation::Different,
-        CanonicalEqResult::Key(_) => {}
-    }
+    let outer_key = match canonical_eq_key(terms, lhs, rhs) {
+        CanonicalEqResult::Same => return (AddressRelation::Same, None),
+        CanonicalEqResult::Different => return (AddressRelation::Different, None),
+        CanonicalEqResult::Key(key) => key,
+    };
     if width <= 64
         && let Some(eq) = domain::eq(&terms.raw_domain(lhs), &terms.raw_domain(rhs))
     {
-        return if eq { AddressRelation::Same } else { AddressRelation::Different };
+        let rel = if eq { AddressRelation::Same } else { AddressRelation::Different };
+        return (rel, None);
     }
-    if let (Kind::SignExt(k1), Kind::SignExt(k2)) = (terms.kind(lhs), terms.kind(rhs))
-        && k1 == k2
-    {
-        return classify_address_pair(terms, terms.arg(lhs, 0), terms.arg(rhs, 0));
+    // Iteratively peel matching SignExt wrappers without returning an inner key for the outer pair.
+    let (mut cur_l, mut cur_r) = (lhs, rhs);
+    let mut peeled_any = false;
+    for _ in 0..MAX_PEEL_NODES {
+        let (Kind::SignExt(k1), Kind::SignExt(k2)) = (terms.kind(cur_l), terms.kind(cur_r)) else {
+            break;
+        };
+        if k1 != k2 {
+            break;
+        }
+        peeled_any = true;
+        cur_l = terms.arg(cur_l, 0);
+        cur_r = terms.arg(cur_r, 0);
+        if cur_l == cur_r {
+            return (AddressRelation::Same, None);
+        }
+        if let (Some(a), Some(b)) = (terms.bv_value(cur_l), terms.bv_value(cur_r)) {
+            let rel = if a == b { AddressRelation::Same } else { AddressRelation::Different };
+            return (rel, None);
+        }
+        match canonical_eq_key(terms, cur_l, cur_r) {
+            CanonicalEqResult::Same => return (AddressRelation::Same, None),
+            CanonicalEqResult::Different => return (AddressRelation::Different, None),
+            CanonicalEqResult::Key(_) => {}
+        }
+        if terms.width(cur_l) <= 64
+            && let Some(eq) = domain::eq(&terms.raw_domain(cur_l), &terms.raw_domain(cur_r))
+        {
+            let rel = if eq { AddressRelation::Same } else { AddressRelation::Different };
+            return (rel, None);
+        }
+        if terms.indices_differ(cur_l, cur_r) {
+            return (AddressRelation::Different, None);
+        }
     }
-    if terms.indices_differ(lhs, rhs) {
-        return AddressRelation::Different;
+    if (!peeled_any || cur_l != lhs || cur_r != rhs) && terms.indices_differ(lhs, rhs) {
+        return (AddressRelation::Different, None);
     }
-    AddressRelation::MayAlias
+    (AddressRelation::MayAlias, Some(outer_key))
+}
+
+/// Classifies the static relation between two bit-vector address terms of equal width.
+pub fn classify_address_pair(terms: &Terms, lhs: Term, rhs: Term) -> AddressRelation {
+    classify_and_key(terms, lhs, rhs).0
 }
 
 /// Builds or reuses a canonical Boolean predicate equivalent to `lhs == rhs` modulo `2^w`.
 ///
 /// Updates `stats` and increments `reused` when an existing cached predicate is returned.
-/// Respects `terms.over_limit()`: past the limit, avoids introducing new subtraction nodes
-/// and falls back directly to `terms.eq(lhs, rhs)`.
+/// Asserts that `cache` belongs to `terms`'s arena, and respects `terms.over_limit()`:
+/// past the limit, avoids introducing new subtraction nodes and falls back to `terms.eq(lhs, rhs)`.
 pub fn canonical_eq_with_cache(
     terms: &mut Terms,
     lhs: Term,
     rhs: Term,
-    cache: &mut BTreeMap<CanonicalEqKey, Term>,
+    cache: &mut AliasCache,
     stats: &mut AliasStats,
     reused: &mut u64,
 ) -> Term {
-    let rel = classify_address_pair(terms, lhs, rhs);
+    assert_eq!(cache.arena_id(), terms.arena_id(), "AliasCache used across distinct Terms arenas");
+    let (rel, key) = classify_and_key(terms, lhs, rhs);
     stats.record(rel);
     match rel {
         AddressRelation::Same => return terms.tt(),
         AddressRelation::Different => return terms.ff(),
         AddressRelation::MayAlias => {}
     }
-    let CanonicalEqResult::Key(key) = canonical_eq_key(terms, lhs, rhs) else {
-        unreachable!("MayAlias cannot yield Same/Different canonical key");
-    };
-    if let Some(&pred) = cache.get(&key) {
+    let key = key.expect("MayAlias yields a canonical key");
+    if let Some(pred) = cache.get(terms, &key) {
         *reused = reused.saturating_add(1);
         return pred;
     }
     let pred = if terms.over_limit() { terms.eq(lhs, rhs) } else { materialize_key(terms, &key, lhs, rhs) };
-    cache.insert(key, pred);
+    cache.insert(terms, key, pred);
     pred
 }
 
@@ -350,7 +425,7 @@ mod tests {
         let q = t.declare_bv("q", 64);
         let one = t.bv_u64(1, 64);
         let two = t.bv_u64(2, 64);
-        let mut cache = BTreeMap::new();
+        let mut cache = AliasCache::new(&t);
         let mut stats = AliasStats::default();
         let mut reused = 0u64;
 
@@ -418,5 +493,99 @@ mod tests {
             deep = t.bvadd(deep, yi);
         }
         assert_eq!(classify_address_pair(&t, deep, x), AddressRelation::MayAlias);
+    }
+
+    #[test]
+    fn neg_sub_self_sub_self_negating_coeffs_and_over_limit_cache() {
+        let mut t = Terms::new();
+        let a = t.declare_bv("a", 8);
+        let b = t.declare_bv("b", 8);
+        let sub_ab = t.bvsub(a, b);
+        let neg_sub = t.bvneg(sub_ab);
+        let sub_ba = t.bvsub(b, a);
+        assert_eq!(classify_address_pair(&t, neg_sub, sub_ba), AddressRelation::Same);
+
+        let sub_aa = t.bvsub(a, a);
+        let zero8 = t.bv_zero(8);
+        assert_eq!(classify_address_pair(&t, sub_aa, zero8), AddressRelation::Same);
+
+        // Mixed self-negating coefficient (2^(w-1) = 8 for w = 4) with an asymmetric
+        // coefficient (b: +1 vs -1): the loop skips 8 == -8 and normalizes on b's sign.
+        let a4 = t.declare_bv("a4", 4);
+        let b4 = t.declare_bv("b4", 4);
+        let zero4 = t.bv_zero(4);
+        let one4 = t.bv_u64(1, 4);
+        let neg_one4 = t.bv_u64(15, 4);
+        let a_x2 = t.bvadd(a4, a4);
+        let a_x4 = t.bvadd(a_x2, a_x2);
+        let a_x8 = t.bvadd(a_x4, a_x4);
+        let s_pos = t.bvadd(a_x8, b4);
+        let lhs_pos = t.bvadd(s_pos, one4);
+        let s_neg = t.bvsub(a_x8, b4);
+        let lhs_neg = t.bvadd(s_neg, neg_one4);
+        let mut cache = AliasCache::new(&t);
+        let mut stats = AliasStats::default();
+        let mut reused = 0u64;
+        let p1 = canonical_eq_with_cache(&mut t, lhs_pos, zero4, &mut cache, &mut stats, &mut reused);
+        let p2 = canonical_eq_with_cache(&mut t, lhs_neg, zero4, &mut cache, &mut stats, &mut reused);
+        assert_eq!(p1, p2);
+        assert_eq!(reused, 1);
+
+        // Pure self-negating coefficient normalizes solely by rhs.msb().
+        let pure1 = t.bvadd(a_x8, one4);
+        let pure2 = t.bvadd(a_x8, neg_one4);
+        assert_eq!(canonical_eq_key(&t, pure1, zero4), canonical_eq_key(&t, pure2, zero4));
+        let CanonicalEqResult::Key(pk) = canonical_eq_key(&t, pure1, zero4) else {
+            panic!("expected Key for pure self-negating coeff equation");
+        };
+        assert_eq!(pk.rhs().to_u64(), Some(1));
+
+        // Deep SignExt peeling is iterative and does not confuse outer keys.
+        let mut sx = a;
+        let mut sy = b;
+        for _ in 0..4 {
+            sx = t.sext(sx, 2);
+            sy = t.sext(sy, 2);
+        }
+        assert_eq!(classify_address_pair(&t, sx, sy), AddressRelation::MayAlias);
+        let CanonicalEqResult::Key(skey) = canonical_eq_key(&t, sx, sy) else {
+            panic!("expected Key for distinct sext terms");
+        };
+        assert_eq!(skey.width(), 16);
+
+        // Under over_limit, canonical_eq_with_cache falls back directly to terms.eq(lhs, rhs).
+        let mut lim = Terms::new();
+        let lp = lim.declare_bv("p", 64);
+        let lq = lim.declare_bv("q", 64);
+        let lone = lim.bv_u64(1, 64);
+        let ltwo = lim.bv_u64(2, 64);
+        let lp1 = lim.bvadd(lp, lone);
+        let lq2 = lim.bvadd(lq, ltwo);
+        lim.set_limit(Some(0));
+        assert!(lim.over_limit());
+        let before = lim.len();
+        let mut lcache = AliasCache::new(&lim);
+        let mut lstats = AliasStats::default();
+        let mut lreused = 0u64;
+        let pred = canonical_eq_with_cache(&mut lim, lp1, lq2, &mut lcache, &mut lstats, &mut lreused);
+        let direct = lim.eq(lp1, lq2);
+        assert_eq!(pred, direct);
+        assert_eq!(lim.len(), before + 1, "over_limit path must not allocate a bvsub node");
+    }
+
+    #[test]
+    #[should_panic(expected = "AliasCache used across distinct Terms arenas")]
+    fn alias_cache_rejects_cross_arena_terms() {
+        let mut t1 = Terms::new();
+        let mut t2 = Terms::new();
+        let p = t1.declare_bv("p", 64);
+        let q = t1.declare_bv("q", 64);
+        let r = t2.declare_bv("r", 64);
+        let s = t2.declare_bv("s", 64);
+        let mut cache = AliasCache::new(&t1);
+        let mut stats = AliasStats::default();
+        let mut reused = 0u64;
+        let _ = canonical_eq_with_cache(&mut t1, p, q, &mut cache, &mut stats, &mut reused);
+        let _ = canonical_eq_with_cache(&mut t2, r, s, &mut cache, &mut stats, &mut reused);
     }
 }

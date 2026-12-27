@@ -16,6 +16,14 @@ use crate::fp::{Format, FpOp};
 use crate::rom::{Endian, RomId, RomTable};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic unique ID generator so caches keyed by [`Term`] never alias across arenas.
+static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_arena_id() -> u64 {
+    NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A term id, valid for the [`Terms`] store that created it.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -238,8 +246,9 @@ const REWRITE_DEPTH: u32 = 32;
 const FLATTEN_ARGS: usize = 64;
 
 /// The term store and builder.
-#[derive(Default)]
 pub struct Terms {
+    /// Unique identifier for this store; term IDs are valid only within one arena.
+    arena_id: u64,
     nodes: Vec<Node>,
     args: Vec<Term>,
     domains: Vec<Domain>,
@@ -280,9 +289,40 @@ pub struct Terms {
     limit: Option<usize>,
 }
 
+impl Default for Terms {
+    fn default() -> Terms {
+        Terms {
+            arena_id: next_arena_id(),
+            nodes: Vec::new(),
+            args: Vec::new(),
+            domains: Vec::new(),
+            table: FxMap::default(),
+            consts: Vec::new(),
+            const_ids: FxMap::default(),
+            vars: Vec::new(),
+            funs: Vec::new(),
+            roms: Vec::new(),
+            ite_reads: FxMap::default(),
+            extracts: FxMap::default(),
+            bit_eqs: FxMap::default(),
+            fp_domains: FxMap::default(),
+            fp_nans: FxMap::default(),
+            fp_hidden: FxMap::default(),
+            descent: 0,
+            cut: false,
+            limit: None,
+        }
+    }
+}
+
 impl Terms {
     pub fn new() -> Terms {
         Terms::default()
+    }
+
+    /// Unique identifier of this term store, used to prevent cross-arena cache reuse.
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
     }
 
     // ------------------------------------------------------------------
@@ -2435,50 +2475,65 @@ impl Terms {
     /// Statically different indices: distinct constants, disjoint domains, or `j + c`
     /// against `j` with `c != 0`.
     pub fn indices_differ(&self, i: Term, j: Term) -> bool {
-        if i == j {
-            return false;
-        }
-        if let (Some(x), Some(y)) = (self.bv_value(i), self.bv_value(j)) {
-            return x != y;
-        }
-        if self.width(i) <= 64 && domain::eq(&self.domains[i.index()], &self.domains[j.index()]) == Some(false) {
-            return true;
-        }
-        let offset = |x: Term, y: Term| {
-            self.kind(x) == Kind::BvAdd
-                && self.arg(x, 0) == y
-                && self.bv_value(self.arg(x, 1)).is_some_and(|c| !c.is_zero())
-        };
-        if offset(i, j) || offset(j, i) {
-            return true;
-        }
-        // (y + c1) against (y + c2).
-        if self.kind(i) == Kind::BvAdd
-            && self.kind(j) == Kind::BvAdd
-            && self.arg(i, 0) == self.arg(j, 0)
-            && let (Some(c1), Some(c2)) = (self.bv_value(self.arg(i, 1)), self.bv_value(self.arg(j, 1)))
-        {
-            return c1 != c2;
-        }
-        // zext(y + c1) + d1 against zext(y + c2) + d2, whichever way the inner sums wrap.
-        let width = self.width(i);
-        if width <= 64 {
-            let (b1, w1, i1, o1) = self.offset_form(i);
-            let (b2, w2, i2, o2) = self.offset_form(j);
-            if b1 == b2 && w1 == w2 {
-                let diff = i128::from(i1) - i128::from(i2) + i128::from(o1) - i128::from(o2);
-                let wraps: &[i128] = if w1 < width { &[-1, 0, 1] } else { &[0] };
-                let modulus = 1i128 << width;
-                return wraps.iter().all(|m| (diff + m * (1i128 << w1)).rem_euclid(modulus) != 0);
+        const MAX_CONCAT_PAIRS: usize = 64;
+        let mut stack = vec![(i, j)];
+        let mut visited = 0usize;
+        while let Some((a, b)) = stack.pop() {
+            if a == b {
+                continue;
             }
-        }
-        // Concatenations split alike (zero extensions included) differ if a part does.
-        if self.kind(i) == Kind::Concat
-            && self.kind(j) == Kind::Concat
-            && self.width(self.arg(i, 1)) == self.width(self.arg(j, 1))
-        {
-            return self.indices_differ(self.arg(i, 0), self.arg(j, 0))
-                || self.indices_differ(self.arg(i, 1), self.arg(j, 1));
+            if let (Some(x), Some(y)) = (self.bv_value(a), self.bv_value(b)) {
+                if x != y {
+                    return true;
+                }
+                continue;
+            }
+            let width = self.width(a);
+            if width <= 64 && domain::eq(&self.domains[a.index()], &self.domains[b.index()]) == Some(false) {
+                return true;
+            }
+            let offset = |x: Term, y: Term| {
+                self.kind(x) == Kind::BvAdd
+                    && self.arg(x, 0) == y
+                    && self.bv_value(self.arg(x, 1)).is_some_and(|c| !c.is_zero())
+            };
+            if offset(a, b) || offset(b, a) {
+                return true;
+            }
+            // (y + c1) against (y + c2).
+            if self.kind(a) == Kind::BvAdd
+                && self.kind(b) == Kind::BvAdd
+                && self.arg(a, 0) == self.arg(b, 0)
+                && let (Some(c1), Some(c2)) = (self.bv_value(self.arg(a, 1)), self.bv_value(self.arg(b, 1)))
+                && c1 != c2
+            {
+                return true;
+            }
+            // zext(y + c1) + d1 against zext(y + c2) + d2, whichever way the inner sums wrap.
+            if width <= 64 {
+                let (b1, w1, i1, o1) = self.offset_form(a);
+                let (b2, w2, i2, o2) = self.offset_form(b);
+                if b1 == b2 && w1 == w2 {
+                    let diff = i128::from(i1) - i128::from(i2) + i128::from(o1) - i128::from(o2);
+                    let wraps: &[i128] = if w1 < width { &[-1, 0, 1] } else { &[0] };
+                    let modulus = 1i128 << width;
+                    if wraps.iter().all(|m| (diff + m * (1i128 << w1)).rem_euclid(modulus) != 0) {
+                        return true;
+                    }
+                }
+            }
+            // Concatenations split alike (zero extensions included) differ if a part does.
+            if self.kind(a) == Kind::Concat
+                && self.kind(b) == Kind::Concat
+                && self.width(self.arg(a, 1)) == self.width(self.arg(b, 1))
+            {
+                visited += 1;
+                if visited > MAX_CONCAT_PAIRS {
+                    return false;
+                }
+                stack.push((self.arg(a, 0), self.arg(b, 0)));
+                stack.push((self.arg(a, 1), self.arg(b, 1)));
+            }
         }
         false
     }
@@ -2541,6 +2596,26 @@ impl Terms {
             }
         }
         self.intern(Kind::Select, Sort::BitVec(vw), &[a, index])
+    }
+
+    /// Reads `array[index]` without expanding `Store` or `Ite` nodes, while preserving
+    /// normal lowering for `ConstArray` and `RomArray`.
+    pub(crate) fn select_unexpanded(&mut self, array: Term, index: Term) -> Term {
+        let (iw, vw) = self.expect_array(array);
+        assert_eq!(self.expect_bv(index), iw, "select index width");
+        match self.kind(array) {
+            Kind::ConstArray => self.arg(array, 0),
+            Kind::RomArray { values, free } => {
+                let fixed = self.rom_read(values, index, 1, Endian::Little);
+                let Some(free) = free else { return fixed };
+                let base = self.arg(array, 0);
+                let sym = self.select_unexpanded(base, index);
+                let mask = self.rom_read(free, index, 1, Endian::Little);
+                let overlay = self.bvand(sym, mask);
+                self.bvor(fixed, overlay)
+            }
+            _ => self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]),
+        }
     }
 
     pub fn store(&mut self, array: Term, index: Term, value: Term) -> Term {
@@ -2773,5 +2848,38 @@ impl Terms {
             }
         }
         order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indices_differ_handles_deep_concats_iteratively_and_conservatively() {
+        let mut t = Terms::new();
+        let mut a = t.declare_bv("a0", 1);
+        let mut b = t.declare_bv("b0", 1);
+        // Deep like-split concat chain (> MAX_CONCAT_PAIRS = 64) with a difference at the root leaf.
+        let one = t.bv_u64(1, 1);
+        let zero = t.bv_zero(1);
+        a = t.concat(a, zero);
+        b = t.concat(b, one);
+        for i in 1..256 {
+            let ai = t.declare_bv(&format!("a{i}"), 1);
+            let bi = t.declare_bv(&format!("b{i}"), 1);
+            a = t.concat(ai, a);
+            b = t.concat(bi, b);
+        }
+        assert!(!t.indices_differ(a, b), "deep concat past MAX_CONCAT_PAIRS must return false conservatively");
+
+        // Shallow like-split concat with differing low bit still proves difference.
+        let x0 = t.declare_bv("x0", 8);
+        let y0 = t.declare_bv("y0", 8);
+        let lo0 = t.bv_zero(1);
+        let lo1 = t.bv_u64(1, 1);
+        let cx = t.concat(x0, lo0);
+        let cy = t.concat(y0, lo1);
+        assert!(t.indices_differ(cx, cy));
     }
 }

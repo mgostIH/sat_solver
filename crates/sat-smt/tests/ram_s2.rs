@@ -2,8 +2,8 @@
 //! memoized selected-byte forwarding, and exact finite-support visible RAM diff.
 
 use sat_smt::{
-    AddressRelation, BvVal, Config, Endian, ForwardConfig, ForwardContext, RamDiffFallback, RamDiffOutcome,
-    SolveResult, Solver, Sort, Term, Terms, UnsatCert, address, array,
+    AddressRelation, BvVal, Config, Endian, ForwardConfig, ForwardContext, Kind, RamDiffFallback, RamDiffOutcome,
+    RomTable, SolveResult, Solver, Sort, Term, Terms, UnsatCert, VisibleDiffFormula, address, array,
 };
 use sat_testkit::Rng;
 
@@ -148,12 +148,15 @@ fn scalar_vs_split_merged_vectorized_all_widths_and_endianness() {
             let a = store_word(s.terms_mut(), m, p, val, endian);
             let mut b = m;
             let bytes = width / 8;
-            for i in 0..bytes {
+            for i in (0..bytes).rev() {
                 let off = s.bv_u64(u64::from(i), 64);
                 let addr = s.bvadd(p, off);
                 let bi = if endian == Endian::Little { i } else { bytes - 1 - i };
                 let byte = s.extract(val, 8 * bi + 7, 8 * bi);
                 b = s.store(b, addr, byte);
+            }
+            if bytes > 1 {
+                assert_ne!(a, b, "descending store order keeps w={width} {endian:?} distinct structurally");
             }
             let res = assert_finite_eq_sat(s, a, b, &ForwardConfig::default(), |t, _| t.tt());
             assert!(matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)), "w={width} {endian:?}: {res:?}");
@@ -464,7 +467,8 @@ fn guarded_stores_visibility_boundaries_and_unrelated_bases() {
     let out = s.visible_ram_diff(a, b, |t, _| t.tt());
     assert!(matches!(out, RamDiffOutcome::Fallback { reason: RamDiffFallback::UnrelatedBases, .. }));
     let wdiff = s.visible_ram_diff_or_witness(a, b, "w", &ForwardConfig::default(), |t, _| t.tt());
-    s.assert(wdiff);
+    assert!(matches!(wdiff, VisibleDiffFormula::PositiveWitness { .. }));
+    s.assert(wdiff.term());
     assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
     assert_eq!(s.ram_diff_stats().fallback_count, 2);
 }
@@ -566,9 +570,38 @@ fn crossover_caps_and_term_limit_fall_back_soundly() {
     let out = s.visible_ram_diff_with_config(a, b, &tiny_support, |t, _| t.tt());
     assert!(matches!(out, RamDiffOutcome::Fallback { reason: RamDiffFallback::SupportLimit, .. }));
     let fallback = s.visible_ram_diff_or_witness(a, b, "w_sup", &tiny_support, |t, _| t.tt());
-    s.assert(fallback);
+    assert!(matches!(fallback, VisibleDiffFormula::PositiveWitness { .. }));
+    s.assert(fallback.term());
     assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
 
+    // max_support = 0 returns PositiveWitness whose negation is NOT exact forall.
+    let mut s = engine_solver();
+    let m = s.declare_array("m", 64, 8);
+    let p = s.declare_bv("p", 64);
+    let v1 = s.bv_u64(1, 8);
+    let v2 = s.bv_u64(2, 8);
+    let a = s.store(m, p, v1);
+    let b = s.store(m, p, v2);
+    let zero_support = ForwardConfig { max_support: 0, ..ForwardConfig::default() };
+    let witness_formula = s.visible_ram_diff_or_witness(a, b, "w_pos", &zero_support, |t, _| t.tt());
+    let VisibleDiffFormula::PositiveWitness { term: wterm, witness, stats } = witness_formula else {
+        panic!("expected PositiveWitness when max_support = 0");
+    };
+    assert_eq!(stats.last_fallback, Some(RamDiffFallback::SupportLimit));
+    s.push();
+    s.assert(wterm);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+    s.pop(1);
+    // Negating a Skolem witness is satisfiable by picking witness != p, even though a != b.
+    let neg_wterm = s.not(wterm);
+    s.assert(neg_wterm);
+    let neg_res = s.check_sat();
+    assert!(matches!(neg_res, SolveResult::Sat(_)), "negated PositiveWitness must not claim Unsat");
+    if let SolveResult::Sat(model) = neg_res {
+        assert_ne!(model.eval_bv(s.terms(), witness), model.eval_bv(s.terms(), p));
+    }
+
+    // Exact non-identical zero-DAG-budget case: forward_nodes must stay 0 and fall back lazily.
     let mut s = engine_solver();
     let m = s.declare_array("m", 64, 8);
     let p = s.declare_bv("p", 64);
@@ -577,22 +610,39 @@ fn crossover_caps_and_term_limit_fall_back_soundly() {
     let v2 = s.declare_bv("v2", 8);
     let a0 = s.store(m, p, v1);
     let a = s.store(a0, q, v2);
-    let b = a;
+    let b0 = s.store(m, q, v2);
+    let b = s.store(b0, p, v1);
+    assert_ne!(a, b);
     let tiny_dag = ForwardConfig { max_dag_nodes: 0, ..ForwardConfig::default() };
-    let a_alt = s.store(a0, q, v2);
-    let out = s.visible_ram_diff_with_config(a_alt, b, &tiny_dag, |t, _| t.tt());
+    let out = s.visible_ram_diff_with_config(a, b, &tiny_dag, |t, _| t.tt());
     let RamDiffOutcome::Finite { diff, stats } = out else {
         panic!("expected Finite");
     };
     assert_eq!(stats.finite_diff_fired, 1);
+    assert_eq!(stats.forward_nodes, 0);
+    assert!(stats.forward_fallbacks >= 1);
     s.assert(diff);
-    assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)), "p == q && v1 != v2 diverges");
+
+    // Zero-DAG-budget read of ite(g, m1, m2)[i] stays lazy (Kind::Select, forward_nodes == 0).
+    let mut t = Terms::new();
+    let m1 = t.declare_array("m1", 64, 8);
+    let m2 = t.declare_array("m2", 64, 8);
+    let idx = t.declare_bv("idx", 64);
+    let g = t.declare_bool("g");
+    let ite_arr = t.ite(g, m1, m2);
+    let (r_ite, istats) = array::forward_select(&mut t, ite_arr, idx, &tiny_dag);
+    assert_eq!(t.kind(r_ite), Kind::Select);
+    assert_eq!(t.arg(r_ite, 0), ite_arr);
+    assert_eq!(istats.forward_nodes, 0);
+    assert_eq!(istats.forward_fallbacks, 1);
 
     let one8 = s.bv_u64(1, 8);
     let v2_flip = s.bvxor(v2, one8);
     let c = s.store(a0, q, v2_flip);
     let (r_cap, fstats) = array::forward_select(s.terms_mut(), c, p, &tiny_dag);
-    assert_eq!(s.terms().kind(r_cap), sat_smt::Kind::Select);
+    assert_eq!(s.terms().kind(r_cap), Kind::Select);
+    assert_eq!(fstats.forward_nodes, 0);
     assert_eq!(fstats.forward_fallbacks, 1);
 
     let tiny_depth = ForwardConfig { max_chain_depth: 1, ..ForwardConfig::default() };
@@ -759,4 +809,169 @@ fn telemetry_table_finite_support_vs_legacy_witness() {
             tl.cdcl_ticks
         );
     }
+}
+
+#[test]
+#[should_panic(expected = "ForwardContext used across distinct Terms arenas")]
+fn forward_context_rejects_cross_arena_terms() {
+    let mut t1 = Terms::new();
+    let mut t2 = Terms::new();
+    let m1 = t1.declare_array("m1", 64, 8);
+    let p1 = t1.declare_bv("p1", 64);
+    let m2 = t2.declare_array("m2", 64, 8);
+    let p2 = t2.declare_bv("p2", 64);
+    let mut ctx = ForwardContext::for_terms(&t1, ForwardConfig::default());
+    let _ = ctx.select(&mut t1, m1, p1);
+    let _ = ctx.select(&mut t2, m2, p2);
+}
+
+#[test]
+fn review_regressions_mixed_stops_guarded_tails_boundaries_and_rom_tails() {
+    // Mixed `stop` values on the same ForwardContext stay isolated.
+    let mut t = Terms::new();
+    let m = t.declare_array("m", 64, 8);
+    let p = t.declare_bv("p", 64);
+    let q = t.declare_bv("q", 64);
+    let v1 = t.declare_bv("v1", 8);
+    let v2 = t.declare_bv("v2", 8);
+    let mid = t.store(m, p, v1);
+    let top = t.store(mid, q, v2);
+    let mut ctx = ForwardContext::for_terms(&t, ForwardConfig::default());
+    let stopped = ctx.select_with_stop(&mut t, top, p, Some(mid));
+    let full = ctx.select_with_stop(&mut t, top, p, None);
+    assert_ne!(stopped, full);
+    assert_eq!(t.kind(stopped), Kind::Ite);
+    assert_eq!(t.kind(t.arg(stopped, 2)), Kind::Select);
+    assert_eq!(t.arg(t.arg(stopped, 2), 0), mid);
+    assert_eq!(t.arg(full, 2), v1);
+
+    // Nested multi-guard Ite writing different values to the same index.
+    let mut s = engine_solver();
+    let m = s.declare_array("m", 64, 8);
+    let p = s.declare_bv("p", 64);
+    let g1 = s.declare_bool("g1");
+    let g2 = s.declare_bool("g2");
+    let b1 = s.bv_u64(1, 8);
+    let b2 = s.bv_u64(2, 8);
+    let b3 = s.bv_u64(3, 8);
+    let s1 = s.store(m, p, b1);
+    let s2 = s.store(m, p, b2);
+    let s3 = s.store(m, p, b3);
+    let inner = s.ite(g2, s1, s2);
+    let nested = s.ite(g1, inner, s3);
+    let out = s.visible_ram_diff(nested, s1, |t, _| t.tt());
+    let RamDiffOutcome::Finite { diff, stats } = out else {
+        panic!("expected Finite on nested guarded ite");
+    };
+    assert_eq!(stats.support_size, 1);
+    let both = s.and2(g1, g2);
+    let not_both = s.not(both);
+    let mismatch = s.xor(diff, not_both);
+    s.assert(mismatch);
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+
+    // allow_guarded_stores = false still succeeds when the Ite is AT the common tail.
+    let mut s = engine_solver();
+    let m1 = s.declare_array("m1", 64, 8);
+    let m2 = s.declare_array("m2", 64, 8);
+    let g = s.declare_bool("g");
+    let p = s.declare_bv("p", 64);
+    let b1 = s.bv_u64(0x11, 8);
+    let b2 = s.bv_u64(0x22, 8);
+    let tail = s.ite(g, m1, m2);
+    let a = s.store(tail, p, b1);
+    let b = s.store(tail, p, b2);
+    let no_guard = ForwardConfig { allow_guarded_stores: false, ..ForwardConfig::default() };
+    let out = s.visible_ram_diff_with_config(a, b, &no_guard, |t, _| t.tt());
+    let RamDiffOutcome::Finite { diff, .. } = out else {
+        panic!("expected Finite when Ite is at common tail: {out:?}");
+    };
+    s.assert(diff);
+    assert!(matches!(s.check_sat(), SolveResult::Sat(_)));
+
+    // Exact off-by-one boundary tests for max_support, max_chain_depth, and max_dag_nodes.
+    let mut t = Terms::new();
+    let m = t.declare_array("m", 64, 8);
+    let p = t.declare_bv("p", 64);
+    let q = t.declare_bv("q", 64);
+    let v1 = t.declare_bv("v1", 8);
+    let v2 = t.declare_bv("v2", 8);
+    let s1 = t.store(m, p, v1);
+    let s2 = t.store(s1, q, v2);
+    let sup_ok = ForwardConfig { max_support: 2, ..ForwardConfig::default() };
+    let sup_fail = ForwardConfig { max_support: 1, ..ForwardConfig::default() };
+    assert!(matches!(
+        array::visible_ram_diff_with_config(&mut t, s2, m, &sup_ok, |t, _| t.tt()),
+        RamDiffOutcome::Finite { .. }
+    ));
+    assert!(matches!(
+        array::visible_ram_diff_with_config(&mut t, s2, m, &sup_fail, |t, _| t.tt()),
+        RamDiffOutcome::Fallback { reason: RamDiffFallback::SupportLimit, .. }
+    ));
+
+    let dep_ok = ForwardConfig { max_chain_depth: 2, ..ForwardConfig::default() };
+    let dep_fail = ForwardConfig { max_chain_depth: 1, ..ForwardConfig::default() };
+    assert!(matches!(
+        array::visible_ram_diff_with_config(&mut t, s2, m, &dep_ok, |t, _| t.tt()),
+        RamDiffOutcome::Finite { .. }
+    ));
+    assert!(matches!(
+        array::visible_ram_diff_with_config(&mut t, s2, m, &dep_fail, |t, _| t.tt()),
+        RamDiffOutcome::Fallback { reason: RamDiffFallback::DepthLimit, .. }
+    ));
+
+    let dag_ok = ForwardConfig { max_dag_nodes: 1, ..ForwardConfig::default() };
+    let dag_fail = ForwardConfig { max_dag_nodes: 0, ..ForwardConfig::default() };
+    let (_, ok_stats) = array::forward_select(&mut t, s2, p, &dag_ok);
+    let (_, fail_stats) = array::forward_select(&mut t, s2, p, &dag_fail);
+    assert_eq!(ok_stats.forward_nodes, 1);
+    assert_eq!(ok_stats.forward_fallbacks, 0);
+    assert_eq!(fail_stats.forward_nodes, 0);
+    assert_eq!(fail_stats.forward_fallbacks, 1);
+
+    // Support dedup records non-Same alias comparisons too.
+    let mut t = Terms::new();
+    let m = t.declare_array("m", 64, 8);
+    let p = t.declare_bv("p", 64);
+    let q = t.declare_bv("q", 64);
+    let one = t.bv_u64(1, 64);
+    let p1 = t.bvadd(p, one);
+    let v = t.bv_u64(7, 8);
+    let s1 = t.store(m, p, v);
+    let s2 = t.store(s1, p1, v);
+    let s3 = t.store(s2, q, v);
+    let out = array::visible_ram_diff(&mut t, s3, m, |t, _| t.tt());
+    let RamDiffOutcome::Finite { stats, .. } = out else {
+        panic!("expected Finite");
+    };
+    assert!(stats.alias.different >= 1);
+    assert!(stats.alias.may_alias >= 1);
+
+    // Shared vs distinct non-overlay ROM tails, and overlay RomArray => NonStoreNode.
+    let mut t = Terms::new();
+    let rom1 = t.add_rom(RomTable::new(0x1000, vec![1, 2, 3, 4]));
+    let rom2 = t.add_rom(RomTable::new(0x2000, vec![5, 6, 7, 8]));
+    let mask = t.add_rom(RomTable::new(0x1000, vec![0xff, 0, 0, 0]));
+    let r1 = t.rom_array(rom1, 64, None);
+    let r2 = t.rom_array(rom2, 64, None);
+    let base = t.declare_array("base", 64, 8);
+    let overlay = t.rom_array(rom1, 64, Some((mask, base)));
+    let p = t.declare_bv("p", 64);
+    let q = t.declare_bv("q", 64);
+    let v1 = t.bv_u64(9, 8);
+    let v2 = t.bv_u64(10, 8);
+    let rs1 = t.store(r1, p, v1);
+    let rs2 = t.store(r1, q, v2);
+    let rs_other = t.store(r2, p, v1);
+    assert!(matches!(array::visible_ram_diff(&mut t, rs1, rs2, |t, _| t.tt()), RamDiffOutcome::Finite { .. }));
+    assert!(matches!(
+        array::visible_ram_diff(&mut t, rs1, rs_other, |t, _| t.tt()),
+        RamDiffOutcome::Fallback { reason: RamDiffFallback::UnrelatedBases, .. }
+    ));
+    let os = t.store(overlay, p, v1);
+    let bs = t.store(base, p, v1);
+    assert!(matches!(
+        array::visible_ram_diff(&mut t, os, bs, |t, _| t.tt()),
+        RamDiffOutcome::Fallback { reason: RamDiffFallback::NonStoreNode, .. }
+    ));
 }

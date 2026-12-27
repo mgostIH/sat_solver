@@ -12,7 +12,7 @@
 //!   Exhausting the propagation probe only falls through to bit-blasting.
 
 use crate::affine::Anchors;
-use crate::array::{self, ForwardConfig, RamDiffOutcome, RamDiffStats};
+use crate::array::{self, ForwardConfig, RamDiffOutcome, RamDiffStats, VisibleDiffFormula};
 use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
@@ -439,8 +439,12 @@ impl Solver {
         outcome
     }
 
-    /// Like [`Solver::visible_ram_diff_with_config`], falling back cleanly to the legacy
-    /// witness encoding `visible(k) && a[k] != b[k]` on decline.
+    /// Like [`Solver::visible_ram_diff_with_config`], falling back cleanly to a
+    /// positive-polarity-only Skolem witness on decline.
+    ///
+    /// Check [`VisibleDiffFormula`] before negating: only [`VisibleDiffFormula::Exact`]
+    /// is valid in negative polarity. `visible` must be an extensional predicate of the
+    /// index value.
     pub fn visible_ram_diff_or_witness(
         &mut self,
         a: Term,
@@ -448,11 +452,11 @@ impl Solver {
         witness_name: &str,
         config: &ForwardConfig,
         visible: impl FnMut(&mut Terms, Term) -> Term,
-    ) -> Term {
-        let (term, stats) = array::visible_ram_diff_or_witness(&mut self.terms, a, b, witness_name, config, visible);
-        self.last_ram_diff = stats.clone();
-        self.cumulative_ram_diff.accumulate(&stats);
-        term
+    ) -> VisibleDiffFormula {
+        let formula = array::visible_ram_diff_or_witness(&mut self.terms, a, b, witness_name, config, visible);
+        self.last_ram_diff = formula.stats().clone();
+        self.cumulative_ram_diff.accumulate(formula.stats());
+        formula
     }
 
     fn telemetry_snapshot(&self) -> TelemetrySnapshot {

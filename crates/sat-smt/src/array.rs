@@ -15,7 +15,7 @@
 //!   index.
 //! - All iteration uses `BTreeMap` / `BTreeSet` / `Vec` for deterministic output.
 
-use crate::address::{self, AddressRelation, AliasStats, CanonicalEqKey};
+use crate::address::{self, AddressRelation, AliasCache, AliasStats};
 use crate::term::{Kind, Sort, Term, Terms};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,29 +107,91 @@ pub enum RamDiffOutcome {
     Fallback { reason: RamDiffFallback, stats: RamDiffStats },
 }
 
-enum ForwardFrame {
-    Enter { arr: Term, depth: usize },
-    StoreWrap { arr: Term, cond: Term, value: Term, base: Term },
-    IteWrap { arr: Term, cond: Term, then_arr: Term, else_arr: Term },
+/// Formula returned by [`visible_ram_diff_or_witness`], distinguishing an exact
+/// equivalence predicate from a positive-polarity-only Skolem witness formula.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisibleDiffFormula {
+    /// Exact formula equivalent to `exists k. visible(k) && A[k] != B[k]` in any polarity.
+    Exact { term: Term, stats: RamDiffStats },
+    /// Skolem witness formula `visible(witness) && A[witness] != B[witness]`.
+    ///
+    /// Sound **only** in positive (existential) polarity, with `witness` kept fresh and
+    /// unconstrained outside that query. Negating `term` is NOT equivalent to
+    /// `forall k. visible(k) => A[k] == B[k]`.
+    PositiveWitness { term: Term, witness: Term, stats: RamDiffStats },
 }
 
-/// Shared memoization state for selected-byte forwarding and alias-predicate reuse.
+impl VisibleDiffFormula {
+    pub fn term(&self) -> Term {
+        match self {
+            VisibleDiffFormula::Exact { term, .. } | VisibleDiffFormula::PositiveWitness { term, .. } => *term,
+        }
+    }
+
+    pub fn stats(&self) -> &RamDiffStats {
+        match self {
+            VisibleDiffFormula::Exact { stats, .. } | VisibleDiffFormula::PositiveWitness { stats, .. } => stats,
+        }
+    }
+
+    pub fn is_exact(&self) -> bool {
+        matches!(self, VisibleDiffFormula::Exact { .. })
+    }
+}
+
+enum ForwardFrame {
+    Enter { arr: Term, depth: usize },
+    StoreWrap { arr: Term, cond: Term, value: Term, base: Term, reserved: bool },
+    IteWrap { arr: Term, cond: Term, then_arr: Term, else_arr: Term, reserved: bool },
+}
+
+/// Shared arena-bound memoization state for selected-byte forwarding and alias-predicate reuse.
 pub struct ForwardContext {
     config: ForwardConfig,
-    memo: BTreeMap<(Term, Term), Term>,
-    aliases: BTreeMap<CanonicalEqKey, Term>,
+    arena_id: Option<u64>,
+    memo: BTreeMap<(Term, Term, Option<Term>), Term>,
+    aliases: Option<AliasCache>,
     forward_nodes_used: usize,
+    pending_nodes: usize,
     stats: RamDiffStats,
 }
 
 impl ForwardContext {
+    /// Creates a context that binds to the first [`Terms`] arena passed to it and rejects
+    /// any subsequent call from a different arena.
     pub fn new(config: ForwardConfig) -> ForwardContext {
         ForwardContext {
             config,
+            arena_id: None,
             memo: BTreeMap::new(),
-            aliases: BTreeMap::new(),
+            aliases: None,
             forward_nodes_used: 0,
+            pending_nodes: 0,
             stats: RamDiffStats::default(),
+        }
+    }
+
+    /// Creates a context immediately bound to `terms`'s arena.
+    pub fn for_terms(terms: &Terms, config: ForwardConfig) -> ForwardContext {
+        ForwardContext {
+            config,
+            arena_id: Some(terms.arena_id()),
+            memo: BTreeMap::new(),
+            aliases: Some(AliasCache::new(terms)),
+            forward_nodes_used: 0,
+            pending_nodes: 0,
+            stats: RamDiffStats::default(),
+        }
+    }
+
+    fn bind_arena(&mut self, terms: &Terms) {
+        let arena = terms.arena_id();
+        match self.arena_id {
+            Some(expected) => assert_eq!(expected, arena, "ForwardContext used across distinct Terms arenas"),
+            None => {
+                self.arena_id = Some(arena);
+                self.aliases = Some(AliasCache::new(terms));
+            }
         }
     }
 
@@ -146,10 +208,14 @@ impl ForwardContext {
         self.select_with_stop(terms, array, index, None)
     }
 
-    /// Like [`ForwardContext::select`], stopping at `stop` via `terms.select(stop, index)`.
+    /// Like [`ForwardContext::select`], stopping at `stop` via non-expanding select.
+    ///
+    /// Memo entries are keyed by `(array, index, stop)`, so mixed `stop` values on the
+    /// same context remain isolated.
     pub fn select_with_stop(&mut self, terms: &mut Terms, array: Term, index: Term, stop: Option<Term>) -> Term {
+        self.bind_arena(terms);
         debug_assert!(terms.sort(array).is_array());
-        if let Some(&cached) = self.memo.get(&(array, index)) {
+        if let Some(&cached) = self.memo.get(&(array, index, stop)) {
             self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
             return cached;
         }
@@ -157,25 +223,25 @@ impl ForwardContext {
         while let Some(frame) = stack.pop() {
             match frame {
                 ForwardFrame::Enter { arr, depth } => {
-                    if self.memo.contains_key(&(arr, index)) {
+                    if self.memo.contains_key(&(arr, index, stop)) {
                         self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
                         continue;
                     }
                     if stop == Some(arr) {
-                        let leaf = terms.select(arr, index);
-                        self.memo.insert((arr, index), leaf);
+                        let leaf = terms.select_unexpanded(arr, index);
+                        self.memo.insert((arr, index, stop), leaf);
                         continue;
                     }
                     if terms.over_limit() || depth >= self.config.max_chain_depth {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                        let leaf = terms.select(arr, index);
-                        self.memo.insert((arr, index), leaf);
+                        let leaf = terms.select_unexpanded(arr, index);
+                        self.memo.insert((arr, index, stop), leaf);
                         continue;
                     }
                     match terms.kind(arr) {
                         Kind::ConstArray => {
                             let val = terms.arg(arr, 0);
-                            self.memo.insert((arr, index), val);
+                            self.memo.insert((arr, index, stop), val);
                         }
                         Kind::Store => {
                             let (base, j, val) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
@@ -183,101 +249,122 @@ impl ForwardContext {
                             match rel {
                                 AddressRelation::Same => {
                                     self.stats.alias.record(rel);
-                                    self.memo.insert((arr, index), val);
+                                    self.memo.insert((arr, index, stop), val);
                                 }
                                 AddressRelation::Different => {
                                     self.stats.alias.record(rel);
-                                    if let Some(&base_val) = self.memo.get(&(base, index)) {
+                                    if let Some(&base_val) = self.memo.get(&(base, index, stop)) {
                                         self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
-                                        self.memo.insert((arr, index), base_val);
+                                        self.memo.insert((arr, index, stop), base_val);
                                     } else {
-                                        stack.push(ForwardFrame::StoreWrap { arr, cond: terms.ff(), value: val, base });
+                                        stack.push(ForwardFrame::StoreWrap {
+                                            arr,
+                                            cond: terms.ff(),
+                                            value: val,
+                                            base,
+                                            reserved: false,
+                                        });
                                         stack.push(ForwardFrame::Enter { arr: base, depth: depth + 1 });
                                     }
                                 }
                                 AddressRelation::MayAlias => {
-                                    if self.forward_nodes_used >= self.config.max_dag_nodes {
+                                    if self.forward_nodes_used.saturating_add(self.pending_nodes)
+                                        >= self.config.max_dag_nodes
+                                    {
                                         self.stats.alias.record(rel);
                                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                                        let leaf = terms.select(arr, index);
-                                        self.memo.insert((arr, index), leaf);
+                                        let leaf = terms.select_unexpanded(arr, index);
+                                        self.memo.insert((arr, index, stop), leaf);
                                         continue;
                                     }
+                                    let aliases = self.aliases.as_mut().expect("arena bound above");
                                     let cond = address::canonical_eq_with_cache(
                                         terms,
                                         index,
                                         j,
-                                        &mut self.aliases,
+                                        aliases,
                                         &mut self.stats.alias,
                                         &mut self.stats.alias_pred_reused,
                                     );
-                                    self.forward_nodes_used += 1;
-                                    self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
-                                    stack.push(ForwardFrame::StoreWrap { arr, cond, value: val, base });
+                                    self.pending_nodes += 1;
+                                    stack.push(ForwardFrame::StoreWrap { arr, cond, value: val, base, reserved: true });
                                     stack.push(ForwardFrame::Enter { arr: base, depth: depth + 1 });
                                 }
                             }
                         }
                         Kind::Ite if self.config.allow_guarded_stores => {
-                            if self.forward_nodes_used >= self.config.max_dag_nodes {
+                            if self.forward_nodes_used.saturating_add(self.pending_nodes) >= self.config.max_dag_nodes {
                                 self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                                let leaf = terms.select(arr, index);
-                                self.memo.insert((arr, index), leaf);
+                                let leaf = terms.select_unexpanded(arr, index);
+                                self.memo.insert((arr, index, stop), leaf);
                                 continue;
                             }
                             let (cond, then_arr, else_arr) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
-                            self.forward_nodes_used += 1;
-                            self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
-                            stack.push(ForwardFrame::IteWrap { arr, cond, then_arr, else_arr });
+                            self.pending_nodes += 1;
+                            stack.push(ForwardFrame::IteWrap { arr, cond, then_arr, else_arr, reserved: true });
                             stack.push(ForwardFrame::Enter { arr: else_arr, depth: depth + 1 });
                             stack.push(ForwardFrame::Enter { arr: then_arr, depth: depth + 1 });
                         }
                         _ => {
-                            let leaf = terms.select(arr, index);
-                            self.memo.insert((arr, index), leaf);
+                            let leaf = terms.select_unexpanded(arr, index);
+                            self.memo.insert((arr, index, stop), leaf);
                         }
                     }
                 }
-                ForwardFrame::StoreWrap { arr, cond, value, base } => {
-                    let base_val = self.memo[&(base, index)];
+                ForwardFrame::StoreWrap { arr, cond, value, base, reserved } => {
+                    if reserved {
+                        self.pending_nodes -= 1;
+                    }
+                    let base_val = self.memo[&(base, index, stop)];
                     let res = if terms.bool_value(cond) == Some(false) {
                         base_val
                     } else if terms.over_limit() {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                        terms.select(arr, index)
+                        terms.select_unexpanded(arr, index)
                     } else {
+                        if reserved {
+                            self.forward_nodes_used += 1;
+                            self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
+                        }
                         terms.ite(cond, value, base_val)
                     };
-                    self.memo.insert((arr, index), res);
+                    self.memo.insert((arr, index, stop), res);
                 }
-                ForwardFrame::IteWrap { arr, cond, then_arr, else_arr } => {
-                    let tv = self.memo[&(then_arr, index)];
-                    let ev = self.memo[&(else_arr, index)];
+                ForwardFrame::IteWrap { arr, cond, then_arr, else_arr, reserved } => {
+                    if reserved {
+                        self.pending_nodes -= 1;
+                    }
+                    let tv = self.memo[&(then_arr, index, stop)];
+                    let ev = self.memo[&(else_arr, index, stop)];
                     let res = if tv == ev {
                         tv
                     } else if terms.over_limit() {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                        terms.select(arr, index)
+                        terms.select_unexpanded(arr, index)
                     } else {
+                        if reserved {
+                            self.forward_nodes_used += 1;
+                            self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
+                        }
                         terms.ite(cond, tv, ev)
                     };
-                    self.memo.insert((arr, index), res);
+                    self.memo.insert((arr, index, stop), res);
                 }
             }
         }
-        self.memo[&(array, index)]
+        self.memo[&(array, index, stop)]
     }
 }
 
 /// Convenience helper for one-shot bounded forwarding over `array[index]`.
 pub fn forward_select(terms: &mut Terms, array: Term, index: Term, config: &ForwardConfig) -> (Term, RamDiffStats) {
-    let mut ctx = ForwardContext::new(config.clone());
+    let mut ctx = ForwardContext::for_terms(terms, config.clone());
     let value = ctx.select(terms, array, index);
     (value, ctx.into_stats())
 }
 
 fn is_transparent_leaf(kind: Kind) -> bool {
-    matches!(kind, Kind::Var(_) | Kind::ConstArray | Kind::RomArray { .. })
+    matches!(kind, Kind::Var(_) | Kind::ConstArray | Kind::RomArray { free: None, .. })
 }
 
 /// Linear `Store`-only common-tail lookup. Returns `Ok(Some(tail))` when found without
@@ -449,8 +536,9 @@ impl<'a> SupportCollector<'a> {
                     if self.seen_raw_indices.insert(idx) {
                         let mut duplicate = false;
                         for &kept in &self.support {
-                            if address::classify_address_pair(terms, idx, kept) == AddressRelation::Same {
-                                self.alias_stats.record(AddressRelation::Same);
+                            let rel = address::classify_address_pair(terms, idx, kept);
+                            self.alias_stats.record(rel);
+                            if rel == AddressRelation::Same {
                                 duplicate = true;
                                 break;
                             }
@@ -483,6 +571,9 @@ fn fallback_outcome(reason: RamDiffFallback, mut stats: RamDiffStats) -> RamDiff
 }
 
 /// Builds an exact finite-support visible-memory-difference predicate with default bounds.
+///
+/// `visible` must be an extensional predicate of the index value (independent of term
+/// syntax) so finite-support and witness encodings agree semantically.
 pub fn visible_ram_diff(
     terms: &mut Terms,
     a: Term,
@@ -494,6 +585,9 @@ pub fn visible_ram_diff(
 
 /// Builds `OR_{i in W} (visible(i) && A[i] != B[i])` when `a` and `b` share a strict
 /// common tail with exact finite write support `W`, falling back cleanly otherwise.
+///
+/// `visible` must be an extensional predicate of the index value (independent of term
+/// syntax) so finite-support and witness encodings agree semantically.
 pub fn visible_ram_diff_with_config(
     terms: &mut Terms,
     a: Term,
@@ -528,7 +622,7 @@ pub fn visible_ram_diff_with_config(
     let support = collector.support;
     stats.support_size = support.len();
     stats.alias.accumulate(&collector.alias_stats);
-    let mut ctx = ForwardContext::new(config.clone());
+    let mut ctx = ForwardContext::for_terms(terms, config.clone());
     ctx.stats.alias.accumulate(&stats.alias);
     ctx.stats.support_size = support.len();
     let mut disjuncts = Vec::with_capacity(support.len());
@@ -576,8 +670,15 @@ pub fn visible_ram_diff_with_config(
     RamDiffOutcome::Finite { diff, stats: ctx.into_stats() }
 }
 
-/// Like [`visible_ram_diff_with_config`], falling back to the legacy witness encoding
-/// `visible(k) && a[k] != b[k]` on decline.
+/// Like [`visible_ram_diff_with_config`], falling back to the legacy Skolem witness
+/// encoding `visible(witness) && a[witness] != b[witness]` on decline.
+///
+/// Callers must check the returned [`VisibleDiffFormula`] variant:
+/// [`VisibleDiffFormula::Exact`] holds in any polarity, whereas
+/// [`VisibleDiffFormula::PositiveWitness`] is sound **only** in positive (existential)
+/// polarity with `witness` kept fresh and unconstrained outside that query.
+/// `visible` must be an extensional predicate of the index value (independent of term
+/// syntax) so both paths agree semantically.
 pub fn visible_ram_diff_or_witness(
     terms: &mut Terms,
     a: Term,
@@ -585,15 +686,15 @@ pub fn visible_ram_diff_or_witness(
     witness_name: &str,
     config: &ForwardConfig,
     mut visible: impl FnMut(&mut Terms, Term) -> Term,
-) -> (Term, RamDiffStats) {
+) -> VisibleDiffFormula {
     let Sort::Array { index, .. } = terms.sort(a) else {
         panic!("expected an array term, got {:?}", terms.sort(a));
     };
     match visible_ram_diff_with_config(terms, a, b, config, &mut visible) {
-        RamDiffOutcome::Finite { diff, stats } => (diff, stats),
+        RamDiffOutcome::Finite { diff, stats } => VisibleDiffFormula::Exact { term: diff, stats },
         RamDiffOutcome::Fallback { stats, .. } => {
             if a == b {
-                return (terms.ff(), stats);
+                return VisibleDiffFormula::Exact { term: terms.ff(), stats };
             }
             let k = terms.declare_bv(witness_name, index);
             let va = terms.select(a, k);
@@ -602,7 +703,8 @@ pub fn visible_ram_diff_or_witness(
             let neq = terms.not(eq);
             let vis = visible(terms, k);
             assert!(terms.sort(vis).is_bool(), "visibility predicate must return Bool");
-            (terms.and2(vis, neq), stats)
+            let term = terms.and2(vis, neq);
+            VisibleDiffFormula::PositiveWitness { term, witness: k, stats }
         }
     }
 }
