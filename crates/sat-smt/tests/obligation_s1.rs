@@ -743,14 +743,6 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
             fresh.set_tick_limit(Some(0));
         }
         let r_res = fresh.check_sat_assuming(&r_assump);
-        let rt = fresh.last_check_telemetry().clone();
-        fresh_sum.fresh_gates += rt.fresh_gates;
-        fresh_sum.cdcl_calls += rt.cdcl_calls;
-        fresh_sum.cdcl_ticks += rt.cdcl_ticks;
-        fresh_sum.obligation_rewrites += rt.obligation_rewrites;
-        fresh_sum.affine_proved += rt.affine_proved;
-        fresh_sum.gf2_proved += rt.gf2_proved;
-        fresh_sum.obligation_budget_exits += rt.obligation_budget_exits;
 
         if hit_tick_limit {
             assert!(
@@ -834,6 +826,15 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
                 assert_model_satisfies(&family, &f_retry, &f_orig);
             }
         }
+
+        let rt = fresh.telemetry();
+        fresh_sum.fresh_gates += rt.fresh_gates;
+        fresh_sum.cdcl_calls += rt.cdcl_calls;
+        fresh_sum.cdcl_ticks += rt.cdcl_ticks;
+        fresh_sum.obligation_rewrites += rt.obligation_rewrites;
+        fresh_sum.affine_proved += rt.affine_proved;
+        fresh_sum.gf2_proved += rt.gf2_proved;
+        fresh_sum.obligation_budget_exits += rt.obligation_budget_exits;
 
         if use_push {
             persist.pop(1);
