@@ -14,6 +14,7 @@ const ROM_SCAN: u32 = 256;
 
 pub(crate) struct Probe {
     pub steps: u64,
+    /// Static `program.instrs.len()` compiled for this probe run.
     pub program_ops: u64,
     pub model: Option<Model>,
 }

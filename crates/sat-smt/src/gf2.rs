@@ -16,7 +16,7 @@
 //!   prepared base; sibling probe checks pass `cache: None` so nothing leaks.
 
 use crate::bv::{BvVal, mask64};
-use crate::obligation::{EqualityBudget, ExactEq};
+use crate::obligation::ExactEq;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use std::rc::Rc;
 
@@ -138,6 +138,34 @@ struct Frame {
     phase: Phase,
 }
 
+/// Cumulative per-check GF(2) work budget shared across equality leaves.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Gf2WorkBudget {
+    pub nodes: usize,
+    pub steps: usize,
+    pub total_atoms: usize,
+    pub xor_work: usize,
+    pub bit_comparisons: usize,
+    pub cap_hit: bool,
+}
+
+impl Gf2WorkBudget {
+    pub(crate) fn new(nodes: usize) -> Gf2WorkBudget {
+        Gf2WorkBudget {
+            nodes,
+            steps: nodes.saturating_mul(STEP_FACTOR),
+            total_atoms: MAX_TOTAL_ATOMS,
+            xor_work: MAX_XOR_WORK,
+            bit_comparisons: MAX_BIT_COMPARISONS,
+            cap_hit: false,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.nodes == 0 || self.steps == 0 || self.total_atoms == 0 || self.xor_work == 0 || self.bit_comparisons == 0
+    }
+}
+
 struct Normalizer<'a> {
     terms: &'a Terms,
     memo: FxMap<Key, AffineBit>,
@@ -147,6 +175,9 @@ struct Normalizer<'a> {
     neq_memo: FxMap<(Term, Term), bool>,
     node_limit: usize,
     step_limit: usize,
+    total_atoms_limit: usize,
+    xor_work_limit: usize,
+    bit_comparisons_limit: usize,
     visited: usize,
     steps: usize,
     total_atoms: usize,
@@ -165,6 +196,9 @@ impl<'a> Normalizer<'a> {
             neq_memo: FxMap::default(),
             node_limit,
             step_limit: node_limit.saturating_mul(STEP_FACTOR),
+            total_atoms_limit: MAX_TOTAL_ATOMS,
+            xor_work_limit: MAX_XOR_WORK,
+            bit_comparisons_limit: MAX_BIT_COMPARISONS,
             visited: 0,
             steps: 0,
             total_atoms: 0,
@@ -173,25 +207,46 @@ impl<'a> Normalizer<'a> {
         }
     }
 
+    fn with_budget(terms: &'a Terms, budget: &Gf2WorkBudget) -> Normalizer<'a> {
+        let mut norm = Normalizer::new(terms, MAX_NODES.min(budget.nodes));
+        norm.step_limit = MAX_NODES.saturating_mul(STEP_FACTOR).min(budget.steps);
+        norm.total_atoms_limit = MAX_TOTAL_ATOMS.min(budget.total_atoms);
+        norm.xor_work_limit = MAX_XOR_WORK.min(budget.xor_work);
+        norm.bit_comparisons_limit = MAX_BIT_COMPARISONS.min(budget.bit_comparisons);
+        norm
+    }
+
     fn charge_cmp(&mut self, amount: usize) -> Result<(), Limit> {
-        self.bit_comparisons = self.bit_comparisons.checked_add(amount).ok_or(Limit)?;
-        if self.bit_comparisons > MAX_BIT_COMPARISONS {
+        let Some(next) = self.bit_comparisons.checked_add(amount) else {
+            self.bit_comparisons = usize::MAX;
+            return Err(Limit);
+        };
+        self.bit_comparisons = next;
+        if self.bit_comparisons > self.bit_comparisons_limit {
             return Err(Limit);
         }
         Ok(())
     }
 
     fn charge_work(&mut self, amount: usize) -> Result<(), Limit> {
-        self.xor_work = self.xor_work.checked_add(amount).ok_or(Limit)?;
-        if self.xor_work > MAX_XOR_WORK {
+        let Some(next) = self.xor_work.checked_add(amount) else {
+            self.xor_work = usize::MAX;
+            return Err(Limit);
+        };
+        self.xor_work = next;
+        if self.xor_work > self.xor_work_limit {
             return Err(Limit);
         }
         Ok(())
     }
 
     fn charge_atoms(&mut self, amount: usize) -> Result<(), Limit> {
-        self.total_atoms = self.total_atoms.checked_add(amount).ok_or(Limit)?;
-        if self.total_atoms > MAX_TOTAL_ATOMS {
+        let Some(next) = self.total_atoms.checked_add(amount) else {
+            self.total_atoms = usize::MAX;
+            return Err(Limit);
+        };
+        self.total_atoms = next;
+        if self.total_atoms > self.total_atoms_limit {
             return Err(Limit);
         }
         Ok(())
@@ -792,13 +847,16 @@ pub(crate) struct Anchors {
 }
 
 /// Bounded, read-only GF(2) equality classification against immutable base anchors.
+/// Deducts actual spent nodes, steps, atoms, XOR work, and bit comparisons from
+/// `budget` even when a limit is hit.
 pub(crate) fn classify_equality(
     terms: &Terms,
     lhs: Term,
     rhs: Term,
     ctx: &Anchors,
-    budget: &mut EqualityBudget,
+    budget: &mut Gf2WorkBudget,
 ) -> ExactEq {
+    budget.cap_hit = false;
     if lhs == rhs {
         return ExactEq::Equal;
     }
@@ -806,14 +864,17 @@ pub(crate) fn classify_equality(
     if sa != terms.sort(rhs) || (!sa.is_bool() && !sa.is_bv()) {
         return ExactEq::Unknown;
     }
-    if budget.remaining == 0 {
+    if budget.exhausted() {
         budget.cap_hit = true;
         return ExactEq::Unknown;
     }
-    let node_limit = MAX_NODES.min(budget.remaining);
-    let mut norm = Normalizer::new(terms, node_limit);
+    let mut norm = Normalizer::with_budget(terms, budget);
     let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
-    budget.remaining = budget.remaining.saturating_sub(norm.visited.max(1));
+    budget.nodes = budget.nodes.saturating_sub(norm.visited.max(1));
+    budget.steps = budget.steps.saturating_sub(norm.steps);
+    budget.total_atoms = budget.total_atoms.saturating_sub(norm.total_atoms);
+    budget.xor_work = budget.xor_work.saturating_sub(norm.xor_work);
+    budget.bit_comparisons = budget.bit_comparisons.saturating_sub(norm.bit_comparisons);
     match outcome {
         Ok(eq) => eq,
         Err(Limit) => {

@@ -464,43 +464,84 @@ fn no_self_anchoring_and_no_disjunct_anchor_leak() {
     // Must be SAT when u != v and f(u) != f(v) (right disjunct must NOT be dropped).
     let sat_right = sd.check_sat_assuming(&[neq_uv, neq_f]);
     assert_model_satisfies(&sd, &sat_right, &[disj, neq_uv, neq_f]);
-    // Same check in family mode.
+    // Must be SAT when u == v and f(u) == f(v), and UNSAT when u == v and f(u) != f(v).
+    let sat_left = sd.check_sat_assuming(&[eq_uv, eq_f]);
+    assert_model_satisfies(&sd, &sat_left, &[disj, eq_uv, eq_f]);
+    assert!(matches!(sd.check_sat_assuming(&[eq_uv, neq_f]), SolveResult::Unsat(_)));
+    // Same checks in family mode, plus family-mode self-anchoring check.
     sd.begin_family();
     assert!(matches!(sd.check_sat_assuming(&[neq_uv, eq_f]), SolveResult::Unsat(_)));
     let fam_right = sd.check_sat_assuming(&[neq_uv, neq_f]);
     assert_model_satisfies(&sd, &fam_right, &[disj, neq_uv, neq_f]);
+    let fam_left = sd.check_sat_assuming(&[eq_uv, eq_f]);
+    assert_model_satisfies(&sd, &fam_left, &[disj, eq_uv, eq_f]);
+    assert!(matches!(sd.check_sat_assuming(&[eq_uv, neq_f]), SolveResult::Unsat(_)));
     sd.end_family();
+
+    s.begin_family();
+    assert!(matches!(s.check_sat_assuming(&[neq_ac_b]), SolveResult::Unsat(_)));
+    let fam_ac_sat = s.check_sat_assuming(&[a7, c0]);
+    assert_model_satisfies(&s, &fam_ac_sat, &[eq_ac_b, a7, c0]);
+    assert!(matches!(s.check_sat_assuming(&[a7, c0, b_neq_7]), SolveResult::Unsat(_)));
+    s.end_family();
 }
 
 #[test]
 fn budget_cap_exceeded_falls_back_cleanly() {
-    // 1) Exceed obligation DEFAULT_MAX_NODES (4,096) with a wide/deep Boolean DAG.
+    let build_deep_dag = |solver: &mut Solver| -> (Term, Term) {
+        let mut acc = solver.declare_bool("b0");
+        let mut last = acc;
+        for i in 1..4_200 {
+            let v = solver.declare_bool(&format!("b{i}"));
+            last = v;
+            let pair = solver.xor(acc, v);
+            acc = if i % 2 == 0 { solver.or2(pair, v) } else { solver.and2(pair, acc) };
+        }
+        (acc, last)
+    };
+
+    // 1a) SAT cap-exceeded fallback: `acc | free` with `acc` exceeding DEFAULT_MAX_NODES.
+    let mut s_sat = engine_solver();
+    let (acc_sat, _last_sat) = build_deep_dag(&mut s_sat);
+    let free = s_sat.declare_bool("free");
+    let root_sat = s_sat.or2(acc_sat, free);
+    s_sat.assert(root_sat);
+    let res_sat = s_sat.check_sat();
+    let t_sat = s_sat.last_check_telemetry();
+    assert!(t_sat.obligation_budget_exits >= 1, "expected obligation budget exit: {t_sat:?}");
+    assert_model_satisfies(&s_sat, &res_sat, &[root_sat]);
+
+    // 1b) UNSAT/fresh comparison on `acc & last` and `acc & last & !last`.
     let mut s = engine_solver();
-    let mut vars = Vec::new();
-    let mut acc = s.declare_bool("b0");
-    vars.push(acc);
-    for i in 1..4_200 {
-        let v = s.declare_bool(&format!("b{i}"));
-        vars.push(v);
-        let pair = s.xor(acc, v);
-        acc = if i % 2 == 0 { s.or2(pair, v) } else { s.and2(pair, acc) };
-    }
-    let last_true = vars[4_199];
+    let (acc, last_true) = build_deep_dag(&mut s);
     let root = s.and2(acc, last_true);
     s.assert(root);
     let res = s.check_sat();
     let t = s.last_check_telemetry();
     assert!(t.obligation_budget_exits >= 1, "expected obligation budget exit: {t:?}");
 
-    // Compare against forcing the opposite constraint.
-    let not_last = s.not(last_true);
-    let res_unsat = s.check_sat_assuming(&[not_last]);
-    assert!(matches!(res_unsat, SolveResult::Unsat(_)), "got {res_unsat:?}");
+    let mut fresh_root = engine_solver();
+    let (f_acc, f_last) = build_deep_dag(&mut fresh_root);
+    let f_root = fresh_root.and2(f_acc, f_last);
+    fresh_root.assert(f_root);
+    let fresh_res = fresh_root.check_sat();
+    assert_eq!(outcome_of(&res), outcome_of(&fresh_res));
     if matches!(res, SolveResult::Sat(_)) {
         assert_model_satisfies(&s, &res, &[root]);
     } else {
         assert!(matches!(res, SolveResult::Unsat(_)), "unexpected {res:?}");
     }
+
+    let not_last = s.not(last_true);
+    let res_unsat = s.check_sat_assuming(&[not_last]);
+    let mut fresh_unsat = engine_solver();
+    let (fu_acc, fu_last) = build_deep_dag(&mut fresh_unsat);
+    let fu_root = fresh_unsat.and2(fu_acc, fu_last);
+    let fu_not_last = fresh_unsat.not(fu_last);
+    fresh_unsat.assert(fu_root);
+    let fresh_unsat_res = fresh_unsat.check_sat_assuming(&[fu_not_last]);
+    assert!(matches!(res_unsat, SolveResult::Unsat(_)), "got {res_unsat:?}");
+    assert_eq!(outcome_of(&res_unsat), outcome_of(&fresh_unsat_res));
 
     // 2) Exceed affine fuel (128) on a long modular XOR/add chain while staying valid.
     let mut sa = engine_solver();
@@ -699,6 +740,9 @@ fn hundred_step_incremental_and_family_stream_matches_fresh_solver() {
             {
                 tick_unknowns += 1;
             }
+        } else {
+            assert!(!matches!(p_res, SolveResult::Unknown(_)), "unexpected persist Unknown at step {step}: {p_res:?}");
+            assert!(!matches!(f_res, SolveResult::Unknown(_)), "unexpected family Unknown at step {step}: {f_res:?}");
         }
 
         // Fresh solver Oracle for the exact active formula of this step.

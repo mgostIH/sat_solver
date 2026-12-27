@@ -95,8 +95,7 @@ pub(crate) struct ObligationBudget {
     pub eq_calls_used: usize,
     pub max_affine_fuel: usize,
     pub affine_fuel_used: usize,
-    pub max_gf2_nodes: usize,
-    pub gf2_nodes_used: usize,
+    pub gf2: gf2::Gf2WorkBudget,
 }
 
 impl Default for ObligationBudget {
@@ -108,8 +107,7 @@ impl Default for ObligationBudget {
             eq_calls_used: 0,
             max_affine_fuel: DEFAULT_MAX_AFFINE_FUEL,
             affine_fuel_used: 0,
-            max_gf2_nodes: DEFAULT_MAX_GF2_NODES,
-            gf2_nodes_used: 0,
+            gf2: gf2::Gf2WorkBudget::new(DEFAULT_MAX_GF2_NODES),
         }
     }
 }
@@ -238,13 +236,9 @@ impl<'a> Simplifier<'a> {
     }
 
     fn try_gf2(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
-        let remaining = self.budget.max_gf2_nodes.saturating_sub(self.budget.gf2_nodes_used);
-        let mut eq_budget = EqualityBudget::new(remaining);
         self.telemetry.gf2_attempts += 1;
-        let result = gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut eq_budget);
-        let spent = remaining.saturating_sub(eq_budget.remaining);
-        self.budget.gf2_nodes_used = self.budget.gf2_nodes_used.saturating_add(spent);
-        if eq_budget.cap_hit {
+        let result = gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut self.budget.gf2);
+        if self.budget.gf2.cap_hit {
             self.telemetry.gf2_cap_exits += 1;
         }
         if result != ExactEq::Unknown {
@@ -659,7 +653,7 @@ pub(crate) fn simplify_obligation(
 }
 
 /// Simplifies a conjunction of Boolean roots using one shared memo table and budget.
-/// Returns `false` if any root simplifies to `False` (short-circuiting the remainder).
+/// Returns `true` if any root simplifies to `False` (short-circuiting the remainder).
 pub(crate) fn simplify_obligations(
     terms: &mut Terms,
     roots: &[Term],
@@ -669,7 +663,12 @@ pub(crate) fn simplify_obligations(
 ) -> (Vec<Term>, bool) {
     let mut simplifier = Simplifier::new(ctx, budget, telemetry);
     let mut out = Vec::with_capacity(roots.len());
-    for &root in roots {
+    for (i, &root) in roots.iter().enumerate() {
+        if terms.over_limit() {
+            telemetry.budget_exits += 1;
+            out.extend_from_slice(&roots[i..]);
+            break;
+        }
         match simplifier.simplify_root(terms, root) {
             SimplifiedObligation::True => {}
             SimplifiedObligation::False => {
@@ -736,5 +735,59 @@ mod tests {
         let res = simplify_obligation(&mut terms, eq, ctx, &mut budget, &mut tel);
         assert_eq!(res, SimplifiedObligation::True);
         assert!(tel.affine_proved >= 1);
+    }
+
+    #[test]
+    fn cumulative_gf2_work_budget_stops_repeated_heavy_leaves() {
+        let mut terms = Terms::new();
+        let vars: Vec<Term> = (0..64).map(|i| terms.declare_bv(&format!("v{i}"), 1)).collect();
+        let mut leaves = Vec::new();
+        // Build 16 distinct ~64-atom XOR leaves; each fits comfortably inside per-leaf
+        // limits, while their cumulative `xor_work` exceeds the shared budget below.
+        for k in 0..16usize {
+            let mut acc = vars[k];
+            for step in 1..64usize {
+                acc = terms.bvxor(acc, vars[(k + step) % 64]);
+            }
+            let target = terms.declare_bv(&format!("t{k}"), 1);
+            leaves.push(terms.eq(acc, target));
+        }
+
+        let aff = affine::Anchors::default();
+        let gf2 = gf2::Anchors::default();
+        let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
+        let mut gf2_budget = gf2::Gf2WorkBudget::new(65_536);
+        gf2_budget.xor_work = 6_000;
+        let mut budget = ObligationBudget { gf2: gf2_budget, ..ObligationBudget::default() };
+        let mut tel = ObligationTelemetry::default();
+        let (out, unsat) = simplify_obligations(&mut terms, &leaves, ctx, &mut budget, &mut tel);
+        assert!(!unsat);
+        assert_eq!(out, leaves);
+        assert!(tel.gf2_cap_exits >= 1, "expected GF(2) work cap exit: {tel:?}");
+        assert_eq!(budget.gf2.xor_work, 0, "expected cumulative xor_work drained: {:?}", budget.gf2);
+        assert!(budget.gf2.nodes > 0, "node budget must remain unused when xor_work triggers: {:?}", budget.gf2);
+        assert!(budget.gf2.total_atoms < gf2_budget.total_atoms);
+        assert!(budget.gf2.steps < gf2_budget.steps);
+        assert!(budget.gf2.bit_comparisons < gf2_budget.bit_comparisons);
+        assert!(tel.gf2_cap_exits >= 2, "subsequent leaves should fail fast once xor_work is exhausted: {tel:?}");
+    }
+
+    #[test]
+    fn simplify_obligations_breaks_early_on_term_limit() {
+        let mut terms = Terms::new();
+        let a = terms.declare_bool("a");
+        let b = terms.declare_bool("b");
+        let c = terms.declare_bool("c");
+        let roots = [a, b, c];
+        terms.set_limit(Some(0));
+        let aff = affine::Anchors::default();
+        let gf2 = gf2::Anchors::default();
+        let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
+        let mut budget = ObligationBudget::default();
+        let mut tel = ObligationTelemetry::default();
+        let (out, unsat) = simplify_obligations(&mut terms, &roots, ctx, &mut budget, &mut tel);
+        assert!(!unsat);
+        assert_eq!(out, roots);
+        assert_eq!(tel.budget_exits, 1, "expected a single budget exit on term limit: {tel:?}");
     }
 }

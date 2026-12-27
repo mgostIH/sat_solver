@@ -215,6 +215,7 @@ pub struct CheckTelemetry {
     pub refinements_uf: u64,
     pub refinements_arith: u64,
     pub exhaustive_points: u64,
+    /// Static `program.instrs.len()` compiled per executed exhaustive or propagation-probe run.
     pub word_program_ops: u64,
     pub active_terms: usize,
     pub historical_terms: usize,
