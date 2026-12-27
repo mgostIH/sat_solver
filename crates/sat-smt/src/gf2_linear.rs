@@ -509,7 +509,15 @@ impl Gf2Recovery {
     }
 }
 
+// Match Model::discard_auxiliaries: only named inputs live in model.vars
+// throughout recovery. In particular a saved NaN encoding must never be
+// shadowed by a newly zero-initialized variable with the same term ID.
+fn assignable(terms: &Terms, term: Term) -> bool {
+    terms.var_name(term).is_some()
+}
+
 fn assign(terms: &Terms, model: &mut Model, atom: BitAtom, bit: bool) {
+    debug_assert!(assignable(terms, atom.term));
     let value = model.vars.entry(atom.term).or_insert_with(|| match terms.sort(atom.term) {
         Sort::Bool => Value::Bool(false),
         Sort::BitVec(w) => Value::Bv(BvVal::zero(w)),
@@ -567,7 +575,7 @@ impl Gf2Block {
         self.recovery
     }
 
-    /// No dropped conjuncts and no surviving opaque atoms.
+    /// No dropped conjuncts; every surviving atom is a declared input bit.
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -640,7 +648,7 @@ fn mark_boundary(
     let mut cone = BTreeSet::new();
     let mut stack = unextracted.to_vec();
     for (&atom, &col) in indices {
-        if !terms.is_var(atom.term) {
+        if !assignable(terms, atom.term) {
             system.mark_boundary(col);
             stack.push(atom.term);
         }
@@ -688,7 +696,7 @@ fn recovery(
     let mut dependent = BTreeSet::new();
     for (i, p) in factor.pivots.iter().enumerate() {
         let target = columns[p.column];
-        if !terms.is_var(target.term) {
+        if !assignable(terms, target.term) {
             continue;
         }
         let weight = p.rhs.weight();
@@ -769,14 +777,14 @@ pub fn solve_assertions(terms: &Terms, roots: &[Term], options: Gf2Options) -> R
     }
     drop(norm);
     work.dimensions(forms.len(), indices.len())?;
-    // Stable tie-breaks within each class. Boundary variables precede opaque
-    // values, since the latter can constrain a residual but never be assigned.
+    // Prefer declared inputs to opaque values and private witnesses, which
+    // can constrain a residual but must never become recovery targets.
     let mut columns: Vec<_> = indices.keys().copied().collect();
-    columns.sort_unstable_by_key(|a| (!terms.is_var(a.term), *a));
+    columns.sort_unstable_by_key(|a| (!assignable(terms, a.term), *a));
     for (i, atom) in columns.iter().enumerate() {
         indices.insert(*atom, i);
     }
-    let closed = unextracted.is_empty() && columns.iter().all(|a| terms.is_var(a.term));
+    let closed = unextracted.is_empty() && columns.iter().all(|a| assignable(terms, a.term));
     let mut system = Gf2System::new(columns.len());
     for form in forms {
         system.add_equation(form.atoms().iter().map(|a| indices[a]), form.constant);

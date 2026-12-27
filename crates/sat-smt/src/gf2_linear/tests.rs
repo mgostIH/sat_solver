@@ -302,6 +302,45 @@ fn opaque_cycles_are_retained_but_independent_atoms_can_be_recovered() {
 }
 
 #[test]
+fn recovery_never_shadows_a_saved_nan_witness() {
+    let mut t = Terms::new();
+    let nan = t.fp_nan(crate::Format::new(8, 24).unwrap());
+    let encoded = t.fp_to_ieee(nan);
+    let w = t.nan_encodings().next().unwrap();
+    let sign = t.extract(w, 31, 31);
+    let low = t.extract(w, 0, 0);
+    let one = t.bv_u64(1, 1);
+    let zero = t.bv_zero(1);
+    let sign_set = t.eq(sign, one);
+    let low_zero = t.eq(low, zero);
+    let low_set = t.not(low_zero);
+
+    let opts = Gf2Options::default();
+    let block = solve_assertions(&t, &[sign_set, low_set], opts).unwrap();
+    assert_eq!(block.unextracted(), &[low_set]);
+    assert_eq!(block.sources(), &[(sign_set, 0)]);
+    let mut model = Model::default();
+    model.vars.insert(w, Value::Bv(BvVal::from_u64(0x7fc0_0001, 32)));
+    model.discard_auxiliaries(&t);
+    block.recovery().apply(&t, &mut model);
+    assert_eq!(value(&model, &t, w), 0x7fc0_0001);
+    assert_eq!(value(&model, &t, encoded), 0x7fc0_0001);
+    assert_eq!(model.eval_bool(&t, low_set), Some(true));
+    assert!(model.var_value(w).is_none());
+    // The sign equation remains a constraint for the solver, not a model edit.
+    assert!(block.recovery().substitutions().is_empty());
+    assert!(block.factorization().pivots()[0].boundary);
+
+    let aux = t.auxiliary(Sort::Bool);
+    for root in [sign_set, aux] {
+        let isolated = solve_assertions(&t, &[root], opts).unwrap();
+        assert!(!isolated.is_closed());
+        assert!(isolated.closed_model(&t).is_none());
+        assert!(isolated.recovery().substitutions().is_empty());
+    }
+}
+
+#[test]
 fn private_bits_precede_boundary_and_recovery_preserves_free_bits() {
     let mut t = Terms::new();
     let x = t.declare_bv("x", 4);
