@@ -16,6 +16,7 @@
 //!   prepared base; sibling probe checks pass `cache: None` so nothing leaks.
 
 use crate::bv::{BvVal, mask64};
+use crate::obligation::{EqualityBudget, ExactEq};
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use std::rc::Rc;
 
@@ -788,6 +789,54 @@ impl Anchor {
 pub(crate) struct Anchors {
     positive: Vec<Anchor>,
     negative: Vec<Anchor>,
+}
+
+/// Bounded, read-only GF(2) equality classification against immutable base anchors.
+pub(crate) fn classify_equality(
+    terms: &Terms,
+    lhs: Term,
+    rhs: Term,
+    ctx: &Anchors,
+    budget: &mut EqualityBudget,
+) -> ExactEq {
+    if lhs == rhs {
+        return ExactEq::Equal;
+    }
+    let sa = terms.sort(lhs);
+    if sa != terms.sort(rhs) || (!sa.is_bool() && !sa.is_bv()) {
+        return ExactEq::Unknown;
+    }
+    if budget.remaining == 0 {
+        budget.cap_hit = true;
+        return ExactEq::Unknown;
+    }
+    let node_limit = MAX_NODES.min(budget.remaining);
+    let mut norm = Normalizer::new(terms, node_limit);
+    let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
+    budget.remaining = budget.remaining.saturating_sub(norm.visited.max(1));
+    match outcome {
+        Ok(eq) => eq,
+        Err(Limit) => {
+            budget.cap_hit = true;
+            ExactEq::Unknown
+        }
+    }
+}
+
+fn classify_with_norm(norm: &mut Normalizer<'_>, lhs: Term, rhs: Term, ctx: &Anchors) -> Result<ExactEq, Limit> {
+    if norm.prove_equal(lhs, rhs)? {
+        return Ok(ExactEq::Equal);
+    }
+    if norm.prove_unequal(lhs, rhs)? {
+        return Ok(ExactEq::Different);
+    }
+    if !ctx.positive.is_empty() && norm.matches_any_anchor(&ctx.positive, lhs, rhs)? {
+        return Ok(ExactEq::Equal);
+    }
+    if !ctx.negative.is_empty() && norm.matches_any_anchor(&ctx.negative, lhs, rhs)? {
+        return Ok(ExactEq::Different);
+    }
+    Ok(ExactEq::Unknown)
 }
 
 impl Anchors {

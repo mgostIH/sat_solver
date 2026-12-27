@@ -17,6 +17,7 @@ use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
 use crate::gf2;
 use crate::model::{ArrayModel, Model, Value};
+use crate::obligation::{self, ObligationBudget, ObligationContext, ObligationTelemetry};
 use crate::prop;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use crate::theory::{Assignment, Theory, TheoryStats, word_value};
@@ -190,6 +191,50 @@ pub struct Stats {
     pub theory: TheoryStats,
 }
 
+/// Deterministic per-check telemetry (and cumulative counters with latest gauges).
+///
+/// The first 18 fields are per-check deltas (summed across checks in
+/// [`Solver::telemetry`]); the remaining 7 fields snapshot the active query and
+/// lifetime store/engine sizes as of the check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckTelemetry {
+    pub prepared_roots: u64,
+    pub obligation_rewrites: u64,
+    pub obligation_budget_exits: u64,
+    pub affine_attempts: u64,
+    pub affine_proved: u64,
+    pub affine_cap_exits: u64,
+    pub gf2_attempts: u64,
+    pub gf2_proved: u64,
+    pub gf2_cap_exits: u64,
+    pub fresh_gates: u64,
+    pub cdcl_calls: u64,
+    pub cdcl_ticks: u64,
+    pub refinements_array: u64,
+    pub refinements_rom: u64,
+    pub refinements_uf: u64,
+    pub refinements_arith: u64,
+    pub exhaustive_points: u64,
+    pub word_program_ops: u64,
+    pub active_terms: usize,
+    pub historical_terms: usize,
+    pub active_selects: usize,
+    pub historical_selects: usize,
+    pub active_uapps: usize,
+    pub historical_uapps: usize,
+    pub family_active: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TelemetrySnapshot {
+    gates: u64,
+    sat_calls: u64,
+    cdcl_ticks: u64,
+    exhaustive_points: u128,
+    theory: TheoryStats,
+    arith: u64,
+}
+
 struct Engine {
     blaster: Blaster<CdclSink>,
     theory: Theory,
@@ -259,6 +304,8 @@ pub struct Solver {
     family: Option<Box<Family>>,
     evaluator: Box<dyn WordEvaluator>,
     stats: Stats,
+    last_telemetry: CheckTelemetry,
+    cumulative_telemetry: CheckTelemetry,
 }
 
 impl Default for Solver {
@@ -298,6 +345,8 @@ impl Solver {
             family: None,
             evaluator: Box::new(CpuWordEvaluator),
             stats: Stats::default(),
+            last_telemetry: CheckTelemetry::default(),
+            cumulative_telemetry: CheckTelemetry::default(),
         }
     }
 
@@ -319,6 +368,103 @@ impl Solver {
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    pub fn last_check_telemetry(&self) -> &CheckTelemetry {
+        &self.last_telemetry
+    }
+
+    pub fn telemetry(&self) -> &CheckTelemetry {
+        &self.cumulative_telemetry
+    }
+
+    fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let (gates, cdcl_ticks, theory) = match &self.engine {
+            Some(engine) => {
+                (engine.blaster.gate_count, engine.blaster.sink.solver.stats().work_ticks(), engine.theory.stats)
+            }
+            None => (0, 0, TheoryStats::default()),
+        };
+        let arith = self
+            .stats
+            .div_refinements
+            .saturating_add(self.stats.div_congruence_lemmas)
+            .saturating_add(self.stats.div_axiom_lemmas)
+            .saturating_add(self.stats.mul_refinements)
+            .saturating_add(self.stats.mul_congruence_lemmas)
+            .saturating_add(self.stats.euclid_lemmas);
+        TelemetrySnapshot {
+            gates,
+            sat_calls: self.stats.sat_calls,
+            cdcl_ticks,
+            exhaustive_points: self.stats.exhaustive_points,
+            theory,
+            arith,
+        }
+    }
+
+    fn finalize_telemetry(&mut self, before: TelemetrySnapshot, assumptions: &[Term], family_active: bool) {
+        let after = self.telemetry_snapshot();
+        let (active_terms, active_selects, active_uapps) = count_active(&self.terms, &self.assertions, assumptions);
+        let (historical_selects, historical_uapps) = match &self.engine {
+            Some(engine) => (engine.blaster.selects.len(), engine.blaster.applies.len()),
+            None => (0, 0),
+        };
+        let array_before = before
+            .theory
+            .row_lemmas
+            .saturating_add(before.theory.congruence_lemmas)
+            .saturating_add(before.theory.extensionality_lemmas);
+        let array_after = after
+            .theory
+            .row_lemmas
+            .saturating_add(after.theory.congruence_lemmas)
+            .saturating_add(after.theory.extensionality_lemmas);
+        let exh_delta = after.exhaustive_points.saturating_sub(before.exhaustive_points);
+
+        let last = &mut self.last_telemetry;
+        last.fresh_gates = after.gates.saturating_sub(before.gates);
+        last.cdcl_calls = after.sat_calls.saturating_sub(before.sat_calls);
+        last.cdcl_ticks = after.cdcl_ticks.saturating_sub(before.cdcl_ticks);
+        last.refinements_array = array_after.saturating_sub(array_before);
+        last.refinements_rom = after.theory.rom_lemmas.saturating_sub(before.theory.rom_lemmas);
+        last.refinements_uf = after.theory.ackermann_lemmas.saturating_sub(before.theory.ackermann_lemmas);
+        last.refinements_arith = after.arith.saturating_sub(before.arith);
+        last.exhaustive_points = u64::try_from(exh_delta).unwrap_or(u64::MAX);
+        last.active_terms = active_terms;
+        last.historical_terms = self.terms.len();
+        last.active_selects = active_selects;
+        last.historical_selects = historical_selects;
+        last.active_uapps = active_uapps;
+        last.historical_uapps = historical_uapps;
+        last.family_active = family_active;
+
+        let total = &mut self.cumulative_telemetry;
+        total.prepared_roots = total.prepared_roots.saturating_add(last.prepared_roots);
+        total.obligation_rewrites = total.obligation_rewrites.saturating_add(last.obligation_rewrites);
+        total.obligation_budget_exits = total.obligation_budget_exits.saturating_add(last.obligation_budget_exits);
+        total.affine_attempts = total.affine_attempts.saturating_add(last.affine_attempts);
+        total.affine_proved = total.affine_proved.saturating_add(last.affine_proved);
+        total.affine_cap_exits = total.affine_cap_exits.saturating_add(last.affine_cap_exits);
+        total.gf2_attempts = total.gf2_attempts.saturating_add(last.gf2_attempts);
+        total.gf2_proved = total.gf2_proved.saturating_add(last.gf2_proved);
+        total.gf2_cap_exits = total.gf2_cap_exits.saturating_add(last.gf2_cap_exits);
+        total.fresh_gates = total.fresh_gates.saturating_add(last.fresh_gates);
+        total.cdcl_calls = total.cdcl_calls.saturating_add(last.cdcl_calls);
+        total.cdcl_ticks = total.cdcl_ticks.saturating_add(last.cdcl_ticks);
+        total.refinements_array = total.refinements_array.saturating_add(last.refinements_array);
+        total.refinements_rom = total.refinements_rom.saturating_add(last.refinements_rom);
+        total.refinements_uf = total.refinements_uf.saturating_add(last.refinements_uf);
+        total.refinements_arith = total.refinements_arith.saturating_add(last.refinements_arith);
+        total.exhaustive_points = total.exhaustive_points.saturating_add(last.exhaustive_points);
+        total.word_program_ops = total.word_program_ops.saturating_add(last.word_program_ops);
+        total.active_terms = last.active_terms;
+        total.historical_terms = last.historical_terms;
+        total.active_selects = last.active_selects;
+        total.historical_selects = last.historical_selects;
+        total.active_uapps = last.active_uapps;
+        total.historical_uapps = last.historical_uapps;
+        total.family_active = last.family_active;
     }
 
     /// Work per `check_sat` call; `None` is unlimited.
@@ -400,37 +546,44 @@ impl Solver {
     /// A store over [`Config::term_limit`] at any point of the check makes it `Unknown`.
     pub fn check_sat_assuming(&mut self, assumptions: &[Term]) -> SolveResult {
         self.stats.checks += 1;
+        let before = self.telemetry_snapshot();
+        let family_active = self.family.is_some();
+        self.last_telemetry = CheckTelemetry::default();
+        let mut ob_budget = ObligationBudget::default();
         // The configuration may have changed since the last check.
         self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
-        if self.terms.over_limit() {
-            return SolveResult::Unknown(Reason::TermLimit);
-        }
-        let result = self.check_within_limit(assumptions);
-        // Preprocessing, theory lemmas and refinement build terms too: past the limit
-        // no answer stands, whichever phase crossed it.
-        if self.terms.over_limit() { SolveResult::Unknown(Reason::TermLimit) } else { result }
+        let result = if self.terms.over_limit() {
+            SolveResult::Unknown(Reason::TermLimit)
+        } else {
+            let result = self.check_within_limit(assumptions, &mut ob_budget);
+            // Preprocessing, theory lemmas and refinement build terms too: past the limit
+            // no answer stands, whichever phase crossed it.
+            if self.terms.over_limit() { SolveResult::Unknown(Reason::TermLimit) } else { result }
+        };
+        self.finalize_telemetry(before, assumptions, family_active);
+        result
     }
 
-    fn check_within_limit(&mut self, assumptions: &[Term]) -> SolveResult {
+    fn check_within_limit(&mut self, assumptions: &[Term], ob_budget: &mut ObligationBudget) -> SolveResult {
         for &a in assumptions {
             assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
         }
         if let Some(mut family) = self.family.take() {
-            let result = self.check_family(&mut family, assumptions);
+            let result = self.check_family(&mut family, assumptions, ob_budget);
             self.family = Some(family);
             return result;
         }
         let mut original = Vec::with_capacity(self.assertions.len() + assumptions.len());
         original.extend_from_slice(&self.assertions);
         original.extend_from_slice(assumptions);
-        let prepared = match self.prepare(&original, None) {
+        let prepared = match self.prepare(&original, None, ob_budget) {
             Ok(p) => p,
             Err(result) => return result,
         };
         self.search(&original, &prepared, None)
     }
 
-    fn check_family(&mut self, f: &mut Family, assumptions: &[Term]) -> SolveResult {
+    fn check_family(&mut self, f: &mut Family, assumptions: &[Term], ob_budget: &mut ObligationBudget) -> SolveResult {
         if assumptions.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
             self.stats.rewriter_unsat += 1;
             return SolveResult::Unsat(UnsatCert::SmtUnsat);
@@ -439,7 +592,7 @@ impl Solver {
             Some(pair) => pair,
             None => {
                 let mut context = Context::default();
-                match self.prepare(&f.original, Some(&mut context)) {
+                match self.prepare(&f.original, Some(&mut context), ob_budget) {
                     Ok(p) => f.base.insert((p, context)),
                     Err(result) => return result,
                 }
@@ -447,32 +600,69 @@ impl Solver {
         };
         let mut probes = std::borrow::Cow::Borrowed(assumptions);
         if !assumptions.is_empty() {
+            let ob_ctx = ObligationContext { affine: &context.anchors, gf2: &context.gf2_anchors };
+            let (simplified, unsat) =
+                simplify_obligation_roots(&mut self.terms, assumptions, ob_ctx, ob_budget, &mut self.last_telemetry);
+            if self.terms.over_limit() {
+                return SolveResult::Unknown(Reason::TermLimit);
+            }
+            if unsat {
+                self.stats.rewriter_unsat += 1;
+                return SolveResult::Unsat(UnsatCert::SmtUnsat);
+            }
+            if simplified != assumptions {
+                probes = std::borrow::Cow::Owned(simplified);
+            }
             // A definition can expand a short probe past the affine work bound.
             // Its original form is just as valid under the retained base.
-            if context.anchors.contradiction(&self.terms, assumptions, None)
-                || context.gf2_anchors.contradiction(&self.terms, assumptions, None)
+            if !probes.is_empty()
+                && (context.anchors.contradiction(&self.terms, &probes, None)
+                    || context.gf2_anchors.contradiction(&self.terms, &probes, None))
             {
                 self.stats.rewriter_unsat += 1;
                 return SolveResult::Unsat(UnsatCert::SmtUnsat);
             }
-            if !context.memo.is_empty() {
+            let mut changed_after_raw = false;
+            if !context.memo.is_empty() && !probes.is_empty() {
                 for probe in probes.to_mut() {
                     let Some(t) = self.terms.substitute_one::<true>(*probe, &mut context.memo) else {
                         return SolveResult::Unknown(Reason::TermLimit);
                     };
-                    *probe = t;
+                    if t != *probe {
+                        changed_after_raw = true;
+                        *probe = t;
+                    }
                 }
             }
-            if !base.domains.is_empty() {
-                probes = std::borrow::Cow::Owned(self.simplify_in_context(&probes, &base.domains));
+            if !base.domains.is_empty() && !probes.is_empty() {
+                let narrowed = self.simplify_in_context(&probes, &base.domains);
+                if narrowed != probes.as_ref() {
+                    changed_after_raw = true;
+                    probes = std::borrow::Cow::Owned(narrowed);
+                }
             }
-            if probes.iter().any(|&a| self.terms.bool_value(a) == Some(false))
-                || (probes != assumptions
+            if changed_after_raw {
+                if probes.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
+                    self.stats.rewriter_unsat += 1;
+                    return SolveResult::Unsat(UnsatCert::SmtUnsat);
+                }
+                let (simplified, unsat) =
+                    simplify_obligation_roots(&mut self.terms, &probes, ob_ctx, ob_budget, &mut self.last_telemetry);
+                if self.terms.over_limit() {
+                    return SolveResult::Unknown(Reason::TermLimit);
+                }
+                if unsat {
+                    self.stats.rewriter_unsat += 1;
+                    return SolveResult::Unsat(UnsatCert::SmtUnsat);
+                }
+                probes = std::borrow::Cow::Owned(simplified);
+                if !probes.is_empty()
                     && (context.anchors.contradiction(&self.terms, &probes, None)
-                        || context.gf2_anchors.contradiction(&self.terms, &probes, None)))
-            {
-                self.stats.rewriter_unsat += 1;
-                return SolveResult::Unsat(UnsatCert::SmtUnsat);
+                        || context.gf2_anchors.contradiction(&self.terms, &probes, None))
+                {
+                    self.stats.rewriter_unsat += 1;
+                    return SolveResult::Unsat(UnsatCert::SmtUnsat);
+                }
             }
         }
         let (roots, evaluate) = (base.roots.len(), base.evaluate.len());
@@ -500,6 +690,8 @@ impl Solver {
         {
             self.stats.prop_runs += 1;
             self.stats.prop_steps += probe.steps;
+            self.last_telemetry.word_program_ops =
+                self.last_telemetry.word_program_ops.saturating_add(probe.program_ops);
             if let Some(model) = probe.model
                 && let result @ SolveResult::Sat(_) = self.finish_model(model, original, &prepared.recover)
             {
@@ -644,7 +836,12 @@ impl Solver {
         }
     }
 
-    fn prepare(&mut self, original: &[Term], mut context: Option<&mut Context>) -> Result<Prepared, SolveResult> {
+    fn prepare(
+        &mut self,
+        original: &[Term],
+        mut context: Option<&mut Context>,
+        ob_budget: &mut ObligationBudget,
+    ) -> Result<Prepared, SolveResult> {
         let mut rest = self.conjuncts(original);
         if rest.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
             self.stats.rewriter_unsat += 1;
@@ -719,6 +916,19 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let (rest, definitions) = self.substitute_definitions(rest);
+        let (rest, ob_unsat) = {
+            let empty_affine = Anchors::default();
+            let empty_gf2 = gf2::Anchors::default();
+            let ob_ctx = ObligationContext { affine: &empty_affine, gf2: &empty_gf2 };
+            simplify_obligation_roots(&mut self.terms, &rest, ob_ctx, ob_budget, &mut self.last_telemetry)
+        };
+        if self.terms.over_limit() {
+            return Err(SolveResult::Unknown(Reason::TermLimit));
+        }
+        if ob_unsat {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
         if context.is_none()
             && (Anchors::default().contradiction(&self.terms, &rest, None)
                 || gf2::Anchors::default().contradiction(&self.terms, &rest, None))
@@ -1122,6 +1332,8 @@ impl Solver {
         }
         self.stats.exhaustive_checks += 1;
         self.stats.exhaustive_points += size;
+        self.last_telemetry.word_program_ops =
+            self.last_telemetry.word_program_ops.saturating_add(program.instrs.len() as u64);
         match self.evaluator.search(&program, &domains) {
             WordSearch::Exhausted { .. } => Some(SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: size })),
             WordSearch::Found(values) => {
@@ -1435,6 +1647,48 @@ pub(crate) fn scalar(sort: Sort, v: u64) -> Value {
         Sort::RoundingMode => Value::Bv(BvVal::from_u64(v, 3)),
         Sort::Array { value, .. } => Value::Bv(BvVal::zero(value)),
     }
+}
+
+fn simplify_obligation_roots(
+    terms: &mut Terms,
+    roots: &[Term],
+    ctx: ObligationContext<'_>,
+    budget: &mut ObligationBudget,
+    telemetry: &mut CheckTelemetry,
+) -> (Vec<Term>, bool) {
+    telemetry.prepared_roots = telemetry.prepared_roots.saturating_add(roots.len() as u64);
+    let mut ob_tel = ObligationTelemetry::default();
+    let (simplified, unsat) = obligation::simplify_obligations(terms, roots, ctx, budget, &mut ob_tel);
+    telemetry.obligation_rewrites = telemetry.obligation_rewrites.saturating_add(ob_tel.rewrites);
+    telemetry.obligation_budget_exits = telemetry.obligation_budget_exits.saturating_add(ob_tel.budget_exits);
+    telemetry.affine_attempts = telemetry.affine_attempts.saturating_add(ob_tel.affine_attempts);
+    telemetry.affine_proved = telemetry.affine_proved.saturating_add(ob_tel.affine_proved);
+    telemetry.affine_cap_exits = telemetry.affine_cap_exits.saturating_add(ob_tel.affine_cap_exits);
+    telemetry.gf2_attempts = telemetry.gf2_attempts.saturating_add(ob_tel.gf2_attempts);
+    telemetry.gf2_proved = telemetry.gf2_proved.saturating_add(ob_tel.gf2_proved);
+    telemetry.gf2_cap_exits = telemetry.gf2_cap_exits.saturating_add(ob_tel.gf2_cap_exits);
+    (simplified, unsat)
+}
+
+fn count_active(terms: &Terms, assertions: &[Term], assumptions: &[Term]) -> (usize, usize, usize) {
+    let mut seen: FxMap<Term, ()> = FxMap::default();
+    let mut stack = Vec::with_capacity(assertions.len() + assumptions.len());
+    stack.extend_from_slice(assertions);
+    stack.extend_from_slice(assumptions);
+    let (mut active_terms, mut active_selects, mut active_uapps) = (0usize, 0usize, 0usize);
+    while let Some(t) = stack.pop() {
+        if seen.insert(t, ()).is_some() {
+            continue;
+        }
+        active_terms += 1;
+        match terms.kind(t) {
+            Kind::Select => active_selects += 1,
+            Kind::Apply(_) => active_uapps += 1,
+            _ => {}
+        }
+        stack.extend_from_slice(terms.args(t));
+    }
+    (active_terms, active_selects, active_uapps)
 }
 
 /// An `Unknown` before the check's search: the gate and CDCL counters still include

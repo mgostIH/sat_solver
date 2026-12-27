@@ -1,0 +1,740 @@
+//! Compositional Boolean obligation simplification for solve preparation.
+//!
+//! Traverses Boolean DAGs iteratively with memoization and an explicit work budget,
+//! dispatching equality leaves to both [`crate::affine::classify_equality`] and
+//! [`crate::gf2::classify_equality`] (without merging modular and GF(2) algebras)
+//! and propagating proven constants through `Not`, `And`, `Or`, `Xor`, Bool `Eq`
+//! (`iff`), and `Ite`.
+//!
+//! Soundness invariants:
+//! - Runs during solve preparation only; never mutates canonical [`Terms`] rewriting
+//!   or eager `certified_cnf` generation.
+//! - Uses a read-only [`ObligationContext`] that never incorporates sibling disjuncts
+//!   or the assertion currently being simplified (no self-anchoring).
+//! - Exhausting any node, equality-call, engine, or term budget fails closed by
+//!   returning the unsimplified subterm or root safely.
+//! - Never iterates over hash maps; results are deterministic.
+
+use crate::affine;
+use crate::gf2;
+use crate::term::{FxMap, Kind, Term, Terms};
+
+/// Default cap on Boolean DAG node visits (including memo hits) per check.
+pub(crate) const DEFAULT_MAX_NODES: usize = 4_096;
+/// Default cap on equality-leaf classifications per check.
+pub(crate) const DEFAULT_MAX_EQ_CALLS: usize = 256;
+/// Default cumulative step budget for [`affine::classify_equality`] per check.
+pub(crate) const DEFAULT_MAX_AFFINE_FUEL: usize = 8_192;
+/// Default cumulative node budget for [`gf2::classify_equality`] per check.
+pub(crate) const DEFAULT_MAX_GF2_NODES: usize = 65_536;
+
+/// Exact classification of an equality `lhs == rhs` under an immutable context.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExactEq {
+    Equal,
+    Different,
+    Unknown,
+}
+
+/// Budget passed into a single engine's equality classifier.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct EqualityBudget {
+    pub remaining: usize,
+    pub cap_hit: bool,
+}
+
+impl EqualityBudget {
+    pub(crate) fn new(remaining: usize) -> EqualityBudget {
+        EqualityBudget { remaining, cap_hit: false }
+    }
+}
+
+/// Simplified result for a Boolean obligation node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SimplifiedObligation {
+    True,
+    False,
+    Term(Term),
+}
+
+impl SimplifiedObligation {
+    fn from_term(terms: &Terms, t: Term) -> SimplifiedObligation {
+        match terms.bool_value(t) {
+            Some(true) => SimplifiedObligation::True,
+            Some(false) => SimplifiedObligation::False,
+            None => SimplifiedObligation::Term(t),
+        }
+    }
+
+    pub(crate) fn into_term(self, terms: &mut Terms) -> Term {
+        match self {
+            SimplifiedObligation::True => terms.tt(),
+            SimplifiedObligation::False => terms.ff(),
+            SimplifiedObligation::Term(t) => t,
+        }
+    }
+}
+
+/// Read-only algebraic anchors visible during simplification.
+///
+/// Ordinary checks and family base preparation pass empty anchors so assertions
+/// cannot anchor themselves or each other. Family probe simplification passes only
+/// the retained base anchors.
+#[derive(Copy, Clone)]
+pub(crate) struct ObligationContext<'a> {
+    pub affine: &'a affine::Anchors,
+    pub gf2: &'a gf2::Anchors,
+}
+
+/// Aggregate work budget shared across all roots of one check's simplification pass.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ObligationBudget {
+    pub max_nodes: usize,
+    pub nodes_used: usize,
+    pub max_eq_calls: usize,
+    pub eq_calls_used: usize,
+    pub max_affine_fuel: usize,
+    pub affine_fuel_used: usize,
+    pub max_gf2_nodes: usize,
+    pub gf2_nodes_used: usize,
+}
+
+impl Default for ObligationBudget {
+    fn default() -> ObligationBudget {
+        ObligationBudget {
+            max_nodes: DEFAULT_MAX_NODES,
+            nodes_used: 0,
+            max_eq_calls: DEFAULT_MAX_EQ_CALLS,
+            eq_calls_used: 0,
+            max_affine_fuel: DEFAULT_MAX_AFFINE_FUEL,
+            affine_fuel_used: 0,
+            max_gf2_nodes: DEFAULT_MAX_GF2_NODES,
+            gf2_nodes_used: 0,
+        }
+    }
+}
+
+/// Deterministic counters emitted by one obligation simplification pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObligationTelemetry {
+    pub rewrites: u64,
+    pub budget_exits: u64,
+    pub affine_attempts: u64,
+    pub affine_proved: u64,
+    pub affine_cap_exits: u64,
+    pub gf2_attempts: u64,
+    pub gf2_proved: u64,
+    pub gf2_cap_exits: u64,
+}
+
+enum Frame {
+    Enter(Term),
+    Not { orig: Term, child: Term },
+    List { orig: Term, is_and: bool, next: usize, kept: Vec<Term>, changed: bool },
+    BinaryBool { orig: Term, lhs: Term, rhs: Term, is_eq: bool },
+    IteCond { orig: Term, cond: Term, then_t: Term, else_t: Term },
+    IteBranches { orig: Term, cond: Term, cond_res: Term, then_t: Term, else_t: Term },
+}
+
+struct Simplifier<'a> {
+    ctx: ObligationContext<'a>,
+    budget: &'a mut ObligationBudget,
+    telemetry: &'a mut ObligationTelemetry,
+    memo: FxMap<Term, SimplifiedObligation>,
+    stack: Vec<Frame>,
+}
+
+impl<'a> Simplifier<'a> {
+    fn new(
+        ctx: ObligationContext<'a>,
+        budget: &'a mut ObligationBudget,
+        telemetry: &'a mut ObligationTelemetry,
+    ) -> Simplifier<'a> {
+        Simplifier { ctx, budget, telemetry, memo: FxMap::default(), stack: Vec::new() }
+    }
+
+    fn charge_node(&mut self) -> bool {
+        self.budget.nodes_used = self.budget.nodes_used.saturating_add(1);
+        if self.budget.nodes_used > self.budget.max_nodes {
+            self.telemetry.budget_exits += 1;
+            return false;
+        }
+        true
+    }
+
+    fn finish(&mut self, orig: Term, value: SimplifiedObligation) {
+        if value != SimplifiedObligation::Term(orig) {
+            self.telemetry.rewrites += 1;
+        }
+        self.memo.insert(orig, value);
+    }
+
+    fn fallback_root(&mut self, root: Term) -> SimplifiedObligation {
+        self.stack.clear();
+        SimplifiedObligation::Term(root)
+    }
+
+    fn classify_bool_eq(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+        if lhs == rhs {
+            return ExactEq::Equal;
+        }
+        if self.budget.eq_calls_used >= self.budget.max_eq_calls {
+            self.telemetry.budget_exits += 1;
+            return ExactEq::Unknown;
+        }
+        self.budget.eq_calls_used += 1;
+        self.try_gf2(terms, lhs, rhs)
+    }
+
+    fn classify_bv_eq(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+        let eq = self.classify_bv_pair(terms, lhs, rhs);
+        if eq != ExactEq::Unknown {
+            return eq;
+        }
+        // Single-level split for matching-condition BV ITEs (e.g. modular arm + GF(2) arm).
+        if terms.kind(lhs) == Kind::Ite && terms.kind(rhs) == Kind::Ite && terms.arg(lhs, 0) == terms.arg(rhs, 0) {
+            let then_eq = self.classify_bv_pair(terms, terms.arg(lhs, 1), terms.arg(rhs, 1));
+            if then_eq == ExactEq::Unknown {
+                return ExactEq::Unknown;
+            }
+            let else_eq = self.classify_bv_pair(terms, terms.arg(lhs, 2), terms.arg(rhs, 2));
+            if else_eq == then_eq {
+                return then_eq;
+            }
+        }
+        ExactEq::Unknown
+    }
+
+    fn classify_bv_pair(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+        if lhs == rhs {
+            return ExactEq::Equal;
+        }
+        if self.budget.eq_calls_used >= self.budget.max_eq_calls {
+            self.telemetry.budget_exits += 1;
+            return ExactEq::Unknown;
+        }
+        self.budget.eq_calls_used += 1;
+        let aff = self.try_affine(terms, lhs, rhs);
+        if aff != ExactEq::Unknown {
+            return aff;
+        }
+        self.try_gf2(terms, lhs, rhs)
+    }
+
+    fn try_affine(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+        let remaining = self.budget.max_affine_fuel.saturating_sub(self.budget.affine_fuel_used);
+        let mut eq_budget = EqualityBudget::new(remaining);
+        self.telemetry.affine_attempts += 1;
+        let result = affine::classify_equality(terms, lhs, rhs, self.ctx.affine, &mut eq_budget);
+        let spent = remaining.saturating_sub(eq_budget.remaining);
+        self.budget.affine_fuel_used = self.budget.affine_fuel_used.saturating_add(spent);
+        if eq_budget.cap_hit {
+            self.telemetry.affine_cap_exits += 1;
+        }
+        if result != ExactEq::Unknown {
+            self.telemetry.affine_proved += 1;
+        }
+        result
+    }
+
+    fn try_gf2(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+        let remaining = self.budget.max_gf2_nodes.saturating_sub(self.budget.gf2_nodes_used);
+        let mut eq_budget = EqualityBudget::new(remaining);
+        self.telemetry.gf2_attempts += 1;
+        let result = gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut eq_budget);
+        let spent = remaining.saturating_sub(eq_budget.remaining);
+        self.budget.gf2_nodes_used = self.budget.gf2_nodes_used.saturating_add(spent);
+        if eq_budget.cap_hit {
+            self.telemetry.gf2_cap_exits += 1;
+        }
+        if result != ExactEq::Unknown {
+            self.telemetry.gf2_proved += 1;
+        }
+        result
+    }
+
+    fn simplify_root(&mut self, terms: &mut Terms, root: Term) -> SimplifiedObligation {
+        debug_assert!(terms.sort(root).is_bool());
+        if terms.over_limit() {
+            self.telemetry.budget_exits += 1;
+            return SimplifiedObligation::Term(root);
+        }
+        if !self.charge_node() {
+            return SimplifiedObligation::Term(root);
+        }
+        if let Some(&cached) = self.memo.get(&root) {
+            return cached;
+        }
+        self.stack.clear();
+        self.stack.push(Frame::Enter(root));
+        // Root already paid for its initial Enter check.
+        let mut root_entered = false;
+        'frames: while let Some(frame) = self.stack.pop() {
+            if terms.over_limit() {
+                self.telemetry.budget_exits += 1;
+                return self.fallback_root(root);
+            }
+            match frame {
+                Frame::Enter(t) => {
+                    if root_entered && !self.charge_node() {
+                        return self.fallback_root(root);
+                    }
+                    root_entered = true;
+                    if self.memo.contains_key(&t) {
+                        continue;
+                    }
+                    if let Some(b) = terms.bool_value(t) {
+                        let res = if b { SimplifiedObligation::True } else { SimplifiedObligation::False };
+                        self.memo.insert(t, res);
+                        continue;
+                    }
+                    match terms.kind(t) {
+                        Kind::Not => {
+                            let child = terms.arg(t, 0);
+                            if let Some(&val) = self.memo.get(&child) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                                let res = self.eval_not(terms, t, child, val);
+                                self.finish(t, res);
+                            } else {
+                                self.stack.push(Frame::Not { orig: t, child });
+                                self.stack.push(Frame::Enter(child));
+                            }
+                        }
+                        Kind::And => {
+                            self.stack.push(Frame::List {
+                                orig: t,
+                                is_and: true,
+                                next: 0,
+                                kept: Vec::new(),
+                                changed: false,
+                            });
+                        }
+                        Kind::Or => {
+                            self.stack.push(Frame::List {
+                                orig: t,
+                                is_and: false,
+                                next: 0,
+                                kept: Vec::new(),
+                                changed: false,
+                            });
+                        }
+                        Kind::Xor => {
+                            let (lhs, rhs) = (terms.arg(t, 0), terms.arg(t, 1));
+                            self.stack.push(Frame::BinaryBool { orig: t, lhs, rhs, is_eq: false });
+                            if self.memo.contains_key(&rhs) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                            } else {
+                                self.stack.push(Frame::Enter(rhs));
+                            }
+                            if self.memo.contains_key(&lhs) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                            } else {
+                                self.stack.push(Frame::Enter(lhs));
+                            }
+                        }
+                        Kind::Ite => {
+                            let (cond, then_t, else_t) = (terms.arg(t, 0), terms.arg(t, 1), terms.arg(t, 2));
+                            self.stack.push(Frame::IteCond { orig: t, cond, then_t, else_t });
+                            if self.memo.contains_key(&cond) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                            } else {
+                                self.stack.push(Frame::Enter(cond));
+                            }
+                        }
+                        Kind::Eq => {
+                            let (lhs, rhs) = (terms.arg(t, 0), terms.arg(t, 1));
+                            if lhs == rhs {
+                                self.finish(t, SimplifiedObligation::True);
+                            } else if terms.sort(lhs).is_bool() {
+                                self.stack.push(Frame::BinaryBool { orig: t, lhs, rhs, is_eq: true });
+                                if self.memo.contains_key(&rhs) {
+                                    if !self.charge_node() {
+                                        return self.fallback_root(root);
+                                    }
+                                } else {
+                                    self.stack.push(Frame::Enter(rhs));
+                                }
+                                if self.memo.contains_key(&lhs) {
+                                    if !self.charge_node() {
+                                        return self.fallback_root(root);
+                                    }
+                                } else {
+                                    self.stack.push(Frame::Enter(lhs));
+                                }
+                            } else if terms.sort(lhs).is_bv() {
+                                let res = match self.classify_bv_eq(terms, lhs, rhs) {
+                                    ExactEq::Equal => SimplifiedObligation::True,
+                                    ExactEq::Different => SimplifiedObligation::False,
+                                    ExactEq::Unknown => SimplifiedObligation::Term(t),
+                                };
+                                self.finish(t, res);
+                            } else {
+                                self.memo.insert(t, SimplifiedObligation::Term(t));
+                            }
+                        }
+                        _ => {
+                            self.memo.insert(t, SimplifiedObligation::Term(t));
+                        }
+                    }
+                }
+                Frame::Not { orig, child } => {
+                    let val = self.memo[&child];
+                    let res = self.eval_not(terms, orig, child, val);
+                    self.finish(orig, res);
+                }
+                Frame::List { orig, is_and, mut next, mut kept, mut changed } => {
+                    let arg_count = terms.args(orig).len();
+                    if next > 0 {
+                        let prev_orig = terms.arg(orig, next - 1);
+                        match self.memo[&prev_orig] {
+                            SimplifiedObligation::False if is_and => {
+                                self.finish(orig, SimplifiedObligation::False);
+                                continue;
+                            }
+                            SimplifiedObligation::True if !is_and => {
+                                self.finish(orig, SimplifiedObligation::True);
+                                continue;
+                            }
+                            SimplifiedObligation::True | SimplifiedObligation::False => {
+                                changed = true;
+                            }
+                            SimplifiedObligation::Term(new_child) => {
+                                if new_child != prev_orig {
+                                    changed = true;
+                                }
+                                kept.push(new_child);
+                            }
+                        }
+                    }
+                    while next < arg_count {
+                        let child = terms.arg(orig, next);
+                        let Some(&cached) = self.memo.get(&child) else {
+                            self.stack.push(Frame::List { orig, is_and, next: next + 1, kept, changed });
+                            self.stack.push(Frame::Enter(child));
+                            continue 'frames;
+                        };
+                        if !self.charge_node() {
+                            return self.fallback_root(root);
+                        }
+                        next += 1;
+                        match cached {
+                            SimplifiedObligation::False if is_and => {
+                                self.finish(orig, SimplifiedObligation::False);
+                                continue 'frames;
+                            }
+                            SimplifiedObligation::True if !is_and => {
+                                self.finish(orig, SimplifiedObligation::True);
+                                continue 'frames;
+                            }
+                            SimplifiedObligation::True | SimplifiedObligation::False => {
+                                changed = true;
+                            }
+                            SimplifiedObligation::Term(new_child) => {
+                                if new_child != child {
+                                    changed = true;
+                                }
+                                kept.push(new_child);
+                            }
+                        }
+                    }
+                    let res = if kept.is_empty() {
+                        if is_and { SimplifiedObligation::True } else { SimplifiedObligation::False }
+                    } else if !changed {
+                        SimplifiedObligation::Term(orig)
+                    } else if kept.len() == 1 {
+                        SimplifiedObligation::from_term(terms, kept[0])
+                    } else {
+                        let rebuilt = if is_and { terms.and(&kept) } else { terms.or(&kept) };
+                        SimplifiedObligation::from_term(terms, rebuilt)
+                    };
+                    self.finish(orig, res);
+                }
+                Frame::BinaryBool { orig, lhs, rhs, is_eq } => {
+                    let Some(&lv) = self.memo.get(&lhs) else {
+                        self.stack.push(Frame::BinaryBool { orig, lhs, rhs, is_eq });
+                        self.stack.push(Frame::Enter(lhs));
+                        continue;
+                    };
+                    let Some(&rv) = self.memo.get(&rhs) else {
+                        self.stack.push(Frame::BinaryBool { orig, lhs, rhs, is_eq });
+                        self.stack.push(Frame::Enter(rhs));
+                        continue;
+                    };
+                    let res = if is_eq {
+                        self.eval_bool_eq(terms, orig, lhs, rhs, lv, rv)
+                    } else {
+                        self.eval_xor(terms, orig, lhs, rhs, lv, rv)
+                    };
+                    self.finish(orig, res);
+                }
+                Frame::IteCond { orig, cond, then_t, else_t } => {
+                    let cv = self.memo[&cond];
+                    match cv {
+                        SimplifiedObligation::True => {
+                            if let Some(&tv) = self.memo.get(&then_t) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                                self.finish(orig, tv);
+                            } else {
+                                self.stack.push(Frame::IteBranches {
+                                    orig,
+                                    cond,
+                                    cond_res: terms.tt(),
+                                    then_t,
+                                    else_t,
+                                });
+                                self.stack.push(Frame::Enter(then_t));
+                            }
+                        }
+                        SimplifiedObligation::False => {
+                            if let Some(&ev) = self.memo.get(&else_t) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                                self.finish(orig, ev);
+                            } else {
+                                self.stack.push(Frame::IteBranches {
+                                    orig,
+                                    cond,
+                                    cond_res: terms.ff(),
+                                    then_t,
+                                    else_t,
+                                });
+                                self.stack.push(Frame::Enter(else_t));
+                            }
+                        }
+                        SimplifiedObligation::Term(cond_res) => {
+                            self.stack.push(Frame::IteBranches { orig, cond, cond_res, then_t, else_t });
+                            if self.memo.contains_key(&else_t) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                            } else {
+                                self.stack.push(Frame::Enter(else_t));
+                            }
+                            if self.memo.contains_key(&then_t) {
+                                if !self.charge_node() {
+                                    return self.fallback_root(root);
+                                }
+                            } else {
+                                self.stack.push(Frame::Enter(then_t));
+                            }
+                        }
+                    }
+                }
+                Frame::IteBranches { orig, cond, cond_res, then_t, else_t } => {
+                    let res = match terms.bool_value(cond_res) {
+                        Some(true) => self.memo[&then_t],
+                        Some(false) => self.memo[&else_t],
+                        None => {
+                            let tv = self.memo[&then_t];
+                            let ev = self.memo[&else_t];
+                            if tv == ev {
+                                tv
+                            } else if tv == SimplifiedObligation::True && ev == SimplifiedObligation::False {
+                                SimplifiedObligation::Term(cond_res)
+                            } else if tv == SimplifiedObligation::False && ev == SimplifiedObligation::True {
+                                let flipped = terms.not(cond_res);
+                                SimplifiedObligation::from_term(terms, flipped)
+                            } else if cond_res == cond
+                                && tv == SimplifiedObligation::Term(then_t)
+                                && ev == SimplifiedObligation::Term(else_t)
+                            {
+                                SimplifiedObligation::Term(orig)
+                            } else {
+                                let tt = tv.into_term(terms);
+                                let ee = ev.into_term(terms);
+                                let rebuilt = terms.ite(cond_res, tt, ee);
+                                SimplifiedObligation::from_term(terms, rebuilt)
+                            }
+                        }
+                    };
+                    self.finish(orig, res);
+                }
+            }
+        }
+        self.memo[&root]
+    }
+
+    fn eval_not(&self, terms: &mut Terms, orig: Term, child: Term, val: SimplifiedObligation) -> SimplifiedObligation {
+        match val {
+            SimplifiedObligation::True => SimplifiedObligation::False,
+            SimplifiedObligation::False => SimplifiedObligation::True,
+            SimplifiedObligation::Term(new_child) if new_child == child => SimplifiedObligation::Term(orig),
+            SimplifiedObligation::Term(new_child) => {
+                let flipped = terms.not(new_child);
+                SimplifiedObligation::from_term(terms, flipped)
+            }
+        }
+    }
+
+    fn eval_xor(
+        &self,
+        terms: &mut Terms,
+        orig: Term,
+        lhs: Term,
+        rhs: Term,
+        lv: SimplifiedObligation,
+        rv: SimplifiedObligation,
+    ) -> SimplifiedObligation {
+        match (lv, rv) {
+            (SimplifiedObligation::True, SimplifiedObligation::True)
+            | (SimplifiedObligation::False, SimplifiedObligation::False) => SimplifiedObligation::False,
+            (SimplifiedObligation::True, SimplifiedObligation::False)
+            | (SimplifiedObligation::False, SimplifiedObligation::True) => SimplifiedObligation::True,
+            (SimplifiedObligation::True, SimplifiedObligation::Term(y))
+            | (SimplifiedObligation::Term(y), SimplifiedObligation::True) => {
+                let flipped = terms.not(y);
+                SimplifiedObligation::from_term(terms, flipped)
+            }
+            (SimplifiedObligation::False, SimplifiedObligation::Term(y))
+            | (SimplifiedObligation::Term(y), SimplifiedObligation::False) => SimplifiedObligation::Term(y),
+            (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) if x == y => SimplifiedObligation::False,
+            (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) if x == lhs && y == rhs => {
+                SimplifiedObligation::Term(orig)
+            }
+            (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) => {
+                let rebuilt = terms.xor(x, y);
+                SimplifiedObligation::from_term(terms, rebuilt)
+            }
+        }
+    }
+
+    fn eval_bool_eq(
+        &mut self,
+        terms: &mut Terms,
+        orig: Term,
+        lhs: Term,
+        rhs: Term,
+        lv: SimplifiedObligation,
+        rv: SimplifiedObligation,
+    ) -> SimplifiedObligation {
+        match (lv, rv) {
+            (SimplifiedObligation::True, SimplifiedObligation::True)
+            | (SimplifiedObligation::False, SimplifiedObligation::False) => SimplifiedObligation::True,
+            (SimplifiedObligation::True, SimplifiedObligation::False)
+            | (SimplifiedObligation::False, SimplifiedObligation::True) => SimplifiedObligation::False,
+            (SimplifiedObligation::True, SimplifiedObligation::Term(y))
+            | (SimplifiedObligation::Term(y), SimplifiedObligation::True) => SimplifiedObligation::Term(y),
+            (SimplifiedObligation::False, SimplifiedObligation::Term(y))
+            | (SimplifiedObligation::Term(y), SimplifiedObligation::False) => {
+                let flipped = terms.not(y);
+                SimplifiedObligation::from_term(terms, flipped)
+            }
+            (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) => {
+                match self.classify_bool_eq(terms, x, y) {
+                    ExactEq::Equal => SimplifiedObligation::True,
+                    ExactEq::Different => SimplifiedObligation::False,
+                    ExactEq::Unknown if x == lhs && y == rhs => SimplifiedObligation::Term(orig),
+                    ExactEq::Unknown => {
+                        let rebuilt = terms.eq(x, y);
+                        SimplifiedObligation::from_term(terms, rebuilt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Simplifies a single Boolean obligation root under an immutable algebraic context.
+#[cfg(test)]
+pub(crate) fn simplify_obligation(
+    terms: &mut Terms,
+    root: Term,
+    ctx: ObligationContext<'_>,
+    budget: &mut ObligationBudget,
+    telemetry: &mut ObligationTelemetry,
+) -> SimplifiedObligation {
+    let mut simplifier = Simplifier::new(ctx, budget, telemetry);
+    simplifier.simplify_root(terms, root)
+}
+
+/// Simplifies a conjunction of Boolean roots using one shared memo table and budget.
+/// Returns `false` if any root simplifies to `False` (short-circuiting the remainder).
+pub(crate) fn simplify_obligations(
+    terms: &mut Terms,
+    roots: &[Term],
+    ctx: ObligationContext<'_>,
+    budget: &mut ObligationBudget,
+    telemetry: &mut ObligationTelemetry,
+) -> (Vec<Term>, bool) {
+    let mut simplifier = Simplifier::new(ctx, budget, telemetry);
+    let mut out = Vec::with_capacity(roots.len());
+    for &root in roots {
+        match simplifier.simplify_root(terms, root) {
+            SimplifiedObligation::True => {}
+            SimplifiedObligation::False => {
+                out.push(terms.ff());
+                return (out, true);
+            }
+            SimplifiedObligation::Term(t) => out.push(t),
+        }
+    }
+    (out, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memo_hits_charge_node_budget() {
+        let mut terms = Terms::new();
+        let a = terms.declare_bv("a", 8);
+        let b = terms.declare_bv("b", 8);
+        let mut node = terms.eq(a, b);
+        for i in 0..8 {
+            let p = terms.declare_bool(&format!("p{i}"));
+            let left = terms.and2(node, p);
+            let right = terms.or2(node, p);
+            node = terms.xor(left, right);
+        }
+        let aff = affine::Anchors::default();
+        let gf2 = gf2::Anchors::default();
+        let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
+        let mut budget = ObligationBudget { max_nodes: 12, ..ObligationBudget::default() };
+        let mut tel = ObligationTelemetry::default();
+        let res = simplify_obligation(&mut terms, node, ctx, &mut budget, &mut tel);
+        assert_eq!(res, SimplifiedObligation::Term(node));
+        assert!(tel.budget_exits >= 1);
+        assert!(budget.nodes_used > budget.max_nodes);
+    }
+
+    #[test]
+    fn matching_condition_bv_ite_combines_affine_and_gf2() {
+        let mut terms = Terms::new();
+        let g = terms.declare_bool("g");
+        let x = terms.declare_bv("x", 8);
+        let y = terms.declare_bv("y", 8);
+        let xy_xor = terms.bvxor(x, y);
+        let xy_and = terms.bvand(x, y);
+        let two = terms.bv_u64(2, 8);
+        let two_and = terms.bvmul(two, xy_and);
+        let mod_lhs = terms.bvadd(xy_xor, two_and);
+        let mod_rhs = terms.bvadd(x, y);
+
+        let gf2_lhs = terms.bvxor(xy_xor, y);
+        let gf2_rhs = x;
+        let lhs = terms.ite(g, mod_lhs, gf2_lhs);
+        let rhs = terms.ite(g, mod_rhs, gf2_rhs);
+        let eq = terms.eq(lhs, rhs);
+
+        let aff = affine::Anchors::default();
+        let gf2 = gf2::Anchors::default();
+        let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
+        let mut budget = ObligationBudget::default();
+        let mut tel = ObligationTelemetry::default();
+        let res = simplify_obligation(&mut terms, eq, ctx, &mut budget, &mut tel);
+        assert_eq!(res, SimplifiedObligation::True);
+        assert!(tel.affine_proved >= 1);
+    }
+}

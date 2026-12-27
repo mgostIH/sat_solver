@@ -90,7 +90,98 @@ fn default_value(sort: Sort) -> Value {
     }
 }
 
+/// Counters recorded by [`ModelEvaluator`] across evaluations on one model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvalStats {
+    pub visits: u64,
+    pub memo_hits: u64,
+}
+
+/// Borrowed evaluator over one [`Model`] and [`Terms`] store that reuses its memo
+/// table and traversal stack across repeated calls.
+pub struct ModelEvaluator<'a> {
+    model: &'a Model,
+    terms: &'a Terms,
+    memo: FxMap<Term, Value>,
+    stack: Vec<(Term, bool)>,
+    args_scratch: Vec<Value>,
+    stats: EvalStats,
+}
+
+impl<'a> ModelEvaluator<'a> {
+    pub fn eval(&mut self, root: Term) -> Value {
+        if let Some(v) = self.memo.get(&root) {
+            self.stats.memo_hits += 1;
+            return v.clone();
+        }
+        self.stack.clear();
+        self.stack.push((root, false));
+        while let Some((t, ready)) = self.stack.pop() {
+            if !ready {
+                if self.memo.contains_key(&t) {
+                    self.stats.memo_hits += 1;
+                    continue;
+                }
+                self.stats.visits += 1;
+                self.stack.push((t, true));
+                for &a in self.terms.eval_args(t).iter().rev() {
+                    if self.memo.contains_key(&a) {
+                        self.stats.memo_hits += 1;
+                    } else {
+                        self.stack.push((a, false));
+                    }
+                }
+                continue;
+            }
+            if self.memo.contains_key(&t) {
+                continue;
+            }
+            self.args_scratch.clear();
+            for &a in self.terms.eval_args(t) {
+                self.args_scratch.push(self.memo[&a].clone());
+            }
+            let v = self.model.apply(self.terms, t, &self.args_scratch);
+            self.memo.insert(t, v);
+        }
+        self.memo[&root].clone()
+    }
+
+    pub fn eval_bool(&mut self, t: Term) -> Option<bool> {
+        self.eval(t).as_bool()
+    }
+
+    pub fn eval_bv(&mut self, t: Term) -> Option<BvVal> {
+        self.eval(t).as_bv().cloned()
+    }
+
+    pub fn eval_many_bool(&mut self, terms: impl IntoIterator<Item = Term>) -> Vec<Option<bool>> {
+        let iter = terms.into_iter();
+        let mut out = Vec::with_capacity(iter.size_hint().0);
+        for t in iter {
+            out.push(self.eval_bool(t));
+        }
+        out
+    }
+
+    pub fn stats(&self) -> EvalStats {
+        self.stats
+    }
+}
+
 impl Model {
+    /// Creates a borrowed evaluator that reuses its memo table and scratch buffers
+    /// across multiple term evaluations on this model.
+    pub fn evaluator<'a>(&'a self, terms: &'a Terms) -> ModelEvaluator<'a> {
+        ModelEvaluator {
+            model: self,
+            terms,
+            memo: FxMap::default(),
+            stack: Vec::new(),
+            args_scratch: Vec::new(),
+            stats: EvalStats::default(),
+        }
+    }
+
     /// The value assigned to a declared constant `var`.
     pub fn var_value(&self, var: Term) -> Option<&Value> {
         self.vars.get(&var)
@@ -173,7 +264,9 @@ impl Model {
                         default: m.and_then(|m| m.default.clone()).unwrap_or_else(|| BvVal::zero(value)),
                     }))
                 }
-                sort => self.vars.get(&t)
+                sort => self
+                    .vars
+                    .get(&t)
                     .or_else(|| self.nan_encodings.iter().find_map(|(id, v)| (*id == t).then_some(v)))
                     .cloned()
                     .unwrap_or_else(|| default_value(sort)),

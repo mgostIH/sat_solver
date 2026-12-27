@@ -14,6 +14,7 @@ const ROM_SCAN: u32 = 256;
 
 pub(crate) struct Probe {
     pub steps: u64,
+    pub program_ops: u64,
     pub model: Option<Model>,
 }
 
@@ -22,6 +23,7 @@ pub(crate) fn run(terms: &Terms, roots: &[Term], domains: &FxMap<Term, Domain>, 
         return None;
     }
     let program = Program::compile_bounded(terms, roots, MAX_INSTRS)?;
+    let program_ops = program.instrs.len() as u64;
     let mut bounds = Vec::with_capacity(program.inputs.len());
     let mut inputs = Vec::with_capacity(program.inputs.len());
     // These very small spaces are cheaper to leave to the exhaustive or CDCL paths.
@@ -58,10 +60,10 @@ pub(crate) fn run(terms: &Terms, roots: &[Term], domains: &FxMap<Term, Domain>, 
                     slot.insert(scalar(terms.sort(x), d.min_member(terms.width(x))?));
                 }
             }
-            return Some(Probe { steps, model: Some(model) });
+            return Some(Probe { steps, program_ops, model: Some(model) });
         };
         if steps == budget || !search.changes[root as usize] {
-            return Some(Probe { steps, model: None });
+            return Some(Probe { steps, program_ops, model: None });
         }
         steps += 1;
         // A periodic perturbation breaks propagation cycles on shared inputs. It
