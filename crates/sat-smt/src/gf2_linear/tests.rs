@@ -412,7 +412,14 @@ fn linear_mba_and_crc32_preimages_use_no_sat_gates() {
     let block = solve_assertions(t, &[eq], Gf2Options::default()).unwrap();
     assert_eq!(block.factorization().rank(), 64);
     assert_eq!(value(&block.closed_model(t).unwrap(), t, x), message);
+    solver.assert(eq);
+    let result = solver.check_sat();
+    let model = result.model().expect("closed MBA");
+    assert_eq!(model.eval_bool(&solver, eq), Some(true));
+    assert_eq!(value(model, &solver, x), message);
+    assert_eq!(solver.stats().linear_sat, 1);
 
+    let t = solver.terms_mut();
     let input = t.declare_bv("input", 32);
     let poly = t.bv_u64(0xedb8_8320, 32);
     let one = t.bv_u64(1, 32);
@@ -439,6 +446,12 @@ fn linear_mba_and_crc32_preimages_use_no_sat_gates() {
     let block = solve_assertions(t, &[eq], Gf2Options::default()).unwrap();
     assert_eq!(block.factorization().rank(), 32);
     assert_eq!(value(&block.closed_model(t).unwrap(), t, input), u64::from(message));
+    let result = solver.check_sat_assuming(&[eq]);
+    let model = result.model().expect("closed CRC-32 preimage");
+    assert_eq!(value(model, &solver, input), u64::from(message));
+    assert_eq!(model.eval_bool(&solver, solver.assertions()[0]), Some(true));
+    assert_eq!(model.eval_bool(&solver, eq), Some(true));
+    assert_eq!(solver.stats().linear_sat, 2);
     assert_eq!(solver.stats().gates, 0);
     assert_eq!(solver.stats().sat_calls, 0);
 }

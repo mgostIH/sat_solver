@@ -3,9 +3,9 @@
 //! and model validation.
 //!
 //! Soundness contract:
-//! - `Unsat` comes from the rewriter folding an assertion to false, from an exhaustive
-//!   search of a sound over-approximation of the input domain, or from CDCL UNSAT on
-//!   a definitional encoding plus valid theory lemmas.
+//! - `Unsat` comes from the rewriter folding an assertion to false, a checked
+//!   linear contradiction on a relaxation, an exhaustive search of a sound
+//!   over-approximation, or CDCL on a definitional encoding plus valid theory lemmas.
 //! - `Sat` is reported only after the model satisfies every original assertion and
 //!   assumption under the reference evaluator ([`Model::eval`]).
 //! - Any exhausted budget (ticks, refinements, gates, terms) is `Unknown`.
@@ -17,6 +17,8 @@ use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
 use crate::gf2;
+use crate::gf2_linear::assignable;
+use crate::linear_bridge::{Basis, BridgeOptions, Scope};
 use crate::model::{ArrayModel, Model, Value};
 use crate::obligation::{self, ObligationBudget, ObligationContext, ObligationTelemetry};
 use crate::prop;
@@ -27,12 +29,20 @@ use sat_types::{Cnf, Lit, Status};
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod linear;
+pub use linear::LinearFallback;
 
 /// Solver parameters. All limits are deterministic.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Work per `check_sat` call: CDCL ticks plus four ticks per new gate.
+    /// Work per check: linear work, CDCL ticks and four ticks per new gate.
     pub tick_limit: Option<u64>,
+    /// Independent hard caps on optional linear preprocessing. `None` disables
+    /// it. Hitting a sub-cap leaves the original residual for ordinary search.
+    pub linear: Option<BridgeOptions>,
     /// Theory refinement rounds per `check_sat` call.
     pub max_refinements: u64,
     /// Gates over the solver's lifetime.
@@ -54,8 +64,8 @@ pub struct Config {
     pub rom_group_after: u32,
     /// Largest address domain for the value-grouped encoding.
     pub rom_group_domain: u64,
-    /// Replace operations with a single-use, otherwise unconstrained operand by fresh
-    /// variables (models are reconstructed).
+    /// Enable model-reconstructing projection of linear pivots and replacement
+    /// of operations with a single-use unconstrained operand by fresh variables.
     pub eliminate_unconstrained: bool,
     /// Division and remainder terms at least this wide with a non-constant divisor start
     /// as fresh bits in the incremental engine: congruent pairs get lemmas, then valid
@@ -83,6 +93,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             tick_limit: None,
+            linear: Some(BridgeOptions::default()),
             max_refinements: 10_000,
             gate_limit: 5_000_000,
             term_limit: 4_000_000,
@@ -103,8 +114,8 @@ impl Default for Config {
 /// How an UNSAT answer was established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnsatCert {
-    /// Trusted SMT verdict, from word-level rewriting alone or from CDCL
-    /// with theory lemmas. Not an independently replayable refutation.
+    /// Trusted SMT verdict from rewriting, verified linear reasoning or CDCL
+    /// with theory lemmas. Not an independently replayable CNF refutation.
     SmtUnsat,
     /// Every point of a sound over-approximation of the input domain was evaluated.
     Exhaustive { domain_size: u128 },
@@ -165,6 +176,25 @@ impl SolveResult {
 pub struct Stats {
     pub checks: u64,
     pub rewriter_unsat: u64,
+    /// Linear counters accumulate across all checks, including rejected passes.
+    pub linear_rounds: u64,
+    /// Deterministic ticks: term/normalizer visits, merges, packed words, pivot
+    /// scans, modular limbs and bridge/projection work. Not included in CDCL ticks.
+    pub linear_work: u64,
+    pub linear_row_ops: u64,
+    pub linear_col_ops: u64,
+    pub linear_fill_in: u64,
+    pub linear_limb_work: u64,
+    pub linear_exchanges: u64,
+    pub linear_basis_builds: u64,
+    pub linear_basis_reuses: u64,
+    pub linear_eliminated_words: u64,
+    pub linear_eliminated_bits: u64,
+    pub linear_unsat: u64,
+    pub linear_sat: u64,
+    pub linear_fallbacks: u64,
+    /// Last decline over the solver's lifetime, not reset on a successful check.
+    pub linear_last_fallback: Option<LinearFallback>,
     pub exhaustive_checks: u64,
     pub exhaustive_points: u128,
     /// Checks that ran the propagation probe.
@@ -200,7 +230,7 @@ pub struct Stats {
 
 /// Deterministic per-check telemetry (and cumulative counters with latest gauges).
 ///
-/// The first 18 fields are per-check deltas (summed across checks in
+/// The first 19 fields are per-check deltas (summed across checks in
 /// [`Solver::telemetry`]); the remaining 7 fields snapshot the active query and
 /// lifetime store/engine sizes as of the check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,6 +244,8 @@ pub struct CheckTelemetry {
     pub gf2_attempts: u64,
     pub gf2_proved: u64,
     pub gf2_cap_exits: u64,
+    /// Per-check delta of [`Stats::linear_work`].
+    pub linear_work: u64,
     pub fresh_gates: u64,
     pub cdcl_calls: u64,
     pub cdcl_ticks: u64,
@@ -258,21 +290,44 @@ struct Engine {
     axioms: FxMap<Term, ()>,
 }
 
-/// One eliminated variable: `var` is recovered from the fresh `fresh` and the model.
-#[derive(Clone, Copy)]
+/// Reconstruct a linear projection simultaneously, or one single-use variable.
 enum Recover {
+    LinearBridge(Vec<(Term, Term)>),
     /// `fresh = var + other`.
-    Add { var: Term, fresh: Term, other: Term },
+    Add {
+        var: Term,
+        fresh: Term,
+        other: Term,
+    },
     /// `fresh = var - other` (`var_first`) or `other - var`.
-    Sub { var: Term, fresh: Term, other: Term, var_first: bool },
+    Sub {
+        var: Term,
+        fresh: Term,
+        other: Term,
+        var_first: bool,
+    },
     /// `fresh = var ^ other`.
-    Xor { var: Term, fresh: Term, other: Term },
+    Xor {
+        var: Term,
+        fresh: Term,
+        other: Term,
+    },
     /// `fresh = ~var`.
-    Not { var: Term, fresh: Term },
+    Not {
+        var: Term,
+        fresh: Term,
+    },
     /// `fresh = -var`.
-    Neg { var: Term, fresh: Term },
+    Neg {
+        var: Term,
+        fresh: Term,
+    },
     /// `fresh = (var = other)` (a Boolean).
-    Eq { var: Term, fresh: Term, other: Term },
+    Eq {
+        var: Term,
+        fresh: Term,
+        other: Term,
+    },
 }
 
 /// The prepared form of one check.
@@ -294,6 +349,9 @@ struct Context {
     memo: FxMap<Term, Term>,
     anchors: Anchors,
     gf2_anchors: gf2::Anchors,
+    /// Immutable, unprojected base. Probe rows/facts live only on the stack
+    /// of the current solve; no probe recovery ever enters this context.
+    linear: Option<Box<Basis>>,
 }
 
 /// Cached active-formula cone counts for a [`Family`]'s immutable assertions.
@@ -321,6 +379,7 @@ pub struct Solver {
     engine: Option<Engine>,
     family: Option<Box<Family>>,
     evaluator: Box<dyn WordEvaluator>,
+    terminate: Option<Arc<AtomicBool>>,
     stats: Stats,
     last_telemetry: CheckTelemetry,
     cumulative_telemetry: CheckTelemetry,
@@ -364,6 +423,7 @@ impl Solver {
             engine: None,
             family: None,
             evaluator: Box::new(CpuWordEvaluator),
+            terminate: None,
             stats: Stats::default(),
             last_telemetry: CheckTelemetry::default(),
             cumulative_telemetry: CheckTelemetry::default(),
@@ -550,6 +610,7 @@ impl Solver {
         total.gf2_attempts = total.gf2_attempts.saturating_add(last.gf2_attempts);
         total.gf2_proved = total.gf2_proved.saturating_add(last.gf2_proved);
         total.gf2_cap_exits = total.gf2_cap_exits.saturating_add(last.gf2_cap_exits);
+        total.linear_work = total.linear_work.saturating_add(last.linear_work);
         total.fresh_gates = total.fresh_gates.saturating_add(last.fresh_gates);
         total.cdcl_calls = total.cdcl_calls.saturating_add(last.cdcl_calls);
         total.cdcl_ticks = total.cdcl_ticks.saturating_add(last.cdcl_ticks);
@@ -571,6 +632,23 @@ impl Solver {
     /// Work per `check_sat` call; `None` is unlimited.
     pub fn set_tick_limit(&mut self, limit: Option<u64>) {
         self.config.tick_limit = limit;
+    }
+
+    /// Interrupt checks, including algebraic work and the underlying SAT search.
+    /// Clear the flag before retrying. Cancellation reports `Incomplete("cancelled")`.
+    pub fn set_terminate_flag(&mut self, flag: Arc<AtomicBool>) {
+        if let Some(engine) = &mut self.engine {
+            engine.blaster.sink.solver.set_terminate_flag(flag.clone());
+        }
+        self.terminate = Some(flag);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn interrupted() -> SolveResult {
+        SolveResult::Unknown(Reason::Incomplete("cancelled".into()))
     }
 
     pub fn set_max_refinements(&mut self, limit: u64) {
@@ -656,11 +734,20 @@ impl Solver {
         let preflight_over_limit = self.terms.over_limit();
         let result = if preflight_over_limit {
             SolveResult::Unknown(Reason::TermLimit)
+        } else if self.cancelled() {
+            self.stats.linear_declined(LinearFallback::Cancelled);
+            Self::interrupted()
         } else {
             let result = self.check_within_limit(assumptions, &mut ob_budget);
             // Preprocessing, theory lemmas and refinement build terms too: past the limit
             // no answer stands, whichever phase crossed it.
-            if self.terms.over_limit() { SolveResult::Unknown(Reason::TermLimit) } else { result }
+            if self.terms.over_limit() {
+                SolveResult::Unknown(Reason::TermLimit)
+            } else if self.cancelled() {
+                Self::interrupted()
+            } else {
+                result
+            }
         };
         self.finalize_telemetry(before, assumptions, family_active, preflight_over_limit);
         result
@@ -767,11 +854,30 @@ impl Solver {
                 }
             }
         }
+        // Build only on the first funded check. A zero-tick probe may have
+        // prepared the word-level base without funding either factorization.
+        // Never install a partially built basis or repeat a declined pass on
+        // the larger joint system during the same check.
+        if !base.roots.is_empty() && context.linear.is_none() {
+            let mut basis = None;
+            if let Err(result) = self.linear(base, &f.original, Scope::Base(&mut basis)) {
+                return result;
+            }
+            context.linear = basis;
+        }
+        let try_delta = base.roots.is_empty() || context.linear.is_some();
         let (roots, evaluate) = (base.roots.len(), base.evaluate.len());
         f.original.extend_from_slice(assumptions);
         base.roots.extend_from_slice(&probes);
         base.evaluate.extend_from_slice(&probes);
-        let result = self.search(&f.original, base, Some(&mut f.lits));
+        // Every exit, including a direct algebraic verdict, rejoins the same
+        // truncation below. Only immutable basis data goes into the delta solve.
+        let result =
+            if try_delta && let Err(result) = self.linear(base, &f.original, Scope::Probe(context.linear.as_deref())) {
+                result
+            } else {
+                self.search(&f.original, base, Some(&mut f.lits))
+            };
         // Even a limit or incomplete theory check must retire every probe.
         f.original.truncate(self.assertions.len());
         base.roots.truncate(roots);
@@ -832,7 +938,7 @@ impl Solver {
             }
             _ => t,
         };
-        (self.terms.is_var(t) && self.terms.sort(t).is_bv() && self.terms.width(t) <= 64).then_some(t)
+        (assignable(&self.terms, t) && self.terms.sort(t).is_bv() && self.terms.width(t) <= 64).then_some(t)
     }
 
     /// The domain a conjunct exactly imposes on one declared constant, if it has that shape.
@@ -841,7 +947,7 @@ impl Solver {
         let k = |t: Term| terms.bv_value(t).and_then(BvVal::to_u64);
         let (atom, positive) = if terms.kind(c) == Kind::Not { (terms.arg(c, 0), false) } else { (c, true) };
         match terms.kind(atom) {
-            Kind::Var(_) if terms.sort(atom).is_bool() => {
+            Kind::Var(_) if assignable(terms, atom) && terms.sort(atom).is_bool() => {
                 Some((atom, Domain::constant(u64::from(positive)).meet(Domain::top(1), 1)))
             }
             Kind::Eq if positive => {
@@ -857,7 +963,7 @@ impl Solver {
                     Kind::Extract { hi, lo } => {
                         let x = terms.arg(a, 0);
                         let w = terms.width(x);
-                        if !terms.is_var(x) || w > 64 {
+                        if !assignable(terms, x) || w > 64 {
                             return None;
                         }
                         let mask = mask64(hi - lo + 1) << lo;
@@ -869,7 +975,7 @@ impl Solver {
                         let (x, m) = (terms.arg(a, 0), terms.arg(a, 1));
                         let m = k(m)?;
                         let w = terms.width(x);
-                        if !terms.is_var(x) || w > 64 || value & !m != 0 {
+                        if !assignable(terms, x) || w > 64 || value & !m != 0 {
                             return None;
                         }
                         let d = Domain { zeros: m & !value, ones: value, lo: 0, hi: mask64(w) };
@@ -1051,32 +1157,38 @@ impl Solver {
             }
         }
         // One split for all roots: rewritten roots can share nested conjunctions.
-        let mut evaluate = self.conjuncts(&undecided);
-        let mut recover = Vec::new();
+        let evaluate = self.conjuncts(&undecided);
+        let fixed = defining.len();
+        defining.extend_from_slice(&evaluate);
+        let mut prepared = Prepared { roots: defining, domains, evaluate, recover: Vec::new() };
         if let Some(context) = context.as_deref_mut() {
             // Both maps are justified by retained base constraints. Never
             // eliminate a variable a future probe could still reference.
             subst.extend(definitions);
             context.memo = subst;
-        } else if self.config.eliminate_unconstrained {
-            let protected: Vec<Term> = domains.keys().copied().collect();
-            evaluate = self.eliminate_unconstrained(&evaluate, &protected, &mut recover);
+        } else {
+            self.linear(&mut prepared, original, Scope::Single)?;
+            if self.config.eliminate_unconstrained {
+                let protected: Vec<Term> = prepared.domains.keys().copied().collect();
+                prepared.evaluate = self.eliminate_unconstrained(&prepared.evaluate, &protected, &mut prepared.recover);
+                prepared.roots.truncate(fixed);
+                prepared.roots.extend_from_slice(&prepared.evaluate);
+            }
         }
-        let mut roots = defining;
-        roots.extend(evaluate.iter().copied());
-        let lemmas = euclidean_uniqueness(&mut self.terms, &evaluate);
+        let lemmas = euclidean_uniqueness(&mut self.terms, &prepared.evaluate);
         self.stats.euclid_lemmas += lemmas.len() as u64;
+        let roots = &mut prepared.roots;
         roots.extend(lemmas);
         // Cancellation can expose new equalities between residuals. Cache the
         // actual family roots, not the pre-cancellation forms.
         if let Some(context) = context
-            && (Anchors::default().contradiction(&self.terms, &roots, Some(&mut context.anchors))
-                || gf2::Anchors::default().contradiction(&self.terms, &roots, Some(&mut context.gf2_anchors)))
+            && (Anchors::default().contradiction(&self.terms, roots, Some(&mut context.anchors))
+                || gf2::Anchors::default().contradiction(&self.terms, roots, Some(&mut context.gf2_anchors)))
         {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
-        Ok(Prepared { roots, domains, evaluate, recover })
+        Ok(prepared)
     }
 
     /// Under an asserted `n = a + b`, another test of `n` against a sum that
@@ -1265,7 +1377,7 @@ impl Solver {
         if !self.terms.sort(a).is_bv() {
             return None;
         }
-        let is_var = |t: Term| matches!(self.terms.kind(t), Kind::Var(_)) && !index.contains_key(&t);
+        let is_var = |t: Term| assignable(&self.terms, t) && !index.contains_key(&t);
         let (x, t) = if is_var(a) {
             (a, b)
         } else if is_var(b) {
@@ -1364,7 +1476,10 @@ impl Solver {
                 *uses.entry(r).or_insert(0) += 1;
             }
             let free = |s: &Solver, x: Term| {
-                s.terms.is_var(x) && s.terms.sort(x).is_bv() && uses.get(&x) == Some(&1) && !protected.contains(&x)
+                assignable(&s.terms, x)
+                    && s.terms.sort(x).is_bv()
+                    && uses.get(&x) == Some(&1)
+                    && !protected.contains(&x)
             };
             let mut map: FxMap<Term, Term> = FxMap::default();
             let mut taken: FxMap<Term, ()> = FxMap::default();
@@ -1463,11 +1578,11 @@ impl Solver {
     fn engine(&mut self) -> &mut Engine {
         let config = &self.config;
         self.engine.get_or_insert_with(|| {
-            let mut blaster = Blaster::new(
-                CdclSink::new(sat_cdcl::Solver::new(config.cdcl.clone())),
-                config.gate_limit,
-                config.rom_inline_limit,
-            );
+            let mut cdcl = sat_cdcl::Solver::new(config.cdcl.clone());
+            if let Some(flag) = &self.terminate {
+                cdcl.set_terminate_flag(flag.clone());
+            }
+            let mut blaster = Blaster::new(CdclSink::new(cdcl), config.gate_limit, config.rom_inline_limit);
             blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
             blaster.lazy_mul_width = usize::try_from(config.lazy_mul_width).unwrap_or(usize::MAX);
             blaster.slice_shifts = config.slice_shifts;
@@ -1483,7 +1598,7 @@ impl Solver {
     }
 
     fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
-        let budget = self.config.tick_limit;
+        let budget = self.config.tick_limit.map(|b| b.saturating_sub(self.last_telemetry.linear_work));
         let max_refinements = self.config.max_refinements;
         // The distinguished true literal costs CDCL work on the first check.
         let start_ticks = self.stats.cdcl_ticks;
@@ -1632,8 +1747,8 @@ impl Solver {
     /// Reconstructs eliminated constants and validates the model against the original
     /// roots; a failing model is an internal error, never an answer.
     fn finish_model(&mut self, mut model: Model, original: &[Term], recover: &[Vec<Recover>]) -> SolveResult {
-        // A later round eliminated fresh variables of earlier rounds, so rounds go in
-        // reverse. Within a round an elimination can sit below another one (in its other
+        // Recover single-use variables before the earlier linear projection.
+        // Within a round an elimination can sit below another one (in its other
         // operand), never above, so rounds go forward. Each eliminated constant occurred
         // once, under its own eliminated term, so the operands evaluated before its
         // recovery never mention it: one memo serves every recovery.
@@ -1643,19 +1758,27 @@ impl Solver {
                 let value = model.eval_memo(&self.terms, t, &mut memo);
                 value.as_bv().cloned().unwrap_or_else(|| BvVal::zero(self.terms.width(t).max(1)))
             };
-            let (var, value) = match *rec {
-                Recover::Add { var, fresh, other } => (var, bv(fresh).sub(&bv(other))),
-                Recover::Sub { var, fresh, other, var_first } => {
-                    let (f, o) = (bv(fresh), bv(other));
-                    (var, if var_first { f.add(&o) } else { o.sub(&f) })
+            let (var, value) = match rec {
+                Recover::LinearBridge(substitutions) => {
+                    // Evaluate every RHS before modifying any input. A partial
+                    // pivot reads the unmodified residual bits of its own word.
+                    let mut evaluator = model.evaluator(&self.terms);
+                    let updates: Vec<_> = substitutions.iter().map(|&(x, t)| (x, evaluator.eval(t))).collect();
+                    model.vars.extend(updates);
+                    continue;
                 }
-                Recover::Xor { var, fresh, other } => (var, bv(fresh).xor(&bv(other))),
-                Recover::Not { var, fresh } => (var, bv(fresh).not()),
-                Recover::Neg { var, fresh } => (var, bv(fresh).neg()),
+                Recover::Add { var, fresh, other } => (*var, bv(*fresh).sub(&bv(*other))),
+                Recover::Sub { var, fresh, other, var_first } => {
+                    let (f, o) = (bv(*fresh), bv(*other));
+                    (*var, if *var_first { f.add(&o) } else { o.sub(&f) })
+                }
+                Recover::Xor { var, fresh, other } => (*var, bv(*fresh).xor(&bv(*other))),
+                Recover::Not { var, fresh } => (*var, bv(*fresh).not()),
+                Recover::Neg { var, fresh } => (*var, bv(*fresh).neg()),
                 Recover::Eq { var, fresh, other } => {
-                    let o = bv(other);
-                    let equal = model.eval_memo(&self.terms, fresh, &mut memo).as_bool().unwrap_or(false);
-                    (var, if equal { o } else { o.add(&BvVal::from_u64(1, o.width())) })
+                    let o = bv(*other);
+                    let equal = model.eval_memo(&self.terms, *fresh, &mut memo).as_bool().unwrap_or(false);
+                    (*var, if equal { o } else { o.add(&BvVal::from_u64(1, o.width())) })
                 }
             };
             model.vars.insert(var, Value::Bv(value));
@@ -1674,7 +1797,9 @@ impl Solver {
     // Certified (eager) encoding
 
     /// The assertions as one CNF with every theory lemma instantiated eagerly, for a
-    /// fresh proof-producing SAT solve. Each ROM read needs an address domain of at most
+    /// fresh proof-producing SAT solve. Always encode the original assertions:
+    /// no algebraic verdict, substitution, or probe has a connecting CNF proof.
+    /// Each ROM read needs an address domain of at most
     /// `rom_limit` values, or at most `rom_limit` addresses at which it touches the table.
     /// A store over [`Config::term_limit`], before or after the lemmas, is
     /// [`Reason::TermLimit`].

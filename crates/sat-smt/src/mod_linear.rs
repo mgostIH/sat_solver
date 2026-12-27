@@ -3,6 +3,7 @@
 //! divided by a nonunit. [`solve_assertions`] is a read-only, scope-local client.
 
 use crate::affine::trailing_zeros;
+use crate::linear_bridge::Meter;
 use crate::{BvVal, MAX_WIDTH};
 
 mod extract;
@@ -71,14 +72,15 @@ pub struct ModFallback {
     pub work: ModWorkStats,
 }
 
-struct Work {
+struct Work<'a> {
+    meter: &'a Meter<'a>,
     options: ModOptions,
     stats: ModWorkStats,
 }
 
-impl Work {
-    fn new(options: ModOptions) -> Self {
-        Self { options, stats: ModWorkStats::default() }
+impl<'a> Work<'a> {
+    fn new(options: ModOptions, meter: &'a Meter) -> Self {
+        Self { meter, options, stats: ModWorkStats::default() }
     }
 
     fn fail(&self, reason: ModLimit) -> ModFallback {
@@ -106,7 +108,7 @@ impl Work {
 
     fn visit(&mut self, n: usize) -> Result<(), ModFallback> {
         self.stats.visits = self.stats.visits.saturating_add(n);
-        if self.stats.visits > self.options.max_visits {
+        if self.stats.visits > self.options.max_visits || !self.meter.charge(n) {
             return Err(self.fail(ModLimit::Visits));
         }
         Ok(())
@@ -115,7 +117,7 @@ impl Work {
     fn store(&mut self, w: u32, cells: usize) -> Result<(), ModFallback> {
         let n = cells.saturating_mul(limbs(w));
         self.stats.limbs = self.stats.limbs.saturating_add(n);
-        if self.stats.limbs > self.options.max_limbs || self.stats.limbs == usize::MAX {
+        if self.stats.limbs > self.options.max_limbs || self.stats.limbs == usize::MAX || !self.meter.charge(n) {
             return Err(self.fail(ModLimit::Limbs));
         }
         Ok(())
@@ -129,7 +131,10 @@ impl Work {
 
     fn charge(&mut self, units: usize) -> Result<(), ModFallback> {
         self.stats.limb_work = self.stats.limb_work.saturating_add(units);
-        if self.stats.limb_work > self.options.max_limb_work || self.stats.limb_work == usize::MAX {
+        if self.stats.limb_work > self.options.max_limb_work
+            || self.stats.limb_work == usize::MAX
+            || !self.meter.charge(units)
+        {
             return Err(self.fail(ModLimit::LimbWork));
         }
         Ok(())
@@ -318,10 +323,11 @@ impl ModSystem {
     }
 
     pub fn solve(&self, options: ModOptions) -> Result<ModFactorization, ModFallback> {
-        let mut work = Work::new(options);
+        let meter = Meter::default();
+        let mut work = Work::new(options, &meter);
         work.dimensions(self.width, self.matrix.len(), self.cols)?;
         work.storage(self.width, self.matrix.len(), self.cols)?;
-        reduce(self.width, self.cols, &self.matrix, &self.rhs, &mut work)
+        reduce(self.width, self.cols, &self.matrix, &self.rhs, &mut work, None)
     }
 
     pub fn verify_solution(&self, x: &[BvVal]) -> bool {
@@ -374,13 +380,14 @@ pub fn verify_mod_contradiction(matrix: &[Vec<BvVal>], rhs: &[BvVal], witness: &
 pub fn solve_mod(matrix: &[Vec<BvVal>], rhs: &[BvVal], options: ModOptions) -> Result<ModFactorization, ModFallback> {
     let w = rhs.first().map_or(1, BvVal::width);
     let cols = matrix.first().map_or(0, Vec::len);
-    let mut work = Work::new(options);
+    let meter = Meter::default();
+    let mut work = Work::new(options, &meter);
     work.dimensions(w, matrix.len(), cols)?;
     if !valid(matrix, rhs, w, cols) {
         return Err(work.fail(ModLimit::InvalidShape));
     }
     work.storage(w, matrix.len(), cols)?;
-    reduce(w, cols, matrix, rhs, &mut work)
+    reduce(w, cols, matrix, rhs, &mut work, None)
 }
 
 // 1 - u*x' = (1 - u*x)^2. Start correct mod 2; all products use the
@@ -424,13 +431,40 @@ fn reduce(
     matrix: &[Vec<BvVal>],
     rhs: &[BvVal],
     work: &mut Work,
+    base: Option<&ModFactorization>,
 ) -> Result<ModFactorization, ModFallback> {
     let rows = matrix.len();
     work.charge((rows * (cols + 1) + cols) * limbs(w))?;
-    let mut a = matrix.to_vec();
-    let mut d = rhs.to_vec();
+    let mut a = Vec::with_capacity(rows);
+    let mut d = Vec::with_capacity(rows);
     let mut row_ops = Vec::new();
     let mut col_ops = Vec::new();
+    if let Some(base) = base {
+        // Start from [D 0; delta*V] and [U*b; delta_rhs]. New columns
+        // follow the base columns. Re-pivot from zero: a delta can have
+        // lower valuation than any old pivot. Keeping U,V as log prefixes
+        // makes all witnesses and prefix checks refer to the raw equations.
+        work.store(w, base.row_ops.len() + base.col_ops.len())?;
+        work.arithmetic(w, (rows - base.reduced_rhs.len()).saturating_mul(base.col_ops.len()))?;
+        row_ops.extend_from_slice(&base.row_ops);
+        col_ops.extend_from_slice(&base.col_ops);
+        d.extend_from_slice(&base.reduced_rhs);
+        for i in 0..d.len() {
+            let mut row = vec![BvVal::zero(w); cols];
+            if let Some(&t) = base.diagonal.get(i) {
+                row[i].set_bit(t, true);
+            }
+            a.push(row);
+        }
+    }
+    for row in &matrix[a.len()..] {
+        let mut row = row.clone();
+        for op in &col_ops {
+            op.direct(&mut row);
+        }
+        a.push(row);
+    }
+    d.extend_from_slice(&rhs[d.len()..]);
     let mut diagonal = Vec::new();
     for k in 0..rows.min(cols) {
         let Some((i, j, t)) = pivot(&a, k, w, work)? else { break };

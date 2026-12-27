@@ -228,6 +228,8 @@ fn interrupted_store_discovery_and_cached_roots_respect_gate_limits() {
     }
     let mut s = engine();
     s.config_mut().gate_limit = 0;
+    // Force the XOR through the blaster, not the closed parity solver.
+    s.config_mut().linear = None;
     let (a, b) = (s.declare_bool("a"), s.declare_bool("b"));
     let root = s.xor(a, b);
     s.begin_family();
@@ -255,6 +257,7 @@ fn an_interrupted_extensionality_lemma_is_completed_before_search() {
 #[test]
 fn initialization_is_part_of_the_first_check_budget() {
     let mut s = engine();
+    s.config_mut().linear = None; // Measure CDCL initialization, not algebraic work.
     let x = s.declare_bool("x");
     let nx = s.not(x);
     s.begin_family();

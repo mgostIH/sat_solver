@@ -564,6 +564,8 @@ fn budget_cap_exceeded_falls_back_cleanly() {
 
     // 3) Exceed GF(2) node/work limit on a wide multi-bit XOR/ITE tree.
     let mut sg = Solver::with_config(Config {
+        // This tests the obligation cap, not the larger system normalizer.
+        linear: None,
         exhaustive_limit: 0,
         prop_steps: 0,
         gate_limit: 0,

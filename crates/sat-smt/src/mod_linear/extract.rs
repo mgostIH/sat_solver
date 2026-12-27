@@ -142,9 +142,10 @@ impl ModBlock {
         terms: &Terms,
         mut options: ModOptions,
         remaining: usize,
+        meter: &Meter,
     ) -> Result<Vec<WordFact>, ModLimit> {
         options.max_limb_work = options.max_limb_work.min(self.work.limb_work.saturating_add(remaining));
-        let mut work = Work { options, stats: self.work };
+        let mut work = Work { meter, options, stats: self.work };
         let mut out = Vec::new();
         let result = self.groups.values().try_for_each(|group| group.consequences(terms, &mut work, &mut out));
         self.work = work.stats;
@@ -212,7 +213,14 @@ fn mba_sum(terms: &Terms, a: Term, b: Term) -> Option<(Term, Term)> {
             let high = terms.arg(carry, 0);
             let low_input = |t| matches!(terms.kind(t), Kind::Extract { lo: 0, .. }).then(|| terms.arg(t, 0));
             if terms.kind(high) == Kind::BvAnd {
-                if same_pair(low_input(terms.arg(high, 0))?, low_input(terms.arg(high, 1))?) {
+                // A low slice of a ring operation can be distributed into
+                // its operands (e.g. low(3*y) becomes 3*low(y)). Require
+                // the constructor's exact slice, not just matching widths.
+                let hi = terms.width(high) - 1;
+                let is_low =
+                    |slice, full| low_input(slice) == Some(full) || terms.cached_extract(full, hi, 0) == Some(slice);
+                let (u, v) = (terms.arg(high, 0), terms.arg(high, 1));
+                if (is_low(u, x) && is_low(v, y)) || (is_low(u, y) && is_low(v, x)) {
                     return Some((x, y));
                 }
             } else if let Some(and) = low_input(high)
@@ -299,18 +307,37 @@ struct GroupBuilder {
 }
 
 impl GroupBuilder {
-    fn build(self, w: u32, work: &mut Work) -> Result<ModGroup, ModFallback> {
-        work.storage(w, self.rows.len(), self.columns.len())?;
-        let columns: Vec<_> = self.columns.into_iter().collect();
-        let mut system = ModSystem::new(w, columns.len());
+    fn build(mut self, w: u32, work: &mut Work, base: Option<&ModGroup>) -> Result<ModGroup, ModFallback> {
+        let prefix = base.map_or(&[][..], |g| g.columns.as_slice());
+        let rows = base.map_or(0, |g| g.system.rhs.len()) + self.rows.len();
+        work.storage(w, rows, self.columns.len())?;
+        let mut columns = Vec::with_capacity(self.columns.len());
+        let mut system = ModSystem::new(w, self.columns.len());
+        if let Some(group) = base {
+            columns.extend_from_slice(prefix);
+            for t in prefix {
+                self.columns.remove(t);
+            }
+            for (row, rhs) in group.system.matrix.iter().zip(&group.system.rhs) {
+                let mut dense = Vec::with_capacity(system.cols);
+                dense.extend_from_slice(row);
+                dense.resize_with(system.cols, || BvVal::zero(w));
+                system.add_row(dense, rhs.clone());
+            }
+        }
+        columns.extend(self.columns);
         for row in self.rows {
             let mut dense = vec![BvVal::zero(w); columns.len()];
             for (t, v) in row.coefficients {
-                dense[columns.binary_search(&t).unwrap()] = v;
+                let i = prefix
+                    .binary_search(&t)
+                    .unwrap_or_else(|_| prefix.len() + columns[prefix.len()..].binary_search(&t).unwrap());
+                dense[i] = v;
             }
             system.add_row(dense, row.rhs);
         }
-        let factorization = reduce(w, columns.len(), &system.matrix, &system.rhs, work)?;
+        let factorization =
+            reduce(w, columns.len(), &system.matrix, &system.rhs, work, base.map(|g| &g.factorization))?;
         Ok(ModGroup { columns, sources: self.sources, system, factorization })
     }
 }
@@ -318,7 +345,7 @@ impl GroupBuilder {
 /// Only positive conjunctions are split. A term with a non-ring interpretation
 /// is one shared opaque column, never an independently assignable model input.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: ModOptions) -> Result<ModBlock, ModFallback> {
-    solve_linked(terms, roots, options, &[])
+    solve_linked(terms, roots, options, &[], None, &Meter::default())
 }
 
 pub(crate) fn solve_linked(
@@ -326,14 +353,29 @@ pub(crate) fn solve_linked(
     roots: &[Term],
     options: ModOptions,
     facts: &[WordFact],
+    base: Option<&ModBlock>,
+    meter: &Meter,
 ) -> Result<ModBlock, ModFallback> {
-    let mut work = Work::new(options);
+    let mut work = Work::new(options, meter);
     work.visit(roots.len())?;
-    let mut stack: Vec<_> = roots.iter().rev().copied().collect();
     let mut seen = BTreeSet::new();
     let mut builders = BTreeMap::<u32, GroupBuilder>::new();
     let mut unextracted = Vec::new();
     let mut opaque_sources = BTreeSet::new();
+    let mut delta = roots;
+    if let Some(base) = base {
+        debug_assert!(roots.starts_with(&base.original));
+        delta = &roots[base.original.len()..];
+        unextracted.extend_from_slice(&base.unextracted);
+        opaque_sources.clone_from(&base.opaque_sources);
+        for (&w, group) in &base.groups {
+            work.dimensions(w, group.system.rhs.len(), group.columns.len())?;
+            let builder = builders.entry(w).or_default();
+            builder.sources.extend_from_slice(&group.sources);
+            builder.columns.extend(&group.columns);
+        }
+    }
+    let mut stack: Vec<_> = delta.iter().rev().copied().collect();
     while let Some(t) = stack.pop() {
         if !seen.insert(t) {
             continue;
@@ -385,7 +427,7 @@ pub(crate) fn solve_linked(
     }
     let mut groups = BTreeMap::new();
     for (w, builder) in builders {
-        groups.insert(w, builder.build(w, &mut work)?);
+        groups.insert(w, builder.build(w, &mut work, base.and_then(|b| b.groups.get(&w)))?);
     }
     Ok(ModBlock {
         arena_id: terms.arena_id(),

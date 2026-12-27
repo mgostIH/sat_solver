@@ -177,6 +177,7 @@ impl Gf2WorkBudget {
 
 pub(crate) struct Normalizer<'a> {
     terms: &'a Terms,
+    meter: Option<&'a crate::linear_bridge::Meter<'a>>,
     memo: FxMap<Key, AffineBit>,
     stack: Vec<Frame>,
     scratch: Vec<BitAtom>,
@@ -199,6 +200,7 @@ impl<'a> Normalizer<'a> {
     fn new(terms: &'a Terms, node_limit: usize) -> Normalizer<'a> {
         Normalizer {
             terms,
+            meter: None,
             memo: FxMap::default(),
             stack: Vec::new(),
             scratch: Vec::new(),
@@ -220,8 +222,9 @@ impl<'a> Normalizer<'a> {
 
     /// System rows need not fit the small anchor width. Cumulative atom and
     /// merge limits still apply even when a very wide form later cancels.
-    pub(crate) fn for_system(terms: &'a Terms, node_limit: usize) -> Self {
+    pub(crate) fn for_system(terms: &'a Terms, node_limit: usize, meter: &'a crate::linear_bridge::Meter) -> Self {
         let mut norm = Self::new(terms, node_limit);
+        norm.meter = Some(meter);
         norm.atoms_per_bit_limit = MAX_TOTAL_ATOMS;
         norm
     }
@@ -255,7 +258,7 @@ impl<'a> Normalizer<'a> {
             return Err(Limit);
         };
         self.bit_comparisons = next;
-        if self.bit_comparisons > self.bit_comparisons_limit {
+        if self.bit_comparisons > self.bit_comparisons_limit || self.meter.is_some_and(|m| !m.charge(amount)) {
             return Err(Limit);
         }
         Ok(())
@@ -267,7 +270,7 @@ impl<'a> Normalizer<'a> {
             return Err(Limit);
         };
         self.xor_work = next;
-        if self.xor_work > self.xor_work_limit {
+        if self.xor_work > self.xor_work_limit || self.meter.is_some_and(|m| !m.charge(amount)) {
             return Err(Limit);
         }
         Ok(())
@@ -279,7 +282,7 @@ impl<'a> Normalizer<'a> {
             return Err(Limit);
         };
         self.total_atoms = next;
-        if self.total_atoms > self.total_atoms_limit {
+        if self.total_atoms > self.total_atoms_limit || self.meter.is_some_and(|m| !m.charge(amount)) {
             return Err(Limit);
         }
         Ok(())
@@ -396,7 +399,7 @@ impl<'a> Normalizer<'a> {
         self.stack.push(Frame { key: root, phase: Phase::Enter });
         while let Some(frame) = self.stack.pop() {
             self.steps += 1;
-            if self.steps > self.step_limit {
+            if self.steps > self.step_limit || self.meter.is_some_and(|m| !m.charge(1)) {
                 self.stack.clear();
                 return Err(Limit);
             }

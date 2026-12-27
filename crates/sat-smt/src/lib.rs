@@ -45,7 +45,7 @@ pub use domain::Domain;
 pub use fp::{Format, FpOp, Rounded, RoundingMode};
 pub use model::{ArrayModel, ArrayVal, EvalStats, Model, ModelEvaluator, Value};
 pub use rom::{Endian, RomId, RomTable};
-pub use solver::{CertifiedCnf, CheckTelemetry, Config, Reason, SolveResult, Solver, Stats, UnsatCert};
+pub use solver::{CertifiedCnf, CheckTelemetry, Config, LinearFallback, Reason, SolveResult, Solver, Stats, UnsatCert};
 pub use term::{FunDecl, FunId, Kind, Sort, Term, Terms};
 pub use theory::TheoryStats;
 pub use word_eval::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};

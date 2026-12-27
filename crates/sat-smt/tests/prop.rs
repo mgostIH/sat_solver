@@ -147,7 +147,8 @@ fn floating_point_classification_and_equality() {
 
 #[test]
 fn exhausted_probe_does_not_decide_unsat() {
-    let mut s = Solver::with_config(Config { exhaustive_limit: 0, prop_steps: 7, ..Config::default() });
+    // Leave the conflicting modular equations for the probe, not the bridge.
+    let mut s = Solver::with_config(Config { linear: None, exhaustive_limit: 0, prop_steps: 7, ..Config::default() });
     let x = s.declare_bv("x", 32);
     let k = s.bv_u64(0x10203, 32);
     let p = s.bvmul(x, k);
@@ -170,7 +171,8 @@ fn unsupported_and_exhaustive_queries_bypass_probe() {
     assert_eq!(s.stats().prop_runs, 0);
     assert!(s.stats().sat_calls > 0);
 
-    let mut s = Solver::new();
+    // Isolate exhaustive evaluation from the closed modular solver.
+    let mut s = Solver::with_config(Config { linear: None, ..Config::default() });
     let x = s.declare_bv("x", 8);
     let k = s.bv_u64(3, 8);
     let p = s.bvmul(x, k);

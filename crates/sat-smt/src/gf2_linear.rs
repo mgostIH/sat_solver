@@ -10,6 +10,7 @@
 
 pub use crate::gf2::BitAtom;
 use crate::gf2::Normalizer;
+use crate::linear_bridge::Meter;
 use crate::{BvVal, Kind, Model, Sort, Term, Terms, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,6 +56,13 @@ impl Gf2Vector {
     pub fn bit(&self, i: usize) -> bool {
         assert!(i < self.width);
         self.words[i / 64] >> (i % 64) & 1 != 0
+    }
+
+    fn widened(&self, width: usize) -> Self {
+        debug_assert!(width >= self.width);
+        let mut v = Self::zero(width);
+        v.words[..self.words.len()].copy_from_slice(&self.words);
+        v
     }
 
     fn toggle(&mut self, i: usize) {
@@ -158,14 +166,19 @@ pub struct Gf2Fallback {
     pub work: Gf2WorkStats,
 }
 
-struct Work {
+struct Work<'a> {
+    meter: &'a Meter<'a>,
     limits: Gf2Options,
     stats: Gf2WorkStats,
 }
 
-impl Work {
-    fn new(limits: Gf2Options) -> Self {
-        Self { limits, stats: Gf2WorkStats::default() }
+impl<'a> Work<'a> {
+    fn new(limits: Gf2Options, meter: &'a Meter) -> Self {
+        Self { meter, limits, stats: Gf2WorkStats::default() }
+    }
+
+    fn charge(&self, n: usize) -> Result<(), Gf2Fallback> {
+        if self.meter.charge(n) { Ok(()) } else { Err(self.fail(Gf2Limit::Visits)) }
     }
 
     fn fail(&self, reason: Gf2Limit) -> Gf2Fallback {
@@ -177,7 +190,7 @@ impl Work {
         if self.stats.visits > self.limits.max_visits {
             return Err(self.fail(Gf2Limit::Visits));
         }
-        Ok(())
+        self.charge(n)
     }
 
     fn dimensions(&mut self, rows: usize, cols: usize) -> Result<(), Gf2Fallback> {
@@ -248,9 +261,10 @@ impl Gf2System {
     }
 
     pub fn solve(&self, options: Gf2Options) -> Result<Gf2Factorization, Gf2Fallback> {
-        let mut work = Work::new(options);
+        let meter = Meter::default();
+        let mut work = Work::new(options, &meter);
         work.dimensions(self.matrix.len(), self.cols)?;
-        reduce(&self.matrix, Some(&self.rhs), &self.boundary, &mut work, None)
+        reduce(&self.matrix, Some(&self.rhs), &self.boundary, &mut work, None, None)
     }
 
     pub fn verify_solution(&self, x: &Gf2Vector) -> bool {
@@ -354,9 +368,10 @@ impl Gf2Factorization {
 /// Factor a packed matrix in natural column order. An empty slice is 0-by-0;
 /// use [`Gf2System::new`] to specify a nonzero width with no equations.
 pub fn solve_gf2(matrix: &[Gf2Vector], rhs: &[bool], options: Gf2Options) -> Result<Gf2Factorization, Gf2Fallback> {
-    let mut work = Work::new(options);
+    let meter = Meter::default();
+    let mut work = Work::new(options, &meter);
     work.dimensions(matrix.len(), matrix.first().map_or(0, Gf2Vector::width))?;
-    reduce(matrix, Some(rhs), &BTreeSet::new(), &mut work, None)
+    reduce(matrix, Some(rhs), &BTreeSet::new(), &mut work, None, None)
 }
 
 /// Factor `M` with zero RHS and yield an independent spanning set of its kernel.
@@ -364,9 +379,10 @@ pub fn nullspace(
     matrix: &[Gf2Vector],
     options: Gf2Options,
 ) -> Result<impl Iterator<Item = Gf2Vector> + use<>, Gf2Fallback> {
-    let mut work = Work::new(options);
+    let meter = Meter::default();
+    let mut work = Work::new(options, &meter);
     work.dimensions(matrix.len(), matrix.first().map_or(0, Gf2Vector::width))?;
-    let factor = reduce(matrix, None, &BTreeSet::new(), &mut work, None)?;
+    let factor = reduce(matrix, None, &BTreeSet::new(), &mut work, None, None)?;
     Ok((0..factor.pivot_rows.len()).filter_map(move |i| factor.basis_vector(i)))
 }
 
@@ -382,6 +398,7 @@ impl Row {
         if work.stats.row_ops > work.limits.max_row_ops {
             return Err(work.fail(Gf2Limit::RowOps));
         }
+        work.charge(self.coefficients.words.len() + self.combination.words.len())?;
         for (dst, src) in self.coefficients.words.iter_mut().zip(&pivot.coefficients.words) {
             work.stats.fill_in += (!*dst & src).count_ones() as usize;
             *dst ^= src;
@@ -402,33 +419,55 @@ fn reduce(
     boundary: &BTreeSet<usize>,
     work: &mut Work,
     mut proofs: Option<&mut Vec<Gf2Vector>>,
+    base: Option<&Basis>,
 ) -> Result<Gf2Factorization, Gf2Fallback> {
     let cols = work.stats.cols;
     if rhs.is_some_and(|b| b.len() != matrix.len()) || matrix.iter().any(|row| row.width != cols) {
         return Err(work.fail(Gf2Limit::InvalidShape));
     }
-    // The combination starts as I. Swaps and XORs always act on [M | b | I]
-    // together, so even after back-elimination it still names the original rows.
-    let mut rows: Vec<_> = matrix
-        .iter()
-        .enumerate()
-        .map(|(i, row)| Row {
-            coefficients: row.clone(),
-            constant: rhs.is_some_and(|b| b[i]),
-            combination: Gf2Vector::from_indices(matrix.len(), [i]),
-        })
-        .collect();
+    // Seed [M | b | I] with copies of the consistent base pivots. Their
+    // provenance still names the original rows, including dependent ones.
+    // Append-only coordinates keep both those indices and the base columns
+    // stable when a probe introduces new atoms.
+    work.charge(work.stats.words)?;
+    let mut rows = Vec::with_capacity(matrix.len());
     let mut pivot_rows = vec![None; cols];
     let mut order = Vec::new();
+    let mut first = 0;
+    if let Some(base) = base {
+        first = base.system.rhs.len();
+        for (p, proof) in base.pivots.iter().zip(&base.proofs) {
+            let mut coefficients = p.rhs.widened(cols);
+            coefficients.toggle(p.column);
+            pivot_rows[p.column] = Some(rows.len());
+            order.push((p.column, boundary.contains(&p.column)));
+            rows.push(Row { coefficients, constant: p.constant, combination: proof.widened(matrix.len()) });
+        }
+    }
+    for (i, original) in matrix.iter().enumerate().skip(first) {
+        let mut row = Row {
+            coefficients: original.clone(),
+            constant: rhs.is_some_and(|b| b[i]),
+            combination: Gf2Vector::from_indices(matrix.len(), [i]),
+        };
+        work.charge(order.len())?;
+        for (pivot, &(col, _)) in rows.iter().zip(&order) {
+            if row.coefficients.bit(col) {
+                row.add(pivot, work)?;
+            }
+        }
+        rows.push(row);
+    }
     'columns: for shared in [false, true] {
         for (col, slot) in pivot_rows.iter_mut().enumerate() {
             let rank = order.len();
             if rank == rows.len() {
                 break 'columns;
             }
-            if boundary.contains(&col) != shared {
+            if slot.is_some() || boundary.contains(&col) != shared {
                 continue;
             }
+            work.charge(rows.len())?;
             let Some(found) = (rank..rows.len()).find(|&r| rows[r].coefficients.bit(col)) else {
                 continue;
             };
@@ -550,6 +589,32 @@ pub struct Gf2Block {
     factorization: Gf2Factorization,
     recovery: Gf2Recovery,
     closed: bool,
+}
+
+/// An immutable prefix, deliberately without the base's projection or model.
+pub(crate) struct Basis {
+    roots: Vec<Term>,
+    unextracted: Vec<Term>,
+    sources: Vec<(Term, u32)>,
+    columns: Vec<BitAtom>,
+    system: Gf2System,
+    pivots: Vec<Gf2Pivot>,
+    proofs: Vec<Gf2Vector>,
+}
+
+impl Basis {
+    pub(crate) fn new(block: Gf2Block, proofs: Vec<Gf2Vector>) -> Self {
+        debug_assert_eq!(block.factorization.rank(), proofs.len());
+        Self {
+            roots: block.original,
+            unextracted: block.unextracted,
+            sources: block.sources,
+            columns: block.columns,
+            system: block.system,
+            pivots: block.factorization.pivots,
+            proofs,
+        }
+    }
 }
 
 impl Gf2Block {
@@ -747,7 +812,7 @@ fn recovery(
 /// this scope only. Other conjuncts remain external constraints. In particular
 /// `not(eq(...))`, disjunctions and conditional branches are never split.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: Gf2Options) -> Result<Gf2Block, Gf2Fallback> {
-    solve_linked(terms, roots, options, &[], None)
+    solve_linked(terms, roots, options, &[], None, None, &Meter::default())
 }
 
 // Append checked prefix constraints through the same normalizer, not as fresh
@@ -759,14 +824,29 @@ pub(crate) fn solve_linked(
     options: Gf2Options,
     facts: &[crate::linear_bridge::WordFact],
     proofs: Option<&mut Vec<Gf2Vector>>,
+    base: Option<&Basis>,
+    meter: &Meter,
 ) -> Result<Gf2Block, Gf2Fallback> {
-    let mut work = Work::new(options);
+    let mut work = Work::new(options, meter);
     let mut forms = Vec::new();
     let mut sources = Vec::new();
     let mut unextracted = Vec::new();
     let mut indices = BTreeMap::new();
-    let mut norm = Normalizer::for_system(terms, options.max_nodes);
-    let original = conjuncts(terms, roots, &mut work)?.into_iter().filter_map(|t| {
+    let mut columns = Vec::new();
+    let mut delta = roots;
+    if let Some(base) = base {
+        debug_assert!(roots.starts_with(&base.roots));
+        delta = &roots[base.roots.len()..];
+        work.dimensions(base.sources.len(), base.columns.len())?;
+        work.visit(base.sources.len() + base.columns.len() + base.unextracted.len())?;
+        sources.extend_from_slice(&base.sources);
+        unextracted.extend_from_slice(&base.unextracted);
+        columns.extend_from_slice(&base.columns);
+        indices.extend(columns.iter().copied().enumerate().map(|(i, atom)| (atom, i)));
+    }
+    let base_rows = sources.len();
+    let mut norm = Normalizer::for_system(terms, options.max_nodes, meter);
+    let original = conjuncts(terms, delta, &mut work)?.into_iter().filter_map(|t| {
         assert!(terms.sort(t).is_bool(), "assertion must be Boolean");
         let (a, b) = match terms.kind(t) {
             Kind::Eq if terms.sort(terms.arg(t, 0)).is_bv() => (terms.arg(t, 0), Some(terms.arg(t, 1))),
@@ -783,7 +863,7 @@ pub(crate) fn solve_linked(
     });
     let imports = facts.iter().map(|f| (None, f.parts()));
     for (source, (a, b, value, bits)) in original.chain(imports) {
-        work.dimensions(forms.len() + bits as usize, indices.len())?;
+        work.dimensions(base_rows + forms.len() + bits as usize, indices.len())?;
         for bit in 0..bits {
             let result = norm.equation_bit(a, b, bit);
             (work.stats.normalized_nodes, work.stats.atom_entries, work.stats.xor_work) = norm.system_work();
@@ -794,7 +874,7 @@ pub(crate) fn solve_linked(
             }
             work.visit(form.atoms().len())?;
             for &atom in form.atoms() {
-                indices.insert(atom, 0);
+                indices.entry(atom).or_insert(usize::MAX);
                 if indices.len() > options.max_cols {
                     work.stats.cols = indices.len();
                     return Err(work.fail(Gf2Limit::Columns));
@@ -807,21 +887,28 @@ pub(crate) fn solve_linked(
         }
     }
     drop(norm);
-    work.dimensions(forms.len(), indices.len())?;
+    work.dimensions(base_rows + forms.len(), indices.len())?;
     // Prefer declared inputs to opaque values and private witnesses, which
     // can constrain a residual but must never become recovery targets.
-    let mut columns: Vec<_> = indices.keys().copied().collect();
-    columns.sort_unstable_by_key(|a| (!assignable(terms, a.term), *a));
-    for (i, atom) in columns.iter().enumerate() {
+    let prefix = columns.len();
+    columns.extend(indices.iter().filter_map(|(&atom, &i)| (i == usize::MAX).then_some(atom)));
+    columns[prefix..].sort_unstable_by_key(|a| (!assignable(terms, a.term), *a));
+    for (i, atom) in columns.iter().enumerate().skip(prefix) {
         indices.insert(*atom, i);
     }
     let closed = unextracted.is_empty() && columns.iter().all(|a| assignable(terms, a.term));
+    work.charge(work.stats.rows * columns.len().div_ceil(64))?;
     let mut system = Gf2System::new(columns.len());
+    if let Some(base) = base {
+        for (row, &rhs) in base.system.matrix.iter().zip(&base.system.rhs) {
+            system.add_row(row.widened(columns.len()), rhs);
+        }
+    }
     for form in forms {
         system.add_equation(form.atoms().iter().map(|a| indices[a]), form.constant);
     }
     let cone = mark_boundary(terms, &unextracted, &indices, &mut system, &mut work)?;
-    let mut factorization = reduce(&system.matrix, Some(&system.rhs), &system.boundary, &mut work, proofs)?;
+    let mut factorization = reduce(&system.matrix, Some(&system.rhs), &system.boundary, &mut work, proofs, base)?;
     let recovery = recovery(terms, &columns, &cone, &factorization, &mut work)?;
     factorization.work = work.stats;
     Ok(Gf2Block { original: roots.to_vec(), unextracted, sources, columns, system, factorization, recovery, closed })

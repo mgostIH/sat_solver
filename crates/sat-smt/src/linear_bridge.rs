@@ -12,7 +12,52 @@ use crate::gf2_linear::{
 };
 use crate::mod_linear::{self, ModBlock, ModLimit, ModOptions, ModStatus, ModWorkStats};
 use crate::{BvVal, Model, Term, Terms, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One check's remaining allowance, shared by both domains and all rounds.
+/// Standalone matrix/bridge APIs use only their own existing hard caps.
+#[derive(Default)]
+pub(crate) struct Meter<'a> {
+    pub limit: Option<u64>,
+    pub stop: Option<&'a AtomicBool>,
+    pub spent: Cell<u64>,
+    pub exhausted: Cell<bool>,
+    pub cancelled: Cell<bool>,
+}
+
+impl Meter<'_> {
+    pub(crate) fn charge(&self, n: usize) -> bool {
+        let Some(limit) = self.limit else { return true };
+        if self.stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.cancelled.set(true);
+            return false;
+        }
+        let spent = self.spent.get();
+        if n as u64 > limit - spent {
+            self.exhausted.set(true);
+            self.spent.set(limit);
+            return false;
+        }
+        self.spent.set(spent + n as u64);
+        true
+    }
+}
+
+/// No base model or recovery plan is reused. The two factorizations include
+/// their original matrices and provenance, and have **no** imported rows.
+pub(crate) struct Basis {
+    pub options: BridgeOptions,
+    modular: ModBlock,
+    gf2: gf2_linear::Basis,
+}
+
+pub(crate) enum Scope<'a> {
+    Single,
+    Base(&'a mut Option<Box<Basis>>),
+    Probe(Option<&'a Basis>),
+}
 
 /// The low `value.width()` or `bits` bits, never higher bits. `term` may
 /// itself be an extract, so this also represents a constant interior slice.
@@ -175,7 +220,8 @@ impl BridgeRecovery {
     }
 }
 
-struct Work {
+struct Work<'a> {
+    meter: &'a Meter<'a>,
     options: BridgeOptions,
     stats: BridgeStats,
     exchanges: Vec<Exchange>,
@@ -184,8 +230,15 @@ struct Work {
     seen: BTreeSet<WordFact>,
 }
 
-impl Work {
+impl Work<'_> {
     fn charge(&mut self, n: usize) -> Result<(), BridgeLimit> {
+        if !self.meter.charge(n) {
+            return Err(BridgeLimit::Work);
+        }
+        self.account(n)
+    }
+
+    fn account(&mut self, n: usize) -> Result<(), BridgeLimit> {
         self.stats.work = self.stats.work.saturating_add(n);
         if self.stats.work > self.options.max_work || self.stats.work == usize::MAX {
             return Err(BridgeLimit::Work);
@@ -306,7 +359,7 @@ fn gf2_consequences(
     let nodes = work.options.gf2.max_nodes - gf2.factorization().work.normalized_nodes;
     work.charge(gf2.columns().len())?;
     let mut queries = Queries {
-        norm: Normalizer::for_system(terms, nodes),
+        norm: Normalizer::for_system(terms, nodes, work.meter),
         block: gf2,
         indices: gf2.columns().iter().copied().enumerate().map(|(i, a)| (a, i)).collect(),
         proofs,
@@ -413,10 +466,27 @@ fn recovery(
     Ok(BridgeRecovery { arena_id: terms.arena_id(), roots: roots.to_vec(), words, bits })
 }
 
-fn run(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
+fn run(
+    terms: &Terms,
+    roots: &[Term],
+    scope: Scope<'_>,
+    work: &mut Work,
+) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
+    let base = match &scope {
+        Scope::Probe(basis) => *basis,
+        _ => None,
+    };
     for round in 1..=work.options.max_rounds {
         work.stats.rounds = round;
-        let mut modular = mod_linear::solve_linked(terms, roots, work.options.modular, &work.to_mod).map_err(|e| {
+        let mut modular = mod_linear::solve_linked(
+            terms,
+            roots,
+            work.options.modular,
+            &work.to_mod,
+            base.map(|b| &b.modular),
+            work.meter,
+        )
+        .map_err(|e| {
             work.stats.modular.push(e.work);
             BridgeLimit::Modular(e.reason)
         })?;
@@ -432,16 +502,29 @@ fn run(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(BridgeOutcome,
         // the delta even on failure, before GF(2) can return a verdict.
         let before = modular.work.limb_work;
         let remaining = work.options.max_work - work.stats.work;
-        let from_mod = modular.consequences(terms, work.options.modular, remaining);
+        let from_mod = if matches!(scope, Scope::Base(_)) {
+            Ok(Vec::new())
+        } else {
+            modular.consequences(terms, work.options.modular, remaining, work.meter)
+        };
         work.stats.modular.push(modular.work);
-        work.charge(modular.work.limb_work - before)?;
+        // The shared meter already charged these limbs in the modular pass.
+        work.account(modular.work.limb_work - before)?;
         let from_mod = from_mod.map_err(BridgeLimit::Modular)?;
         let mut proofs = Vec::new();
-        let gf2 =
-            gf2_linear::solve_linked(terms, roots, work.options.gf2, &work.to_gf2, Some(&mut proofs)).map_err(|e| {
-                work.stats.gf2.push(e.work);
-                BridgeLimit::Gf2(e.reason)
-            })?;
+        let gf2 = gf2_linear::solve_linked(
+            terms,
+            roots,
+            work.options.gf2,
+            &work.to_gf2,
+            Some(&mut proofs),
+            base.map(|b| &b.gf2),
+            work.meter,
+        )
+        .map_err(|e| {
+            work.stats.gf2.push(e.work);
+            BridgeLimit::Gf2(e.reason)
+        })?;
         work.stats.gf2.push(gf2.factorization().work);
         if matches!(gf2.factorization().status, Gf2Status::Inconsistent { .. }) {
             let witness = BridgeWitness::Gf2(Box::new(gf2));
@@ -449,6 +532,10 @@ fn run(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(BridgeOutcome,
                 return Err(BridgeLimit::Verification);
             }
             return Ok((BridgeOutcome::Unsat(witness), None));
+        }
+        if let Scope::Base(slot) = scope {
+            *slot = Some(Box::new(Basis { options: work.options, modular, gf2: gf2_linear::Basis::new(gf2, proofs) }));
+            return Ok((BridgeOutcome::Simplified, None));
         }
         let previous = work.exchanges.len();
         for fact in from_mod {
@@ -471,7 +558,18 @@ fn run(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(BridgeOutcome,
 /// proved facts remain useful even if the fixed point has not been reached.
 /// A hard resource failure returns no partial facts or recovery plan.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: BridgeOptions) -> BridgeResult {
+    solve_metered(terms, roots, options, Scope::Single, &Meter::default())
+}
+
+pub(crate) fn solve_metered(
+    terms: &Terms,
+    roots: &[Term],
+    options: BridgeOptions,
+    scope: Scope<'_>,
+    meter: &Meter,
+) -> BridgeResult {
     let mut work = Work {
+        meter,
         options,
         stats: BridgeStats::default(),
         exchanges: Vec::new(),
@@ -479,7 +577,7 @@ pub fn solve_assertions(terms: &Terms, roots: &[Term], options: BridgeOptions) -
         to_gf2: Vec::new(),
         seen: BTreeSet::new(),
     };
-    let (outcome, recovery) = run(terms, roots, &mut work).unwrap_or_else(|limit| {
+    let (outcome, recovery) = run(terms, roots, scope, &mut work).unwrap_or_else(|limit| {
         work.exchanges.clear();
         (BridgeOutcome::Fallback(limit), None)
     });
