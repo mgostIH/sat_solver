@@ -258,6 +258,54 @@ fn recovered_words_and_partial_pivots_preserve_nan_and_untouched_bits() {
 }
 
 #[test]
+fn projection_charges_before_rebuilding_a_deep_residual_and_preserves_the_arena_limit() {
+    use sat_smt::Sort;
+    let mut s = solver();
+    s.config_mut().gate_limit = 0;
+    let x = s.declare_bv("x", 8);
+    let y = s.declare_bv("y", 8);
+    let three = s.bv_u64(3, 8);
+    let triple = s.bvmul(x, three);
+    let pivot = pin(&mut s, triple, 9);
+    s.assert(pivot);
+    let f = s.declare_fun("f", &[Sort::BitVec(8)], Sort::BitVec(8));
+    let mut chain = x;
+    for _ in 0..512 {
+        chain = s.apply(f, &[chain]);
+    }
+    let guard = s.bvult(chain, y);
+    s.assert(guard);
+
+    // Price the same algebraic scope without applying its recovery plan.
+    s.config_mut().eliminate_unconstrained = false;
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
+    let bridge = s.last_check_telemetry().linear_work;
+    s.config_mut().eliminate_unconstrained = true;
+    let before = s.len();
+    let budget = bridge + 64;
+    s.set_tick_limit(Some(budget));
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
+    assert_eq!(s.last_check_telemetry().linear_work, budget);
+    assert_eq!(s.stats().linear_eliminated_words, 0);
+    assert!(s.len() <= before + 1, "no f(3) chain should be built while still descending");
+
+    // With ticks but very few slots, abandon the projection and reach the
+    // residual gate limit. Even the interrupted substitution is charged.
+    s.set_tick_limit(None);
+    let cap = s.len() + 8;
+    s.config_mut().term_limit = cap as u64;
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
+    assert!(s.len() <= cap);
+    assert!(s.last_check_telemetry().linear_work > budget);
+    assert_eq!(s.stats().linear_eliminated_words, 0);
+
+    s.config_mut().term_limit = Config::default().term_limit;
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
+    assert_eq!(s.stats().linear_eliminated_words, 1);
+    assert!(s.len() >= before + 512);
+}
+
+#[test]
 fn local_caps_fall_through_without_partial_recovery_or_lost_budget() {
     let mut s = solver();
     let x = s.declare_bv("x", 8);

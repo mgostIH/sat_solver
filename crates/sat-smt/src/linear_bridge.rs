@@ -99,8 +99,8 @@ pub struct BridgeOptions {
     pub max_rounds: usize,
     pub max_facts: usize,
     /// Aggregate additional proof, query, coverage and recovery work. Includes
-    /// the modular limb charges for prefix discovery and verification, not the
-    /// domain solves themselves (which have their own per-round limits).
+    /// modular prefix discovery and verification and GF(2) query normalization,
+    /// not the domain solves themselves (which have their own per-round limits).
     pub max_work: usize,
     pub gf2: Gf2Options,
     pub modular: ModOptions,
@@ -282,7 +282,11 @@ impl Queries<'_> {
     // cannot be set to their value in one particular solution.
     fn bit(&mut self, a: Term, b: Option<Term>, bit: u32, work: &mut Work) -> Result<Option<bool>, BridgeLimit> {
         work.charge(1)?;
-        let form = self.norm.equation_bit(a, b, bit).map_err(|_| BridgeLimit::Gf2(Gf2Limit::Normalization))?;
+        let remaining = work.options.max_work - work.stats.work;
+        let (form, spent) = self.norm.query_bit(a, b, bit, remaining);
+        // Normalization charged the solver meter in flight, including on failure.
+        work.account(spent)?;
+        let form = form.map_err(|_| BridgeLimit::Gf2(Gf2Limit::Normalization))?;
         let system = self.block.system();
         let rows = system.rhs().len();
         let cols = system.columns();

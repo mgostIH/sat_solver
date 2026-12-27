@@ -146,7 +146,7 @@ fn sibling_probes_share_gates_not_assumptions() {
 }
 
 #[test]
-fn cancelled_exhaustive_search_is_not_a_refutation() {
+fn cancelled_exhaustive_family_probe_is_neither_a_refutation_nor_a_sibling_assumption() {
     use sat_smt::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};
     use std::cell::Cell;
     use std::sync::Arc;
@@ -175,14 +175,21 @@ fn cancelled_exhaustive_search_is_not_a_refutation() {
         }
     }
 
-    let mut s = Solver::new();
-    let x = s.declare_bv("x", 32);
-    let square = s.bvmul(x, x);
-    let two = s.bv_u64(2, 32);
-    let impossible = s.eq(square, two);
-    let bound = s.bv_u64(65_536, 32);
-    let small = s.bvult(x, bound);
-    s.assert(small);
+    let setup = || {
+        let mut s = Solver::new();
+        let x = s.declare_bv("x", 32);
+        let square = s.bvmul(x, x);
+        let bound = s.bv_u64(65_536, 32);
+        let small = s.bvult(x, bound);
+        s.assert(small);
+        let probes = [2, 3, 1].map(|n| {
+            let value = s.bv_u64(n, 32);
+            s.eq(square, value)
+        });
+        (s, probes)
+    };
+    let (mut s, [impossible, sibling, possible]) = setup();
+    s.begin_family();
     let flag = Arc::new(AtomicBool::new(false));
     s.set_terminate_flag(flag.clone());
     s.set_word_evaluator(Box::new(CancelAfterBatch(flag)));
@@ -193,11 +200,19 @@ fn cancelled_exhaustive_search_is_not_a_refutation() {
     assert!((1..65_536).contains(&s.last_check_telemetry().exhaustive_points));
     assert_eq!(s.stats().sat_calls, 0);
 
+    assert!(s.last_check_telemetry().family_active);
     s.set_word_evaluator(Box::new(CpuWordEvaluator));
-    assert!(matches!(
-        s.check_sat_assuming(&[impossible]),
-        SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: 65_536 })
-    ));
+    let (mut fresh, [_, fresh_sibling, _]) = setup();
+    let SolveResult::Unsat(cert) = fresh.check_sat_assuming(&[fresh_sibling]) else { panic!("3 is not a square") };
+    assert_eq!(cert, UnsatCert::Exhaustive { domain_size: 65_536 });
+    assert!(matches!(s.check_sat_assuming(&[sibling]), SolveResult::Unsat(actual) if actual == cert));
+
+    // Neither impossible sibling can remain in the evaluation or validation roots.
+    let answer = s.check_sat_assuming(&[possible]);
+    let m = answer.model().expect("a square of 1 after cancellation");
+    assert_eq!(m.eval_bool(&s, possible), Some(true));
+    assert_eq!(m.eval_bool(&s, s.assertions()[0]), Some(true));
+    assert!(matches!(s.check_sat_assuming(&[impossible]), SolveResult::Unsat(actual) if actual == cert));
 }
 
 #[test]

@@ -178,6 +178,7 @@ impl Gf2WorkBudget {
 pub(crate) struct Normalizer<'a> {
     terms: &'a Terms,
     meter: Option<&'a crate::linear_bridge::Meter<'a>>,
+    query_limit: Option<usize>,
     memo: FxMap<Key, AffineBit>,
     stack: Vec<Frame>,
     scratch: Vec<BitAtom>,
@@ -201,6 +202,7 @@ impl<'a> Normalizer<'a> {
         Normalizer {
             terms,
             meter: None,
+            query_limit: None,
             memo: FxMap::default(),
             stack: Vec::new(),
             scratch: Vec::new(),
@@ -233,6 +235,32 @@ impl<'a> Normalizer<'a> {
         (self.visited, self.total_atoms, self.xor_work)
     }
 
+    // Each entered node is already one DFS step. Count all steps (including
+    // revisits), intermediate allocations, merges and comparisons exactly once.
+    fn cost(&self) -> usize {
+        self.steps.saturating_add(self.total_atoms).saturating_add(self.xor_work).saturating_add(self.bit_comparisons)
+    }
+
+    fn charge(&self, amount: usize) -> bool {
+        self.meter.is_none_or(|m| m.charge(amount)) && self.query_limit.is_none_or(|limit| self.cost() <= limit)
+    }
+
+    /// The bridge shares an aggregate allowance between queries and proof
+    /// work. Return this query's delta even if the last charge was rejected.
+    pub(crate) fn query_bit(
+        &mut self,
+        a: Term,
+        b: Option<Term>,
+        bit: u32,
+        remaining: usize,
+    ) -> (Result<AffineBit, Limit>, usize) {
+        let before = self.cost();
+        self.query_limit = Some(before.saturating_add(remaining));
+        let result = self.equation_bit(a, b, bit);
+        self.query_limit = None;
+        (result, self.cost() - before)
+    }
+
     /// One bit of `a ^ b` (or `a ^ true` for a Boolean assertion).
     pub(crate) fn equation_bit(&mut self, a: Term, b: Option<Term>, bit: u32) -> Result<AffineBit, Limit> {
         let lhs = self.normalize_bit(a, bit)?;
@@ -258,7 +286,7 @@ impl<'a> Normalizer<'a> {
             return Err(Limit);
         };
         self.bit_comparisons = next;
-        if self.bit_comparisons > self.bit_comparisons_limit || self.meter.is_some_and(|m| !m.charge(amount)) {
+        if !self.charge(amount) || self.bit_comparisons > self.bit_comparisons_limit {
             return Err(Limit);
         }
         Ok(())
@@ -270,7 +298,7 @@ impl<'a> Normalizer<'a> {
             return Err(Limit);
         };
         self.xor_work = next;
-        if self.xor_work > self.xor_work_limit || self.meter.is_some_and(|m| !m.charge(amount)) {
+        if !self.charge(amount) || self.xor_work > self.xor_work_limit {
             return Err(Limit);
         }
         Ok(())
@@ -282,7 +310,7 @@ impl<'a> Normalizer<'a> {
             return Err(Limit);
         };
         self.total_atoms = next;
-        if self.total_atoms > self.total_atoms_limit || self.meter.is_some_and(|m| !m.charge(amount)) {
+        if !self.charge(amount) || self.total_atoms > self.total_atoms_limit {
             return Err(Limit);
         }
         Ok(())
@@ -399,7 +427,7 @@ impl<'a> Normalizer<'a> {
         self.stack.push(Frame { key: root, phase: Phase::Enter });
         while let Some(frame) = self.stack.pop() {
             self.steps += 1;
-            if self.steps > self.step_limit || self.meter.is_some_and(|m| !m.charge(1)) {
+            if !self.charge(1) || self.steps > self.step_limit {
                 self.stack.clear();
                 return Err(Limit);
             }

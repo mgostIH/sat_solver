@@ -73,8 +73,12 @@ impl Solver {
         if project
             && matches!(pass.outcome, BridgeOutcome::Simplified)
             && let Some(plan) = pass.recovery
+            && let Some(projection) = self.terms.try_rewrite(|terms| project_scope(terms, prepared, &plan, &meter))
         {
-            project_scope(&mut self.terms, prepared, &plan, &meter, &mut self.stats);
+            prepared.evaluate = projection.rewritten;
+            prepared.recover.push(vec![Recover::LinearBridge(projection.replacements)]);
+            self.stats.linear_eliminated_words += projection.word_count as u64;
+            self.stats.linear_eliminated_bits += projection.bit_count as u64;
         }
         let spent = meter.spent.get();
         self.stats.linear_work = self.stats.linear_work.saturating_add(spent);
@@ -113,11 +117,18 @@ impl Solver {
     }
 }
 
+struct Projection {
+    rewritten: Vec<Term>,
+    replacements: Vec<(Term, Term)>,
+    word_count: usize,
+    bit_count: usize,
+}
+
 /// Simultaneously substitute in *every* residual conjunct, including the
 /// equations used to obtain the pivots. A domain variable stays protected: its
 /// defining constraints are kept separately for the exhaustive evaluator.
 /// Keep opaque RHSs in the residual, rather than duplicating their cones.
-fn project_scope(terms: &mut Terms, prepared: &mut Prepared, plan: &BridgeRecovery, meter: &Meter, stats: &mut Stats) {
+fn project_scope(terms: &mut Terms, prepared: &Prepared, plan: &BridgeRecovery, meter: &Meter) -> Option<Projection> {
     let mut words = FxMap::default();
     for word in plan.words() {
         if prepared.domains.contains_key(&word.target) {
@@ -125,17 +136,17 @@ fn project_scope(terms: &mut Terms, prepared: &mut Prepared, plan: &BridgeRecove
         }
         debug_assert!(assignable(terms, word.target));
         let limbs = (word.constant.width() as usize).div_ceil(64);
-        if !meter.charge((word.inputs.len() + 1) * limbs) {
-            return;
+        if !meter.charge(limbs) || terms.at_limit() {
+            return None;
         }
         let mut rhs = terms.bv(word.constant.clone());
         for (input, coefficient) in &word.inputs {
+            if !meter.charge(limbs) || terms.at_limit() {
+                return None;
+            }
             let coefficient = terms.bv(coefficient.clone());
             let product = terms.bvmul(*input, coefficient);
             rhs = terms.bvadd(rhs, product);
-            if terms.over_limit() {
-                return;
-            }
         }
         words.insert(word.target, rhs);
     }
@@ -153,31 +164,24 @@ fn project_scope(terms: &mut Terms, prepared: &mut Prepared, plan: &BridgeRecove
         // RREF right-hand sides read only free bits. Whole-word pivots are
         // disjoint from bit targets and must be applied on those RHSs first.
         bits.sort_unstable_by_key(|s| s.target.bit);
-        let Some(rhs) = replace_bits(terms, target, &bits, &words, meter) else { return };
+        let rhs = replace_bits(terms, target, &bits, &words, meter)?;
         replacements.push((target, rhs));
         bit_count += bits.len();
     }
-    if replacements.is_empty() || terms.over_limit() {
-        return;
+    if replacements.is_empty() || terms.at_limit() {
+        return None;
     }
     let word_count = words.len();
     let mut memo = words;
     memo.extend(replacements[word_count..].iter().copied());
     let mut rewritten = Vec::with_capacity(prepared.evaluate.len());
     for &root in &prepared.evaluate {
-        let before = memo.len();
-        let Some(new) = terms.substitute_one::<true>(root, &mut memo) else { return };
-        if !meter.charge(memo.len() - before + 1) {
-            return;
-        }
+        let new = terms.substitute_one_metered::<true>(root, &mut memo, |t, n| meter.charge(n) && !t.at_limit())?;
         if terms.bool_value(new) != Some(true) {
             rewritten.push(new);
         }
     }
-    prepared.evaluate = rewritten;
-    prepared.recover.push(vec![Recover::LinearBridge(replacements)]);
-    stats.linear_eliminated_words += word_count as u64;
-    stats.linear_eliminated_bits += bit_count as u64;
+    Some(Projection { rewritten, replacements, word_count, bit_count })
 }
 
 /// Rebuild one word low-to-high. Unmodified runs refer to the residual word,
@@ -192,7 +196,7 @@ fn replace_bits(
     let mut lo = 0;
     let mut result = None;
     for bit in bits {
-        if !meter.charge(1 + bit.inputs.len()) {
+        if !meter.charge(1) || terms.at_limit() {
             return None;
         }
         let i = bit.target.bit;
@@ -202,6 +206,9 @@ fn replace_bits(
         }
         let mut value = terms.bv_u64(u64::from(bit.constant), 1);
         for atom in &bit.inputs {
+            if !meter.charge(1) || terms.at_limit() {
+                return None;
+            }
             let input = words.get(&atom.term).copied().unwrap_or(atom.term);
             let b = if terms.sort(input).is_bool() {
                 let one = terms.bv_u64(1, 1);

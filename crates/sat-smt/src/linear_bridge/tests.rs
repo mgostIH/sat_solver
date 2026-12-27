@@ -404,6 +404,44 @@ fn aggregate_work_interrupts_proofs_within_one_width_group() {
 }
 
 #[test]
+fn aggregate_work_interrupts_cancelling_xor_queries_before_the_final_atom() {
+    let mut t = Terms::new();
+    let xs: Vec<_> = (0..800).map(|i| t.declare_bv(&format!("x{i}"), 3)).collect();
+    let left = xs.iter().copied().reduce(|a, b| t.bvxor(a, b)).unwrap();
+    let right = xs.iter().rev().copied().reduce(|a, b| t.bvxor(a, b)).unwrap();
+    let cancelled = t.bvxor(left, right);
+    let z = t.declare_bv("z", 3);
+    let p = t.bvxor(cancelled, z);
+    let three = t.bv_u64(3, 3);
+    let triple = t.bvmul(p, three);
+    let zero = t.bv_zero(3);
+    let roots = [t.eq(triple, zero)];
+    let opts = BridgeOptions { max_rounds: 1, ..BridgeOptions::default() };
+    let full = solve_assertions(&t, &roots, opts);
+    let gf = &full.stats.gf2[0];
+    assert!(gf.atom_entries > 640_000);
+    assert!(full.stats.work >= gf.atom_entries + gf.xor_work);
+
+    // Cut off first during traversal, then in intermediate merges. The two
+    // runs do identical domain work, so only query charges differ in ticks.
+    let mut domain_ticks = None;
+    for max_work in [100, 100_000] {
+        let opts = BridgeOptions { max_work, ..opts };
+        let capped = solve_assertions(&t, &roots, opts);
+        assert!(matches!(capped.outcome, BridgeOutcome::Fallback(BridgeLimit::Work)));
+        assert!(capped.exchanges.is_empty() && capped.recovery.is_none());
+        assert!(capped.stats.work > max_work);
+        let gf = &capped.stats.gf2[0];
+        assert!(gf.normalized_nodes + gf.atom_entries + gf.xor_work < 2 * max_work);
+        let meter = Meter { limit: Some(u64::MAX), ..Meter::default() };
+        let pass = solve_metered(&t, &roots, opts, Scope::Single, &meter);
+        assert_eq!(pass.stats, capped.stats);
+        let non_query = meter.spent.get() - pass.stats.work as u64;
+        assert_eq!(*domain_ticks.get_or_insert(non_query), non_query);
+    }
+}
+
+#[test]
 fn coverage_checks_also_require_work_on_an_open_scope() {
     let mut t = Terms::new();
     let x = t.declare_bv("x", 5);

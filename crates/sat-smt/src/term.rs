@@ -347,6 +347,55 @@ impl Terms {
         self.limit.is_some_and(|limit| self.nodes.len() > limit)
     }
 
+    pub(crate) fn at_limit(&self) -> bool {
+        self.limit.is_some_and(|limit| self.nodes.len() >= limit)
+    }
+
+    /// Build an optional rewrite without publishing intermediate term IDs.
+    /// Even one simplifying constructor can intern multiple nodes. If it
+    /// overshoots, discard the unpublished suffix before residual search.
+    pub(crate) fn try_rewrite<T>(&mut self, build: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.at_limit() {
+            return None;
+        }
+        let start = self.len();
+        let result = build(self);
+        if !self.over_limit() {
+            return result;
+        }
+
+        // Hash collisions are appended in insertion order. Remove in reverse
+        // so no entry (including an interned constant) refers to a recycled ID.
+        for i in (start..self.len()).rev() {
+            let t = Term(i as u32);
+            let key = Self::hash_key(&self.kind(t), self.eval_args(t));
+            let slot = self.table.get_mut(&key).unwrap();
+            match slot {
+                Slot::One(id) => {
+                    debug_assert_eq!(*id, t);
+                    self.table.remove(&key);
+                }
+                Slot::Many(ids) => {
+                    let last = ids.pop();
+                    debug_assert_eq!(last, Some(t));
+                    if ids.len() == 1 {
+                        *slot = Slot::One(ids[0]);
+                    }
+                }
+            }
+            self.fp_domains.remove(&t);
+        }
+        self.args.truncate(self.nodes[start].start as usize);
+        self.nodes.truncate(start);
+        self.domains.truncate(start);
+        let kept = |t: Term| t.index() < start;
+        self.ite_reads.retain(|&(a, i), v| kept(a) && kept(i) && kept(*v));
+        self.extracts.retain(|&(t, ..), (v, _)| kept(t) && kept(*v));
+        self.bit_eqs.retain(|&(t, _), v| kept(t) && kept(*v));
+        self.fp_nans.retain(|_, v| kept(*v));
+        None
+    }
+
     /// Nested operand-rebuilding rewrites still allowed: none past the term limit.
     fn depth_left(&self) -> u32 {
         if self.over_limit() { 0 } else { REWRITE_DEPTH.saturating_sub(self.descent) }
@@ -2824,11 +2873,29 @@ impl Terms {
         root: Term,
         memo: &mut FxMap<Term, Term>,
     ) -> Option<Term> {
+        self.substitute_one_metered::<BOUNDED>(root, memo, |_, _| true)
+    }
+
+    /// Charge the traversal before expanding each frame, and poll again
+    /// before entering a simplifying constructor. The caller owns the memo
+    /// and must not publish a partial substitution after an interruption.
+    pub(crate) fn substitute_one_metered<const BOUNDED: bool>(
+        &mut self,
+        root: Term,
+        memo: &mut FxMap<Term, Term>,
+        mut charge: impl FnMut(&Self, usize) -> bool,
+    ) -> Option<Term> {
         let mut stack = vec![(root, false)];
         let mut scratch = Vec::new();
         while let Some((t, expanded)) = stack.pop() {
+            if !charge(self, 1) {
+                return None;
+            }
             if memo.contains_key(&t) {
                 continue;
+            }
+            if !charge(self, self.args(t).len()) {
+                return None;
             }
             if !expanded {
                 stack.push((t, true));
@@ -2844,6 +2911,9 @@ impl Terms {
             let new = if scratch.as_slice() == self.args(t) {
                 t
             } else {
+                if !charge(self, 1) {
+                    return None;
+                }
                 let rewritten = self.rebuild(t, &scratch);
                 if BOUNDED && self.over_limit() {
                     return None;
@@ -2883,6 +2953,54 @@ impl Terms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandoned_distributed_slice_does_not_leave_recycled_ids_in_caches() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 8);
+        let y = t.declare_bv("y", 8);
+        let xy = t.bvxor(x, y);
+        let start = t.len();
+        t.set_limit(Some(start + 1));
+        assert_eq!(t.try_rewrite(|t| Some(t.extract(xy, 3, 0))), None);
+        assert_eq!(t.len(), start);
+        t.set_limit(None);
+        let z = t.declare_bv("z", 8);
+        let low_x = t.extract(x, 3, 0);
+        let low_y = t.extract(y, 3, 0);
+        assert_ne!(low_x, z);
+        assert_eq!(t.width(low_x), 4);
+        let low_xy = t.bvxor(low_x, low_y);
+        assert_eq!(t.extract(xy, 3, 0), low_xy);
+    }
+
+    #[test]
+    fn cancellation_during_substitution_stops_before_the_next_rebuild() {
+        use crate::linear_bridge::Meter;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 8);
+        let three = t.bv_u64(3, 8);
+        let f = t.declare_fun("f", &[Sort::BitVec(8)], Sort::BitVec(8));
+        let mut root = x;
+        for _ in 0..128 {
+            root = t.apply(f, &[root]);
+        }
+        let stop = AtomicBool::new(false);
+        let meter = Meter { limit: Some(u64::MAX), stop: Some(&stop), ..Meter::default() };
+        let start = t.len();
+        let mut memo = FxMap::default();
+        memo.insert(x, three);
+        let result = t.substitute_one_metered::<true>(root, &mut memo, |t, n| {
+            if t.len() > start {
+                stop.store(true, Ordering::Relaxed);
+            }
+            meter.charge(n)
+        });
+        assert!(result.is_none() && meter.cancelled.get());
+        assert_eq!(t.len(), start + 1);
+        assert!(!memo.contains_key(&root));
+    }
 
     #[test]
     fn indices_differ_handles_deep_concats_iteratively_and_conservatively() {
