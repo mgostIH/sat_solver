@@ -865,6 +865,22 @@ impl Terms {
         self.intern(Kind::Ite, sort, &[c, t, e])
     }
 
+    /// `if c then t else e` with trivial simplifications only (no `factor_ite`),
+    /// interning at most one node.
+    pub(crate) fn ite_direct(&mut self, c: Term, t: Term, e: Term) -> Term {
+        self.expect_bool(c);
+        let sort = self.sort(t);
+        assert_eq!(sort, self.sort(e), "ite branch sorts differ");
+        if let Some(b) = self.bool_value(c) {
+            return if b { t } else { e };
+        }
+        if t == e {
+            return t;
+        }
+        let (c, t, e) = if self.kind(c) == Kind::Not { (self.arg(c, 0), e, t) } else { (c, t, e) };
+        self.intern(Kind::Ite, sort, &[c, t, e])
+    }
+
     /// Pull a shared base outside the branches, treating a bare base as offset zero.
     /// Inner ites have already been factored by their own constructors.
     fn factor_ite(&mut self, c: Term, t: Term, e: Term) -> Option<Term> {
@@ -2749,7 +2765,7 @@ impl Terms {
             Kind::Concat => self.concat(a[0], a[1]),
             Kind::SignExt(k) => self.sext(a[0], k),
             Kind::Select => {
-                if self.kind(a[0]) == Kind::Ite || self.over_limit() {
+                if matches!(self.kind(a[0]), Kind::Ite | Kind::Store) || self.over_limit() {
                     self.select_unexpanded(a[0], a[1])
                 } else {
                     self.select(a[0], a[1])

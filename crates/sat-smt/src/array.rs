@@ -325,7 +325,7 @@ impl ForwardContext {
                         terms.select_unexpanded(arr, index)
                     } else {
                         let before = terms.len();
-                        let out = terms.ite(cond, value, base_val);
+                        let out = terms.ite_direct(cond, value, base_val);
                         if reserved && terms.len() > before {
                             self.forward_nodes_used += 1;
                             self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
@@ -347,7 +347,7 @@ impl ForwardContext {
                         terms.select_unexpanded(arr, index)
                     } else {
                         let before = terms.len();
-                        let out = terms.ite(cond, tv, ev);
+                        let out = terms.ite_direct(cond, tv, ev);
                         if reserved && terms.len() > before {
                             self.forward_nodes_used += 1;
                             self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);

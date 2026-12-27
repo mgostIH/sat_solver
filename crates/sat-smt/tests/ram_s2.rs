@@ -1045,4 +1045,75 @@ fn review_regressions_mixed_stops_guarded_tails_boundaries_and_rom_tails() {
     let neq = s_deep.not(same);
     s_deep.assert(neq);
     assert!(matches!(s_deep.check_sat(), SolveResult::Sat(_)));
+
+    // Substituting `i = 1` into a raw read of `store(deep_4000_ite, 0, v)[i]` must stay
+    // unexpanded through `Store` (no recursive `Terms::select` overflow) and solve exactly.
+    let mut s_sub = engine_solver();
+    let m_s = s_sub.declare_array("m_s", 64, 8);
+    let zero64 = s_sub.bv_zero(64);
+    let one64 = s_sub.bv_u64(1, 64);
+    let sym_i = s_sub.declare_bv("sym_i", 64);
+    let v_s = s_sub.bv_u64(0x5a, 8);
+    let mut deep_ite = m_s;
+    for step in 0..4_000u64 {
+        let g = s_sub.declare_bool(&format!("gs_{step}"));
+        let val = s_sub.bv_u64(step & 0xff, 8);
+        let wr = s_sub.store(deep_ite, zero64, val);
+        deep_ite = s_sub.ite(g, wr, deep_ite);
+    }
+    let wrapped = s_sub.store(deep_ite, zero64, v_s);
+    let zero_sub = ForwardConfig { max_dag_nodes: 0, max_chain_depth: 0, ..ForwardConfig::default() };
+    let (raw_wrapped, _) = array::forward_select(s_sub.terms_mut(), wrapped, sym_i, &zero_sub);
+    assert_eq!(s_sub.terms().kind(raw_wrapped), Kind::Select);
+    let substituted = s_sub.terms_mut().substitute_pairs(&[raw_wrapped], &[(sym_i, one64)])[0];
+    assert_eq!(s_sub.terms().kind(substituted), Kind::Select);
+    assert_eq!(s_sub.terms().arg(substituted, 0), wrapped);
+    // Keep end-to-end solving fast while checking exact Unsat on a 200-layer `store(ite, 0, v)[1]`
+    // (the 4,000-layer substitution above already guards against recursive `Terms::select` overflow).
+    let mut s_sub_solve = engine_solver();
+    let m_ss = s_sub_solve.declare_array("m_ss", 64, 8);
+    let zero_ss = s_sub_solve.bv_zero(64);
+    let one_ss = s_sub_solve.bv_u64(1, 64);
+    let sym_i_ss = s_sub_solve.declare_bv("sym_i_ss", 64);
+    let v_ss = s_sub_solve.bv_u64(0x5a, 8);
+    let mut ite_ss = m_ss;
+    for step in 0..200u64 {
+        let g = s_sub_solve.declare_bool(&format!("gss_{step}"));
+        let val = s_sub_solve.bv_u64(step & 0xff, 8);
+        let wr = s_sub_solve.store(ite_ss, zero_ss, val);
+        ite_ss = s_sub_solve.ite(g, wr, ite_ss);
+    }
+    let wrapped_ss = s_sub_solve.store(ite_ss, zero_ss, v_ss);
+    let (raw_ss, _) = array::forward_select(s_sub_solve.terms_mut(), wrapped_ss, sym_i_ss, &zero_sub);
+    let sub_ss = s_sub_solve.terms_mut().substitute_pairs(&[raw_ss], &[(sym_i_ss, one_ss)])[0];
+    assert_eq!(s_sub_solve.terms().kind(sub_ss), Kind::Select);
+    let m_ss_1 = s_sub_solve.select(m_ss, one_ss);
+    let eq_ss_1 = s_sub_solve.eq(sub_ss, m_ss_1);
+    let neq_ss_1 = s_sub_solve.not(eq_ss_1);
+    s_sub_solve.assert(neq_ss_1);
+    assert!(matches!(s_sub_solve.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+
+    // `ite(g, const_array(b + 3), const_array(b))[i]` with `b = x + ite(h, 1, 2)` must NOT
+    // trigger `factor_ite`: at most 1 new term per forwarding reservation.
+    let mut tf_dir = Terms::new();
+    let x = tf_dir.declare_bv("x", 8);
+    let h = tf_dir.declare_bool("h");
+    let g = tf_dir.declare_bool("g");
+    let idx = tf_dir.declare_bv("idx", 64);
+    let c1 = tf_dir.bv_u64(1, 8);
+    let c2 = tf_dir.bv_u64(2, 8);
+    let c3 = tf_dir.bv_u64(3, 8);
+    let delta = tf_dir.ite(h, c1, c2);
+    let b = tf_dir.bvadd(x, delta);
+    let b3 = tf_dir.bvadd(b, c3);
+    let ca_b = tf_dir.const_array(64, b);
+    let ca_b3 = tf_dir.const_array(64, b3);
+    let ite_ca = tf_dir.ite(g, ca_b3, ca_b);
+    let before = tf_dir.len();
+    let cap1 = ForwardConfig { max_dag_nodes: 1, ..ForwardConfig::default() };
+    let (res_dir, dir_stats) = array::forward_select(&mut tf_dir, ite_ca, idx, &cap1);
+    assert_eq!(tf_dir.kind(res_dir), Kind::Ite);
+    assert!(tf_dir.len() - before <= 1, "expected at most 1 new node, got {}", tf_dir.len() - before);
+    assert!(dir_stats.forward_nodes <= cap1.max_dag_nodes as u64);
+    assert_eq!(dir_stats.forward_nodes, 1);
 }
