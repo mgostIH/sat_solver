@@ -345,16 +345,33 @@ fn symbolic_shl_ashr_one_bit_full_width_and_certified_cnf() {
         assert!(s.stats().sliced_shifts >= 1);
         s.pop(1);
 
-        // Non-overflow symbolic check against shifted-by-1 slice.
-        let one = s.bv_u64(1, 128);
-        let is_one = s.eq(sh, one);
-        let ref_slice = s.extract(src, 8, 1);
-        let same_ref = s.eq(slice, ref_slice);
-        let bad_ref = s.not(same_ref);
-        s.assert(is_one);
-        s.assert(bad_ref);
-        let res_one = s.check_sat();
-        assert!(matches!(res_one, SolveResult::Unsat(UnsatCert::SmtUnsat)), "ashr sh=1 msb={msb_one}: {res_one:?}");
+        // Non-overflow symbolic miter: sh = zext(k_3) so sh ranges symbolically over 0..=7.
+        let mut s2 = blast_solver(true);
+        let src2 = s2.declare_bv("src2", 128);
+        let k = s2.declare_bv("k", 3);
+        let sh2 = s2.zext(k, 125);
+        let msb_bit2 = s2.extract(src2, 127, 127);
+        let msb_t2 = s2.bv_u64(u64::from(msb_one), 1);
+        let msb_ok2 = s2.eq(msb_bit2, msb_t2);
+        s2.assert(msb_ok2);
+        let shifted2 = s2.bvashr(src2, sh2);
+        let slice2 = s2.extract(shifted2, 7, 0);
+        let mut ref_byte = s2.extract(src2, 7, 0);
+        for amt in 1..=7u32 {
+            let amt_c = s2.bv_u64(u64::from(amt), 3);
+            let hit = s2.eq(k, amt_c);
+            let piece = s2.extract(src2, 7 + amt, amt);
+            ref_byte = s2.ite(hit, piece, ref_byte);
+        }
+        let same_ref = s2.eq(slice2, ref_byte);
+        let bad_ref = s2.not(same_ref);
+        s2.assert(bad_ref);
+        let res_miter = s2.check_sat();
+        assert!(
+            matches!(res_miter, SolveResult::Unsat(UnsatCert::SmtUnsat)),
+            "ashr miter msb={msb_one}: {res_miter:?}"
+        );
+        assert!(s2.stats().sliced_shifts >= 1, "ashr in-range miter must invoke shift_slice");
     }
 
     // Symbolic BvShl narrow demand at LSB vs MSB, plus wide-shift overflow zeroing.
@@ -379,14 +396,29 @@ fn symbolic_shl_ashr_one_bit_full_width_and_certified_cnf() {
     assert!(s.stats().sliced_shifts >= 2);
     s.pop(1);
 
-    let c120 = s.bv_u64(120, 128);
-    let sh120 = s.eq(sh, c120);
-    let src_lo = s.extract(src, 7, 0);
-    let msb_eq = s.eq(msb, src_lo);
-    let msb_bad = s.not(msb_eq);
-    s.assert(sh120);
-    s.assert(msb_bad);
-    assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    // Non-overflow symbolic BvShl miter: sh = 120 + zext(k_3) ranges symbolically over 120..=127.
+    let mut s_shl = blast_solver(true);
+    let src_s = s_shl.declare_bv("src_s", 128);
+    let k_s = s_shl.declare_bv("k_s", 3);
+    let k_wide = s_shl.zext(k_s, 125);
+    let c120 = s_shl.bv_u64(120, 128);
+    let sh_s = s_shl.bvadd(c120, k_wide);
+    let shifted_s = s_shl.bvshl(src_s, sh_s);
+    let msb_s = s_shl.extract(shifted_s, 127, 120);
+    let mut ref_msb = s_shl.extract(src_s, 7, 0);
+    for amt in 1..=7u32 {
+        let amt_c = s_shl.bv_u64(u64::from(amt), 3);
+        let hit = s_shl.eq(k_s, amt_c);
+        let low = s_shl.extract(src_s, 7 - amt, 0);
+        let zeros = s_shl.bv_zero(amt);
+        let shifted_ref = s_shl.concat(low, zeros);
+        ref_msb = s_shl.ite(hit, shifted_ref, ref_msb);
+    }
+    let same_msb = s_shl.eq(msb_s, ref_msb);
+    let bad_msb = s_shl.not(same_msb);
+    s_shl.assert(bad_msb);
+    assert!(matches!(s_shl.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert!(s_shl.stats().sliced_shifts >= 1, "shl in-range miter must invoke shift_slice");
 
     // 1-bit demand (lo == hi) uses shift_slice.
     let mut s = blast_solver(true);
@@ -431,6 +463,32 @@ fn symbolic_shl_ashr_one_bit_full_width_and_certified_cnf() {
     let bad = s.not(is_zero);
     s.assert(bad);
     let cert = s.certified_cnf(16).expect("all-fill slice must emit 0 gates");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+    cdcl.ensure_vars(cert.cnf().num_vars());
+    for cl in cert.cnf().clauses() {
+        cdcl.add_clause(cl);
+    }
+    assert_eq!(cdcl.solve(), sat_types::Status::Unsat);
+
+    // All-fill ashr sign bit: (ashr(x, concat(h, 0)))[15:15] == x[15:15] emits 0 gates.
+    let mut s = Solver::with_config(Config {
+        exhaustive_limit: 0,
+        prop_steps: 0,
+        gate_limit: 0,
+        slice_shifts: true,
+        ..Config::default()
+    });
+    let x = s.declare_bv("x", 16);
+    let h = s.declare_bv("h", 15);
+    let zero1 = s.bv_zero(1);
+    let sh_even = s.concat(h, zero1);
+    let ashr = s.bvashr(x, sh_even);
+    let top = s.extract(ashr, 15, 15);
+    let x_msb = s.extract(x, 15, 15);
+    let same_msb = s.eq(top, x_msb);
+    let bad_msb = s.not(same_msb);
+    s.assert(bad_msb);
+    let cert = s.certified_cnf(16).expect("all-fill ashr sign bit must emit 0 gates");
     let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
     cdcl.ensure_vars(cert.cnf().num_vars());
     for cl in cert.cnf().clauses() {

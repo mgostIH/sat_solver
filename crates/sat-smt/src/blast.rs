@@ -764,6 +764,11 @@ impl<S: Sink> Blaster<S> {
                 return Ok(vec![fill; out_len]);
             }
         }
+        // Every output bit (including overflow) selects among {src[j] | j in demanded} U {fill};
+        // if every surviving source bit already equals `fill`, skip `or_all(high)` completely.
+        if demanded.iter().all(|&j| src[j] == fill) {
+            return Ok(vec![fill; out_len]);
+        }
         let overflow = self.or_all(high);
         if self.gate_count > self.gate_limit {
             return Err(GateLimit);

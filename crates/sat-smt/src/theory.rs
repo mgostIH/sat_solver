@@ -254,6 +254,16 @@ pub(crate) struct Theory {
     paired_applies: usize,
 }
 
+/// Peels one `Ite` layer over arrays using non-expanding branch reads so deep guarded
+/// chains never trigger recursive `Terms::select` traversal.
+fn select_ite_step(terms: &mut Terms, array: Term, index: Term) -> Term {
+    debug_assert_eq!(terms.kind(array), Kind::Ite);
+    let (c, t, e) = (terms.arg(array, 0), terms.arg(array, 1), terms.arg(array, 2));
+    let rt = terms.select_unexpanded(t, index);
+    let re = terms.select_unexpanded(e, index);
+    terms.ite(c, rt, re)
+}
+
 /// One instantiated lemma: the Boolean term to assert.
 pub(crate) type Lemma = Term;
 
@@ -286,7 +296,7 @@ impl Theory {
             let Sort::Array { index, .. } = terms.sort(a) else { continue };
             let k = terms.auxiliary(Sort::BitVec(index));
             self.skolems.insert(e, k);
-            let (ra, rb) = (terms.select(a, k), terms.select(b, k));
+            let (ra, rb) = (terms.select_unexpanded(a, k), terms.select_unexpanded(b, k));
             let same = terms.eq(ra, rb);
             let differ = terms.not(same);
             let lemma = terms.or2(e, differ);
@@ -353,16 +363,15 @@ impl Theory {
                         cur = base;
                     }
                     Kind::Ite => {
-                        // The read of an ite array is the ite of its branches' reads, terms
-                        // shared by every read that reaches this node: one lemma per node
-                        // instead of one per path through nested ites.
-                        let read = terms.select(cur, i);
+                        // Peel one Ite layer at a time with unexpanded child reads so deep
+                        // guarded chains stay iterative across refinement rounds.
+                        let read = select_ite_step(terms, cur, i);
                         let consistent = blaster.is_blasted(read) && val(read) == sv;
                         break (read, consistent);
                     }
                     _ => {
                         // A declared, constant or ROM-backed array: its read at `i`.
-                        let read = terms.select(cur, i);
+                        let read = terms.select_unexpanded(cur, i);
                         let consistent = blaster.is_blasted(read) && val(read) == sv;
                         break (read, consistent);
                     }
@@ -532,7 +541,7 @@ impl Theory {
                 if terms.over_limit() {
                     return;
                 }
-                let (ra, rb) = (terms.select(a, i), terms.select(b, i));
+                let (ra, rb) = (terms.select_unexpanded(a, i), terms.select_unexpanded(b, i));
                 if terms.bv_value(i).is_none() {
                     for r in [ra, rb] {
                         if matches!(terms.kind(r), Kind::RomRead { .. }) {
@@ -696,9 +705,9 @@ impl Theory {
                         stack.push((base, q));
                     }
                     Kind::Ite => {
-                        // As in the lazy procedure: the branches' reads are new selects,
+                        // Peel one Ite layer at a time; child branch reads are new selects
                         // saturated in the next round.
-                        let read = terms.select(cur, i);
+                        let read = select_ite_step(terms, cur, i);
                         let premise = terms.and(&premises);
                         let conclusion = terms.eq(s, read);
                         let lemma = terms.implies(premise, conclusion);
@@ -708,7 +717,7 @@ impl Theory {
                         if cur == array && !matches!(terms.kind(array), Kind::Store | Kind::Ite) {
                             continue;
                         }
-                        let read = terms.select(cur, i);
+                        let read = terms.select_unexpanded(cur, i);
                         let premise = terms.and(&premises);
                         let conclusion = terms.eq(s, read);
                         let lemma = terms.implies(premise, conclusion);

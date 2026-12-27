@@ -111,12 +111,12 @@ impl AliasCache {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, terms: &Terms, key: &CanonicalEqKey) -> Option<Term> {
+    fn get(&self, terms: &Terms, key: &CanonicalEqKey) -> Option<Term> {
         assert_eq!(self.arena_id, terms.arena_id(), "AliasCache used across distinct Terms arenas");
         self.entries.get(key).copied()
     }
 
-    pub fn insert(&mut self, terms: &Terms, key: CanonicalEqKey, pred: Term) {
+    fn insert(&mut self, terms: &Terms, key: CanonicalEqKey, pred: Term) {
         assert_eq!(self.arena_id, terms.arena_id(), "AliasCache used across distinct Terms arenas");
         self.entries.insert(key, pred);
     }
@@ -231,7 +231,7 @@ fn normalize_sign(width: u32, coeffs: BTreeMap<Term, BvVal>, mut rhs: BvVal) -> 
 }
 
 /// Classifies `(lhs, rhs)` while computing `canonical_eq_key` at most once.
-fn classify_and_key(terms: &Terms, lhs: Term, rhs: Term) -> (AddressRelation, Option<CanonicalEqKey>) {
+pub(crate) fn classify_and_key(terms: &Terms, lhs: Term, rhs: Term) -> (AddressRelation, Option<CanonicalEqKey>) {
     let Sort::BitVec(width) = terms.sort(lhs) else {
         panic!("expected bit-vector address sort, got {:?}", terms.sort(lhs));
     };
@@ -300,6 +300,27 @@ pub fn classify_address_pair(terms: &Terms, lhs: Term, rhs: Term) -> AddressRela
     classify_and_key(terms, lhs, rhs).0
 }
 
+/// Builds or reuses a canonical predicate for an already-classified `MayAlias` pair.
+pub(crate) fn canonical_eq_from_key(
+    terms: &mut Terms,
+    lhs: Term,
+    rhs: Term,
+    key: CanonicalEqKey,
+    cache: &mut AliasCache,
+    stats: &mut AliasStats,
+    reused: &mut u64,
+) -> Term {
+    assert_eq!(cache.arena_id(), terms.arena_id(), "AliasCache used across distinct Terms arenas");
+    stats.record(AddressRelation::MayAlias);
+    if let Some(pred) = cache.get(terms, &key) {
+        *reused = reused.saturating_add(1);
+        return pred;
+    }
+    let pred = if terms.over_limit() { terms.eq(lhs, rhs) } else { materialize_key(terms, &key, lhs, rhs) };
+    cache.insert(terms, key, pred);
+    pred
+}
+
 /// Builds or reuses a canonical Boolean predicate equivalent to `lhs == rhs` modulo `2^w`.
 ///
 /// Updates `stats` and increments `reused` when an existing cached predicate is returned.
@@ -315,20 +336,20 @@ pub fn canonical_eq_with_cache(
 ) -> Term {
     assert_eq!(cache.arena_id(), terms.arena_id(), "AliasCache used across distinct Terms arenas");
     let (rel, key) = classify_and_key(terms, lhs, rhs);
-    stats.record(rel);
     match rel {
-        AddressRelation::Same => return terms.tt(),
-        AddressRelation::Different => return terms.ff(),
-        AddressRelation::MayAlias => {}
+        AddressRelation::Same => {
+            stats.record(rel);
+            terms.tt()
+        }
+        AddressRelation::Different => {
+            stats.record(rel);
+            terms.ff()
+        }
+        AddressRelation::MayAlias => {
+            let key = key.expect("MayAlias yields a canonical key");
+            canonical_eq_from_key(terms, lhs, rhs, key, cache, stats, reused)
+        }
     }
-    let key = key.expect("MayAlias yields a canonical key");
-    if let Some(pred) = cache.get(terms, &key) {
-        *reused = reused.saturating_add(1);
-        return pred;
-    }
-    let pred = if terms.over_limit() { terms.eq(lhs, rhs) } else { materialize_key(terms, &key, lhs, rhs) };
-    cache.insert(terms, key, pred);
-    pred
 }
 
 fn materialize_key(terms: &mut Terms, key: &CanonicalEqKey, lhs: Term, rhs: Term) -> Term {

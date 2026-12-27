@@ -2748,7 +2748,13 @@ impl Terms {
             Kind::Extract { hi, lo } => self.extract(a[0], hi, lo),
             Kind::Concat => self.concat(a[0], a[1]),
             Kind::SignExt(k) => self.sext(a[0], k),
-            Kind::Select => self.select(a[0], a[1]),
+            Kind::Select => {
+                if self.kind(a[0]) == Kind::Ite || self.over_limit() {
+                    self.select_unexpanded(a[0], a[1])
+                } else {
+                    self.select(a[0], a[1])
+                }
+            }
             Kind::Store => self.store(a[0], a[1], a[2]),
             Kind::ConstArray => {
                 let index = self.expect_array(t).0;

@@ -245,7 +245,7 @@ impl ForwardContext {
                         }
                         Kind::Store => {
                             let (base, j, val) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
-                            let rel = address::classify_address_pair(terms, index, j);
+                            let (rel, key) = address::classify_and_key(terms, index, j);
                             match rel {
                                 AddressRelation::Same => {
                                     self.stats.alias.record(rel);
@@ -278,10 +278,12 @@ impl ForwardContext {
                                         continue;
                                     }
                                     let aliases = self.aliases.as_mut().expect("arena bound above");
-                                    let cond = address::canonical_eq_with_cache(
+                                    let key = key.expect("MayAlias yields a canonical key");
+                                    let cond = address::canonical_eq_from_key(
                                         terms,
                                         index,
                                         j,
+                                        key,
                                         aliases,
                                         &mut self.stats.alias,
                                         &mut self.stats.alias_pred_reused,
@@ -322,11 +324,13 @@ impl ForwardContext {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
                         terms.select_unexpanded(arr, index)
                     } else {
-                        if reserved {
+                        let before = terms.len();
+                        let out = terms.ite(cond, value, base_val);
+                        if reserved && terms.len() > before {
                             self.forward_nodes_used += 1;
                             self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
                         }
-                        terms.ite(cond, value, base_val)
+                        out
                     };
                     self.memo.insert((arr, index, stop), res);
                 }
@@ -342,11 +346,13 @@ impl ForwardContext {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
                         terms.select_unexpanded(arr, index)
                     } else {
-                        if reserved {
+                        let before = terms.len();
+                        let out = terms.ite(cond, tv, ev);
+                        if reserved && terms.len() > before {
                             self.forward_nodes_used += 1;
                             self.stats.forward_nodes = self.stats.forward_nodes.saturating_add(1);
                         }
-                        terms.ite(cond, tv, ev)
+                        out
                     };
                     self.memo.insert((arr, index, stop), res);
                 }

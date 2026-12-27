@@ -920,10 +920,19 @@ fn review_regressions_mixed_stops_guarded_tails_boundaries_and_rom_tails() {
         RamDiffOutcome::Fallback { reason: RamDiffFallback::DepthLimit, .. }
     ));
 
+    // Fresh store so the ITE emitted by `dag_ok` is newly interned rather than reused from above.
+    let mut tf = Terms::new();
+    let mf = tf.declare_array("mf", 64, 8);
+    let pf = tf.declare_bv("pf", 64);
+    let qf = tf.declare_bv("qf", 64);
+    let v1f = tf.declare_bv("v1f", 8);
+    let v2f = tf.declare_bv("v2f", 8);
+    let s1f = tf.store(mf, pf, v1f);
+    let s2f = tf.store(s1f, qf, v2f);
     let dag_ok = ForwardConfig { max_dag_nodes: 1, ..ForwardConfig::default() };
     let dag_fail = ForwardConfig { max_dag_nodes: 0, ..ForwardConfig::default() };
-    let (_, ok_stats) = array::forward_select(&mut t, s2, p, &dag_ok);
-    let (_, fail_stats) = array::forward_select(&mut t, s2, p, &dag_fail);
+    let (_, ok_stats) = array::forward_select(&mut tf, s2f, pf, &dag_ok);
+    let (_, fail_stats) = array::forward_select(&mut tf, s2f, pf, &dag_fail);
     assert_eq!(ok_stats.forward_nodes, 1);
     assert_eq!(ok_stats.forward_fallbacks, 0);
     assert_eq!(fail_stats.forward_nodes, 0);
@@ -974,4 +983,66 @@ fn review_regressions_mixed_stops_guarded_tails_boundaries_and_rom_tails() {
         array::visible_ram_diff(&mut t, os, bs, |t, _| t.tt()),
         RamDiffOutcome::Fallback { reason: RamDiffFallback::NonStoreNode, .. }
     ));
+
+    // Simplified forwarding (`store(const_array(v), j, v)[i]` -> `v`) consumes 0 forward_nodes.
+    let mut t = Terms::new();
+    let v = t.declare_bv("v", 8);
+    let i = t.declare_bv("i", 64);
+    let j = t.declare_bv("j", 64);
+    let ca = t.const_array(64, v);
+    let sw = t.store(ca, j, v);
+    let (read, rstats) = array::forward_select(&mut t, sw, i, &ForwardConfig::default());
+    assert_eq!(read, v);
+    assert_eq!(rstats.forward_nodes, 0, "no-op forwarding ite must not consume forward_nodes");
+
+    // Deep guarded Ite chain solved lazily under max_dag_nodes = 0 and via certified_cnf()
+    // without overflowing the stack (200 guarded writes = 401 array nodes <= MAX_POSTDOM_NODES).
+    let mut s = engine_solver();
+    let m = s.declare_array("m", 64, 8);
+    let base_p = s.declare_bv("base_p", 64);
+    let mut guarded = m;
+    for step in 0..200u64 {
+        let g = s.declare_bool(&format!("g_{step}"));
+        let val = s.bv_u64(step & 0xff, 8);
+        let wr = s.store(guarded, base_p, val);
+        guarded = s.ite(g, wr, guarded);
+    }
+    let zero_dag = ForwardConfig { max_dag_nodes: 0, max_chain_depth: 512, ..ForwardConfig::default() };
+    let out = s.visible_ram_diff_with_config(guarded, m, &zero_dag, |t, _| t.tt());
+    let RamDiffOutcome::Finite { diff, stats } = out else {
+        panic!("expected Finite on deep guarded chain: {out:?}");
+    };
+    assert_eq!(stats.forward_nodes, 0);
+    s.assert(diff);
+    let res = s.check_sat();
+    assert!(matches!(res, SolveResult::Sat(_)), "deep guarded chain lazy solve: {res:?}");
+    let cert = s.certified_cnf(16).expect("certified_cnf on deep guarded chain must not overflow");
+    let mut cdcl = sat_cdcl::Solver::new(sat_cdcl::Config::default());
+    cdcl.ensure_vars(cert.cnf().num_vars());
+    for cl in cert.cnf().clauses() {
+        cdcl.add_clause(cl);
+    }
+    assert_eq!(cdcl.solve(), sat_types::Status::Sat);
+
+    // 4,000-layer guarded Ite chain read lazily under max_dag_nodes = 0: would overflow
+    // recursive Terms::select, must succeed cleanly via iterative single-layer peeling.
+    let mut s_deep = engine_solver();
+    let m_d = s_deep.declare_array("m_d", 64, 8);
+    let p_d = s_deep.declare_bv("p_d", 64);
+    let mut cur = m_d;
+    for step in 0..4_000u64 {
+        let g = s_deep.declare_bool(&format!("gd_{step}"));
+        let val = s_deep.bv_u64(step & 0xff, 8);
+        let wr = s_deep.store(cur, p_d, val);
+        cur = s_deep.ite(g, wr, cur);
+    }
+    let zero_d = ForwardConfig { max_dag_nodes: 0, max_chain_depth: 0, ..ForwardConfig::default() };
+    let (raw_read, rd_stats) = array::forward_select(s_deep.terms_mut(), cur, p_d, &zero_d);
+    assert_eq!(s_deep.terms().kind(raw_read), Kind::Select);
+    assert_eq!(rd_stats.forward_nodes, 0);
+    let m_read = s_deep.select(m_d, p_d);
+    let same = s_deep.eq(raw_read, m_read);
+    let neq = s_deep.not(same);
+    s_deep.assert(neq);
+    assert!(matches!(s_deep.check_sat(), SolveResult::Sat(_)));
 }
