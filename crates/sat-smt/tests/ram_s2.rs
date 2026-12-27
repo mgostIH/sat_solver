@@ -1116,4 +1116,35 @@ fn review_regressions_mixed_stops_guarded_tails_boundaries_and_rom_tails() {
     assert!(tf_dir.len() - before <= 1, "expected at most 1 new node, got {}", tf_dir.len() - before);
     assert!(dir_stats.forward_nodes <= cap1.max_dag_nodes as u64);
     assert_eq!(dir_stats.forward_nodes, 1);
+
+    // Substituting `g = true` into raw `Select(ite(g, overlay(deep_4000_ite), m), i)` must
+    // keep the overlay base unexpanded (no recursive `Terms::select` overflow).
+    let mut t_ov = Terms::new();
+    let base_ov = t_ov.declare_array("base_ov", 64, 8);
+    let m_ov = t_ov.declare_array("m_ov", 64, 8);
+    let g_ov = t_ov.declare_bool("g_ov");
+    let idx_ov = t_ov.declare_bv("idx_ov", 64);
+    let zero_ov = t_ov.bv_zero(64);
+    let mut deep_ov = base_ov;
+    for step in 0..4_000u64 {
+        let g = t_ov.declare_bool(&format!("go_{step}"));
+        let val = t_ov.bv_u64(step & 0xff, 8);
+        let wr = t_ov.store(deep_ov, zero_ov, val);
+        deep_ov = t_ov.ite(g, wr, deep_ov);
+    }
+    let rom_vals = t_ov.add_rom(RomTable::new(0x1000, vec![0xaa]));
+    let rom_free = t_ov.add_rom(RomTable::new(0x1000, vec![0xff]));
+    let ov_arr = t_ov.rom_array(rom_vals, 64, Some((rom_free, deep_ov)));
+    let ite_ov = t_ov.ite(g_ov, ov_arr, m_ov);
+    let cap0 = ForwardConfig { max_dag_nodes: 0, max_chain_depth: 0, ..ForwardConfig::default() };
+    let (raw_ov, _) = array::forward_select(&mut t_ov, ite_ov, idx_ov, &cap0);
+    assert_eq!(t_ov.kind(raw_ov), Kind::Select);
+    let tt = t_ov.tt();
+    let sub_ov = t_ov.substitute_pairs(&[raw_ov], &[(g_ov, tt)])[0];
+    // Overlay read lowers to `fixed | (Select(deep_ov, idx_ov) & mask)`, keeping `deep_ov` unexpanded.
+    assert_eq!(t_ov.kind(sub_ov), Kind::BvOr);
+    let masked = t_ov.args(sub_ov).iter().copied().find(|&x| t_ov.kind(x) == Kind::BvAnd).expect("overlay mask");
+    let inner_read =
+        t_ov.args(masked).iter().copied().find(|&x| t_ov.kind(x) == Kind::Select).expect("unexpanded read");
+    assert_eq!(t_ov.arg(inner_read, 0), deep_ov);
 }
