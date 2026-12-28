@@ -72,10 +72,11 @@ pub(crate) struct Pass<'q> {
     /// thousands of distinct pairs may still share this one failed cone.
     oversized: FxMap<Term, ()>,
     hint: Option<Hint>,
-    // Keep the latest proof for a matching probe beyond the Boolean scans,
-    // and a direct disequality that later nested comparisons cannot displace.
+    // The latest proof may match a probe beyond both Boolean scans.
     last_difference: Option<(Term, Term)>,
-    not_eq_difference: Option<(Term, Term)>,
+    // Uncached proofs at negated equality leaves, not assertions or hints.
+    // Only the metered original-query scan determines eligibility.
+    uncached_differences: FxMap<(Term, Term), ()>,
     pub attempts: u64,
     pub proofs: u64,
     pub work: u64,
@@ -153,15 +154,15 @@ impl<'q> Pass<'q> {
         answer
     }
 
-    /// Pin an uncached proof at its direct Not(Eq) root. Do not search the
-    /// original query or spend any of the refutation budget here.
+    /// Prepared roots may have been split or rewritten. Retain the proof, not
+    /// a claim about its origin. At most one pair per obligation equality call
+    /// or first-pass conjunct (256 + 3 × 4096 per check, including family probes).
     pub(crate) fn note_disequality(&mut self, terms: &Terms, root: Term) {
-        if self.not_eq_difference.is_none()
-            && let Some(last) = self.last_difference
+        if let Some(last) = self.last_difference
             && negated_pair(terms, root) == Some(last)
             && !self.memo.contains_key(&last)
         {
-            self.not_eq_difference = Some(last);
+            self.uncached_differences.insert(last, ());
         }
     }
 
@@ -176,7 +177,9 @@ impl<'q> Pass<'q> {
             let Some(pair) = negated_pair(terms, root) else {
                 continue;
             };
-            if pair == last || Some(pair) == self.not_eq_difference || self.memo.get(&pair) == Some(&ExactEq::Different)
+            if pair == last
+                || self.uncached_differences.contains_key(&pair)
+                || self.memo.get(&pair) == Some(&ExactEq::Different)
             {
                 return Some(Hint { one: None });
             }

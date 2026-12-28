@@ -597,8 +597,7 @@ fn a_rejected_one_bit_hint_leaves_the_default_model_available_on_the_same_meter(
     checked_sat(&mut s, &probes);
 }
 
-#[test]
-fn a_later_disjunction_cannot_displace_an_uncached_direct_disequality() {
+fn saturated_disequality_query(include_guard_in_and: bool, extra_children: usize) -> (Solver, Vec<Term>) {
     let mut s = residual_solver();
     s.config_mut().gate_limit = 0;
     let (p, q) = parity_pair(&mut s, 2);
@@ -616,17 +615,63 @@ fn a_later_disjunction_cannot_displace_an_uncached_direct_disequality() {
     });
     let off = s.declare_bool("off");
     let not_off = s.not(off);
-    // Both appear first under And. Only the repeated term is a direct root.
-    let not_child = s.not(child);
+    // Only the repeated term is a direct original disequality. The solver
+    // can flatten the And and sort its children before the GF(2) scan.
+    let mut children = vec![s.not(child)];
+    for i in 0..extra_children {
+        let marker = s.declare_bv(&format!("extra{i}"), 2);
+        let lhs = s.bvxor(p, marker);
+        let complement = s.bvnot(marker);
+        let rhs = s.bvxor(q, complement);
+        let eq = s.eq(lhs, rhs);
+        children.push(s.not(eq));
+    }
     let not_direct = s.not(direct);
-    probes.push(s.and(&[not_child, not_direct, not_off]));
+    children.push(not_direct);
+    if include_guard_in_and {
+        children.push(not_off);
+    }
+    probes.push(s.and(&children));
     probes.push(not_direct);
     probes.push(s.or2(nested, not_off));
-    s.begin_family();
-    checked_sat(&mut s, &probes);
+    (s, probes)
+}
+
+fn check_saturated_disequality(s: &mut Solver, probes: &[Term]) {
+    checked_sat(s, probes);
     let t = s.last_check_telemetry();
     assert!(t.gf2_packed_proofs >= 259, "{t:?}");
     assert_eq!((t.fresh_gates, t.cdcl_calls, t.word_program_ops), (0, 0, 0));
+}
+
+#[test]
+fn a_later_disjunction_cannot_displace_an_uncached_direct_disequality() {
+    let (mut s, probes) = saturated_disequality_query(true, 0);
+    s.begin_family();
+    check_saturated_disequality(&mut s, &probes);
+}
+
+#[test]
+fn astra_r94_audit_sat() {
+    let (mut s, probes) = saturated_disequality_query(false, 0);
+    check_saturated_disequality(&mut s, &probes);
+}
+
+#[test]
+fn a_flattened_family_base_cannot_pin_an_ineligible_disequality() {
+    let (mut s, roots) = saturated_disequality_query(false, 0);
+    for root in roots {
+        s.assert(root);
+    }
+    s.begin_family();
+    check_saturated_disequality(&mut s, &[]);
+}
+
+#[test]
+fn more_than_a_full_memo_of_flattened_children_cannot_evict_the_original_disequality() {
+    let (mut s, probes) = saturated_disequality_query(false, 257);
+    check_saturated_disequality(&mut s, &probes);
+    assert!(s.last_check_telemetry().gf2_packed_proofs >= 259 + 257);
 }
 
 #[test]
