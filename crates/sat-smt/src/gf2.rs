@@ -16,6 +16,7 @@
 //!   prepared base; sibling probe checks pass `cache: None` so nothing leaks.
 
 use crate::bv::{BvVal, mask64};
+use crate::gf2_packed;
 use crate::obligation::ExactEq;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use std::rc::Rc;
@@ -125,12 +126,89 @@ impl AffineBit {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-struct Key(Term, u32);
+pub(crate) struct Key(pub Term, pub u32);
 
 impl std::hash::Hash for Key {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
         self.1.hash(state);
+    }
+}
+
+/// One demand step shared by the sparse and packed engines. Only ITE needs
+/// information from its children to decide whether to introduce an atom.
+#[derive(Clone, Copy)]
+pub(crate) enum BitOp {
+    Constant(bool),
+    Atom,
+    Unary(Key, bool),
+    Xor(Key, Key, bool),
+    Ite { cond: Term, then_key: Key, else_key: Key },
+}
+
+pub(crate) fn bit_op(terms: &Terms, Key(t, bit): Key) -> BitOp {
+    use BitOp::*;
+    let sort = terms.sort(t);
+    if !sort.is_bool() && !sort.is_bv() {
+        return Atom;
+    }
+    debug_assert!(bit < sort.width());
+    let args = terms.args(t);
+    let kind = terms.kind(t);
+    match kind {
+        Kind::Bool(b) => Constant(b),
+        Kind::Const(_) => Constant(terms.bv_value(t).expect("bv const").bit(bit)),
+        Kind::Not | Kind::BvNot => Unary(Key(args[0], bit), true),
+        Kind::Xor | Kind::BvXor => Xor(Key(args[0], bit), Key(args[1], bit), false),
+        // Terms::nary already eliminates Boolean constants, including in
+        // n-ary And/Or. A remaining unmasked conjunction/disjunction is opaque.
+        Kind::BvAnd | Kind::BvOr => {
+            let forced = kind == Kind::BvOr;
+            for (x, mask) in [(args[0], args[1]), (args[1], args[0])] {
+                if let Some(c) = terms.bv_value(mask) {
+                    return if c.bit(bit) == forced { Constant(forced) } else { Unary(Key(x, bit), false) };
+                }
+            }
+            Atom
+        }
+        Kind::Extract { hi, lo } => {
+            debug_assert!(lo + bit <= hi && hi < terms.width(args[0]));
+            Unary(Key(args[0], lo + bit), false)
+        }
+        // Includes zero extension and the builder's constant shift rewrites.
+        Kind::Concat => {
+            let low = terms.width(args[1]);
+            let src = if bit < low { Key(args[1], bit) } else { Key(args[0], bit - low) };
+            Unary(src, false)
+        }
+        Kind::SignExt(_) => Unary(Key(args[0], bit.min(terms.width(args[0]) - 1)), false),
+        Kind::BvShl | Kind::BvLshr | Kind::BvAshr => {
+            let Some(c) = terms.bv_value(args[1]) else { return Atom };
+            match const_shift_source(kind, terms.width(args[0]), bit, c) {
+                Some(src) => Unary(Key(args[0], src), false),
+                None => Constant(false),
+            }
+        }
+        // Bit zero has no carry-in. For x in {0, 1}, -x replicates bit zero.
+        Kind::BvAdd | Kind::BvSub if bit == 0 => Xor(Key(args[0], 0), Key(args[1], 0), false),
+        Kind::BvNeg if bit == 0 || is_bool_valued_bv(terms, args[0]) => Unary(Key(args[0], 0), false),
+        Kind::BvSlt if terms.bv_value(args[1]).is_some_and(BvVal::is_zero) => {
+            Unary(Key(args[0], terms.width(args[0]) - 1), false)
+        }
+        Kind::Eq => match single_varying_bit(terms, args[0], args[1]) {
+            Some(k) => Xor(Key(args[0], k), Key(args[1], k), true),
+            None => Atom,
+        },
+        Kind::Ite => {
+            let (cond, then_t, else_t) = (args[0], args[1], args[2]);
+            match terms.bool_value(cond) {
+                Some(true) => Unary(Key(then_t, bit), false),
+                Some(false) => Unary(Key(else_t, bit), false),
+                None if then_t == else_t => Unary(Key(else_t, bit), false),
+                None => Ite { cond, then_key: Key(then_t, bit), else_key: Key(else_t, bit) },
+            }
+        }
+        _ => Atom,
     }
 }
 
@@ -544,125 +622,16 @@ impl<'a> Normalizer<'a> {
     }
 
     fn enter(&mut self, key: Key) {
-        let Key(t, bit) = key;
-        let sort = self.terms.sort(t);
-        if !sort.is_bool() && !sort.is_bv() {
-            self.insert_opaque(key);
-            return;
-        }
-        debug_assert!(bit < sort.width());
-        let args = self.terms.args(t);
-        match self.terms.kind(t) {
-            Kind::Bool(b) => self.insert_const(key, b),
-            Kind::Const(_) => {
-                let value = self.terms.bv_value(t).expect("bv const").bit(bit);
-                self.insert_const(key, value);
-            }
-            Kind::Not => self.push_unary(key, Key(args[0], 0), true),
-            Kind::Xor => self.push_xor2(key, Key(args[0], 0), Key(args[1], 0), false),
-            Kind::BvNot => self.push_unary(key, Key(args[0], bit), true),
-            Kind::BvXor => self.push_xor2(key, Key(args[0], bit), Key(args[1], bit), false),
-            Kind::BvAnd => {
-                let mask_pair = self
-                    .terms
-                    .bv_value(args[1])
-                    .map(|c| (args[0], c))
-                    .or_else(|| self.terms.bv_value(args[0]).map(|c| (args[1], c)));
-                match mask_pair {
-                    Some((x, c)) => {
-                        if !c.bit(bit) {
-                            self.insert_const(key, false);
-                        } else {
-                            self.push_unary(key, Key(x, bit), false);
-                        }
-                    }
-                    None => self.insert_opaque(key),
-                }
-            }
-            Kind::BvOr => {
-                let mask_pair = self
-                    .terms
-                    .bv_value(args[1])
-                    .map(|c| (args[0], c))
-                    .or_else(|| self.terms.bv_value(args[0]).map(|c| (args[1], c)));
-                match mask_pair {
-                    Some((x, c)) => {
-                        if c.bit(bit) {
-                            self.insert_const(key, true);
-                        } else {
-                            self.push_unary(key, Key(x, bit), false);
-                        }
-                    }
-                    None => self.insert_opaque(key),
-                }
-            }
-            Kind::Extract { hi, lo } => {
-                debug_assert!(lo + bit <= hi && hi < self.terms.width(args[0]));
-                self.push_unary(key, Key(args[0], lo + bit), false);
-            }
-            Kind::Concat => {
-                let (high, low) = (args[0], args[1]);
-                let lw = self.terms.width(low);
-                if bit < lw {
-                    self.push_unary(key, Key(low, bit), false);
-                } else {
-                    self.push_unary(key, Key(high, bit - lw), false);
-                }
-            }
-            Kind::SignExt(_) => {
-                let x = args[0];
-                let xw = self.terms.width(x);
-                let src = if bit < xw { bit } else { xw - 1 };
-                self.push_unary(key, Key(x, src), false);
-            }
-            Kind::BvShl | Kind::BvLshr | Kind::BvAshr => match self.terms.bv_value(args[1]) {
-                Some(c) => {
-                    let w = self.terms.width(args[0]);
-                    match const_shift_source(self.terms.kind(t), w, bit, c) {
-                        Some(src) => self.push_unary(key, Key(args[0], src), false),
-                        None => self.insert_const(key, false),
-                    }
-                }
-                None => self.insert_opaque(key),
-            },
-            Kind::BvAdd | Kind::BvSub if bit == 0 => {
-                // Bit 0 has no carry-in (also covers width-1 add/sub completely).
-                self.push_xor2(key, Key(args[0], 0), Key(args[1], 0), false);
-            }
-            Kind::BvNeg if bit == 0 || is_bool_valued_bv(self.terms, args[0]) => {
-                // For any value in {0, 1}, `-0 = 0` and `-1 = ~0` across every bit.
-                self.push_unary(key, Key(args[0], 0), false);
-            }
-            Kind::BvSlt if self.terms.bv_value(args[1]).is_some_and(BvVal::is_zero) => {
-                // `a <s 0` iff the sign bit of `a` is set.
-                let msb = self.terms.width(args[0]) - 1;
-                self.push_unary(key, Key(args[0], msb), false);
-            }
-            Kind::Eq => {
-                let (a, b) = (args[0], args[1]);
-                if let Some(k) = single_varying_bit(self.terms, a, b) {
-                    self.push_xor2(key, Key(a, k), Key(b, k), true);
-                } else {
-                    self.insert_opaque(key);
-                }
-            }
-            Kind::Ite => {
-                let (cond, then_t, else_t) = (args[0], args[1], args[2]);
-                if let Some(b) = self.terms.bool_value(cond) {
-                    self.push_unary(key, Key(if b { then_t } else { else_t }, bit), false);
-                    return;
-                }
-                let then_key = Key(then_t, bit);
-                let else_key = Key(else_t, bit);
-                if then_key == else_key {
-                    self.push_unary(key, else_key, false);
-                    return;
-                }
+        match bit_op(self.terms, key) {
+            BitOp::Constant(b) => self.insert_const(key, b),
+            BitOp::Atom => self.insert_opaque(key),
+            BitOp::Unary(child, flip) => self.push_unary(key, child, flip),
+            BitOp::Xor(a, b, flip) => self.push_xor2(key, a, b, flip),
+            BitOp::Ite { cond, then_key, else_key } => {
                 self.stack.push(Frame { key, phase: Phase::IteBranches { cond, then_key, else_key } });
                 self.push_enter(else_key);
                 self.push_enter(then_key);
             }
-            _ => self.insert_opaque(key),
         }
     }
 
@@ -930,6 +899,7 @@ pub(crate) fn classify_equality(
     rhs: Term,
     ctx: &Anchors,
     budget: &mut Gf2WorkBudget,
+    packed: &mut gf2_packed::Pass,
 ) -> ExactEq {
     budget.cap_hit = false;
     if lhs == rhs {
@@ -939,17 +909,17 @@ pub(crate) fn classify_equality(
     if sa != terms.sort(rhs) || (!sa.is_bool() && !sa.is_bv()) {
         return ExactEq::Unknown;
     }
-    if budget.exhausted() {
-        budget.cap_hit = true;
-        return ExactEq::Unknown;
+    if !budget.exhausted() {
+        let mut norm = Normalizer::with_budget(terms, budget);
+        let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
+        apply_norm_budget(budget, &norm, outcome.is_err());
+        if let Ok(eq) = outcome {
+            return eq;
+        }
     }
-    let mut norm = Normalizer::with_budget(terms, budget);
-    let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
-    apply_norm_budget(budget, &norm, outcome.is_err());
-    match outcome {
-        Ok(eq) => eq,
-        Err(Limit) => ExactEq::Unknown,
-    }
+    // Drop the sparse scratch before entering the independent packed pass.
+    budget.cap_hit = true;
+    packed.classify(terms, lhs, rhs)
 }
 
 /// Bounded, read-only GF(2) constant classification for a Boolean term.
@@ -995,7 +965,13 @@ impl Anchors {
     /// Checks whether `roots` (together with base anchors in `self`) are provably
     /// unsatisfiable via bounded GF(2) reasoning. When `cache` is `Some`, saves the
     /// prepared base's anchors into `*cache`; sibling probe checks pass `None`.
-    pub(crate) fn contradiction(&self, terms: &Terms, roots: &[Term], cache: Option<&mut Self>) -> bool {
+    pub(crate) fn contradiction(
+        &self,
+        terms: &Terms,
+        roots: &[Term],
+        cache: Option<&mut Self>,
+        packed: &mut gf2_packed::Pass,
+    ) -> bool {
         let conjuncts = split_conjuncts(terms, roots);
         if conjuncts.is_empty() {
             if let Some(cache) = cache {
@@ -1007,8 +983,11 @@ impl Anchors {
         // first mismatching bit; allocates zero anchor storage on hits).
         let mut norm = Normalizer::new(terms, MAX_NODES);
         for &root in &conjuncts {
-            if forced_bool(&mut norm, root, false, &self.positive, &[], &self.negative, &[], false) {
+            if forced_bool(&mut norm, root, false, &self.positive, &[], &self.negative, &[], packed) {
                 return true;
+            }
+            if packed.stopped() {
+                return false;
             }
         }
         // Pass 2: bounded anchor extraction, base-vs-probe cross-matching, and
@@ -1102,7 +1081,7 @@ impl Anchors {
                         &local.positive,
                         &self.negative,
                         &local.negative,
-                        false,
+                        packed,
                     )
                 {
                     return true;
@@ -1203,9 +1182,9 @@ fn forced_bool(
     pos_b: &[Anchor],
     neg_a: &[Anchor],
     neg_b: &[Anchor],
-    allow_unequal: bool,
+    packed: &mut gf2_packed::Pass,
 ) -> bool {
-    forced_bool_counted(norm, root, root_target, pos_a, pos_b, neg_a, neg_b, allow_unequal).0
+    forced_bool_counted(norm, root, root_target, pos_a, pos_b, neg_a, neg_b, packed).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,7 +1196,7 @@ fn forced_bool_counted(
     pos_b: &[Anchor],
     neg_a: &[Anchor],
     neg_b: &[Anchor],
-    allow_unequal: bool,
+    packed: &mut gf2_packed::Pass,
 ) -> (bool, usize) {
     let terms = norm.terms;
     if !terms.sort(root).is_bool() {
@@ -1307,9 +1286,9 @@ fn forced_bool_counted(
                                     },
                                     Err(Limit) => return (false, visits),
                                 },
-                                Err(Limit) => return (false, visits),
+                                Err(Limit) => packed.classify(terms, a, b) == ExactEq::Equal,
                             }
-                        } else if allow_unequal || sa.width() == 1 {
+                        } else if sa.width() == 1 {
                             match norm.prove_unequal(a, b) {
                                 Ok(true) => true,
                                 Ok(false) => match norm.matches_any_anchor(neg_a, a, b) {
@@ -1320,7 +1299,7 @@ fn forced_bool_counted(
                                     },
                                     Err(Limit) => return (false, visits),
                                 },
-                                Err(Limit) => return (false, visits),
+                                Err(Limit) => packed.classify(terms, a, b) == ExactEq::Different,
                             }
                         } else {
                             match norm.matches_any_anchor(neg_a, a, b) {
@@ -1594,7 +1573,8 @@ mod tests {
             x = t.xor(x, k);
         }
         let mut norm = Normalizer::new(&t, MAX_NODES);
-        let (proved, visits) = forced_bool_counted(&mut norm, x, false, &[], &[], &[], &[], false);
+        let mut packed = gf2_packed::Pass::default();
+        let (proved, visits) = forced_bool_counted(&mut norm, x, false, &[], &[], &[], &[], &mut packed);
         eprintln!("[gf2-unit] bool_xor_99_enter_hits: proved={proved} visits={visits}");
         assert!(!proved);
         assert_eq!(visits, MAX_BOOL_NODES + 1);

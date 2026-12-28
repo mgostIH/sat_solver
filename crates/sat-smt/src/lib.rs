@@ -26,6 +26,7 @@ pub mod domain;
 pub mod fp;
 mod gf2;
 pub mod gf2_linear;
+mod gf2_packed;
 pub mod linear_bridge;
 pub mod mod_linear;
 mod model;
@@ -43,6 +44,7 @@ pub use array::{ForwardConfig, ForwardContext, RamDiffFallback, RamDiffOutcome, 
 pub use bv::{BvVal, MAX_WIDTH};
 pub use domain::Domain;
 pub use fp::{Format, FpOp, Rounded, RoundingMode};
+pub use gf2_packed::{Gf2PackedDecline, Gf2PackedOptions};
 pub use model::{ArrayModel, ArrayVal, EvalStats, Model, ModelEvaluator, Value};
 pub use rom::{Endian, RomId, RomTable};
 pub use solver::{CertifiedCnf, CheckTelemetry, Config, LinearFallback, Reason, SolveResult, Solver, Stats, UnsatCert};

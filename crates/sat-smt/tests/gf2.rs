@@ -999,10 +999,8 @@ fn over_cap_and_unrelated_nonlinear_fallback_safely() {
     eprintln!("[gf2] unrelated_nonlinear_miss: gates={} elapsed={:?}", s.stats().gates, t0.elapsed());
     assert_eq!(m.eval_bool(&s, bad), Some(true));
 
-    // Pin `MAX_ATOMS_PER_BIT = 256` directly with BV1 parity pairs:
-    // 256 atoms fits and proves UNSAT at 0 gates; 257 atoms hits MAX_ATOMS_PER_BIT
-    // (well below MAX_NODES / MAX_TOTAL_ATOMS / MAX_XOR_WORK) and falls back to GateLimit.
-    for (count, expect_unsat) in [(256usize, true), (257usize, false)] {
+    // Reversing a parity is an identity on either side of the sparse cap.
+    for count in [256usize, 257] {
         let mut s = zero_gate_solver();
         let xs: Vec<Term> = (0..count).map(|i| s.declare_bv(&format!("p{i}"), 1)).collect();
         let mut left = xs[0];
@@ -1019,18 +1017,9 @@ fn over_cap_and_unrelated_nonlinear_fallback_safely() {
         let t0 = Instant::now();
         let res = s.check_sat_assuming(&[bad]);
         eprintln!("[gf2] atom_cap_{count}: status={:?} elapsed={:?}", res.status(), t0.elapsed());
-        if expect_unsat {
-            assert!(
-                matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)),
-                "256 atoms should prove UNSAT, got {res:?}"
-            );
-            assert_eq!(s.stats().gates, 0);
-        } else {
-            assert!(
-                matches!(res, SolveResult::Unknown(Reason::GateLimit)),
-                "257 atoms must fail closed to Unknown(GateLimit), got {res:?}"
-            );
-        }
+        assert!(matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)), "{count} atoms: {res:?}");
+        assert_eq!(s.stats().gates, 0);
+        assert_eq!(s.stats().gf2_packed_proofs, u64::from(count > 256));
     }
 
     // Repeated 4,096-root `!E || p_i` over 4,096-bit XOR parenthesizations must memoize
@@ -1116,7 +1105,8 @@ fn over_cap_and_unrelated_nonlinear_fallback_safely() {
             let t0 = Instant::now();
             let res = s.check_sat_assuming(&[bad]);
             eprintln!("[gf2] deep_dfs_40k_3atoms: status={:?} elapsed={:?}", res.status(), t0.elapsed());
-            matches!(res, SolveResult::Unknown(Reason::GateLimit))
+            assert_eq!(s.stats().gf2_packed_proofs, 1);
+            matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat))
         })
         .expect("spawn");
     assert!(handle.join().expect("deep chain thread must not overflow stack"));

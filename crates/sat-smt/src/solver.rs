@@ -18,6 +18,7 @@ use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
 use crate::gf2;
 use crate::gf2_linear::assignable;
+use crate::gf2_packed::{self, Gf2PackedDecline, Gf2PackedOptions};
 use crate::linear_bridge::{Basis, BridgeOptions, Scope};
 use crate::model::{ArrayModel, Model, Value};
 use crate::obligation::{self, ObligationBudget, ObligationContext, ObligationTelemetry};
@@ -43,6 +44,9 @@ pub struct Config {
     /// Independent hard caps on optional linear preprocessing. `None` disables
     /// it. Hitting a sub-cap leaves the original residual for ordinary search.
     pub linear: Option<BridgeOptions>,
+    /// Optional packed fallback at sparse GF(2) equality caps. Independent of
+    /// system factorization; its work shares the check's tick allowance.
+    pub gf2_packed: Gf2PackedOptions,
     /// Theory refinement rounds per `check_sat` call.
     pub max_refinements: u64,
     /// Gates over the solver's lifetime.
@@ -94,6 +98,7 @@ impl Default for Config {
         Config {
             tick_limit: None,
             linear: Some(BridgeOptions::default()),
+            gf2_packed: Gf2PackedOptions::default(),
             max_refinements: 10_000,
             gate_limit: 5_000_000,
             term_limit: 4_000_000,
@@ -176,6 +181,14 @@ impl SolveResult {
 pub struct Stats {
     pub checks: u64,
     pub rewriter_unsat: u64,
+    /// Distinct packed equality attempts, including declines.
+    pub gf2_packed_attempts: u64,
+    /// Exact identities or nonzero constant differences.
+    pub gf2_packed_proofs: u64,
+    /// Packed traversal and word ticks, included in `linear_work`.
+    pub gf2_packed_work: u64,
+    /// Last packed decline over the solver's lifetime.
+    pub gf2_packed_last_decline: Option<Gf2PackedDecline>,
     /// Linear counters accumulate across all checks, including rejected passes.
     pub linear_rounds: u64,
     /// Deterministic ticks: term/normalizer visits, merges, packed words, pivot
@@ -230,9 +243,9 @@ pub struct Stats {
 
 /// Deterministic per-check telemetry (and cumulative counters with latest gauges).
 ///
-/// The first 19 fields are per-check deltas (summed across checks in
-/// [`Solver::telemetry`]); the remaining 7 fields snapshot the active query and
-/// lifetime store/engine sizes as of the check.
+/// Work counters are per-check deltas (summed across checks in
+/// [`Solver::telemetry`]); gauges snapshot the active query and lifetime
+/// store/engine sizes as of the check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckTelemetry {
     pub prepared_roots: u64,
@@ -244,6 +257,12 @@ pub struct CheckTelemetry {
     pub gf2_attempts: u64,
     pub gf2_proved: u64,
     pub gf2_cap_exits: u64,
+    pub gf2_packed_attempts: u64,
+    pub gf2_packed_proofs: u64,
+    /// Subset of `linear_work`, not additional ticks.
+    pub gf2_packed_work: u64,
+    /// Last decline in this check (over the solver's lifetime for cumulative telemetry).
+    pub gf2_packed_last_decline: Option<Gf2PackedDecline>,
     /// Per-check delta of [`Stats::linear_work`].
     pub linear_work: u64,
     pub fresh_gates: u64,
@@ -610,6 +629,14 @@ impl Solver {
         total.gf2_attempts = total.gf2_attempts.saturating_add(last.gf2_attempts);
         total.gf2_proved = total.gf2_proved.saturating_add(last.gf2_proved);
         total.gf2_cap_exits = total.gf2_cap_exits.saturating_add(last.gf2_cap_exits);
+        total.gf2_packed_attempts = total.gf2_packed_attempts.saturating_add(last.gf2_packed_attempts);
+        total.gf2_packed_proofs = total.gf2_packed_proofs.saturating_add(last.gf2_packed_proofs);
+        total.gf2_packed_work = total.gf2_packed_work.saturating_add(last.gf2_packed_work);
+        total.gf2_packed_last_decline = last.gf2_packed_last_decline.or(total.gf2_packed_last_decline);
+        self.stats.gf2_packed_attempts = total.gf2_packed_attempts;
+        self.stats.gf2_packed_proofs = total.gf2_packed_proofs;
+        self.stats.gf2_packed_work = total.gf2_packed_work;
+        self.stats.gf2_packed_last_decline = total.gf2_packed_last_decline;
         total.linear_work = total.linear_work.saturating_add(last.linear_work);
         total.fresh_gates = total.fresh_gates.saturating_add(last.fresh_gates);
         total.cdcl_calls = total.cdcl_calls.saturating_add(last.cdcl_calls);
@@ -728,7 +755,10 @@ impl Solver {
         let before = self.telemetry_snapshot();
         let family_active = self.family.is_some();
         self.last_telemetry = CheckTelemetry::default();
-        let mut ob_budget = ObligationBudget::default();
+        let mut ob_budget = ObligationBudget {
+            packed: gf2_packed::Pass::new(self.config.gf2_packed, self.config.tick_limit, self.terminate.clone()),
+            ..ObligationBudget::default()
+        };
         // The configuration may have changed since the last check.
         self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
         let preflight_over_limit = self.terms.over_limit();
@@ -790,26 +820,14 @@ impl Solver {
         let mut probes = std::borrow::Cow::Borrowed(assumptions);
         if !assumptions.is_empty() {
             let ob_ctx = ObligationContext { affine: &context.anchors, gf2: &context.gf2_anchors };
-            let (simplified, unsat) =
-                simplify_obligation_roots(&mut self.terms, assumptions, ob_ctx, ob_budget, &mut self.last_telemetry);
-            if self.terms.over_limit() {
-                return SolveResult::Unknown(Reason::TermLimit);
-            }
-            if unsat {
-                self.stats.rewriter_unsat += 1;
-                return SolveResult::Unsat(UnsatCert::SmtUnsat);
-            }
-            if simplified != assumptions {
-                probes = std::borrow::Cow::Owned(simplified);
-            }
             // A definition can expand a short probe past the affine work bound.
             // Its original form is just as valid under the retained base.
-            if !probes.is_empty()
-                && (context.anchors.contradiction(&self.terms, &probes, None)
-                    || context.gf2_anchors.contradiction(&self.terms, &probes, None))
-            {
-                self.stats.rewriter_unsat += 1;
-                return SolveResult::Unsat(UnsatCert::SmtUnsat);
+            let simplified = match self.simplify_roots(assumptions, ob_ctx, ob_budget, true) {
+                Ok(roots) => roots,
+                Err(result) => return result,
+            };
+            if simplified != assumptions {
+                probes = std::borrow::Cow::Owned(simplified);
             }
             let mut changed_after_raw = false;
             if !context.memo.is_empty() && !probes.is_empty() {
@@ -835,23 +853,10 @@ impl Solver {
                     self.stats.rewriter_unsat += 1;
                     return SolveResult::Unsat(UnsatCert::SmtUnsat);
                 }
-                let (simplified, unsat) =
-                    simplify_obligation_roots(&mut self.terms, &probes, ob_ctx, ob_budget, &mut self.last_telemetry);
-                if self.terms.over_limit() {
-                    return SolveResult::Unknown(Reason::TermLimit);
-                }
-                if unsat {
-                    self.stats.rewriter_unsat += 1;
-                    return SolveResult::Unsat(UnsatCert::SmtUnsat);
-                }
-                probes = std::borrow::Cow::Owned(simplified);
-                if !probes.is_empty()
-                    && (context.anchors.contradiction(&self.terms, &probes, None)
-                        || context.gf2_anchors.contradiction(&self.terms, &probes, None))
-                {
-                    self.stats.rewriter_unsat += 1;
-                    return SolveResult::Unsat(UnsatCert::SmtUnsat);
-                }
+                probes = match self.simplify_roots(&probes, ob_ctx, ob_budget, true) {
+                    Ok(roots) => std::borrow::Cow::Owned(roots),
+                    Err(result) => return result,
+                };
             }
         }
         // Build only on the first funded check. A zero-tick probe may have
@@ -872,12 +877,14 @@ impl Solver {
         base.evaluate.extend_from_slice(&probes);
         // Every exit, including a direct algebraic verdict, rejoins the same
         // truncation below. Only immutable basis data goes into the delta solve.
-        let result =
-            if try_delta && let Err(result) = self.linear(base, &f.original, Scope::Probe(context.linear.as_deref())) {
-                result
-            } else {
-                self.search(&f.original, base, Some(&mut f.lits))
-            };
+        let result = if let Some(sat) = self.packed_candidate(&ob_budget.packed, &f.original) {
+            sat
+        } else if try_delta && let Err(result) = self.linear(base, &f.original, Scope::Probe(context.linear.as_deref()))
+        {
+            result
+        } else {
+            self.search(&f.original, base, Some(&mut f.lits))
+        };
         // Even a limit or incomplete theory check must retire every probe.
         f.original.truncate(self.assertions.len());
         base.roots.truncate(roots);
@@ -1044,6 +1051,58 @@ impl Solver {
         }
     }
 
+    /// All packed calls precede system factorization. Debit only the new work
+    /// since the previous checkpoint (a family can simplify the base and probes).
+    fn account_packed(&mut self, pass: &gf2_packed::Pass) -> Result<(), SolveResult> {
+        let last = &mut self.last_telemetry;
+        let spent = pass.work - last.gf2_packed_work;
+        last.gf2_packed_attempts = pass.attempts;
+        last.gf2_packed_proofs = pass.proofs;
+        last.gf2_packed_work = pass.work;
+        last.gf2_packed_last_decline = pass.last_decline;
+        last.linear_work += spent;
+        self.stats.linear_work = self.stats.linear_work.saturating_add(spent);
+        match pass.last_decline {
+            Some(Gf2PackedDecline::Cancelled) => Err(Self::interrupted()),
+            Some(Gf2PackedDecline::TickLimit) => Err(SolveResult::Unknown(Reason::TickLimit)),
+            _ => Ok(()),
+        }
+    }
+
+    fn packed_candidate(&mut self, pass: &gf2_packed::Pass, original: &[Term]) -> Option<SolveResult> {
+        let model = pass.candidate(&self.terms, original)?;
+        match self.finish_model(model, original, &[]) {
+            sat @ SolveResult::Sat(_) => Some(sat),
+            _ => None,
+        }
+    }
+
+    fn simplify_roots(
+        &mut self,
+        roots: &[Term],
+        ctx: ObligationContext<'_>,
+        budget: &mut ObligationBudget,
+        check_contradiction: bool,
+    ) -> Result<Vec<Term>, SolveResult> {
+        let (roots, unsat) = simplify_obligation_roots(&mut self.terms, roots, ctx, budget, &mut self.last_telemetry);
+        let contradiction = unsat
+            || (check_contradiction
+                && !roots.is_empty()
+                && !self.terms.over_limit()
+                && !budget.packed.stopped()
+                && (ctx.affine.contradiction(&self.terms, &roots, None)
+                    || ctx.gf2.contradiction(&self.terms, &roots, None, &mut budget.packed)));
+        self.account_packed(&budget.packed)?;
+        if self.terms.over_limit() {
+            return Err(SolveResult::Unknown(Reason::TermLimit));
+        }
+        if contradiction {
+            self.stats.rewriter_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        }
+        Ok(roots)
+    }
+
     fn prepare(
         &mut self,
         original: &[Term],
@@ -1124,26 +1183,10 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let (rest, definitions) = self.substitute_definitions(rest);
-        let (rest, ob_unsat) = {
-            let empty_affine = Anchors::default();
-            let empty_gf2 = gf2::Anchors::default();
-            let ob_ctx = ObligationContext { affine: &empty_affine, gf2: &empty_gf2 };
-            simplify_obligation_roots(&mut self.terms, &rest, ob_ctx, ob_budget, &mut self.last_telemetry)
-        };
-        if self.terms.over_limit() {
-            return Err(SolveResult::Unknown(Reason::TermLimit));
-        }
-        if ob_unsat {
-            self.stats.rewriter_unsat += 1;
-            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
-        }
-        if context.is_none()
-            && (Anchors::default().contradiction(&self.terms, &rest, None)
-                || gf2::Anchors::default().contradiction(&self.terms, &rest, None))
-        {
-            self.stats.rewriter_unsat += 1;
-            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
-        }
+        let empty_affine = Anchors::default();
+        let empty_gf2 = gf2::Anchors::default();
+        let ob_ctx = ObligationContext { affine: &empty_affine, gf2: &empty_gf2 };
+        let rest = self.simplify_roots(&rest, ob_ctx, ob_budget, context.is_none())?;
         let rest = self.cancel_context_sums(rest)?;
         let mut undecided = Vec::with_capacity(rest.len());
         for t in rest {
@@ -1167,6 +1210,9 @@ impl Solver {
             subst.extend(definitions);
             context.memo = subst;
         } else {
+            if let Some(sat) = self.packed_candidate(&ob_budget.packed, original) {
+                return Err(sat);
+            }
             self.linear(&mut prepared, original, Scope::Single)?;
             if self.config.eliminate_unconstrained {
                 let protected: Vec<Term> = prepared.domains.keys().copied().collect();
@@ -1181,12 +1227,14 @@ impl Solver {
         roots.extend(lemmas);
         // Cancellation can expose new equalities between residuals. Cache the
         // actual family roots, not the pre-cancellation forms.
-        if let Some(context) = context
-            && (Anchors::default().contradiction(&self.terms, roots, Some(&mut context.anchors))
-                || gf2::Anchors::default().contradiction(&self.terms, roots, Some(&mut context.gf2_anchors)))
-        {
-            self.stats.rewriter_unsat += 1;
-            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+        if let Some(context) = context {
+            let contradiction = empty_affine.contradiction(&self.terms, roots, Some(&mut context.anchors))
+                || empty_gf2.contradiction(&self.terms, roots, Some(&mut context.gf2_anchors), &mut ob_budget.packed);
+            self.account_packed(&ob_budget.packed)?;
+            if contradiction {
+                self.stats.rewriter_unsat += 1;
+                return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+            }
         }
         Ok(prepared)
     }

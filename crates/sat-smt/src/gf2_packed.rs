@@ -1,0 +1,464 @@
+//! Assertion-independent fallback for a sparse GF(2) equality that hit a cap.
+//!
+//! Plan just the demanded (term, bit) DAG in postorder, counting incoming edges.
+//! Each node is evaluated once. Its row slot can be overwritten by its last user;
+//! only the small use count and slot index persist for historical nodes. Both
+//! sides share one deterministic column order. Column zero is the constant.
+
+use crate::gf2::{BitAtom, BitOp, Key, bit_op};
+use crate::linear_bridge::Meter;
+use crate::obligation::ExactEq;
+use crate::term::FxMap;
+use crate::{BvVal, Kind, Model, Term, Terms, Value};
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Scratch limits per packed equality, and an aggregate work limit per check.
+/// A local cap leaves the original obligation for the ordinary solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gf2PackedOptions {
+    /// Distinct variable or opaque bits, not counting the constant column.
+    pub max_atoms: usize,
+    /// Distinct demanded (term, bit) nodes, including both sides.
+    pub max_packed_nodes: usize,
+    /// Peak packed row storage, in u64s, including slots awaiting reuse.
+    pub max_packed_words: usize,
+    /// Traversal and packed-word work across all attempts. Zero disables the pass.
+    pub max_work: u64,
+}
+
+impl Default for Gf2PackedOptions {
+    fn default() -> Self {
+        Self { max_atoms: 4096, max_packed_nodes: 1 << 22, max_packed_words: 1 << 21, max_work: 1 << 27 }
+    }
+}
+
+/// Why the last packed attempt did not classify its equality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gf2PackedDecline {
+    AtomCap,
+    NodeCap,
+    WordCap,
+    WorkCap,
+    /// Different coefficient rows in a cone containing opaque operations.
+    NonAffine,
+    /// Different coefficient rows. This is *not* a proof of disequality.
+    NotEqual,
+    /// Hard solver stops, unlike the optional pass caps above.
+    TickLimit,
+    Cancelled,
+}
+
+use Gf2PackedDecline as Decline;
+
+/// Only for a possible counterexample. No assertion, anchor or term rewrite
+/// follows from this hint. The solver must validate the entire original query.
+struct Hint {
+    pair: (Term, Term),
+    one: Option<BitAtom>,
+}
+
+/// Local to one check, even in a family. Only context-free classifications are
+/// memoized, so an obligation and the later contradiction scan can share them.
+#[derive(Default)]
+pub(crate) struct Pass {
+    options: Gf2PackedOptions,
+    ticks: Option<u64>,
+    stop: Option<Arc<AtomicBool>>,
+    memo: FxMap<(Term, Term), ExactEq>,
+    /// An operand can be too large by itself. After definition substitution
+    /// thousands of distinct pairs may still share this one failed cone.
+    oversized: FxMap<Term, ()>,
+    hint: Option<Hint>,
+    pub attempts: u64,
+    pub proofs: u64,
+    pub work: u64,
+    pub last_decline: Option<Decline>,
+}
+
+impl Pass {
+    pub(crate) fn new(options: Gf2PackedOptions, ticks: Option<u64>, stop: Option<Arc<AtomicBool>>) -> Self {
+        Self { options, ticks, stop, ..Self::default() }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(self.last_decline, Some(Decline::TickLimit | Decline::Cancelled))
+    }
+
+    pub(crate) fn classify(&mut self, terms: &Terms, a: Term, b: Term) -> ExactEq {
+        debug_assert_eq!(terms.sort(a), terms.sort(b));
+        debug_assert!(terms.sort(a).is_bool() || terms.sort(a).is_bv());
+        if self.stopped() {
+            return ExactEq::Unknown;
+        }
+        let pair = (a.min(b), a.max(b));
+        if let Some(&answer) = self.memo.get(&pair) {
+            return answer;
+        }
+        if self.oversized.contains_key(&a) || self.oversized.contains_key(&b) {
+            return ExactEq::Unknown;
+        }
+        self.attempts += 1;
+        let ticks = self.ticks.unwrap_or(u64::MAX).saturating_sub(self.work);
+        let local = self.options.max_work.saturating_sub(self.work);
+        let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
+        let result = compare(terms, pair, self.options, &meter, &mut self.oversized, &mut self.hint);
+        self.work += meter.spent.get();
+        let answer = match result {
+            Ok(eq) => {
+                self.proofs += 1;
+                eq
+            }
+            Err(reason) => {
+                self.last_decline = Some(if meter.cancelled.get() {
+                    Decline::Cancelled
+                } else if meter.exhausted.get() && ticks <= local {
+                    Decline::TickLimit
+                } else {
+                    reason
+                });
+                ExactEq::Unknown
+            }
+        };
+        if self.memo.len() < crate::obligation::DEFAULT_MAX_EQ_CALLS {
+            self.memo.insert(pair, answer);
+        }
+        answer
+    }
+
+    /// For an asserted negated equality, try the zero vector or a single
+    /// differing column. Never turn a candidate into a universal conclusion.
+    pub(crate) fn candidate(&self, terms: &Terms, original: &[Term]) -> Option<Model> {
+        let hint = self.hint.as_ref()?;
+        if !original.iter().any(|&r| {
+            if terms.kind(r) != Kind::Not {
+                return false;
+            }
+            let eq = terms.arg(r, 0);
+            terms.kind(eq) == Kind::Eq
+                && (terms.args(eq) == [hint.pair.0, hint.pair.1] || terms.args(eq) == [hint.pair.1, hint.pair.0])
+        }) {
+            return None;
+        }
+        let mut model = Model::default();
+        if let Some(BitAtom { term, bit }) = hint.one {
+            terms.var_name(term)?;
+            let value = if terms.sort(term).is_bool() {
+                Value::Bool(true)
+            } else {
+                let mut value = BvVal::zero(terms.width(term));
+                value.set_bit(bit, true);
+                Value::Bv(value)
+            };
+            model.vars.insert(term, value);
+        }
+        Some(model)
+    }
+}
+
+fn charge(meter: &Meter, n: usize) -> Result<(), Decline> {
+    if meter.charge(n) { Ok(()) } else { Err(Decline::WorkCap) }
+}
+
+/// Handle the common constant-leaf selectors without scheduling either leaf,
+/// or the selector itself when this bit agrees. Nested ITEs still need a full
+/// comparison of branch coefficients at evaluation time.
+fn operation(terms: &Terms, key: Key, meter: &Meter) -> Result<BitOp, Decline> {
+    let Key(t, bit) = key;
+    // These sparse decoder rules may scan a wide constant, not just one bit.
+    if matches!(terms.kind(t), Kind::Eq | Kind::BvSlt | Kind::BvNeg | Kind::BvShl | Kind::BvLshr | Kind::BvAshr) {
+        let operand = terms.arg(t, 0);
+        if terms.sort(operand).is_bv() {
+            charge(meter, (terms.width(operand) as usize).div_ceil(64))?;
+        }
+    }
+    let op = bit_op(terms, key);
+    if let BitOp::Ite { cond, then_key, else_key } = op
+        && let (Some(t), Some(e)) = (terms.bv_value(then_key.0), terms.bv_value(else_key.0))
+    {
+        let base = e.bit(bit);
+        return Ok(if t.bit(bit) == base { BitOp::Constant(base) } else { BitOp::Unary(Key(cond, 0), base) });
+    }
+    Ok(op)
+}
+
+#[derive(Default)]
+struct Node {
+    uses: u32,
+    slot: u32,
+}
+
+#[derive(Default)]
+struct Plan {
+    nodes: FxMap<Key, Node>,
+    stack: Vec<(Key, bool)>,
+    order: Vec<Key>,
+    atoms: usize,
+    conditional_atoms: usize,
+}
+
+impl Plan {
+    fn demand(&mut self, terms: &Terms, root: Key, limits: Gf2PackedOptions, meter: &Meter) -> Result<(), Decline> {
+        self.stack.push((root, false));
+        while let Some((key, ready)) = self.stack.pop() {
+            charge(meter, 1)?;
+            if ready {
+                self.order.push(key);
+                continue;
+            }
+            let count = self.nodes.len();
+            match self.nodes.entry(key) {
+                Entry::Occupied(mut entry) => {
+                    let uses = &mut entry.get_mut().uses;
+                    *uses = uses.checked_add(1).ok_or(Decline::NodeCap)?;
+                    continue;
+                }
+                Entry::Vacant(entry) => {
+                    if count >= limits.max_packed_nodes {
+                        return Err(Decline::NodeCap);
+                    }
+                    entry.insert(Node { uses: 1, slot: 0 });
+                }
+            }
+            self.stack.push((key, true));
+            match operation(terms, key, meter)? {
+                BitOp::Constant(_) => {}
+                BitOp::Atom => {
+                    self.atoms += 1;
+                    if self.atoms > limits.max_atoms {
+                        return Err(Decline::AtomCap);
+                    }
+                }
+                BitOp::Unary(x, _) => self.stack.push((x, false)),
+                BitOp::Xor(a, b, _) => {
+                    self.stack.push((b, false));
+                    self.stack.push((a, false));
+                }
+                BitOp::Ite { cond, then_key, else_key } => {
+                    self.conditional_atoms += 1;
+                    self.stack.push((Key(cond, 0), false));
+                    self.stack.push((else_key, false));
+                    self.stack.push((then_key, false));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Slots are offsets into one fixed-stride slab. Read all operand offsets
+/// before taking a destination: it can alias any child used for the last time.
+struct Rows {
+    words: Vec<u64>,
+    free: Vec<u32>,
+    stride: usize,
+    columns: Vec<BitAtom>,
+    opaque: bool,
+    limits: Gf2PackedOptions,
+}
+
+impl Rows {
+    fn new(plan: &Plan, limits: Gf2PackedOptions) -> Self {
+        // A non-affine ITE can introduce one additional opaque atom. Reserve
+        // space in the stride, but count only actual atoms against max_atoms.
+        let columns = (plan.atoms + plan.conditional_atoms).min(limits.max_atoms);
+        Self {
+            words: Vec::new(),
+            free: Vec::new(),
+            stride: (columns + 1).div_ceil(64),
+            columns: Vec::with_capacity(plan.atoms),
+            opaque: false,
+            limits,
+        }
+    }
+
+    fn take(&mut self, nodes: &mut FxMap<Key, Node>, key: Key) -> usize {
+        let node = nodes.get_mut(&key).expect("scheduled child");
+        debug_assert!(node.uses > 0);
+        node.uses -= 1;
+        if node.uses == 0 {
+            self.free.push(node.slot);
+        }
+        node.slot as usize
+    }
+
+    fn allocate(&mut self) -> Result<usize, Decline> {
+        if let Some(slot) = self.free.pop() {
+            return Ok(slot as usize);
+        }
+        let slot = self.words.len();
+        let end = slot.checked_add(self.stride).ok_or(Decline::WordCap)?;
+        if end > self.limits.max_packed_words || slot > u32::MAX as usize {
+            return Err(Decline::WordCap);
+        }
+        self.words.resize(end, 0);
+        Ok(slot)
+    }
+
+    fn single(&mut self, column: Option<usize>) -> Result<usize, Decline> {
+        let slot = self.allocate()?;
+        self.words[slot..slot + self.stride].fill(0);
+        if let Some(col) = column {
+            debug_assert!(col / 64 < self.stride);
+            self.words[slot + col / 64] = 1 << (col % 64);
+        }
+        Ok(slot)
+    }
+
+    fn atom(&mut self, terms: &Terms, Key(term, bit): Key) -> Result<usize, Decline> {
+        if self.columns.len() >= self.limits.max_atoms {
+            return Err(Decline::AtomCap);
+        }
+        // Each (term, bit) occurs exactly once in postorder, even if both
+        // expressions reach it through different extraction/extension paths.
+        self.columns.push(BitAtom { term, bit });
+        self.opaque |= !terms.is_var(term);
+        self.single(Some(self.columns.len()))
+    }
+
+    fn unary(&mut self, x: usize, flip: bool) -> Result<usize, Decline> {
+        let out = self.allocate()?;
+        if out != x {
+            self.words.copy_within(x..x + self.stride, out);
+        }
+        self.words[out] ^= u64::from(flip);
+        Ok(out)
+    }
+
+    fn xor(&mut self, a: usize, b: usize, flip: bool) -> Result<usize, Decline> {
+        let out = self.allocate()?;
+        for i in 0..self.stride {
+            self.words[out + i] = self.words[a + i] ^ self.words[b + i];
+        }
+        self.words[out] ^= u64::from(flip);
+        Ok(out)
+    }
+
+    /// First differing coefficient, excluding the constant in column zero.
+    fn mismatch(&self, a: usize, b: usize) -> Option<BitAtom> {
+        for i in 0..self.stride {
+            let mut delta = self.words[a + i] ^ self.words[b + i];
+            if i == 0 {
+                delta &= !1;
+            }
+            if delta != 0 {
+                let col = i * 64 + delta.trailing_zeros() as usize;
+                return Some(self.columns[col - 1]);
+            }
+        }
+        None
+    }
+
+    fn evaluate(&mut self, terms: &Terms, plan: &mut Plan, meter: &Meter) -> Result<(), Decline> {
+        for &key in &plan.order {
+            charge(meter, 1 + self.stride)?;
+            let slot = match operation(terms, key, meter)? {
+                BitOp::Constant(value) => self.single(value.then_some(0))?,
+                BitOp::Atom => self.atom(terms, key)?,
+                BitOp::Unary(x, flip) => {
+                    let x = self.take(&mut plan.nodes, x);
+                    self.unary(x, flip)?
+                }
+                BitOp::Xor(a, b, flip) => {
+                    let a = self.take(&mut plan.nodes, a);
+                    let b = self.take(&mut plan.nodes, b);
+                    self.xor(a, b, flip)?
+                }
+                BitOp::Ite { cond, then_key, else_key } => {
+                    charge(meter, self.stride)?;
+                    let c = self.take(&mut plan.nodes, Key(cond, 0));
+                    let t = self.take(&mut plan.nodes, then_key);
+                    let e = self.take(&mut plan.nodes, else_key);
+                    // e XOR (cond AND (t XOR e)). A nonconstant difference
+                    // is not linearized, even if cond is itself affine.
+                    if self.mismatch(t, e).is_some() {
+                        self.atom(terms, key)?
+                    } else if self.words[t] == self.words[e] {
+                        self.unary(e, false)?
+                    } else {
+                        self.xor(e, c, false)?
+                    }
+                }
+            };
+            plan.nodes.get_mut(&key).expect("scheduled result").slot = slot as u32;
+        }
+        Ok(())
+    }
+}
+
+fn compare(
+    terms: &Terms,
+    pair: (Term, Term),
+    limits: Gf2PackedOptions,
+    meter: &Meter,
+    oversized: &mut FxMap<Term, ()>,
+    hint: &mut Option<Hint>,
+) -> Result<ExactEq, Decline> {
+    let (a, b) = pair;
+    let width = terms.width(a);
+    let mut plan = Plan::default();
+    // Plan a compound operand before a leaf. Only a failure on this side
+    // alone implies the same cap for every pair containing it. In particular
+    // a joint atom overflow must never poison a later smaller comparison.
+    let (first, second) = if terms.args(a).is_empty() { (b, a) } else { (a, b) };
+    for bit in (0..width).rev() {
+        if let Err(reason) = plan.demand(terms, Key(first, bit), limits, meter) {
+            if matches!(reason, Decline::AtomCap | Decline::NodeCap)
+                && oversized.len() < crate::obligation::DEFAULT_MAX_EQ_CALLS
+            {
+                oversized.insert(first, ());
+            }
+            return Err(reason);
+        }
+    }
+    for bit in (0..width).rev() {
+        plan.demand(terms, Key(second, bit), limits, meter)?;
+    }
+    let mut rows = Rows::new(&plan, limits);
+    rows.evaluate(terms, &mut plan, meter)?;
+    let mut different = false;
+    for bit in (0..width).rev() {
+        charge(meter, rows.stride)?;
+        let left = plan.nodes[&Key(a, bit)].slot as usize;
+        let right = plan.nodes[&Key(b, bit)].slot as usize;
+        let flip = (rows.words[left] ^ rows.words[right]) & 1 != 0;
+        if let Some(atom) = rows.mismatch(left, right) {
+            if rows.opaque {
+                return Err(Decline::NonAffine);
+            }
+            // The all-zero input witnesses a constant flip; otherwise toggle
+            // one differing column. Neither case proves universal inequality.
+            hint.get_or_insert(Hint { pair, one: (!flip).then_some(atom) });
+            return Err(Decline::NotEqual);
+        }
+        different |= flip;
+    }
+    Ok(if different { ExactEq::Different } else { ExactEq::Equal })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn cancellation_between_planning_and_evaluation_stops_before_row_allocation() {
+        let mut terms = Terms::new();
+        let x = terms.declare_bv("x", 1);
+        let y = terms.declare_bv("y", 1);
+        let xor = terms.bvxor(x, y);
+        let stop = AtomicBool::new(false);
+        let meter = Meter { limit: Some(1000), stop: Some(&stop), ..Meter::default() };
+        let mut plan = Plan::default();
+        let limits = Gf2PackedOptions::default();
+        plan.demand(&terms, Key(xor, 0), limits, &meter).unwrap();
+        let before = meter.spent.get();
+        let mut rows = Rows::new(&plan, limits);
+        stop.store(true, Ordering::Relaxed);
+        assert!(rows.evaluate(&terms, &mut plan, &meter).is_err());
+        assert!(meter.cancelled.get());
+        assert_eq!(meter.spent.get(), before);
+        assert!(rows.words.is_empty());
+    }
+}

@@ -17,6 +17,7 @@
 
 use crate::affine;
 use crate::gf2;
+use crate::gf2_packed;
 use crate::term::{FxMap, Kind, Term, Terms};
 
 /// Default cap on Boolean DAG node visits (including memo hits) per check.
@@ -87,7 +88,6 @@ pub(crate) struct ObligationContext<'a> {
 }
 
 /// Aggregate work budget shared across all roots of one check's simplification pass.
-#[derive(Copy, Clone, Debug)]
 pub(crate) struct ObligationBudget {
     pub max_nodes: usize,
     pub nodes_used: usize,
@@ -96,6 +96,7 @@ pub(crate) struct ObligationBudget {
     pub max_affine_fuel: usize,
     pub affine_fuel_used: usize,
     pub gf2: gf2::Gf2WorkBudget,
+    pub packed: gf2_packed::Pass,
 }
 
 impl Default for ObligationBudget {
@@ -108,6 +109,7 @@ impl Default for ObligationBudget {
             max_affine_fuel: DEFAULT_MAX_AFFINE_FUEL,
             affine_fuel_used: 0,
             gf2: gf2::Gf2WorkBudget::new(DEFAULT_MAX_GF2_NODES),
+            packed: gf2_packed::Pass::default(),
         }
     }
 }
@@ -238,7 +240,8 @@ impl<'a> Simplifier<'a> {
 
     fn try_gf2(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
         self.telemetry.gf2_attempts += 1;
-        let result = gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut self.budget.gf2);
+        let result =
+            gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut self.budget.gf2, &mut self.budget.packed);
         if self.budget.gf2.cap_hit {
             self.telemetry.gf2_cap_exits += 1;
         }
@@ -281,7 +284,7 @@ impl<'a> Simplifier<'a> {
         // Root already paid for its initial Enter check.
         let mut root_entered = false;
         'frames: while let Some(frame) = self.stack.pop() {
-            if terms.over_limit() {
+            if terms.over_limit() || self.budget.packed.stopped() {
                 return self.fallback_root(root);
             }
             match frame {
@@ -697,7 +700,7 @@ pub(crate) fn simplify_obligations(
     let mut out = Vec::with_capacity(roots.len());
     for (i, &root) in roots.iter().enumerate() {
         let simplified = simplifier.simplify_root(terms, root);
-        if terms.over_limit() {
+        if terms.over_limit() || simplifier.budget.packed.stopped() {
             telemetry.budget_exits += 1;
             out.push(root);
             out.extend_from_slice(&roots[i + 1..]);
