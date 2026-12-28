@@ -1276,42 +1276,27 @@ fn forced_bool_counted(
                         let (a, b) = (terms.arg(term, 0), terms.arg(term, 1));
                         let sa = terms.sort(a);
                         let is_bit_sort = sa == terms.sort(b) && (sa.is_bool() || sa.is_bv());
+                        // `target` is the value we must prove. To refute an
+                        // asserted Eq we need Different; under Not we need Equal.
                         let ok = if !is_bit_sort {
                             false
-                        } else if target {
-                            match norm.prove_equal(a, b) {
-                                Ok(true) => true,
-                                Ok(false) => match norm.matches_any_anchor(pos_a, a, b) {
-                                    Ok(true) => true,
-                                    Ok(false) => match norm.matches_any_anchor(pos_b, a, b) {
-                                        Ok(v) => v,
-                                        Err(Limit) => return (false, visits),
-                                    },
-                                    Err(Limit) => return (false, visits),
-                                },
-                                Err(Limit) => packed.classify(terms, a, b) == ExactEq::Equal,
-                            }
-                        } else if sa.width() == 1 {
-                            match norm.prove_unequal(a, b) {
-                                Ok(true) => true,
-                                Ok(false) => match norm.matches_any_anchor(neg_a, a, b) {
-                                    Ok(true) => true,
-                                    Ok(false) => match norm.matches_any_anchor(neg_b, a, b) {
-                                        Ok(v) => v,
-                                        Err(Limit) => return (false, visits),
-                                    },
-                                    Err(Limit) => return (false, visits),
-                                },
-                                Err(Limit) => packed.classify(terms, a, b) == ExactEq::Different,
-                            }
                         } else {
-                            match norm.matches_any_anchor(neg_a, a, b) {
+                            let (proof, expected, first, second) = if target {
+                                (norm.prove_equal(a, b), ExactEq::Equal, pos_a, pos_b)
+                            } else {
+                                (norm.prove_unequal(a, b), ExactEq::Different, neg_a, neg_b)
+                            };
+                            match proof {
                                 Ok(true) => true,
-                                Ok(false) => match norm.matches_any_anchor(neg_b, a, b) {
-                                    Ok(v) => v,
+                                Ok(false) => match norm.matches_any_anchor(first, a, b) {
+                                    Ok(true) => true,
+                                    Ok(false) => match norm.matches_any_anchor(second, a, b) {
+                                        Ok(v) => v,
+                                        Err(Limit) => return (false, visits),
+                                    },
                                     Err(Limit) => return (false, visits),
                                 },
-                                Err(Limit) => return (false, visits),
+                                Err(Limit) => packed.classify(terms, a, b) == expected,
                             }
                         };
                         memo.insert((term, target), ok);

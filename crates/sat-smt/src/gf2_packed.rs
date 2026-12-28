@@ -53,10 +53,14 @@ pub enum Gf2PackedDecline {
 
 use Gf2PackedDecline as Decline;
 
-/// Only for a possible counterexample. No assertion, anchor or term rewrite
-/// follows from this hint. The solver must validate the entire original query.
+/// Context-free comparison data. A differing column and constant are
+/// evidence for a possible counterexample, not a proof of disequality.
+struct Comparison {
+    answer: ExactEq,
+    mismatch: Option<(BitAtom, bool)>,
+}
+
 struct Hint {
-    pair: (Term, Term),
     one: Option<BitAtom>,
 }
 
@@ -67,11 +71,11 @@ pub(crate) struct Pass {
     options: Gf2PackedOptions,
     ticks: Option<u64>,
     stop: Option<Arc<AtomicBool>>,
-    memo: FxMap<(Term, Term), ExactEq>,
+    memo: FxMap<(Term, Term), Comparison>,
     /// An operand can be too large by itself. After definition substitution
     /// thousands of distinct pairs may still share this one failed cone.
     oversized: FxMap<Term, ()>,
-    hint: Option<Hint>,
+    has_mismatch: bool,
     pub attempts: u64,
     pub proofs: u64,
     pub work: u64,
@@ -94,8 +98,8 @@ impl Pass {
             return ExactEq::Unknown;
         }
         let pair = (a.min(b), a.max(b));
-        if let Some(&answer) = self.memo.get(&pair) {
-            return answer;
+        if let Some(cached) = self.memo.get(&pair) {
+            return cached.answer;
         }
         if self.oversized.contains_key(&a) || self.oversized.contains_key(&b) {
             return ExactEq::Unknown;
@@ -104,7 +108,8 @@ impl Pass {
         let ticks = self.ticks.unwrap_or(u64::MAX).saturating_sub(self.work);
         let local = self.options.max_work.saturating_sub(self.work);
         let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
-        let result = compare(terms, pair, self.options, &meter, &mut self.oversized, &mut self.hint);
+        let mut mismatch = None;
+        let result = compare(terms, pair, self.options, &meter, &mut self.oversized, &mut mismatch);
         self.work += meter.spent.get();
         let answer = match result {
             Ok(eq) => {
@@ -117,19 +122,48 @@ impl Pass {
             }
         };
         if self.memo.len() < crate::obligation::DEFAULT_MAX_EQ_CALLS {
-            self.memo.insert(pair, answer);
+            self.has_mismatch |= mismatch.is_some();
+            self.memo.insert(pair, Comparison { answer, mismatch });
         }
         answer
+    }
+
+    /// Select a hint only here, from an original asserted Not(Eq). A positive
+    /// family-base comparison or a nested equality must not claim the slot.
+    fn original_hint(&self, terms: &Terms, original: &[Term], meter: &Meter) -> Option<Hint> {
+        for &r in original {
+            if !meter.charge(1) {
+                return None;
+            }
+            if terms.kind(r) != Kind::Not {
+                continue;
+            }
+            let eq = terms.arg(r, 0);
+            if terms.kind(eq) == Kind::Eq {
+                let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
+                if let Some(cached) = self.memo.get(&(a.min(b), a.max(b)))
+                    && let Some((atom, flip)) = cached.mismatch
+                {
+                    // Zero witnesses a constant flip; otherwise toggle one differing column.
+                    return Some(Hint { one: (!flip).then_some(atom) });
+                }
+            }
+        }
+        None
     }
 
     /// A family may have spent additional solver ticks building its base since
     /// classification. The caller supplies the remaining allowance, not the
     /// original check limit.
     pub(crate) fn candidate(&mut self, terms: &Terms, original: &[Term], ticks: u64) -> Option<Model> {
-        let hint = self.hint.as_ref()?;
+        if !self.has_mismatch {
+            return None;
+        }
         let local = self.options.max_work.saturating_sub(self.work);
         let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
-        let model = hint.validate(terms, original, |n| meter.charge(n));
+        let model = self
+            .original_hint(terms, original, &meter)
+            .and_then(|hint| hint.validate(terms, original, |n| meter.charge(n)));
         self.work += meter.spent.get();
         if let Some(reason) = meter_stop(&meter, ticks, local) {
             self.last_decline = Some(reason);
@@ -155,23 +189,6 @@ impl Hint {
     /// projected variables. Check *all* original roots with the reference
     /// evaluator, without any recovery or assumptions about other predicates.
     fn validate(&self, terms: &Terms, original: &[Term], mut charge: impl FnMut(usize) -> bool) -> Option<Model> {
-        let mut roots = original.iter();
-        loop {
-            let &r = roots.next()?;
-            if !charge(1) {
-                return None;
-            }
-            if terms.kind(r) != Kind::Not {
-                continue;
-            }
-            let eq = terms.arg(r, 0);
-            if terms.kind(eq) == Kind::Eq {
-                let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
-                if (a.min(b), a.max(b)) == self.pair {
-                    break;
-                }
-            }
-        }
         let mut model = Model::default();
         if let Some(BitAtom { term, bit }) = self.one {
             terms.var_name(term)?;
@@ -197,6 +214,13 @@ impl Hint {
             let cost = match terms.kind(t) {
                 Kind::BvMul => words.saturating_mul(words),
                 Kind::BvUdiv | Kind::BvUrem | Kind::BvSdiv | Kind::BvSrem | Kind::BvSmod => width.saturating_mul(words),
+                Kind::BvRol | Kind::BvRor => {
+                    // Unlike shifts, rotations reduce an independently sized
+                    // amount modulo the data width. A wide amount may need
+                    // one restoring-division step per bit, over its own limbs.
+                    let amount = terms.width(terms.arg(t, 1)) as usize;
+                    if amount > 64 { words.saturating_add(amount.saturating_mul(amount.div_ceil(64))) } else { words }
+                }
                 _ => words,
             };
             charge(cost.saturating_add(1)) && !terms.sort(t).is_array() && !matches!(terms.kind(t), Kind::Fp(_))
@@ -456,7 +480,7 @@ fn compare(
     limits: Gf2PackedOptions,
     meter: &Meter,
     oversized: &mut FxMap<Term, ()>,
-    hint: &mut Option<Hint>,
+    mismatch: &mut Option<(BitAtom, bool)>,
 ) -> Result<ExactEq, Decline> {
     let (a, b) = pair;
     let width = terms.width(a);
@@ -480,24 +504,32 @@ fn compare(
     }
     let mut rows = Rows::new(&plan, limits);
     rows.evaluate(terms, &mut plan, meter)?;
-    let mut different = false;
+    let mut unconditional_diff = false;
+    let mut first_mismatch = None;
     for bit in (0..width).rev() {
         charge(meter, rows.stride)?;
         let left = plan.nodes[&Key(a, bit)].slot as usize;
         let right = plan.nodes[&Key(b, bit)].slot as usize;
         let flip = (rows.words[left] ^ rows.words[right]) & 1 != 0;
         if let Some(atom) = rows.mismatch(left, right) {
-            if rows.opaque {
-                return Err(Decline::NonAffine);
-            }
-            // The all-zero input witnesses a constant flip; otherwise toggle
-            // one differing column. Neither case proves universal inequality.
-            hint.get_or_insert(Hint { pair, one: (!flip).then_some(atom) });
-            return Err(Decline::NotEqual);
+            first_mismatch.get_or_insert((atom, flip));
+        } else {
+            // One identically flipped bit refutes word equality even when
+            // other bits depend on unknown or nonlinear expressions.
+            unconditional_diff |= flip;
         }
-        different |= flip;
     }
-    Ok(if different { ExactEq::Different } else { ExactEq::Equal })
+    if unconditional_diff {
+        return Ok(ExactEq::Different);
+    }
+    if first_mismatch.is_none() {
+        return Ok(ExactEq::Equal);
+    }
+    if rows.opaque {
+        return Err(Decline::NonAffine);
+    }
+    *mismatch = first_mismatch;
+    Err(Decline::NotEqual)
 }
 
 #[cfg(test)]
@@ -519,6 +551,60 @@ mod tests {
     }
 
     #[test]
+    fn a_flipped_constant_bit_dominates_a_mismatching_row_in_either_order() {
+        let mut terms = Terms::new();
+        let zero = terms.bv_zero(2);
+        let one = terms.bv_u64(1, 1);
+        let x = terms.declare_bv("x", 1);
+        for diff in [terms.concat(one, x), terms.concat(x, one)] {
+            let mut pass = Pass::default();
+            assert_eq!(pass.classify(&terms, zero, diff), ExactEq::Different);
+            assert_eq!(pass.last_decline, None);
+            let mut short = Pass::new(Gf2PackedOptions::default(), Some(pass.work - 1), None);
+            assert_eq!(short.classify(&terms, zero, diff), ExactEq::Unknown);
+            assert_eq!(short.last_decline, Some(Decline::TickLimit));
+        }
+        // A flipped constant in the mismatching row itself proves nothing.
+        let not_x = terms.bvnot(x);
+        let mut pass = Pass::default();
+        assert_eq!(pass.classify(&terms, one, x), ExactEq::Unknown);
+        assert_eq!(pass.classify(&terms, one, not_x), ExactEq::Unknown);
+        assert_eq!(pass.last_decline, Some(Decline::NotEqual));
+    }
+
+    #[test]
+    fn candidate_charges_rotations_for_remainder_at_the_amount_width() {
+        let mut terms = Terms::new();
+        let data = terms.declare_bv("data", 13);
+        let zero = terms.bv_zero(13);
+        let a = terms.declare_bv("a", 1);
+        let b = terms.declare_bv("b", 1);
+        let eq = terms.eq(a, b);
+        let mutant = terms.not(eq);
+        for width in [64, 4096] {
+            let input = terms.declare_bv(&format!("amount{width}"), width);
+            // The default assignment makes the amount all ones. It cannot
+            // take the u64 remainder fast path in the wide case.
+            let amount = terms.bvnot(input);
+            for rotated in [terms.bvrol(data, amount), terms.bvror(data, amount)] {
+                let predicate = terms.eq(rotated, zero);
+                let mut pass = Pass::default();
+                assert_eq!(pass.classify(&terms, a, b), ExactEq::Unknown);
+                let before = pass.work;
+                let candidate = pass.candidate(&terms, &[mutant, predicate], 10_000);
+                if width == 64 {
+                    let model = candidate.expect("word-sized rotation");
+                    assert_eq!(model.eval_bool(&terms, predicate), Some(true));
+                } else {
+                    assert!(candidate.is_none());
+                    assert_eq!(pass.last_decline, Some(Decline::TickLimit));
+                    assert_eq!(pass.work - before, 10_000);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn candidate_polls_during_wide_original_validation_and_reports_hard_stops() {
         let mut terms = Terms::new();
         let a = terms.declare_bv("a", 1);
@@ -535,7 +621,7 @@ mod tests {
         assert_eq!(pass.last_decline, Some(Decline::NotEqual));
         let meter = Meter { limit: Some(10_000), stop: Some(&stop), ..Meter::default() };
         // Cancel only once the evaluator reaches the separate wide cone.
-        let model = pass.hint.as_ref().unwrap().validate(&terms, &original, |n| {
+        let model = pass.original_hint(&terms, &original, &meter).unwrap().validate(&terms, &original, |n| {
             if n >= 64 {
                 stop.store(true, Ordering::Relaxed);
             }

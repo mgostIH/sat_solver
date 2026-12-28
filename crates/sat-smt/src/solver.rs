@@ -183,7 +183,7 @@ pub struct Stats {
     pub rewriter_unsat: u64,
     /// Packed equality attempts, including declines.
     pub gf2_packed_attempts: u64,
-    /// Exact identities or nonzero constant differences.
+    /// Exact identities or words with at least one provably different bit.
     pub gf2_packed_proofs: u64,
     /// Packed traversal, word and speculative validation ticks, included in `linear_work`.
     pub gf2_packed_work: u64,

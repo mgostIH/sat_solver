@@ -460,6 +460,65 @@ fn shared_oversized_cones_are_rejected_once_but_joint_overflow_is_pair_local() {
 }
 
 #[test]
+fn a_flipped_bit_refutes_equality_even_with_other_symbolic_or_opaque_bits() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let x = s.declare_bv("x", 1);
+    let y = s.declare_bv("y", 1);
+    let opaque = s.bvand(x, y);
+    let one = s.bv_u64(1, 1);
+    for bit in [x, opaque] {
+        for diff in [s.concat(one, bit), s.concat(bit, one)] {
+            let other = s.bvxor(q, diff);
+            let eq = s.eq(p, other);
+            packed_unsat(&mut s, &[eq]);
+            let neq = s.not(eq);
+            checked_sat(&mut s, &[neq]);
+            assert_eq!(s.last_check_telemetry().fresh_gates, 0);
+        }
+    }
+}
+
+#[test]
+fn a_positive_family_base_cannot_steal_the_probes_counterexample_hint() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 1);
+    let base_var = s.declare_bv("base", 1);
+    let a = s.bvxor(q, base_var);
+    let base = s.eq(p, a);
+    s.assert(base);
+    let probe_var = s.declare_bv("probe", 1);
+    let b = s.bvxor(q, probe_var);
+    let eq = s.eq(p, b);
+    let mutant = s.not(eq);
+    s.begin_family();
+    checked_sat(&mut s, &[mutant]);
+    let t = s.last_check_telemetry();
+    assert!(t.gf2_packed_attempts >= 2 && t.gf2_packed_proofs == 0);
+    assert_eq!((t.fresh_gates, t.cdcl_calls), (0, 0));
+}
+
+#[test]
+fn contradiction_scan_refutes_a_capped_positive_word_equality_after_the_obligation_budget() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let mask = s.bv_u64(1, 2);
+    let flipped = s.bvxor(q, mask);
+    let eq = s.eq(p, flipped);
+    let guard = s.declare_bool("guard");
+    let mut probes = vec![guard; 4100];
+    probes.push(eq);
+    s.begin_family();
+    packed_unsat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0);
+    assert_eq!((t.gf2_attempts, t.word_program_ops), (0, 0));
+}
+
+#[test]
 fn contradiction_scan_reaches_a_disequality_beyond_the_boolean_obligation_budget() {
     let mut s = residual_solver();
     let (p, q) = parity_pair(&mut s, 1);
