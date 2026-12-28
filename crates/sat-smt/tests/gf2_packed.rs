@@ -609,19 +609,22 @@ fn a_later_disjunction_cannot_displace_an_uncached_direct_disequality() {
         let rhs = s.bvxor(q, marker);
         probes.push(s.eq(lhs, rhs));
     }
-    let [direct, nested] = [1, 2].map(|mask| {
+    let [child, direct, nested] = [3, 1, 2].map(|mask| {
         let mask = s.bv_u64(mask, 2);
         let rhs = s.bvxor(q, mask);
         s.eq(p, rhs)
     });
-    probes.push(s.not(direct));
     let off = s.declare_bool("off");
     let not_off = s.not(off);
+    // Only the middle proof corresponds to a direct original disequality.
+    let not_child = s.not(child);
+    probes.push(s.and2(not_child, not_off));
+    probes.push(s.not(direct));
     probes.push(s.or2(nested, not_off));
     s.begin_family();
     checked_sat(&mut s, &probes);
     let t = s.last_check_telemetry();
-    assert!(t.gf2_packed_proofs >= 258, "{t:?}");
+    assert!(t.gf2_packed_proofs >= 259, "{t:?}");
     assert_eq!((t.fresh_gates, t.cdcl_calls, t.word_program_ops), (0, 0, 0));
 }
 

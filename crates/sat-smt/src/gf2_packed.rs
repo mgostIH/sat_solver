@@ -196,7 +196,7 @@ impl<'q> Pass<'q> {
         let validate = |hint: &Hint| hint.validate(terms, self.original, |n| meter.charge(n));
         let mut model = self.hint.as_ref().and_then(validate);
         if model.is_none()
-            && self.hint.as_ref().is_none_or(|hint| hint.one.is_some())
+            && self.hint.as_ref().is_none_or(|hint| hint.one.is_some() && meter.spent.get() < ticks.min(local))
             && meter_stop(&meter, ticks, local).is_none()
             && let Some(default) = self.default_hint(terms, &meter)
         {
@@ -650,6 +650,33 @@ mod tests {
         let t = s.last_check_telemetry();
         assert_eq!((t.gf2_packed_work, t.gf2_packed_proofs, t.fresh_gates), (bare.work, 1, 0));
         assert_eq!(t.gf2_packed_last_decline, None);
+    }
+
+    #[test]
+    fn a_one_bit_miss_on_the_last_funded_visit_does_not_start_a_retry() {
+        let mut terms = Terms::new();
+        let x = terms.declare_bv("x", 1);
+        let zero = terms.bv_zero(1);
+        let one = terms.bv_u64(1, 1);
+        let word = terms.declare_bv("word", 2);
+        let delta = terms.concat(x, one);
+        let rhs = terms.bvxor(word, delta);
+        let fixed = terms.eq(word, rhs);
+        let low = terms.declare_bv("low", 1);
+        let symbolic = terms.concat(x, low);
+        let other = terms.bvxor(word, symbolic);
+        let eq = terms.eq(word, other);
+        let original = [terms.not(fixed), terms.not(eq), terms.eq(x, zero)];
+        let mut pass = Pass::new(Gf2PackedOptions::default(), None, None, &original);
+        assert_eq!(pass.classify(&terms, word, rhs), ExactEq::Different);
+        assert_eq!(pass.classify(&terms, word, other), ExactEq::Unknown);
+        let meter = Meter { limit: Some(1000), ..Meter::default() };
+        let hint = pass.hint.as_ref().unwrap();
+        assert!(hint.validate(&terms, &original, |n| meter.charge(n)).is_none());
+        let before = pass.work;
+        assert!(pass.candidate(&terms, meter.spent.get()).is_none());
+        assert_eq!(pass.work - before, meter.spent.get());
+        assert_eq!(pass.last_decline, Some(Decline::NotEqual));
     }
 
     #[test]

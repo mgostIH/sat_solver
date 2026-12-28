@@ -985,7 +985,7 @@ impl Anchors {
         // One triggering equality per distinct conjunct (at most MAX_CONJUNCTS).
         // Replaying the root will also reach children short-circuited here.
         let mut deferred = vec![None; conjuncts.len()];
-        for (i, &root) in conjuncts.iter().enumerate() {
+        for (i, &(root, direct)) in conjuncts.iter().enumerate() {
             if forced_bool(
                 &mut norm,
                 root,
@@ -999,7 +999,9 @@ impl Anchors {
             ) {
                 return true;
             }
-            packed.note_disequality(terms, root);
+            if direct {
+                packed.note_disequality(terms, root);
+            }
             if packed.stopped() {
                 return false;
             }
@@ -1011,12 +1013,12 @@ impl Anchors {
         let mut local = Self::default();
         let mut local_atoms = 0usize;
         let need_positive = cache.is_some()
-            || conjuncts.iter().any(|&r| matches!(terms.kind(r), Kind::Not | Kind::Or | Kind::Ite | Kind::Xor));
+            || conjuncts.iter().any(|&(r, _)| matches!(terms.kind(r), Kind::Not | Kind::Or | Kind::Ite | Kind::Xor));
 
         // Only direct, anchor-width positive equalities strictly before this
         // index have completed the sparse pass. Both budget exits exclude i.
         let mut checked_until = conjuncts.len();
-        for (i, &root) in conjuncts.iter().enumerate() {
+        for (i, &(root, _)) in conjuncts.iter().enumerate() {
             if terms.kind(root) != Kind::Eq {
                 continue;
             }
@@ -1053,7 +1055,7 @@ impl Anchors {
             }
         }
 
-        for &root in &conjuncts {
+        for &(root, _) in &conjuncts {
             if terms.kind(root) != Kind::Not {
                 continue;
             }
@@ -1095,7 +1097,7 @@ impl Anchors {
 
         // Handle compound mismatch roots that reference local positive anchors.
         if !local.positive.is_empty() {
-            for (i, &root) in conjuncts.iter().enumerate() {
+            for (i, &(root, _)) in conjuncts.iter().enumerate() {
                 if matches!(terms.kind(root), Kind::Or | Kind::Not | Kind::Ite | Kind::Xor)
                     && forced_bool(
                         &mut anorm,
@@ -1124,7 +1126,7 @@ impl Anchors {
         let mut checked = FxMap::default();
         for (i, trigger) in deferred.into_iter().enumerate() {
             let Some(eq) = trigger else { continue };
-            let root = conjuncts[i];
+            let (root, _) = conjuncts[i];
             if root == eq && i < checked_until && terms.width(terms.arg(eq, 0)) <= MAX_ANCHOR_WIDTH {
                 continue;
             }
@@ -1155,7 +1157,8 @@ impl Anchors {
 
 /// Splits top-level `Kind::And` conjuncts lazily and iteratively with deduplication
 /// and hard caps on both collected conjuncts and total traversal visits.
-fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<Term> {
+/// The flag distinguishes a direct root from an And child for witness pinning.
+fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<(Term, bool)> {
     let mut out = Vec::new();
     let mut seen: FxMap<Term, ()> = FxMap::default();
     let mut stack = Vec::new();
@@ -1177,14 +1180,12 @@ fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<Term> {
             if terms.kind(t) == Kind::And {
                 let args = terms.args(t);
                 let room = MAX_CONJUNCT_VISITS.saturating_sub(visits).saturating_sub(stack.len());
-                if args.len() > room || stack.len() + args.len() > MAX_CONJUNCTS {
-                    out.push(t);
-                } else {
+                if args.len() <= room && stack.len() + args.len() <= MAX_CONJUNCTS {
                     stack.extend(args.iter().rev().copied());
+                    continue;
                 }
-            } else {
-                out.push(t);
             }
+            out.push((t, t == root));
         }
     }
     debug_assert!(out.len() <= MAX_CONJUNCTS);
