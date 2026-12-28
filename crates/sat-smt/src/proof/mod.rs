@@ -33,7 +33,8 @@ impl Solver {
         requested_outputs: &[Term],
         profile: ProofProfile,
     ) -> Result<ProofQuery, ProofError> {
-        Ok(CapturedQuery::capture(self, assumptions, requested_outputs, profile, &mut QueryWork::default())?.query)
+        CapturedQuery::capture(self, assumptions, requested_outputs, profile, &mut QueryWork::default())
+            .map(CapturedQuery::into_query)
     }
 
     /// Run the ordinary solver exactly once. Evidence production is separate:
@@ -72,9 +73,10 @@ fn record(
 ) -> Result<EvidenceResult, ProofError> {
     let stop = flag.map(Arc::as_ref);
     poll(stop)?;
-    let id = sink.begin_query(&captured.query)?;
+    let query = captured.query();
+    let id = sink.begin_query(query)?;
     let mut stage = || {
-        for (i, expression) in captured.query.expressions().iter().enumerate() {
+        for (i, expression) in query.expressions().iter().enumerate() {
             poll(stop)?;
             let event = ExpressionEvent { query: id, id: OriginExprId(i as u32), expression };
             if sink.expression(event)? != event.id {

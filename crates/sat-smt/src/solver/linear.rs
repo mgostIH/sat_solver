@@ -61,7 +61,7 @@ impl Solver {
         if matches!(scope, Scope::Probe(Some(_))) {
             self.stats.linear_basis_reuses += 1;
         }
-        let remaining = self.work.remaining_ticks().unwrap_or(u64::MAX);
+        let remaining = self.work.remaining_ticks();
         let meter = Meter { limit: Some(remaining), stop: self.terminate.as_deref(), ..Meter::default() };
         // Partial-domain narrowing replaces a word by a concat of constants
         // and slices, hiding ring equations such as 2*x=2 with x's MSB set.

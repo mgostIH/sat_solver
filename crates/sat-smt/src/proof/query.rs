@@ -53,12 +53,12 @@ pub struct ProofQuery {
     profile: ProofProfile,
     /// The DAG is visited in assertion, assumption, then output order. Only
     /// this prefix participates in solving; outputs are not constraints.
-    pub(super) constraint_nodes: usize,
+    constraint_nodes: usize,
 }
 
 /// Live handles belong to this proof attempt, never to the recorded identity.
 pub(super) struct CapturedQuery {
-    pub(super) query: ProofQuery,
+    query: ProofQuery,
     arena_id: u64,
     origins: FxMap<Term, OriginExprId>,
 }
@@ -68,7 +68,7 @@ pub(super) struct EligibleSubject<'a>(&'a CapturedQuery);
 
 impl EligibleSubject<'_> {
     pub(super) fn query(&self) -> &ProofQuery {
-        &self.0.query
+        self.0.query()
     }
 }
 
@@ -116,6 +116,14 @@ impl CapturedQuery {
         Ok(captured)
     }
 
+    pub(super) fn query(&self) -> &ProofQuery {
+        &self.query
+    }
+
+    pub(super) fn into_query(self) -> ProofQuery {
+        self.query
+    }
+
     /// Only nodes reachable from constraints in the captured arena have a
     /// source ID usable by a producer. Output-only and newly built nodes do not.
     pub(super) fn constraint_id(&self, terms: &Terms, term: Term) -> Option<OriginExprId> {
@@ -152,6 +160,10 @@ impl ProofQuery {
 
     pub fn expressions(&self) -> &[OriginExpr] {
         &self.identity.input.expressions
+    }
+
+    pub(super) fn constraint_expressions(&self) -> &[OriginExpr] {
+        &self.expressions()[..self.constraint_nodes]
     }
 
     /// Assertion offsets at each still-active push (outermost first).

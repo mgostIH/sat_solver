@@ -95,6 +95,23 @@ fn runtime_limits_change_rewrites_and_proof_capture_before_the_next_check() {
 }
 
 #[test]
+fn runtime_limits_apply_when_config_update_unwinds() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut s = Solver::new();
+    s.declare_bool("x");
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        s.update_config(|config| {
+            config.term_limit = 0;
+            panic!("interrupted update");
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(s.config().term_limit, 0);
+    assert!(s.over_limit());
+}
+
+#[test]
 fn no_answer_stands_past_the_term_limit() {
     // Over the limit before the check: even a rewriter contradiction is no answer,
     // in the incremental engine or as a certified CNF.

@@ -19,8 +19,7 @@ pub(super) struct BooleanSubject<'a>(EligibleSubject<'a>);
 
 impl<'a> BooleanSubject<'a> {
     pub(super) fn new(subject: EligibleSubject<'a>) -> Result<Self, Unsupported> {
-        let query = subject.query();
-        for expr in &query.expressions()[..query.constraint_nodes] {
+        for expr in subject.query().constraint_expressions() {
             if !expr.sort.is_bool() {
                 return Err(Unsupported::NonBoolean);
             }
@@ -110,15 +109,16 @@ fn lit(id: OriginExprId) -> Lit {
 
 fn encode(subject: &BooleanSubject<'_>, stop: Option<&AtomicBool>, work: &mut QueryWork) -> Result<Cnf, ProofError> {
     let query = subject.0.query();
-    if query.constraint_nodes > Var::MAX_INDEX as usize + 1 {
+    let constraints = query.constraint_expressions();
+    if constraints.len() > Var::MAX_INDEX as usize + 1 {
         return Err(ProofError::BudgetExceeded(ProofLimit::OriginNodes));
     }
     let mut enc = Encoding {
-        cnf: Cnf::with_vars(query.constraint_nodes as u32),
+        cnf: Cnf::with_vars(constraints.len() as u32),
         used: &mut work.evidence_bytes,
         limit: query.profile().max_evidence_bytes,
     };
-    for (i, expr) in query.expressions()[..query.constraint_nodes].iter().enumerate() {
+    for (i, expr) in constraints.iter().enumerate() {
         poll(stop)?;
         match expr.op {
             OriginOp::Variable(_) => {}
@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(x.index(), y.index());
         assert_eq!(captured.constraint_id(&other, y), None);
         assert_eq!(captured.constraint_id(&s, fx), None);
-        assert_eq!(captured.constraint_id(&s, x), Some(captured.query.assumptions()[0]));
+        assert_eq!(captured.constraint_id(&s, x), Some(captured.query().assumptions()[0]));
         let subject = captured.eligible().and_then(BooleanSubject::new).unwrap();
         let cnf = encode(&subject, None, &mut QueryWork::default()).unwrap();
         assert_eq!(cnf.num_vars(), 1);

@@ -306,8 +306,13 @@ impl CheckWork {
         self.gf2_packed_work + self.other_linear_work
     }
 
-    fn remaining_ticks(&self) -> Option<u64> {
-        self.tick_limit.map(|limit| limit - self.total_linear())
+    /// Even without a tick limit, all linear meters share one representable total.
+    fn remaining_ticks(&self) -> u64 {
+        self.tick_limit.unwrap_or(u64::MAX).saturating_sub(self.total_linear())
+    }
+
+    fn cdcl_budget(&self) -> Option<u64> {
+        self.tick_limit.map(|_| self.remaining_ticks())
     }
 
     /// Base, probe and validation may all share one pass. Drain each delta
@@ -509,11 +514,18 @@ impl Solver {
         &self.config
     }
 
-    /// Change solver options and apply builder limits before the next construction.
+    /// Apply builder limits on return or unwind, including partial changes made by `f`.
     pub fn update_config<R>(&mut self, f: impl FnOnce(&mut Config) -> R) -> R {
-        let result = f(&mut self.config);
-        self.terms.set_limit(self.config.builder_term_limit());
-        result
+        struct SyncLimits<'a>(&'a mut Solver);
+
+        impl Drop for SyncLimits<'_> {
+            fn drop(&mut self) {
+                self.0.terms.set_limit(self.0.config.builder_term_limit());
+            }
+        }
+
+        let guard = SyncLimits(self);
+        f(&mut guard.0.config)
     }
 
     /// Set the lifetime term allowance immediately. `None` means unlimited.
@@ -852,7 +864,7 @@ impl Solver {
         ObligationBudget {
             packed: gf2_packed::Pass::new(
                 self.config.gf2_packed,
-                self.work.remaining_ticks(),
+                Some(self.work.remaining_ticks()),
                 self.terminate.clone(),
                 original,
             ),
@@ -1134,7 +1146,7 @@ impl Solver {
     }
 
     fn packed_candidate(&mut self, pass: &mut gf2_packed::Pass) -> Option<SolveResult> {
-        let validated = pass.candidate(&self.terms, self.work.remaining_ticks().unwrap_or(u64::MAX));
+        let validated = pass.candidate(&self.terms, self.work.remaining_ticks());
         match self.work.account_packed(pass, validated) {
             Ok(model) => model.map(SolveResult::Sat),
             Err(stop) => Some(stop),
@@ -1725,7 +1737,7 @@ impl Solver {
     }
 
     fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
-        let budget = self.work.remaining_ticks();
+        let budget = self.work.cdcl_budget();
         let max_refinements = self.config.max_refinements;
         // The distinguished true literal costs CDCL work on the first check.
         let start_ticks = self.stats.cdcl_ticks;
@@ -2929,6 +2941,16 @@ fn build_model<S: Sink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlimited_linear_work_shares_headroom_without_capping_cdcl() {
+        let mut work = CheckWork { gf2_packed_work: u64::MAX - 7, other_linear_work: 4, ..CheckWork::default() };
+        assert_eq!(work.remaining_ticks(), 3);
+        assert_eq!(work.cdcl_budget(), None);
+        work.other_linear_work += 3;
+        assert_eq!(work.remaining_ticks(), 0);
+        assert_eq!(work.cdcl_budget(), None);
+    }
 
     #[test]
     fn eager_encoding_keeps_the_fork_only_for_new_handles() {
