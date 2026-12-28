@@ -700,9 +700,6 @@ pub(crate) fn simplify_obligations(
     let mut out = Vec::with_capacity(roots.len());
     for (i, &root) in roots.iter().enumerate() {
         let simplified = simplifier.simplify_root(terms, root);
-        if simplified == SimplifiedObligation::True {
-            simplifier.budget.packed.consider_default(terms, root);
-        }
         if terms.over_limit() || simplifier.budget.packed.stopped() {
             telemetry.budget_exits += 1;
             out.push(root);

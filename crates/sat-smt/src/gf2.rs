@@ -999,7 +999,6 @@ impl Anchors {
             ) {
                 return true;
             }
-            packed.consider_default(terms, root);
             if packed.stopped() {
                 return false;
             }
@@ -1252,8 +1251,10 @@ impl Wide<'_> {
                 }
                 let terms = norm.terms;
                 let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
-                let different =
-                    matches!(norm.prove_unequal(a, b), Ok(true)) || packed.classify(terms, a, b) == ExactEq::Different;
+                let different = match norm.prove_unequal(a, b) {
+                    Ok(proved) => proved,
+                    Err(Limit) => packed.classify(terms, a, b) == ExactEq::Different,
+                };
                 checked.insert(eq, different);
                 different
             }

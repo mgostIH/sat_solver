@@ -569,6 +569,44 @@ fn a_forced_disequality_uses_a_metered_default_model_after_the_obligation_budget
 }
 
 #[test]
+fn default_hint_finds_an_original_disequality_beyond_both_boolean_scans() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let mask = s.bv_u64(1, 2);
+    let rhs = s.bvxor(q, mask);
+    let eq = s.eq(p, rhs);
+    let off = s.declare_bool("off");
+    let base = s.implies(off, eq);
+    s.assert(base);
+    let mut probes = vec![s.not(off); 16_384];
+    probes.push(s.not(eq));
+    s.begin_family();
+    checked_sat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0);
+    assert_eq!((t.gf2_packed_proofs, t.fresh_gates, t.cdcl_calls, t.word_program_ops), (1, 0, 0, 0));
+}
+
+#[test]
+fn a_complete_sparse_miss_leaves_zero_tick_exhaustive_search_available() {
+    let mut s = residual_solver();
+    s.set_tick_limit(Some(0));
+    s.set_exhaustive_limit(32);
+    let x = s.declare_bv("x", 2);
+    let y = s.declare_bv("y", 2);
+    let off = s.declare_bool("off");
+    let eq = s.eq(x, y);
+    let mut probes = vec![s.not(off); 4100];
+    probes.push(s.or2(eq, off));
+    s.begin_family();
+    checked_sat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0 && t.exhaustive_points > 0);
+    assert_eq!((t.gf2_packed_attempts, t.linear_work, t.cdcl_calls), (0, 0, 0));
+}
+
+#[test]
 fn a_wide_positive_cannot_exhaust_the_sparse_disequality_scan() {
     let mut s = residual_solver();
     s.config_mut().gate_limit = 0;

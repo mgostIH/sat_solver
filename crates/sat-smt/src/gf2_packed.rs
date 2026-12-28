@@ -159,47 +159,43 @@ impl<'q> Pass<'q> {
         answer
     }
 
-    /// Only a negated equality can use the default witness of Different.
-    /// Never spend a tick on eligibility after proving a positive Eq false.
-    pub(crate) fn consider_default(&mut self, terms: &Terms, root: Term) {
-        if self.hint.is_some() || self.last_difference.is_none() || self.stopped() || terms.kind(root) != Kind::Not {
-            return;
-        }
-        let eq = terms.arg(root, 0);
-        if terms.kind(eq) != Kind::Eq {
-            return;
-        }
-        let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
-        let pair = (a.min(b), a.max(b));
-        if self.last_difference != Some(pair) && self.memo.get(&pair) != Some(&ExactEq::Different) {
-            return;
-        }
-        let ticks = self.ticks.unwrap_or(u64::MAX).saturating_sub(self.work);
-        let local = self.options.max_work.saturating_sub(self.work);
-        let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
-        for &r in self.original {
+    /// Search the full original query only on the candidate path. A matching
+    /// disequality may be beyond both bounded Boolean scans.
+    fn default_hint(&self, terms: &Terms, meter: &Meter) -> Option<Hint> {
+        let last = self.last_difference?;
+        for &root in self.original {
             if !meter.charge(1) {
-                break;
+                return None;
             }
-            if r == root {
-                self.hint = Some(Hint { one: None });
-                break;
+            if terms.kind(root) != Kind::Not {
+                continue;
+            }
+            let eq = terms.arg(root, 0);
+            if terms.kind(eq) != Kind::Eq {
+                continue;
+            }
+            let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
+            let pair = (a.min(b), a.max(b));
+            if pair == last || self.memo.get(&pair) == Some(&ExactEq::Different) {
+                return Some(Hint { one: None });
             }
         }
-        self.work += meter.spent.get();
-        if let Some(reason) = meter_stop(&meter, ticks, local) {
-            self.last_decline = Some(reason);
-        }
+        None
     }
 
     /// A family may have spent additional solver ticks building its base since
     /// classification. The caller supplies the remaining allowance, not the
     /// original check limit.
     pub(crate) fn candidate(&mut self, terms: &Terms, ticks: u64) -> Option<Model> {
-        let hint = self.hint.as_ref()?;
+        if self.hint.is_none() && self.last_difference.is_none() {
+            return None;
+        }
         let local = self.options.max_work.saturating_sub(self.work);
         let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
-        let model = hint.validate(terms, self.original, |n| meter.charge(n));
+        if self.hint.is_none() {
+            self.hint = self.default_hint(terms, &meter);
+        }
+        let model = self.hint.as_ref().and_then(|hint| hint.validate(terms, self.original, |n| meter.charge(n)));
         self.work += meter.spent.get();
         if let Some(reason) = meter_stop(&meter, ticks, local) {
             self.last_decline = Some(reason);
