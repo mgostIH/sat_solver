@@ -3,7 +3,7 @@
 //! Propagation moves watches and changes clause literal order. Run on private
 //! copies of those structures so even a failed attempt cannot perturb search.
 
-use super::{ClauseRef, Solver};
+use super::{ClauseRef, LoadStop, Solver};
 use sat_types::Var;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,11 +11,17 @@ use std::time::Instant;
 
 const LUCKY_WORK_LIMIT: u64 = 20_000_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PropagationStop {
+    TickLimit,
+    Interrupted,
+}
+
 /// Budget for propagation on disposable state: lucky restores its snapshot;
 /// a failed bounded load discards its fresh solver.
 pub(super) struct LuckyBudget {
-    pub(super) remaining: u64,
-    pub(super) exhausted: bool,
+    limit: u64,
+    remaining: u64,
     next_poll: u64,
     deadline: Option<Instant>,
     terminate: Option<Arc<AtomicBool>>,
@@ -23,14 +29,10 @@ pub(super) struct LuckyBudget {
 }
 
 impl LuckyBudget {
-    pub(super) fn unlimited() -> Self {
-        Self { remaining: u64::MAX, exhausted: false, next_poll: 0, deadline: None, terminate: None, callback: None }
-    }
-
     pub(super) fn new(solver: &Solver, limit: u64) -> Self {
         Self {
+            limit,
             remaining: limit,
-            exhausted: false,
             next_poll: limit,
             deadline: solver.deadline,
             terminate: solver.terminate.clone(),
@@ -38,23 +40,47 @@ impl LuckyBudget {
         }
     }
 
-    pub(super) fn alive(&self) -> bool {
+    fn alive(&self) -> bool {
         !self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             && !self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
             && !self.callback.as_ref().is_some_and(|callback| callback())
     }
 
-    pub(super) fn spend(&mut self, amount: u64) -> bool {
-        if amount > self.remaining {
-            self.exhausted = true;
-            return false;
+    pub(super) fn spent(&self) -> u64 {
+        self.limit - self.remaining
+    }
+
+    pub(super) fn load_stop(&self, stop: PropagationStop) -> LoadStop {
+        // Watch costs may still be local to the interrupted loop.
+        match stop {
+            PropagationStop::TickLimit => LoadStop::TickLimit(self.spent()),
+            PropagationStop::Interrupted => LoadStop::Interrupted(self.spent()),
         }
-        self.remaining -= amount;
+    }
+
+    fn debit(&mut self, amount: u64) -> Result<(), PropagationStop> {
+        self.remaining = self.remaining.checked_sub(amount).ok_or(PropagationStop::TickLimit)?;
+        Ok(())
+    }
+
+    /// The loader polls before every clause scan and allocation.
+    pub(super) fn reserve(&mut self, amount: u64) -> Result<(), LoadStop> {
+        if !self.alive() {
+            return Err(LoadStop::Interrupted(self.spent()));
+        }
+        self.debit(amount).map_err(|stop| self.load_stop(stop))
+    }
+
+    /// Within propagation and lucky attempts, poll periodically after charging.
+    pub(super) fn spend(&mut self, amount: u64) -> Result<(), PropagationStop> {
+        self.debit(amount)?;
         if self.remaining <= self.next_poll {
             self.next_poll = self.remaining.saturating_sub(1024);
-            return self.alive();
+            if !self.alive() {
+                return Err(PropagationStop::Interrupted);
+            }
         }
-        true
+        Ok(())
     }
 }
 
@@ -72,7 +98,7 @@ impl Solver {
         let mut pure_true = true;
         let mut pure_false = true;
         for cref in self.db.refs() {
-            if !budget.spend(1) {
+            if budget.spend(1).is_err() {
                 return false;
             }
             if self.db.is_deleted(cref) {
@@ -82,7 +108,7 @@ impl Solver {
             let mut positive = false;
             let mut negative = false;
             for &lit in self.db.lits(cref) {
-                if !budget.spend(1) {
+                if budget.spend(1).is_err() {
                     return false;
                 }
                 match self.value(lit) {
@@ -111,11 +137,11 @@ impl Solver {
         let fixed_words = (self.db.arena_words() as u64)
             .saturating_add((self.level.len() as u64).saturating_mul(2))
             .saturating_add((self.watches.len() as u64).saturating_mul(6));
-        if !budget.spend(fixed_words) {
+        if budget.spend(fixed_words).is_err() {
             return false;
         }
         for watches in &self.watches {
-            if !budget.spend((watches.len() as u64).saturating_mul(2)) {
+            if budget.spend((watches.len() as u64).saturating_mul(2)).is_err() {
                 return false;
             }
         }
@@ -148,7 +174,7 @@ impl Solver {
             let mut complete = true;
             let n = self.level.len();
             for i in 0..n {
-                if !budget.spend(1) {
+                if budget.spend(1).is_err() {
                     complete = false;
                     aborted = true;
                     break;
@@ -159,13 +185,17 @@ impl Solver {
                 }
                 self.new_decision_level();
                 self.assign(Var::from_index(v as u32).lit(positive), ClauseRef::NONE);
-                if let Some(conflict) = self.propagate_inner::<true, false>(&mut budget) {
-                    complete = false;
-                    aborted = conflict.is_none();
-                    break;
+                match self.propagate_limited::<false>(&mut budget) {
+                    Ok(None) => continue,
+                    Ok(Some(_)) => complete = false,
+                    Err(_) => {
+                        complete = false;
+                        aborted = true;
+                    }
                 }
+                break;
             }
-            if complete && budget.spend((n as u64).saturating_mul(3).saturating_add(1)) && budget.alive() {
+            if complete && budget.spend((n as u64).saturating_mul(3).saturating_add(1)).is_ok() && budget.alive() {
                 self.save_model();
                 if budget.alive() {
                     success = Some(strategy);
@@ -289,8 +319,32 @@ mod tests {
         solver.new_decision_level();
         solver.assign(!x, ClauseRef::NONE);
         let mut budget = LuckyBudget::new(&solver, 5);
-        assert_eq!(solver.propagate_inner::<true, false>(&mut budget), Some(ClauseRef::NONE));
-        assert_eq!(budget.remaining, 0);
+        assert_eq!(solver.propagate_limited::<false>(&mut budget), Err(PropagationStop::TickLimit));
+        assert_eq!(budget.spent(), 5);
+    }
+
+    #[test]
+    fn limited_propagation_distinguishes_cancellation_from_a_real_conflict() {
+        let x = Var::from_index(0).positive();
+        let y = Var::from_index(1).positive();
+        for interrupted in [true, false] {
+            let mut solver = Solver::new(Config::baseline());
+            solver.add_clause(&[x, y]);
+            solver.new_decision_level();
+            solver.assign(!x, ClauseRef::NONE);
+            solver.assign(!y, ClauseRef::NONE);
+            solver.set_terminate_flag(Arc::new(AtomicBool::new(interrupted)));
+            let mut budget = LuckyBudget::new(&solver, 2);
+            let result = solver.propagate_limited::<true>(&mut budget);
+            if interrupted {
+                assert_eq!(result, Err(PropagationStop::Interrupted));
+                assert_eq!(budget.spent(), 1);
+            } else {
+                let conflict = result.unwrap().expect("falsified binary clause");
+                assert_eq!(solver.db.lits(conflict), &[x, y]);
+                assert_eq!(budget.spent(), 2);
+            }
+        }
     }
 
     #[test]

@@ -611,43 +611,25 @@ impl Solver {
     /// a successful load.
     pub fn load_cnf_bounded(mut self, cnf: &Cnf) -> Result<Self, LoadStop> {
         assert!(self.ok && self.external_vars == 0 && self.stats.solves == 0 && self.stats.work_ticks() == 0);
-        let limit = self.work_limit.unwrap_or(u64::MAX);
-        let mut budget = lucky::LuckyBudget::new(&self, limit);
-        let reserve = |budget: &mut lucky::LuckyBudget, ticks: u64| {
-            if !budget.alive() {
-                return Err(LoadStop::Interrupted(limit - budget.remaining));
-            }
-            let Some(left) = budget.remaining.checked_sub(ticks) else {
-                return Err(LoadStop::TickLimit(limit - budget.remaining));
-            };
-            budget.remaining = left;
-            Ok(())
-        };
+        let mut budget = lucky::LuckyBudget::new(&self, self.work_limit.unwrap_or(u64::MAX));
         for clause in cnf.clauses() {
-            reserve(&mut budget, insertion_ticks(clause))?;
+            budget.reserve(insertion_ticks(clause))?;
             if let Some(max) = clause.iter().map(|lit| lit.var().index() as u32 + 1).max()
                 && max > self.external_vars
             {
-                reserve(&mut budget, u64::from(max - self.external_vars))?;
+                budget.reserve(u64::from(max - self.external_vars))?;
                 self.ensure_vars(max);
             }
             if self.insert_clause(clause) {
-                let conflict = if self.config.retain_satisfied_watch {
-                    self.propagate_inner::<true, true>(&mut budget)
+                let result = if self.config.retain_satisfied_watch {
+                    self.propagate_limited::<true>(&mut budget)
                 } else {
-                    self.propagate_inner::<true, false>(&mut budget)
+                    self.propagate_limited::<false>(&mut budget)
                 };
-                if let Some(cref) = conflict {
-                    if cref.is_none() {
-                        // Watch costs may still be local to the interrupted loop.
-                        let ticks = limit - budget.remaining;
-                        return Err(if budget.exhausted {
-                            LoadStop::TickLimit(ticks)
-                        } else {
-                            LoadStop::Interrupted(ticks)
-                        });
-                    }
-                    self.mark_unsat();
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(_)) => self.mark_unsat(),
+                    Err(stop) => return Err(budget.load_stop(stop)),
                 }
             }
             if !self.ok {
@@ -656,12 +638,12 @@ impl Solver {
         }
         if self.ok {
             // The declared range may extend past every literal, even in an empty CNF.
-            reserve(&mut budget, u64::from(cnf.num_vars() - self.external_vars))?;
+            budget.reserve(u64::from(cnf.num_vars() - self.external_vars))?;
             self.ensure_vars(cnf.num_vars());
         }
         // Carry variable initialization and watch-list moves, but not the
         // insertion and propagation ticks already counted by the solver.
-        let extra = (limit - budget.remaining) - self.stats.work_ticks();
+        let extra = budget.spent() - self.stats.work_ticks();
         self.stats.work_extra += extra;
         Ok(self)
     }
@@ -1144,24 +1126,33 @@ impl Solver {
     /// position is in `2..len`. Splitting off the first two leaves the scan
     /// positions within the remaining slice.
     fn propagate(&mut self) -> Option<ClauseRef> {
-        let mut budget = lucky::LuckyBudget::unlimited();
-        if self.config.retain_satisfied_watch {
-            self.propagate_inner::<false, true>(&mut budget)
+        // The unlimited specialization has neither a budget nor an error path.
+        let unlimited = |_| Ok::<(), std::convert::Infallible>(());
+        let Ok(conflict) = if self.config.retain_satisfied_watch {
+            self.propagate_inner::<false, true, _>(unlimited)
         } else {
-            self.propagate_inner::<false, false>(&mut budget)
-        }
+            self.propagate_inner::<false, false, _>(unlimited)
+        };
+        conflict
     }
 
-    /// A limited invocation returns `Some(NONE)` on interruption and may
-    /// leave watches incomplete. Restore the snapshot or discard the solver.
-    fn propagate_inner<const LIMITED: bool, const RETAIN: bool>(
+    /// An interruption can leave watches incomplete. Restore the snapshot
+    /// or discard the solver; only `Ok(Some(_))` is a conflict.
+    fn propagate_limited<const RETAIN: bool>(
         &mut self,
         budget: &mut lucky::LuckyBudget,
-    ) -> Option<ClauseRef> {
+    ) -> Result<Option<ClauseRef>, lucky::PropagationStop> {
+        self.propagate_inner::<true, RETAIN, _>(|amount| budget.spend(amount))
+    }
+
+    fn propagate_inner<const LIMITED: bool, const RETAIN: bool, Stop>(
+        &mut self,
+        mut spend: impl FnMut(u64) -> Result<(), Stop>,
+    ) -> Result<Option<ClauseRef>, Stop> {
         let mut conflict = None;
         while self.qhead < self.trail.len() {
-            if LIMITED && !budget.spend(1) {
-                return Some(ClauseRef::NONE);
+            if LIMITED {
+                spend(1)?;
             }
             let p = self.trail[self.qhead];
             self.qhead += 1;
@@ -1172,8 +1163,8 @@ impl Solver {
             let n = ws.len();
             let (mut i, mut j) = (0, 0);
             'next_watch: while i < n {
-                if LIMITED && !budget.spend(1) {
-                    return Some(ClauseRef::NONE);
+                if LIMITED {
+                    spend(1)?;
                 }
                 let w = ws[i];
                 i += 1;
@@ -1193,8 +1184,8 @@ impl Solver {
                     self.assign(w.blocker, w.cref());
                     continue;
                 }
-                if LIMITED && !budget.spend(1) {
-                    return Some(ClauseRef::NONE);
+                if LIMITED {
+                    spend(1)?;
                 }
                 let cref = w.cref();
                 self.stats.ticks += 1;
@@ -1228,8 +1219,8 @@ impl Solver {
                 };
                 let blocked = 'scan: {
                     for (offset, slot) in after.iter_mut().enumerate() {
-                        if LIMITED && !budget.spend(1) {
-                            return Some(ClauseRef::NONE);
+                        if LIMITED {
+                            spend(1)?;
                         }
                         let candidate = *slot;
                         let value = self.vals[candidate.code()];
@@ -1245,16 +1236,16 @@ impl Solver {
                                 self.db.set_saved_position(cref, next);
                             }
                             let target = &mut self.watches[candidate.code()];
-                            if LIMITED && target.len() == target.capacity() && !budget.spend(target.len() as u64) {
-                                return Some(ClauseRef::NONE);
+                            if LIMITED && target.len() == target.capacity() {
+                                spend(target.len() as u64)?;
                             }
                             target.push(kept);
                             continue 'next_watch;
                         }
                     }
                     for (offset, slot) in before.iter_mut().enumerate() {
-                        if LIMITED && !budget.spend(1) {
-                            return Some(ClauseRef::NONE);
+                        if LIMITED {
+                            spend(1)?;
                         }
                         let candidate = *slot;
                         let value = self.vals[candidate.code()];
@@ -1268,8 +1259,8 @@ impl Solver {
                             self.stats.watch_replacement_probes += probes as u64;
                             self.db.set_saved_position(cref, offset + 3);
                             let target = &mut self.watches[candidate.code()];
-                            if LIMITED && target.len() == target.capacity() && !budget.spend(target.len() as u64) {
-                                return Some(ClauseRef::NONE);
+                            if LIMITED && target.len() == target.capacity() {
+                                spend(target.len() as u64)?;
                             }
                             target.push(kept);
                             continue 'next_watch;
@@ -1304,8 +1295,8 @@ impl Solver {
             // On interruption the limited caller has its own running count.
             self.stats.work_extra = self.stats.work_extra.saturating_add(i as u64);
             if conflict.is_some() {
-                if LIMITED && !budget.spend((n - i) as u64) {
-                    return Some(ClauseRef::NONE);
+                if LIMITED {
+                    spend((n - i) as u64)?;
                 }
                 ws.copy_within(i..n, j);
                 j += n - i;
@@ -1318,7 +1309,7 @@ impl Solver {
                 break;
             }
         }
-        conflict
+        Ok(conflict)
     }
 
     // ------------------------------------------------------------------
