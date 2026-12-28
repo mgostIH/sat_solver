@@ -350,8 +350,7 @@ fn proof_loading_stops_at_the_tick_limit_before_the_last_clause() {
         if ticks == 1 {
             assert_eq!(result.work.proof_cdcl_ticks, 0);
         } else {
-            // The final propagation may finish its unit before we poll.
-            assert!((1..=ticks + 1).contains(&result.work.proof_cdcl_ticks));
+            assert!((1..=ticks).contains(&result.work.proof_cdcl_ticks));
         }
         assert_eq!((sink.derivations, sink.aborted), (0, 1));
     }
@@ -382,6 +381,52 @@ fn mid_load_termination_flag_aborts_without_search_or_publication() {
     assert!(sink.committed.is_empty());
 }
 
+#[test]
+fn one_wide_root_unit_is_interruptible_inside_its_watch_list() {
+    const WIDTH: usize = 4096;
+    let mut s = Solver::new();
+    let inputs: Vec<_> = (0..WIDTH).map(|_| s.declare_bool("x")).collect();
+    let all = s.and(&inputs);
+    s.assert(all);
+    let impossible = s.ff();
+    let base = probe(&mut s, &[impossible], &mut Recorder::default());
+    let proof = replay(&base);
+    // WIDTH binary implications and their reverse, the false definition
+    // (including its single propagation), then the asserted AND unit.
+    let before_fanout = 5 * WIDTH as u64 + (2 * WIDTH as u64 + 3) + 4 + 3;
+    assert_eq!(proof.cnf().num_clauses(), WIDTH + 4);
+    assert!(base.work.proof_cdcl_ticks >= before_fanout + WIDTH as u64);
+
+    let limit = before_fanout + 64;
+    let profile = ProofProfile { max_proof_ticks: limit, ..ProofProfile::default() };
+    let mut sink = Recorder::default();
+    let result = s.check_sat_with_proof(&[impossible], &[], profile, Some(&mut sink));
+    assert!(matches!(result.solve, SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::ProofTicks))));
+    assert_eq!(result.work.proof_cdcl_ticks, limit);
+    assert_eq!((sink.derivations, sink.aborted), (0, 1));
+    assert!(sink.committed.is_empty());
+
+    // Set the actual termination flag on a poll within that same fanout.
+    // The following in-loop poll must see it before all WIDTH watches run.
+    let flag = Arc::new(AtomicBool::new(false));
+    s.set_terminate_flag(flag.clone());
+    let polls = AtomicUsize::new(0);
+    sink.interrupt = Some(Arc::new(move |phase| {
+        assert_eq!(phase, ProofPhase::Loading);
+        if polls.fetch_add(1, Ordering::Relaxed) == WIDTH + 4 {
+            flag.store(true, Ordering::Relaxed);
+        }
+        false
+    }));
+    let result = probe(&mut s, &[impossible], &mut sink);
+    assert!(matches!(result.solve, SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!((before_fanout + 1..before_fanout + WIDTH as u64).contains(&result.work.proof_cdcl_ticks));
+    assert_eq!((sink.derivations, sink.aborted), (0, 2));
+    assert!(sink.committed.is_empty());
+}
+
 fn needs_search() -> Solver {
     // All four assignments to x,y are forbidden. Unit propagation alone
     // cannot see the contradiction before the first CDCL decision.
@@ -402,13 +447,28 @@ fn needs_search() -> Solver {
 #[test]
 fn one_shot_interruption_inside_proof_solve_is_not_tick_exhaustion() {
     let mut s = needs_search();
-    let called = Arc::new(AtomicBool::new(false));
-    let latch = called.clone();
+    // Locate the final search poll without pinning how often preprocessing
+    // (including backward subsumption) checks for interruption.
+    let total = Arc::new(AtomicUsize::new(0));
+    let observed = total.clone();
+    let count: ProofInterrupt = Arc::new(move |phase| {
+        if phase == ProofPhase::Solving {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    });
+    let mut baseline = Recorder { interrupt: Some(count), ..Recorder::default() };
+    let completed = probe(&mut s, &[], &mut baseline);
+    replay(&completed);
+    assert!(completed.work.proof_cdcl_decisions > 0);
+
+    let stop_at = total.load(Ordering::Relaxed);
+    let polls = AtomicUsize::new(0);
     let interrupt: ProofInterrupt =
-        Arc::new(move |phase| phase == ProofPhase::Solving && !latch.swap(true, Ordering::Relaxed));
+        Arc::new(move |phase| phase == ProofPhase::Solving && polls.fetch_add(1, Ordering::Relaxed) + 1 == stop_at);
     let mut sink = Recorder { interrupt: Some(interrupt), ..Recorder::default() };
     let result = probe(&mut s, &[], &mut sink);
-    assert!(called.load(Ordering::Relaxed));
+    assert!(result.work.proof_cdcl_decisions > 0);
     assert!(matches!(result.solve, SolveResult::Unsat(_)));
     assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
     assert_eq!((sink.derivations, sink.aborted), (0, 1));
@@ -425,6 +485,7 @@ fn disabled_collection_does_no_proof_work_and_preserves_ordinary_checks() {
         require_original: true,
         max_origin_nodes: 0,
         max_origin_bytes: 0,
+        max_declaration_scans: 0,
         max_evidence_bytes: 0,
         max_proof_ticks: 0,
     };
@@ -439,6 +500,7 @@ fn disabled_collection_does_no_proof_work_and_preserves_ordinary_checks() {
         assert!(matches!(result.evidence, EvidenceResult::NotRequested));
         assert_eq!((result.work.origin_nodes, result.work.origin_bytes, result.work.evidence_bytes), (0, 0, 0));
         assert_eq!(result.work.proof_cdcl_ticks, 0);
+        assert_eq!(result.work.declaration_scans, 0);
         assert_eq!(off.last_check_telemetry(), plain.last_check_telemetry());
         assert_eq!(off.len(), plain.len());
     }
@@ -652,6 +714,7 @@ fn profile_is_not_part_of_the_mathematical_input_identity() {
         require_original: true,
         max_origin_nodes: 2,
         max_origin_bytes: 4096,
+        max_declaration_scans: 1,
         max_evidence_bytes: 0,
         max_proof_ticks: 0,
     };
@@ -662,8 +725,64 @@ fn profile_is_not_part_of_the_mathematical_input_identity() {
 }
 
 #[test]
+fn unindexed_declaration_scans_are_bounded_shared_and_query_local() {
+    let mut s = Solver::new();
+    let domain = &[Sort::Bool];
+    let x = s.declare_bool("x");
+    let f = s.declare_fun("f", domain, Sort::Bool);
+    let y = s.declare_bool("x");
+    let g = s.declare_fun("f", domain, Sort::Bool);
+    let fx = s.apply(f, &[x]);
+    let gy = s.apply(g, &[y]);
+    let no_scan = ProofProfile { max_declaration_scans: 0, ..ProofProfile::default() };
+    assert!(matches!(s.proof_query(&[y], &[], no_scan), Err(ProofError::BudgetExceeded(ProofLimit::DeclarationScans))));
+
+    // Two variable and two function slots. Visiting earlier declarations
+    // out of order must not scan the same prefix again.
+    let mut sink = Recorder::default();
+    let short = ProofProfile { max_declaration_scans: 3, ..no_scan };
+    let result = s.check_sat_with_proof(&[], &[gy, fx], short, Some(&mut sink));
+    assert!(matches!(result.solve, SolveResult::Sat(_)));
+    assert!(matches!(
+        result.evidence,
+        EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::DeclarationScans))
+    ));
+    assert_eq!(result.work.declaration_scans, 3);
+    assert!(sink.query.is_none());
+
+    let exact = ProofProfile { max_declaration_scans: 4, ..no_scan };
+    let result = s.check_sat_with_proof(&[], &[gy, fx], exact, Some(&mut sink));
+    assert!(matches!(result.evidence, EvidenceResult::ValidatedModel));
+    assert_eq!(result.work.declaration_scans, 4);
+    let snapshot = sink.query.unwrap();
+    assert!(matches!(snapshot.declarations()[0], Declaration::Variable { occurrence: 1, .. }));
+    assert!(matches!(snapshot.declarations()[1], Declaration::Function { occurrence: 1, .. }));
+    assert!(matches!(
+        s.proof_query(&[], &[gy, fx], short),
+        Err(ProofError::BudgetExceeded(ProofLimit::DeclarationScans))
+    ));
+
+    // Turning indexing on after declarations must cover the existing prefix
+    // as well as future shadowing, without changing mathematical identity.
+    s.set_proof_origin_index(true);
+    let indexed = s.proof_query(&[], &[gy, fx], no_scan).unwrap();
+    assert_eq!(indexed.identity(), snapshot.identity());
+    let z = s.declare_bool("x");
+    let h = s.declare_fun("f", domain, Sort::Bool);
+    let hz = s.apply(h, &[z]);
+    let latest = s.proof_query(&[hz], &[], no_scan).unwrap();
+    assert!(matches!(latest.declarations()[0], Declaration::Variable { occurrence: 2, .. }));
+    assert!(matches!(latest.declarations()[1], Declaration::Function { occurrence: 2, .. }));
+    s.set_proof_origin_index(false);
+    assert!(matches!(s.proof_query(&[hz], &[], exact), Err(ProofError::BudgetExceeded(ProofLimit::DeclarationScans))));
+    let scanned = s.proof_query(&[hz], &[], ProofProfile { max_declaration_scans: 6, ..exact }).unwrap();
+    assert_eq!(latest.identity(), scanned.identity());
+}
+
+#[test]
 fn small_snapshots_keep_exact_shadow_ordinals_after_dead_declarations() {
     let mut s = Solver::new();
+    s.set_proof_origin_index(true);
     let domain = &[Sort::Bool];
     for _ in 0..32_768 {
         s.declare_bool("dead");
@@ -672,7 +791,12 @@ fn small_snapshots_keep_exact_shadow_ordinals_after_dead_declarations() {
     let x = s.declare_bool("live");
     let f = s.declare_fun("live", domain, Sort::Bool);
     let fx = s.apply(f, &[x]);
-    let one = ProofProfile { max_origin_nodes: 1, max_origin_bytes: 1024, ..ProofProfile::default() };
+    let one = ProofProfile {
+        max_origin_nodes: 1,
+        max_origin_bytes: 1024,
+        max_declaration_scans: 0,
+        ..ProofProfile::default()
+    };
     let two = ProofProfile { max_origin_nodes: 2, ..one };
     let var = s.proof_query(&[x], &[], one).unwrap();
     let app = s.proof_query(&[fx], &[], two).unwrap();

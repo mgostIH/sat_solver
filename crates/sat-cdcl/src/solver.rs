@@ -74,6 +74,17 @@ impl Watch {
     }
 }
 
+/// Why a one-shot CNF load stopped, with the work charged before stopping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadStop {
+    TickLimit(u64),
+    Interrupted(u64),
+}
+
+fn insertion_ticks(lits: &[Lit]) -> u64 {
+    (lits.len() as u64).saturating_mul(2).saturating_add(1)
+}
+
 /// Outcome of one restart-bounded search episode.
 enum Episode {
     Done(Status),
@@ -593,6 +604,58 @@ impl Solver {
         self.ok
     }
 
+    /// Load a CNF into a fresh solver, enforcing its tick limit and polling
+    /// cancellation both between clauses and within root propagation. A stop
+    /// consumes the solver: an interrupted watch list cannot be resumed, and
+    /// any proof output must be discarded. A root conflict is a successful load.
+    pub fn load_cnf_bounded(mut self, cnf: &Cnf) -> Result<Self, LoadStop> {
+        assert!(self.ok && self.external_vars == 0 && self.stats.solves == 0 && self.stats.work_ticks() == 0);
+        let limit = self.work_limit.unwrap_or(u64::MAX);
+        let mut budget = lucky::LuckyBudget::new(&self, limit);
+        for clause in cnf.clauses() {
+            if !budget.alive() {
+                return Err(LoadStop::Interrupted(limit - budget.remaining));
+            }
+            let Some(left) = budget.remaining.checked_sub(insertion_ticks(clause)) else {
+                return Err(LoadStop::TickLimit(limit - budget.remaining));
+            };
+            budget.remaining = left;
+            if let Some(max) = clause.iter().map(|lit| lit.var().index() as u32 + 1).max() {
+                self.ensure_vars(max);
+            }
+            if self.insert_clause(clause) {
+                let conflict = if self.config.retain_satisfied_watch {
+                    self.propagate_inner::<true, true>(&mut budget)
+                } else {
+                    self.propagate_inner::<true, false>(&mut budget)
+                };
+                if let Some(cref) = conflict {
+                    if cref.is_none() {
+                        // Watch costs may still be local to the interrupted loop.
+                        let ticks = limit - budget.remaining;
+                        return Err(if budget.exhausted {
+                            LoadStop::TickLimit(ticks)
+                        } else {
+                            LoadStop::Interrupted(ticks)
+                        });
+                    }
+                    self.mark_unsat();
+                }
+            }
+            if !self.ok {
+                break;
+            }
+        }
+        if self.ok {
+            self.ensure_vars(cnf.num_vars());
+        }
+        // Limited propagation also charges moves of entire watch lists.
+        // Carry only that difference into the subsequent search allowance.
+        let extra = (limit - budget.remaining) - self.stats.work_ticks();
+        self.stats.work_extra += extra;
+        Ok(self)
+    }
+
     /// Adds a permanent clause. Returns `false` once the formula is known unsatisfiable.
     ///
     /// Duplicate literals are removed, tautologies ignored, and literals false
@@ -613,12 +676,20 @@ impl Solver {
     }
 
     fn add_internal_clause(&mut self, lits: &[Lit]) -> bool {
+        if self.insert_clause(lits) && self.propagate().is_some() {
+            self.mark_unsat();
+        }
+        self.ok
+    }
+
+    /// True exactly when insertion enqueued a root unit to propagate.
+    /// The caller selects the propagation policy; `ok` carries conflicts.
+    fn insert_clause(&mut self, lits: &[Lit]) -> bool {
         debug_assert_eq!(self.decision_level(), 0, "add_clause only between solves");
         if !self.ok {
             return false;
         }
-        self.stats.work_extra =
-            self.stats.work_extra.saturating_add((lits.len() as u64).saturating_mul(2).saturating_add(1));
+        self.stats.work_extra = self.stats.work_extra.saturating_add(insertion_ticks(lits));
         self.restore_literals(lits);
         if !self.ok {
             return false;
@@ -629,10 +700,10 @@ impl Solver {
         clause.dedup();
         // Sorting puts `x` and `-x` next to each other.
         if clause.windows(2).any(|w| w[0].var() == w[1].var()) {
-            return true;
+            return false;
         }
         if clause.iter().any(|&l| self.value(l) > 0) {
-            return true;
+            return false;
         }
         clause.retain(|&l| self.value(l) == 0);
         // Root shortening and representative substitution produce RUP clauses.
@@ -647,9 +718,7 @@ impl Solver {
             0 => self.mark_unsat(),
             1 => {
                 self.assign(clause[0], ClauseRef::NONE);
-                if self.propagate().is_some() {
-                    self.mark_unsat();
-                }
+                return true;
             }
             _ => {
                 let cref = self.db.alloc(&clause, false, 0);
@@ -657,7 +726,7 @@ impl Solver {
                 self.attach(cref);
             }
         }
-        self.ok
+        false
     }
 
     /// Runs enabled root preprocessing without entering search.
@@ -1073,8 +1142,8 @@ impl Solver {
         }
     }
 
-    /// A limited invocation may leave temporary watches incomplete on budget
-    /// exhaustion. It is only used by lucky, which restores its snapshot.
+    /// A limited invocation returns `Some(NONE)` on interruption and may
+    /// leave watches incomplete. Restore the snapshot or discard the solver.
     fn propagate_inner<const LIMITED: bool, const RETAIN: bool>(
         &mut self,
         budget: &mut lucky::LuckyBudget,
@@ -1222,7 +1291,7 @@ impl Solver {
                 self.assign(other, cref);
             }
             // Each visited watch costs one unit, including the conflicting watch.
-            // No work-limit checks occur inside this loop.
+            // On interruption the limited caller has its own running count.
             self.stats.work_extra = self.stats.work_extra.saturating_add(i as u64);
             if conflict.is_some() {
                 if LIMITED && !budget.spend((n - i) as u64) {

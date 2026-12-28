@@ -148,36 +148,38 @@ impl Write for Output {
 }
 
 fn load_and_solve(
-    sat: &mut sat_cdcl::Solver,
+    mut sat: sat_cdcl::Solver,
     cnf: &Cnf,
-    stop: Option<&AtomicBool>,
     interrupt: Option<ProofInterrupt>,
-    limit: u64,
+    work: &mut QueryWork,
 ) -> Result<Status, ProofError> {
-    // add_cnf does not poll either limit. Reserve the minimum insertion
-    // charge from sat-cdcl's add_internal_clause before growing the variable
-    // store. Propagation can spend more; check again between clauses.
-    for clause in cnf.clauses() {
-        poll(stop)?;
-        if interrupt.as_ref().is_some_and(|f| f(ProofPhase::Loading)) {
-            return Err(ProofError::Cancelled);
-        }
-        let remaining = limit.saturating_sub(sat.stats().work_ticks());
-        if remaining < 2 * clause.len() as u64 + 1 {
-            return Err(ProofError::BudgetExceeded(ProofLimit::ProofTicks));
-        }
-        if !sat.add_clause(clause) {
-            break;
-        }
+    if let Some(callback) = interrupt.clone() {
+        sat.set_terminate_callback(Some(Arc::new(move || callback(ProofPhase::Loading))));
     }
-    poll(stop)?;
-    if sat.stats().work_ticks() > limit {
-        return Err(ProofError::BudgetExceeded(ProofLimit::ProofTicks));
-    }
+    let mut sat = sat.load_cnf_bounded(cnf).map_err(|why| match why {
+        sat_cdcl::LoadStop::TickLimit(ticks) => {
+            work.proof_cdcl_ticks = ticks;
+            ProofError::BudgetExceeded(ProofLimit::ProofTicks)
+        }
+        sat_cdcl::LoadStop::Interrupted(ticks) => {
+            work.proof_cdcl_ticks = ticks;
+            ProofError::Cancelled
+        }
+    })?;
     if let Some(interrupt) = interrupt {
         sat.set_terminate_callback(Some(Arc::new(move || interrupt(ProofPhase::Solving))));
     }
-    Ok(sat.solve())
+    let status = sat.solve();
+    work.proof_cdcl_ticks = sat.stats().work_ticks();
+    work.proof_cdcl_decisions = sat.stats().decisions;
+    if let Err(error) = sat.finish_proof() {
+        return Err(if error.kind() == io::ErrorKind::FileTooLarge {
+            ProofError::BudgetExceeded(ProofLimit::EvidenceBytes)
+        } else {
+            error.into()
+        });
+    }
+    Ok(status)
 }
 
 pub(super) fn refute(
@@ -206,20 +208,10 @@ pub(super) fn refute(
     }
     sat.set_tick_limit(Some(profile.max_proof_ticks));
     sat.set_proof(Box::new(out), sat_cdcl::ProofFormat::UnbufferedText);
-    let status = load_and_solve(&mut sat, &cnf, stop, interrupt, profile.max_proof_ticks);
-    let finish = sat.finish_proof();
-    work.proof_cdcl_ticks = sat.stats().work_ticks();
-    drop(sat);
+    let status = load_and_solve(sat, &cnf, interrupt, work);
     let drat = Arc::into_inner(bytes).unwrap().into_inner().unwrap();
     work.evidence_bytes += drat.len();
     poll(stop)?;
-    if let Err(error) = finish {
-        return Err(if error.kind() == io::ErrorKind::FileTooLarge {
-            ProofError::BudgetExceeded(ProofLimit::EvidenceBytes)
-        } else {
-            error.into()
-        });
-    }
     let status = status?;
     if work.proof_cdcl_ticks > profile.max_proof_ticks
         || (status == Status::Unknown && work.proof_cdcl_ticks == profile.max_proof_ticks)

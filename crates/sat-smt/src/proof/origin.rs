@@ -1,6 +1,6 @@
 use super::budget::poll;
 use super::{ProofError, ProofLimit, ProofProfile, QueryWork};
-use crate::term::FxMap;
+use crate::term::{DeclarationOrdinals, FxMap};
 use crate::{BvVal, Endian, Format, FpOp, FunId, Kind, RomId, Sort, Term, Terms};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -75,8 +75,8 @@ pub struct OriginExpr {
     pub args: Box<[OriginExprId]>,
 }
 
-/// Scratch is proportional to the bounded *active* DAG, not the lifetime
-/// arena. The only history consulted is symbol freshness, never old roots.
+/// In addition to the active DAG, an unindexed snapshot may consult a
+/// separately bounded declaration prefix for freshness, never old roots.
 pub(super) struct Origins<'a> {
     terms: &'a Terms,
     profile: ProofProfile,
@@ -85,6 +85,7 @@ pub(super) struct Origins<'a> {
     seen: FxMap<Term, OriginExprId>,
     stack: Vec<(Term, usize)>,
     functions: FxMap<FunId, DeclarationId>,
+    fallback: DeclarationOrdinals,
     roms: FxMap<RomId, DeclarationId>,
     nan_encodings: FxMap<Term, Format>,
     pub declarations: Vec<Declaration>,
@@ -101,6 +102,7 @@ impl<'a> Origins<'a> {
             seen: FxMap::default(),
             stack: Vec::new(),
             functions: FxMap::default(),
+            fallback: DeclarationOrdinals::default(),
             roms: FxMap::default(),
             nan_encodings: FxMap::default(),
             declarations: Vec::new(),
@@ -174,7 +176,9 @@ impl<'a> Origins<'a> {
                     Declaration::Variable {
                         name: name.map(Into::into),
                         sort: self.terms.sort(term),
-                        occurrence: self.terms.var_ordinal(index),
+                        occurrence: self.terms.var_ordinal(index, &mut self.fallback, || {
+                            self.work.scan_declaration(self.profile, self.stop)
+                        })?,
                     }
                 };
                 let id = DeclarationId(self.declarations.len());
@@ -194,7 +198,9 @@ impl<'a> Origins<'a> {
                     name: f.name.as_str().into(),
                     domain: f.domain.as_slice().into(),
                     range: f.range,
-                    occurrence: self.terms.fun_ordinal(fun),
+                    occurrence: self
+                        .terms
+                        .fun_ordinal(fun, &mut self.fallback, || self.work.scan_declaration(self.profile, self.stop))?,
                 });
                 self.functions.insert(fun, id);
                 OriginOp::Apply(id)

@@ -12,6 +12,10 @@ pub struct ProofProfile {
     pub require_original: bool,
     pub max_origin_nodes: usize,
     pub max_origin_bytes: usize,
+    /// Unindexed snapshots charge each variable/function slot visited, up
+    /// to and including the last referenced slot of each kind, at most once.
+    /// [`crate::Terms::set_proof_origin_index`] avoids these scans.
+    pub max_declaration_scans: usize,
     /// CNF literals and clause ends plus the text DRAT stream.
     pub max_evidence_bytes: usize,
     /// Independent of the ordinary SMT check's tick allowance.
@@ -24,6 +28,7 @@ impl Default for ProofProfile {
             require_original: false,
             max_origin_nodes: 1 << 20,
             max_origin_bytes: 64 << 20,
+            max_declaration_scans: 1 << 16,
             max_evidence_bytes: 64 << 20,
             max_proof_ticks: 1 << 27,
         }
@@ -34,6 +39,7 @@ impl Default for ProofProfile {
 pub enum ProofLimit {
     OriginNodes,
     OriginBytes,
+    DeclarationScans,
     EvidenceBytes,
     ProofTicks,
 }
@@ -50,6 +56,8 @@ pub struct QueryWork {
     pub fresh_gates: u64,
     pub cdcl_ticks: u64,
     pub proof_cdcl_ticks: u64,
+    pub proof_cdcl_decisions: u64,
+    pub declaration_scans: usize,
     pub origin_nodes: usize,
     pub origin_bytes: usize,
     pub evidence_bytes: usize,
@@ -62,6 +70,19 @@ impl QueryWork {
         self.gf2_packed_work = last.gf2_packed_work;
         self.fresh_gates = last.fresh_gates;
         self.cdcl_ticks = last.cdcl_ticks;
+    }
+
+    pub(super) fn scan_declaration(
+        &mut self,
+        profile: ProofProfile,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(), ProofError> {
+        poll(stop)?;
+        if self.declaration_scans >= profile.max_declaration_scans {
+            return Err(ProofError::BudgetExceeded(ProofLimit::DeclarationScans));
+        }
+        self.declaration_scans += 1;
+        Ok(())
     }
 
     pub(super) fn reserve_origin<T>(&mut self, count: usize, profile: ProofProfile) -> Result<(), ProofError> {

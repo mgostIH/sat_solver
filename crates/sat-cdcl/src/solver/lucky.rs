@@ -11,10 +11,11 @@ use std::time::Instant;
 
 const LUCKY_WORK_LIMIT: u64 = 20_000_000;
 
-/// Independent speculative-work budget. The ordinary search counters are
-/// restored on failure and must not control search scheduling.
+/// Budget for propagation on disposable state: lucky restores its snapshot;
+/// a failed bounded load discards its fresh solver.
 pub(super) struct LuckyBudget {
-    remaining: u64,
+    pub(super) remaining: u64,
+    pub(super) exhausted: bool,
     next_poll: u64,
     deadline: Option<Instant>,
     terminate: Option<Arc<AtomicBool>>,
@@ -23,12 +24,13 @@ pub(super) struct LuckyBudget {
 
 impl LuckyBudget {
     pub(super) fn unlimited() -> Self {
-        Self { remaining: u64::MAX, next_poll: 0, deadline: None, terminate: None, callback: None }
+        Self { remaining: u64::MAX, exhausted: false, next_poll: 0, deadline: None, terminate: None, callback: None }
     }
 
-    fn new(solver: &Solver, limit: u64) -> Self {
+    pub(super) fn new(solver: &Solver, limit: u64) -> Self {
         Self {
             remaining: limit,
+            exhausted: false,
             next_poll: limit,
             deadline: solver.deadline,
             terminate: solver.terminate.clone(),
@@ -36,7 +38,7 @@ impl LuckyBudget {
         }
     }
 
-    fn alive(&self) -> bool {
+    pub(super) fn alive(&self) -> bool {
         !self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
             && !self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
             && !self.callback.as_ref().is_some_and(|callback| callback())
@@ -44,6 +46,7 @@ impl LuckyBudget {
 
     pub(super) fn spend(&mut self, amount: u64) -> bool {
         if amount > self.remaining {
+            self.exhausted = true;
             return false;
         }
         self.remaining -= amount;

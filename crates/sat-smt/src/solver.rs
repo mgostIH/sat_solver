@@ -1939,6 +1939,9 @@ impl Solver {
                     units.push(l);
                 }
             }
+            if terms.same_encoding_extent(&self.terms) {
+                encoding_terms = None;
+            }
         }
         for r in units {
             poll()?;
@@ -2861,6 +2864,27 @@ fn build_model<S: Sink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eager_encoding_keeps_the_fork_only_for_new_handles() {
+        let mut s = Solver::new();
+        let x = s.declare_bool("x");
+        let f = s.declare_fun("f", &[Sort::Bool], Sort::Bool);
+        let fx = s.apply(f, &[x]);
+        let single = s.certified_cnf_assuming(&[fx], 0).unwrap();
+        assert!(single.encoding_terms.is_none());
+        let a = s.declare_array("a", 16, 8);
+        let b = s.declare_array("b", 16, 8);
+        let same = s.eq(a, b);
+        let extensional = s.certified_cnf_assuming(&[same], 0).unwrap();
+        assert!(extensional.encoding_terms.is_some());
+        let mut sat = sat_cdcl::Solver::default();
+        sat.add_cnf(single.cnf());
+        assert_eq!(sat.solve(), sat_types::Status::Sat);
+        let bits: Vec<_> = single.cnf().vars().map(|v| sat.model_value(v.positive()) == Some(true)).collect();
+        let model = s.certified_model(&single, &bits).unwrap();
+        assert_eq!(model.eval_bool(&s, fx), Some(true));
+    }
 
     #[test]
     fn residual_bound_probes_do_not_scale_with_shared_divisor_fanout() {
