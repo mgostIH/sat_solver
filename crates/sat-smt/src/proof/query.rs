@@ -1,8 +1,8 @@
 use super::budget::poll;
 use super::origin::Origins;
-use super::{Declaration, OriginExpr, OriginExprId, ProofError, ProofProfile, QueryWork};
-use crate::term::Fx;
-use crate::{Solver, Term};
+use super::{Declaration, OriginExpr, OriginExprId, ProofError, ProofProfile, QueryWork, Unsupported};
+use crate::term::{Fx, FxMap};
+use crate::{Solver, Term, Terms};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -56,7 +56,23 @@ pub struct ProofQuery {
     pub(super) constraint_nodes: usize,
 }
 
-impl ProofQuery {
+/// Live handles belong to this proof attempt, never to the recorded identity.
+pub(super) struct CapturedQuery {
+    pub(super) query: ProofQuery,
+    arena_id: u64,
+    origins: FxMap<Term, OriginExprId>,
+}
+
+/// Only this module can attest to the producer-independent origin policy.
+pub(super) struct EligibleSubject<'a>(&'a CapturedQuery);
+
+impl EligibleSubject<'_> {
+    pub(super) fn query(&self) -> &ProofQuery {
+        &self.0.query
+    }
+}
+
+impl CapturedQuery {
     pub(super) fn capture(
         solver: &Solver,
         assumptions: &[Term],
@@ -70,7 +86,7 @@ impl ProofQuery {
         work.reserve_origin::<usize>(scopes.len(), profile)?;
         let mut origins = Origins::new(solver.terms(), profile, stop, work);
         let assertions = origins.roots(solver.assertions(), true)?;
-        let assumptions = origins.roots(assumptions, true)?;
+        let assumption_ids = origins.roots(assumptions, true)?;
         let constraint_nodes = origins.expressions.len();
         let requested_outputs = origins.roots(outputs, false)?;
         let input = Input {
@@ -79,16 +95,45 @@ impl ProofQuery {
             expressions: origins.expressions.into_boxed_slice(),
             scope_starts: scopes.into(),
             assertions,
-            assumptions,
+            assumptions: assumption_ids,
             requested_outputs,
         };
         let mut hash = Fx::default();
         input.hash(&mut hash);
         poll(stop)?;
         let identity = Arc::new(InputIdentity { fingerprint: hash.finish(), input });
-        Ok(Self { identity, profile, constraint_nodes })
+        let query = ProofQuery { identity, profile, constraint_nodes };
+        let captured = Self { query, arena_id: solver.arena_id(), origins: origins.seen };
+        debug_assert!(
+            solver
+                .assertions()
+                .iter()
+                .chain(assumptions)
+                .copied()
+                .map(|t| captured.constraint_id(solver, t))
+                .eq(captured.query.assertions().iter().chain(captured.query.assumptions()).copied().map(Some))
+        );
+        Ok(captured)
     }
 
+    /// Only nodes reachable from constraints in the captured arena have a
+    /// source ID usable by a producer. Output-only and newly built nodes do not.
+    pub(super) fn constraint_id(&self, terms: &Terms, term: Term) -> Option<OriginExprId> {
+        if terms.arena_id() != self.arena_id {
+            return None;
+        }
+        self.origins.get(&term).copied().filter(|id| id.index() < self.query.constraint_nodes)
+    }
+
+    pub(super) fn eligible(&self) -> Result<EligibleSubject<'_>, Unsupported> {
+        if self.query.profile().require_original && self.query.origin() == ProofOrigin::OptimizedTerms {
+            return Err(Unsupported::MissingOriginBridge);
+        }
+        Ok(EligibleSubject(self))
+    }
+}
+
+impl ProofQuery {
     pub fn identity(&self) -> &InputIdentity {
         &self.identity
     }

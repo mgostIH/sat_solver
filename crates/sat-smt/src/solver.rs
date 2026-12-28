@@ -1964,12 +1964,19 @@ impl Solver {
             blaster.sink.add_clause(&[l]);
         }
         poll()?;
-        Ok(CertifiedCnf { blaster, theory, roots, encoding_terms })
+        Ok(CertifiedCnf { source_arena_id: self.terms.arena_id(), blaster, theory, roots, encoding_terms })
     }
 
-    /// The model of a satisfying assignment of [`CertifiedCnf::cnf`] (indexed by
-    /// variable), validated against the assertions the CNF was built from.
+    /// Decode in the originating solver, with one entry per [`CertifiedCnf::cnf`]
+    /// variable, and validate against the assertions the CNF was built from.
     pub fn certified_model(&self, cnf: &CertifiedCnf, assignment: &[bool]) -> Result<Model, Reason> {
+        if cnf.source_arena_id != self.terms.arena_id() {
+            return Err(Reason::Internal("certified CNF belongs to another term arena".into()));
+        }
+        let expected = cnf.cnf().num_vars() as usize;
+        if assignment.len() != expected {
+            return Err(Reason::Internal(format!("expected {expected} assignment bits, got {}", assignment.len())));
+        }
         let terms = cnf.encoding_terms.as_deref().unwrap_or(&self.terms);
         let mut model = build_model(terms, &cnf.blaster, assignment, &cnf.theory);
         model.discard_auxiliaries(terms);
@@ -1985,6 +1992,7 @@ impl Solver {
 
 /// An eagerly instantiated CNF of the assertions (see [`Solver::certified_cnf`]).
 pub struct CertifiedCnf {
+    source_arena_id: u64,
     blaster: Blaster<CnfSink>,
     theory: Theory,
     roots: Vec<Term>,

@@ -197,7 +197,7 @@ impl Assignment for sat_cdcl::Solver {
 
 impl Assignment for [bool] {
     fn lit_value(&self, l: Lit) -> bool {
-        self.get(l.var().index()).is_some_and(|&b| b != l.is_negative())
+        self[l.var().index()] != l.is_negative()
     }
 }
 
@@ -927,11 +927,15 @@ mod tests {
         let mut blaster = Blaster::new(CnfSink::default(), u64::MAX, 0);
         blaster.blast(&terms, eq_zero).expect("blast direct rom select");
         assert!(blaster.selects.contains(&raw_read));
+        let mut sat = sat_cdcl::Solver::default();
+        sat.add_cnf(&blaster.sink.cnf);
+        sat.add_clause(&[blaster.lit(eq_zero)]);
+        assert_eq!(sat.solve(), sat_types::Status::Sat);
 
         // Under term limit, both read_over_write and saturate fail closed instead of leaving raw_read free.
         let mut theory_lim = Theory::default();
         let mut out_lim = Vec::new();
-        theory_lim.read_over_write(&mut terms, &blaster, &[][..], &mut out_lim);
+        theory_lim.read_over_write(&mut terms, &blaster, &sat, &mut out_lim);
         assert!(out_lim.is_empty());
         assert_eq!(theory_lim.stats.row_lemmas, 0);
         assert!(terms.over_limit());
@@ -942,7 +946,7 @@ mod tests {
         terms.set_limit(None);
         let mut theory = Theory::default();
         let mut out = Vec::new();
-        theory.read_over_write(&mut terms, &blaster, &[][..], &mut out);
+        theory.read_over_write(&mut terms, &blaster, &sat, &mut out);
         let expected = terms.bv_u64(0x5a, 8);
         let want = terms.eq(raw_read, expected);
         assert_eq!(out, vec![want]);

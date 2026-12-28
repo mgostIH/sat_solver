@@ -19,8 +19,10 @@ pub use query::{InputIdentity, ProofOrigin, ProofQuery};
 
 use crate::{SolveResult, Solver, Term};
 use budget::poll;
+use query::CapturedQuery;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use support::BooleanSubject;
 
 impl Solver {
     /// Capture the current scope and this call's assumptions without solving.
@@ -31,7 +33,7 @@ impl Solver {
         requested_outputs: &[Term],
         profile: ProofProfile,
     ) -> Result<ProofQuery, ProofError> {
-        ProofQuery::capture(self, assumptions, requested_outputs, profile, &mut QueryWork::default())
+        Ok(CapturedQuery::capture(self, assumptions, requested_outputs, profile, &mut QueryWork::default())?.query)
     }
 
     /// Run the ordinary solver exactly once. Evidence production is separate:
@@ -46,7 +48,7 @@ impl Solver {
     ) -> CertifiedQueryResult {
         let mut work = QueryWork::default();
         let pending = sink.map(|sink| {
-            let query = ProofQuery::capture(self, assumptions, requested_outputs, profile, &mut work);
+            let query = CapturedQuery::capture(self, assumptions, requested_outputs, profile, &mut work);
             (sink, query)
         });
         let solve = self.check_sat_assuming(assumptions);
@@ -62,7 +64,7 @@ impl Solver {
 }
 
 fn record(
-    query: ProofQuery,
+    captured: CapturedQuery,
     solve: &SolveResult,
     sink: &mut dyn ProofSink,
     flag: Option<&Arc<AtomicBool>>,
@@ -70,9 +72,9 @@ fn record(
 ) -> Result<EvidenceResult, ProofError> {
     let stop = flag.map(Arc::as_ref);
     poll(stop)?;
-    let id = sink.begin_query(&query)?;
-    let stage = || {
-        for (i, expression) in query.expressions().iter().enumerate() {
+    let id = sink.begin_query(&captured.query)?;
+    let mut stage = || {
+        for (i, expression) in captured.query.expressions().iter().enumerate() {
             poll(stop)?;
             let event = ExpressionEvent { query: id, id: OriginExprId(i as u32), expression };
             if sink.expression(event)? != event.id {
@@ -83,16 +85,15 @@ fn record(
         let result = match solve {
             SolveResult::Unknown(_) => (ProofResult::NoProof(id), EvidenceResult::NoProof),
             SolveResult::Sat(_) => (ProofResult::ValidatedModel(id), EvidenceResult::ValidatedModel),
-            SolveResult::Unsat(_) => {
-                if let Some(reason) = support::unsupported(&query) {
-                    (ProofResult::Unsupported { query: id, reason }, EvidenceResult::Unsupported(reason))
-                } else {
-                    let proof = support::refute(query, flag, sink.interrupt(), work)?;
+            SolveResult::Unsat(_) => match captured.eligible().and_then(BooleanSubject::new) {
+                Err(reason) => (ProofResult::Unsupported { query: id, reason }, EvidenceResult::Unsupported(reason)),
+                Ok(subject) => {
+                    let proof = support::refute(subject, flag, sink.interrupt(), work)?;
                     poll(stop)?;
                     let node = sink.derive(DerivationEvent { query: id, cnf: proof.cnf(), drat: proof.drat() })?;
                     (ProofResult::Refutation { query: id, node }, EvidenceResult::Complete(proof))
                 }
-            }
+            },
         };
         // A callback can request cancellation, including the very last one.
         poll(stop)?;

@@ -4,9 +4,10 @@
 //! assumptions are *both* units. No optimized SMT inference is imported.
 
 use super::budget::poll;
+use super::query::EligibleSubject;
 use super::{
-    BooleanRefutation, OriginExprId, OriginOp, ProofError, ProofInterrupt, ProofLimit, ProofPhase, ProofQuery,
-    QueryWork, Unsupported,
+    BooleanRefutation, OriginExprId, OriginOp, ProofError, ProofInterrupt, ProofLimit, ProofPhase, QueryWork,
+    Unsupported,
 };
 use crate::Kind;
 use sat_types::{Cnf, Lit, Status, Var};
@@ -14,21 +15,25 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub(super) fn unsupported(query: &ProofQuery) -> Option<Unsupported> {
-    if query.profile().require_original {
-        return Some(Unsupported::MissingOriginBridge);
-    }
-    let boolean = query.expressions()[..query.constraint_nodes].iter().all(|expr| {
-        expr.sort.is_bool()
-            && matches!(
-                expr.op,
+pub(super) struct BooleanSubject<'a>(EligibleSubject<'a>);
+
+impl<'a> BooleanSubject<'a> {
+    pub(super) fn new(subject: EligibleSubject<'a>) -> Result<Self, Unsupported> {
+        let query = subject.query();
+        for expr in &query.expressions()[..query.constraint_nodes] {
+            if !expr.sort.is_bool() {
+                return Err(Unsupported::NonBoolean);
+            }
+            match expr.op {
                 OriginOp::Variable(_)
-                    | OriginOp::Builtin(
-                        Kind::Bool(_) | Kind::Not | Kind::And | Kind::Or | Kind::Xor | Kind::Eq | Kind::Ite
-                    )
-            )
-    });
-    (!boolean).then_some(Unsupported::NonBoolean)
+                | OriginOp::Builtin(
+                    Kind::Bool(_) | Kind::Not | Kind::And | Kind::Or | Kind::Xor | Kind::Eq | Kind::Ite,
+                ) => {}
+                _ => return Err(Unsupported::NonBoolean),
+            }
+        }
+        Ok(Self(subject))
+    }
 }
 
 struct Encoding<'a> {
@@ -103,7 +108,8 @@ fn lit(id: OriginExprId) -> Lit {
     Var::from_index(id.0).positive()
 }
 
-fn encode(query: &ProofQuery, stop: Option<&AtomicBool>, work: &mut QueryWork) -> Result<Cnf, ProofError> {
+fn encode(subject: &BooleanSubject<'_>, stop: Option<&AtomicBool>, work: &mut QueryWork) -> Result<Cnf, ProofError> {
+    let query = subject.0.query();
     if query.constraint_nodes > Var::MAX_INDEX as usize + 1 {
         return Err(ProofError::BudgetExceeded(ProofLimit::OriginNodes));
     }
@@ -114,8 +120,12 @@ fn encode(query: &ProofQuery, stop: Option<&AtomicBool>, work: &mut QueryWork) -
     };
     for (i, expr) in query.expressions()[..query.constraint_nodes].iter().enumerate() {
         poll(stop)?;
-        if let OriginOp::Builtin(kind) = expr.op {
-            enc.define(Var::from_index(i as u32).positive(), kind, &expr.args)?;
+        match expr.op {
+            OriginOp::Variable(_) => {}
+            OriginOp::Builtin(kind) => enc.define(Var::from_index(i as u32).positive(), kind, &expr.args)?,
+            OriginOp::Apply(_) | OriginOp::Constant(_) | OriginOp::RomArray { .. } | OriginOp::RomRead { .. } => {
+                unreachable!("non-Boolean operation in a checked Boolean subject")
+            }
         }
     }
     for &root in query.assertions().iter().chain(query.assumptions()) {
@@ -197,17 +207,18 @@ fn load_and_solve(
 }
 
 pub(super) fn refute(
-    query: ProofQuery,
+    subject: BooleanSubject<'_>,
     flag: Option<&Arc<AtomicBool>>,
     interrupt: Option<ProofInterrupt>,
     work: &mut QueryWork,
 ) -> Result<BooleanRefutation, ProofError> {
     let stop = flag.map(Arc::as_ref);
+    let query = subject.0.query();
     let profile = query.profile();
     if profile.max_proof_ticks == 0 {
         return Err(ProofError::BudgetExceeded(ProofLimit::ProofTicks));
     }
-    let cnf = encode(&query, stop, work)?;
+    let cnf = encode(&subject, stop, work)?;
     poll(stop)?;
     let limit = profile.max_evidence_bytes - work.evidence_bytes;
     // Even an immediate root conflict must emit the empty clause.
@@ -240,12 +251,43 @@ pub(super) fn refute(
     if status != Status::Unsat {
         return Err(ProofError::InconsistentVerdict);
     }
-    Ok(BooleanRefutation { query, cnf, drat })
+    Ok(BooleanRefutation { query: query.clone(), cnf, drat })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_subject_requires_eligible_constraints_not_just_boolean_results() {
+        use crate::proof::{CapturedQuery, ProofProfile};
+        use crate::{Solver, Sort};
+
+        let mut s = Solver::new();
+        let x = s.declare_bool("x");
+        let f = s.declare_fun("f", &[Sort::Bool], Sort::Bool);
+        let fx = s.apply(f, &[x]);
+        let capture = |root, output, require_original| {
+            let profile = ProofProfile { require_original, ..ProofProfile::default() };
+            CapturedQuery::capture(&s, &[root], &[output], profile, &mut QueryWork::default()).unwrap()
+        };
+        let unsupported = capture(fx, x, false);
+        assert!(matches!(unsupported.eligible().and_then(BooleanSubject::new), Err(Unsupported::NonBoolean)));
+        let original = capture(fx, x, true);
+        assert!(matches!(original.eligible(), Err(Unsupported::MissingOriginBridge)));
+
+        let captured = capture(x, fx, false);
+        let mut other = Solver::new();
+        let y = other.declare_bool("y");
+        assert_eq!(x.index(), y.index());
+        assert_eq!(captured.constraint_id(&other, y), None);
+        assert_eq!(captured.constraint_id(&s, fx), None);
+        assert_eq!(captured.constraint_id(&s, x), Some(captured.query.assumptions()[0]));
+        let subject = captured.eligible().and_then(BooleanSubject::new).unwrap();
+        let cnf = encode(&subject, None, &mut QueryWork::default()).unwrap();
+        assert_eq!(cnf.num_vars(), 1);
+        assert_eq!(cnf.clause(0), &[Var::from_index(0).positive()]);
+    }
 
     #[test]
     fn even_an_empty_clause_needs_an_end_offset() {

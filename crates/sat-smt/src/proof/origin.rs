@@ -82,7 +82,7 @@ pub(super) struct Origins<'a> {
     profile: ProofProfile,
     stop: Option<&'a AtomicBool>,
     work: &'a mut QueryWork,
-    seen: FxMap<Term, OriginExprId>,
+    pub(super) seen: FxMap<Term, OriginExprId>,
     stack: Vec<(Term, usize)>,
     functions: FxMap<FunId, DeclarationId>,
     fallback: DeclarationOrdinals<'a>,

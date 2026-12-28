@@ -197,6 +197,37 @@ fn eager_cnf_and_model_use_the_same_call_local_word_roots() {
 }
 
 #[test]
+fn certified_model_rejects_another_arena_even_with_identical_slots() {
+    let mut source = Solver::new();
+    let x = source.declare_bool("x");
+    let cnf = source.certified_cnf_assuming(&[x], 0).unwrap();
+    let bits = vec![true; cnf.cnf().num_vars() as usize];
+    let model = source.certified_model(&cnf, &bits).unwrap();
+    assert_eq!(model.eval_bool(&source, x), Some(true));
+
+    let mut other = Solver::new();
+    let y = other.declare_bool("y");
+    assert_eq!(x.index(), y.index());
+    assert!(matches!(other.certified_model(&cnf, &bits), Err(Reason::Internal(_))));
+}
+
+#[test]
+fn certified_model_rejects_a_missing_false_variable() {
+    let mut s = Solver::new();
+    let x = s.declare_bool("x");
+    let nx = s.not(x);
+    let cnf = s.certified_cnf_assuming(&[nx], 0).unwrap();
+    let mut sat = sat_cdcl::Solver::default();
+    sat.add_cnf(cnf.cnf());
+    assert_eq!(sat.solve(), Status::Sat);
+    let mut bits: Vec<_> = cnf.cnf().vars().map(|v| sat.model_value(v.positive()) == Some(true)).collect();
+    let model = s.certified_model(&cnf, &bits).unwrap();
+    assert_eq!(model.eval_bool(&s, x), Some(false));
+    assert_eq!(bits.pop(), Some(false));
+    assert!(matches!(s.certified_model(&cnf, &bits), Err(Reason::Internal(_))));
+}
+
+#[test]
 fn eager_array_assumptions_cannot_poison_the_live_arena() {
     let mut s = Solver::new();
     let a = s.declare_array("a", 16, 8);
