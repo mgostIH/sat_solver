@@ -341,7 +341,8 @@ fn many_units() -> (Solver, Term) {
 #[test]
 fn proof_loading_stops_at_the_tick_limit_before_the_last_clause() {
     let (mut s, impossible) = many_units();
-    for ticks in [1, 25] {
+    let variables = s.assertions().len() as u64 + 1;
+    for ticks in [1, variables + 25] {
         let profile = ProofProfile { max_proof_ticks: ticks, ..ProofProfile::default() };
         let mut sink = Recorder::default();
         let result = s.check_sat_with_proof(&[impossible], &[], profile, Some(&mut sink));
@@ -350,7 +351,7 @@ fn proof_loading_stops_at_the_tick_limit_before_the_last_clause() {
         if ticks == 1 {
             assert_eq!(result.work.proof_cdcl_ticks, 0);
         } else {
-            assert!((1..=ticks).contains(&result.work.proof_cdcl_ticks));
+            assert!((variables + 1..=ticks).contains(&result.work.proof_cdcl_ticks));
         }
         assert_eq!((sink.derivations, sink.aborted), (0, 1));
     }
@@ -376,7 +377,8 @@ fn mid_load_termination_flag_aborts_without_search_or_publication() {
     assert!(matches!(result.solve, SolveResult::Unsat(_)));
     assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
     assert_eq!(polls.load(Ordering::Relaxed), 8);
-    assert!((1..100).contains(&result.work.proof_cdcl_ticks));
+    let variables = s.assertions().len() as u64 + 1;
+    assert!((variables + 1..variables + 100).contains(&result.work.proof_cdcl_ticks));
     assert_eq!((sink.derivations, sink.aborted), (0, 1));
     assert!(sink.committed.is_empty());
 }
@@ -391,9 +393,10 @@ fn one_wide_root_unit_is_interruptible_inside_its_watch_list() {
     let impossible = s.ff();
     let base = probe(&mut s, &[impossible], &mut Recorder::default());
     let proof = replay(&base);
-    // WIDTH binary implications and their reverse, the false definition
-    // (including its single propagation), then the asserted AND unit.
-    let before_fanout = 5 * WIDTH as u64 + (2 * WIDTH as u64 + 3) + 4 + 3;
+    // Variable initialization, WIDTH binary implications and their reverse,
+    // the false definition with its propagation, then the asserted AND unit.
+    let variables = u64::from(proof.cnf().num_vars());
+    let before_fanout = variables + 5 * WIDTH as u64 + (2 * WIDTH as u64 + 3) + 4 + 3;
     assert_eq!(proof.cnf().num_clauses(), WIDTH + 4);
     assert!(base.work.proof_cdcl_ticks >= before_fanout + WIDTH as u64);
 
@@ -414,7 +417,8 @@ fn one_wide_root_unit_is_interruptible_inside_its_watch_list() {
     let polls = AtomicUsize::new(0);
     sink.interrupt = Some(Arc::new(move |phase| {
         assert_eq!(phase, ProofPhase::Loading);
-        if polls.fetch_add(1, Ordering::Relaxed) == WIDTH + 4 {
+        // Two additional growth polls: the AND output and the false constant.
+        if polls.fetch_add(1, Ordering::Relaxed) == WIDTH + 6 {
             flag.store(true, Ordering::Relaxed);
         }
         false

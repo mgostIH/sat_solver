@@ -604,23 +604,31 @@ impl Solver {
         self.ok
     }
 
-    /// Load a CNF into a fresh solver, enforcing its tick limit and polling
-    /// cancellation both between clauses and within root propagation. A stop
-    /// consumes the solver: an interrupted watch list cannot be resumed, and
-    /// any proof output must be discarded. A root conflict is a successful load.
+    /// Load a CNF into a fresh solver, charging one tick per new variable
+    /// before allocation. Poll before growth, between clauses and within root
+    /// propagation. A stop consumes the solver: an interrupted watch list cannot
+    /// be resumed, and any proof output must be discarded. A root conflict is
+    /// a successful load.
     pub fn load_cnf_bounded(mut self, cnf: &Cnf) -> Result<Self, LoadStop> {
         assert!(self.ok && self.external_vars == 0 && self.stats.solves == 0 && self.stats.work_ticks() == 0);
         let limit = self.work_limit.unwrap_or(u64::MAX);
         let mut budget = lucky::LuckyBudget::new(&self, limit);
-        for clause in cnf.clauses() {
+        let reserve = |budget: &mut lucky::LuckyBudget, ticks: u64| {
             if !budget.alive() {
                 return Err(LoadStop::Interrupted(limit - budget.remaining));
             }
-            let Some(left) = budget.remaining.checked_sub(insertion_ticks(clause)) else {
+            let Some(left) = budget.remaining.checked_sub(ticks) else {
                 return Err(LoadStop::TickLimit(limit - budget.remaining));
             };
             budget.remaining = left;
-            if let Some(max) = clause.iter().map(|lit| lit.var().index() as u32 + 1).max() {
+            Ok(())
+        };
+        for clause in cnf.clauses() {
+            reserve(&mut budget, insertion_ticks(clause))?;
+            if let Some(max) = clause.iter().map(|lit| lit.var().index() as u32 + 1).max()
+                && max > self.external_vars
+            {
+                reserve(&mut budget, u64::from(max - self.external_vars))?;
                 self.ensure_vars(max);
             }
             if self.insert_clause(clause) {
@@ -647,10 +655,12 @@ impl Solver {
             }
         }
         if self.ok {
+            // The declared range may extend past every literal, even in an empty CNF.
+            reserve(&mut budget, u64::from(cnf.num_vars() - self.external_vars))?;
             self.ensure_vars(cnf.num_vars());
         }
-        // Limited propagation also charges moves of entire watch lists.
-        // Carry only that difference into the subsequent search allowance.
+        // Carry variable initialization and watch-list moves, but not the
+        // insertion and propagation ticks already counted by the solver.
         let extra = (limit - budget.remaining) - self.stats.work_ticks();
         self.stats.work_extra += extra;
         Ok(self)
@@ -2768,6 +2778,52 @@ mod tests {
             solver.switch_mode();
         }
         assert_eq!(solver.forced_phase, Some(true));
+    }
+
+    #[test]
+    fn bounded_load_polls_and_charges_declared_variables_without_clauses() {
+        let cnf = Cnf::with_vars(4096);
+        let mut cancelled = Solver::default();
+        cancelled.set_terminate_flag(Arc::new(AtomicBool::new(true)));
+        assert_eq!(cancelled.load_cnf_bounded(&cnf).err(), Some(LoadStop::Interrupted(0)));
+
+        let mut short = Solver::default();
+        short.set_tick_limit(Some(4095));
+        assert_eq!(short.load_cnf_bounded(&cnf).err(), Some(LoadStop::TickLimit(0)));
+
+        let mut exact = Solver::default();
+        exact.set_tick_limit(Some(4096));
+        let loaded = exact.load_cnf_bounded(&cnf).unwrap();
+        assert_eq!(loaded.num_vars(), 4096);
+        assert_eq!(loaded.stats().work_ticks(), 4096);
+    }
+
+    #[test]
+    fn bounded_load_reserves_high_unit_growth_before_propagating() {
+        let mut cnf = Cnf::with_vars(4100);
+        cnf.add_clause(&lits(&[4096]));
+        let mut tiny = Solver::default();
+        tiny.set_tick_limit(Some(3));
+        assert_eq!(tiny.load_cnf_bounded(&cnf).err(), Some(LoadStop::TickLimit(3)));
+
+        // Allow the clause scan, then cancel before the variable allocation.
+        let mut cancelled = Solver::default();
+        let scanned = AtomicBool::new(false);
+        cancelled.set_terminate_callback(Some(Arc::new(move || scanned.swap(true, Ordering::Relaxed))));
+        assert_eq!(cancelled.load_cnf_bounded(&cnf).err(), Some(LoadStop::Interrupted(3)));
+
+        // A lower unit reuses the allocated prefix. Only four trailing
+        // variables remain to initialize after the two units propagate.
+        cnf.add_clause(&lits(&[2]));
+        let mut short = Solver::default();
+        short.set_tick_limit(Some(4096 + 8 + 3));
+        assert_eq!(short.load_cnf_bounded(&cnf).err(), Some(LoadStop::TickLimit(4096 + 8)));
+        let mut exact = Solver::default();
+        exact.set_tick_limit(Some(4100 + 8));
+        let loaded = exact.load_cnf_bounded(&cnf).unwrap();
+        assert_eq!(loaded.num_vars(), 4100);
+        assert_eq!(loaded.stats().work_ticks(), 4100 + 8);
+        assert_eq!(loaded.stats().propagations, 2);
     }
 
     #[test]
