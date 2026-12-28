@@ -755,10 +755,6 @@ impl Solver {
         let before = self.telemetry_snapshot();
         let family_active = self.family.is_some();
         self.last_telemetry = CheckTelemetry::default();
-        let mut ob_budget = ObligationBudget {
-            packed: gf2_packed::Pass::new(self.config.gf2_packed, self.config.tick_limit, self.terminate.clone()),
-            ..ObligationBudget::default()
-        };
         // The configuration may have changed since the last check.
         self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
         let preflight_over_limit = self.terms.over_limit();
@@ -768,7 +764,7 @@ impl Solver {
             self.stats.linear_declined(LinearFallback::Cancelled);
             Self::interrupted()
         } else {
-            let result = self.check_within_limit(assumptions, &mut ob_budget);
+            let result = self.check_within_limit(assumptions);
             // Preprocessing, theory lemmas and refinement build terms too: past the limit
             // no answer stands, whichever phase crossed it.
             if self.terms.over_limit() {
@@ -783,26 +779,45 @@ impl Solver {
         result
     }
 
-    fn check_within_limit(&mut self, assumptions: &[Term], ob_budget: &mut ObligationBudget) -> SolveResult {
+    fn obligation_budget<'q>(&self, original: &'q [Term]) -> ObligationBudget<'q> {
+        ObligationBudget {
+            packed: gf2_packed::Pass::new(
+                self.config.gf2_packed,
+                self.config.tick_limit,
+                self.terminate.clone(),
+                original,
+            ),
+            ..ObligationBudget::default()
+        }
+    }
+
+    fn check_within_limit(&mut self, assumptions: &[Term]) -> SolveResult {
         for &a in assumptions {
             assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
         }
         if let Some(mut family) = self.family.take() {
-            let result = self.check_family(&mut family, assumptions, ob_budget);
+            // Keep the entire original query immutable during classification
+            // and validation. Every family exit retires the probe here.
+            family.original.extend_from_slice(assumptions);
+            let result = self.check_family(&mut family);
+            family.original.truncate(self.assertions.len());
             self.family = Some(family);
             return result;
         }
         let mut original = Vec::with_capacity(self.assertions.len() + assumptions.len());
         original.extend_from_slice(&self.assertions);
         original.extend_from_slice(assumptions);
-        let prepared = match self.prepare(&original, None, ob_budget) {
+        let mut ob_budget = self.obligation_budget(&original);
+        let prepared = match self.prepare(&original, None, &mut ob_budget) {
             Ok(p) => p,
             Err(result) => return result,
         };
         self.search(&original, &prepared, None)
     }
 
-    fn check_family(&mut self, f: &mut Family, assumptions: &[Term], ob_budget: &mut ObligationBudget) -> SolveResult {
+    fn check_family(&mut self, f: &mut Family) -> SolveResult {
+        let (assertions, assumptions) = f.original.split_at(self.assertions.len());
+        let ob_budget = &mut self.obligation_budget(&f.original);
         if assumptions.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
             self.stats.rewriter_unsat += 1;
             return SolveResult::Unsat(UnsatCert::SmtUnsat);
@@ -811,7 +826,7 @@ impl Solver {
             Some(pair) => pair,
             None => {
                 let mut context = Context::default();
-                match self.prepare(&f.original, Some(&mut context), ob_budget) {
+                match self.prepare(assertions, Some(&mut context), ob_budget) {
                     Ok(p) => f.base.insert((p, context)),
                     Err(result) => return result,
                 }
@@ -865,19 +880,18 @@ impl Solver {
         // the larger joint system during the same check.
         if !base.roots.is_empty() && context.linear.is_none() {
             let mut basis = None;
-            if let Err(result) = self.linear(base, &f.original, Scope::Base(&mut basis)) {
+            if let Err(result) = self.linear(base, assertions, Scope::Base(&mut basis)) {
                 return result;
             }
             context.linear = basis;
         }
         let try_delta = base.roots.is_empty() || context.linear.is_some();
         let (roots, evaluate) = (base.roots.len(), base.evaluate.len());
-        f.original.extend_from_slice(assumptions);
         base.roots.extend_from_slice(&probes);
         base.evaluate.extend_from_slice(&probes);
         // Every exit, including a direct algebraic verdict, rejoins the same
         // truncation below. Only immutable basis data goes into the delta solve.
-        let result = if let Some(result) = self.packed_candidate(&mut ob_budget.packed, &f.original) {
+        let result = if let Some(result) = self.packed_candidate(&mut ob_budget.packed) {
             result
         } else if try_delta && let Err(result) = self.linear(base, &f.original, Scope::Probe(context.linear.as_deref()))
         {
@@ -886,7 +900,6 @@ impl Solver {
             self.search(&f.original, base, Some(&mut f.lits))
         };
         // Even a limit or incomplete theory check must retire every probe.
-        f.original.truncate(self.assertions.len());
         base.roots.truncate(roots);
         base.evaluate.truncate(evaluate);
         f.lits.truncate(roots);
@@ -1069,9 +1082,9 @@ impl Solver {
         }
     }
 
-    fn packed_candidate(&mut self, pass: &mut gf2_packed::Pass, original: &[Term]) -> Option<SolveResult> {
+    fn packed_candidate(&mut self, pass: &mut gf2_packed::Pass) -> Option<SolveResult> {
         let ticks = self.config.tick_limit.unwrap_or(u64::MAX).saturating_sub(self.last_telemetry.linear_work);
-        let validated = pass.candidate(&self.terms, original, ticks);
+        let validated = pass.candidate(&self.terms, ticks);
         if let Err(stop) = self.account_packed(pass) {
             return Some(stop);
         }
@@ -1211,7 +1224,7 @@ impl Solver {
             subst.extend(definitions);
             context.memo = subst;
         } else {
-            if let Some(result) = self.packed_candidate(&mut ob_budget.packed, original) {
+            if let Some(result) = self.packed_candidate(&mut ob_budget.packed) {
                 return Err(result);
             }
             self.linear(&mut prepared, original, Scope::Single)?;

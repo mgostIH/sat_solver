@@ -998,7 +998,8 @@ impl Anchors {
         let need_positive = cache.is_some()
             || conjuncts.iter().any(|&r| matches!(terms.kind(r), Kind::Not | Kind::Or | Kind::Ite | Kind::Xor));
 
-        for &root in &conjuncts {
+        let mut checked_until = conjuncts.len();
+        for (i, &root) in conjuncts.iter().enumerate() {
             if terms.kind(root) != Kind::Eq {
                 continue;
             }
@@ -1006,7 +1007,10 @@ impl Anchors {
             let diff = match anorm.difference(a, b) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => continue,
-                Err(Limit) => break,
+                Err(Limit) => {
+                    checked_until = i;
+                    break;
+                }
             };
             if diff.1.iter().any(AffineBit::is_true) {
                 return true;
@@ -1089,6 +1093,26 @@ impl Anchors {
                 if packed.stopped() {
                     return false;
                 }
+            }
+        }
+
+        // Only now try positive words that exceeded or never reached the
+        // sparse anchor comparison. A wide Eq must not spend the first scan's
+        // shared node budget before a later, cheap disequality refutation.
+        for (i, &root) in conjuncts.iter().enumerate() {
+            if terms.kind(root) != Kind::Eq {
+                continue;
+            }
+            let (a, b) = (terms.arg(root, 0), terms.arg(root, 1));
+            let Sort::BitVec(width) = terms.sort(a) else { continue };
+            if width == 1 || (i < checked_until && width <= MAX_ANCHOR_WIDTH) {
+                continue;
+            }
+            if packed.classify(terms, a, b) == ExactEq::Different {
+                return true;
+            }
+            if packed.stopped() {
+                return false;
             }
         }
 
@@ -1276,15 +1300,16 @@ fn forced_bool_counted(
                         let (a, b) = (terms.arg(term, 0), terms.arg(term, 1));
                         let sa = terms.sort(a);
                         let is_bit_sort = sa == terms.sort(b) && (sa.is_bool() || sa.is_bv());
-                        // `target` is the value we must prove. To refute an
-                        // asserted Eq we need Different; under Not we need Equal.
                         let ok = if !is_bit_sort {
                             false
                         } else {
+                            // A positive multi-bit equality only consults
+                            // existing negative anchors in this fast scan.
                             let (proof, expected, first, second) = if target {
                                 (norm.prove_equal(a, b), ExactEq::Equal, pos_a, pos_b)
                             } else {
-                                (norm.prove_unequal(a, b), ExactEq::Different, neg_a, neg_b)
+                                let proof = if sa.width() == 1 { norm.prove_unequal(a, b) } else { Ok(false) };
+                                (proof, ExactEq::Different, neg_a, neg_b)
                             };
                             match proof {
                                 Ok(true) => true,

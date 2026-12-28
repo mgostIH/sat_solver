@@ -501,6 +501,99 @@ fn a_positive_family_base_cannot_steal_the_probes_counterexample_hint() {
 }
 
 #[test]
+fn a_full_comparison_memo_cannot_drop_a_later_disequality_witness() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 1);
+    let mut probes = Vec::new();
+    for i in 0..256 {
+        let marker = s.declare_bv(&format!("marker{i}"), 1);
+        let lhs = s.bvxor(p, marker);
+        let rhs = s.bvxor(q, marker);
+        probes.push(s.eq(lhs, rhs));
+    }
+    let extra = s.declare_bv("extra", 1);
+    let rhs = s.bvxor(q, extra);
+    let eq = s.eq(p, rhs);
+    probes.push(s.not(eq));
+    s.begin_family();
+    checked_sat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.gf2_packed_proofs >= 256 && t.gf2_packed_attempts > 256, "{t:?}");
+    assert_eq!(t.gf2_packed_last_decline, Some(Decline::NotEqual));
+    assert_eq!((t.fresh_gates, t.cdcl_calls), (0, 0));
+}
+
+#[test]
+fn a_probe_can_use_a_witness_first_computed_in_a_nested_base_equality() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 1);
+    let extra = s.declare_bv("extra", 1);
+    let rhs = s.bvxor(q, extra);
+    let eq = s.eq(p, rhs);
+    let neq = s.not(eq);
+    let guard = s.declare_bool("guard");
+    let base = s.implies(guard, eq);
+    s.assert(base);
+    s.begin_family();
+    checked_sat(&mut s, &[neq]);
+    let t = s.last_check_telemetry();
+    assert_eq!((t.gf2_packed_attempts, t.fresh_gates, t.cdcl_calls), (1, 0, 0));
+}
+
+#[test]
+fn a_forced_disequality_uses_a_metered_default_model_after_the_obligation_budget() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let x = s.declare_bv("x", 1);
+    let one = s.bv_u64(1, 1);
+    let diff = s.concat(one, x);
+    let rhs = s.bvxor(q, diff);
+    let eq = s.eq(p, rhs);
+    let off = s.declare_bool("off");
+    let mut probes = vec![s.not(off); 4100];
+    probes.push(s.not(eq));
+    s.begin_family();
+    checked_sat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0 && t.gf2_packed_proofs > 0);
+    assert_eq!((t.gf2_attempts, t.fresh_gates, t.cdcl_calls, t.word_program_ops), (0, 0, 0, 0));
+    let work = t.gf2_packed_work;
+    s.set_tick_limit(Some(work - 1));
+    assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unknown(Reason::TickLimit)));
+    assert_eq!(s.last_check_telemetry().gf2_packed_last_decline, Some(Decline::TickLimit));
+    s.set_tick_limit(Some(work));
+    checked_sat(&mut s, &probes);
+}
+
+#[test]
+fn a_wide_positive_cannot_exhaust_the_sparse_disequality_scan() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let u = s.declare_bv("u", 16_385);
+    let v = s.declare_bv("v", 16_385);
+    let wide = s.eq(u, v);
+    let a = s.declare_bv("a", 2048);
+    let b = s.declare_bv("b", 2048);
+    let c = s.declare_bv("c", 2048);
+    let ab = s.bvxor(a, b);
+    let bc = s.bvxor(b, c);
+    let lhs = s.bvxor(ab, c);
+    let rhs = s.bvxor(a, bc);
+    let same = s.eq(lhs, rhs);
+    let guard = s.declare_bool("guard");
+    let mut probes = vec![guard; 4100];
+    probes.extend([wide, s.not(same)]);
+    s.begin_family();
+    assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unsat(_)));
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0);
+    assert_eq!((t.gf2_attempts, t.gf2_packed_attempts, t.fresh_gates, t.cdcl_calls), (0, 0, 0, 0));
+}
+
+#[test]
 fn contradiction_scan_refutes_a_capped_positive_word_equality_after_the_obligation_budget() {
     let mut s = residual_solver();
     s.config_mut().gate_limit = 0;

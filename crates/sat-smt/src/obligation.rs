@@ -88,7 +88,7 @@ pub(crate) struct ObligationContext<'a> {
 }
 
 /// Aggregate work budget shared across all roots of one check's simplification pass.
-pub(crate) struct ObligationBudget {
+pub(crate) struct ObligationBudget<'q> {
     pub max_nodes: usize,
     pub nodes_used: usize,
     pub max_eq_calls: usize,
@@ -96,11 +96,11 @@ pub(crate) struct ObligationBudget {
     pub max_affine_fuel: usize,
     pub affine_fuel_used: usize,
     pub gf2: gf2::Gf2WorkBudget,
-    pub packed: gf2_packed::Pass,
+    pub packed: gf2_packed::Pass<'q>,
 }
 
-impl Default for ObligationBudget {
-    fn default() -> ObligationBudget {
+impl Default for ObligationBudget<'_> {
+    fn default() -> Self {
         ObligationBudget {
             max_nodes: DEFAULT_MAX_NODES,
             nodes_used: 0,
@@ -137,20 +137,20 @@ enum Frame {
     IteBranches { orig: Term, cond: Term, cond_res: Term, then_t: Term, else_t: Term },
 }
 
-struct Simplifier<'a> {
+struct Simplifier<'a, 'q> {
     ctx: ObligationContext<'a>,
-    budget: &'a mut ObligationBudget,
+    budget: &'a mut ObligationBudget<'q>,
     telemetry: &'a mut ObligationTelemetry,
     memo: FxMap<Term, SimplifiedObligation>,
     stack: Vec<Frame>,
 }
 
-impl<'a> Simplifier<'a> {
+impl<'a, 'q> Simplifier<'a, 'q> {
     fn new(
         ctx: ObligationContext<'a>,
-        budget: &'a mut ObligationBudget,
+        budget: &'a mut ObligationBudget<'q>,
         telemetry: &'a mut ObligationTelemetry,
-    ) -> Simplifier<'a> {
+    ) -> Self {
         Simplifier { ctx, budget, telemetry, memo: FxMap::default(), stack: Vec::new() }
     }
 
