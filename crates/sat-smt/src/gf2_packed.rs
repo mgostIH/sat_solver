@@ -72,9 +72,10 @@ pub(crate) struct Pass<'q> {
     /// thousands of distinct pairs may still share this one failed cone.
     oversized: FxMap<Term, ()>,
     hint: Option<Hint>,
-    // The most recent proof remains available to its enclosing Not(Eq)
-    // even when the comparison memo is full.
+    // Keep the latest proof for a matching probe beyond the Boolean scans,
+    // and a direct disequality that later nested comparisons cannot displace.
     last_difference: Option<(Term, Term)>,
+    not_eq_difference: Option<(Term, Term)>,
     pub attempts: u64,
     pub proofs: u64,
     pub work: u64,
@@ -123,16 +124,9 @@ impl<'q> Pass<'q> {
                 if !meter.charge(1) {
                     break;
                 }
-                if terms.kind(r) != Kind::Not {
-                    continue;
-                }
-                let eq = terms.arg(r, 0);
-                if terms.kind(eq) == Kind::Eq {
-                    let (x, y) = (terms.arg(eq, 0), terms.arg(eq, 1));
-                    if (x.min(y), x.max(y)) == pair {
-                        self.hint = Some(hint);
-                        break;
-                    }
+                if negated_pair(terms, r) == Some(pair) {
+                    self.hint = Some(hint);
+                    break;
                 }
             }
         }
@@ -159,6 +153,18 @@ impl<'q> Pass<'q> {
         answer
     }
 
+    /// Pin an uncached proof at its direct Not(Eq) root. Do not search the
+    /// original query or spend any of the refutation budget here.
+    pub(crate) fn note_disequality(&mut self, terms: &Terms, root: Term) {
+        if self.not_eq_difference.is_none()
+            && let Some(last) = self.last_difference
+            && negated_pair(terms, root) == Some(last)
+            && !self.memo.contains_key(&last)
+        {
+            self.not_eq_difference = Some(last);
+        }
+    }
+
     /// Search the full original query only on the candidate path. A matching
     /// disequality may be beyond both bounded Boolean scans.
     fn default_hint(&self, terms: &Terms, meter: &Meter) -> Option<Hint> {
@@ -167,16 +173,11 @@ impl<'q> Pass<'q> {
             if !meter.charge(1) {
                 return None;
             }
-            if terms.kind(root) != Kind::Not {
+            let Some(pair) = negated_pair(terms, root) else {
                 continue;
-            }
-            let eq = terms.arg(root, 0);
-            if terms.kind(eq) != Kind::Eq {
-                continue;
-            }
-            let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
-            let pair = (a.min(b), a.max(b));
-            if pair == last || self.memo.get(&pair) == Some(&ExactEq::Different) {
+            };
+            if pair == last || Some(pair) == self.not_eq_difference || self.memo.get(&pair) == Some(&ExactEq::Different)
+            {
                 return Some(Hint { one: None });
             }
         }
@@ -192,10 +193,15 @@ impl<'q> Pass<'q> {
         }
         let local = self.options.max_work.saturating_sub(self.work);
         let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
-        if self.hint.is_none() {
-            self.hint = self.default_hint(terms, &meter);
+        let validate = |hint: &Hint| hint.validate(terms, self.original, |n| meter.charge(n));
+        let mut model = self.hint.as_ref().and_then(validate);
+        if model.is_none()
+            && self.hint.as_ref().is_none_or(|hint| hint.one.is_some())
+            && meter_stop(&meter, ticks, local).is_none()
+            && let Some(default) = self.default_hint(terms, &meter)
+        {
+            model = validate(&default);
         }
-        let model = self.hint.as_ref().and_then(|hint| hint.validate(terms, self.original, |n| meter.charge(n)));
         self.work += meter.spent.get();
         if let Some(reason) = meter_stop(&meter, ticks, local) {
             self.last_decline = Some(reason);
@@ -203,6 +209,18 @@ impl<'q> Pass<'q> {
         }
         model
     }
+}
+
+fn negated_pair(terms: &Terms, root: Term) -> Option<(Term, Term)> {
+    if terms.kind(root) != Kind::Not {
+        return None;
+    }
+    let eq = terms.arg(root, 0);
+    if terms.kind(eq) != Kind::Eq {
+        return None;
+    }
+    let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
+    Some((a.min(b), a.max(b)))
 }
 
 fn meter_stop(meter: &Meter, ticks: u64, local: u64) -> Option<Decline> {

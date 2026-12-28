@@ -707,7 +707,7 @@ pub(crate) fn simplify_obligations(
             return (out, false);
         }
         match simplified {
-            SimplifiedObligation::True => {}
+            SimplifiedObligation::True => simplifier.budget.packed.note_disequality(terms, root),
             SimplifiedObligation::False => {
                 return (Vec::new(), true);
             }

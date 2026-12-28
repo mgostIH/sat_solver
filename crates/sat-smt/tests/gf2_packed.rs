@@ -569,6 +569,63 @@ fn a_forced_disequality_uses_a_metered_default_model_after_the_obligation_budget
 }
 
 #[test]
+fn a_rejected_one_bit_hint_leaves_the_default_model_available_on_the_same_meter() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let one = s.bv_u64(1, 2);
+    let fixed = s.bvxor(q, one);
+    let first = s.eq(p, fixed);
+    let x = s.declare_bv("x", 1);
+    let y = s.declare_bv("y", 1);
+    let not_y = s.bvnot(y);
+    let delta = s.concat(x, not_y);
+    let symbolic = s.bvxor(q, delta);
+    let second = s.eq(p, symbolic);
+    let zero = s.bv_u64(0, 1);
+    // The high mismatch suggests x=1, which violates the final probe.
+    let probes = [s.not(first), s.not(second), s.eq(x, zero)];
+    s.begin_family();
+    checked_sat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert_eq!(t.gf2_packed_last_decline, Some(Decline::NotEqual));
+    assert_eq!((t.gf2_packed_proofs, t.fresh_gates, t.cdcl_calls, t.word_program_ops), (1, 0, 0, 0));
+    let work = t.gf2_packed_work;
+    s.set_tick_limit(Some(work - 1));
+    assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unknown(Reason::TickLimit)));
+    s.set_tick_limit(Some(work));
+    checked_sat(&mut s, &probes);
+}
+
+#[test]
+fn a_later_disjunction_cannot_displace_an_uncached_direct_disequality() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let mut probes = Vec::new();
+    for i in 0..256 {
+        let marker = s.declare_bv(&format!("marker{i}"), 2);
+        let lhs = s.bvxor(p, marker);
+        let rhs = s.bvxor(q, marker);
+        probes.push(s.eq(lhs, rhs));
+    }
+    let [direct, nested] = [1, 2].map(|mask| {
+        let mask = s.bv_u64(mask, 2);
+        let rhs = s.bvxor(q, mask);
+        s.eq(p, rhs)
+    });
+    probes.push(s.not(direct));
+    let off = s.declare_bool("off");
+    let not_off = s.not(off);
+    probes.push(s.or2(nested, not_off));
+    s.begin_family();
+    checked_sat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.gf2_packed_proofs >= 258, "{t:?}");
+    assert_eq!((t.fresh_gates, t.cdcl_calls, t.word_program_ops), (0, 0, 0));
+}
+
+#[test]
 fn default_hint_finds_an_original_disequality_beyond_both_boolean_scans() {
     let mut s = residual_solver();
     s.config_mut().gate_limit = 0;
@@ -595,8 +652,9 @@ fn a_complete_sparse_miss_leaves_zero_tick_exhaustive_search_available() {
     s.set_exhaustive_limit(32);
     let x = s.declare_bv("x", 2);
     let y = s.declare_bv("y", 2);
-    let off = s.declare_bool("off");
+    // or2 orders by term id. Reach the equality before the guard.
     let eq = s.eq(x, y);
+    let off = s.declare_bool("off");
     let mut probes = vec![s.not(off); 4100];
     probes.push(s.or2(eq, off));
     s.begin_family();

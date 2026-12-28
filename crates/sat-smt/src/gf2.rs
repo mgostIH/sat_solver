@@ -999,6 +999,7 @@ impl Anchors {
             ) {
                 return true;
             }
+            packed.note_disequality(terms, root);
             if packed.stopped() {
                 return false;
             }
