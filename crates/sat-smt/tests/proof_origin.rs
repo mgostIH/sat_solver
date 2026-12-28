@@ -203,7 +203,7 @@ fn eager_array_assumptions_cannot_poison_the_live_arena() {
     let b = s.declare_array("b", 16, 8);
     let same = s.eq(a, b);
     let before = s.len();
-    s.config_mut().term_limit = before as u64;
+    s.set_term_limit(Some(before as u64));
     assert_eq!(s.certified_cnf_assuming(&[same], 0).err(), Some(Reason::TermLimit));
     assert_eq!(s.len(), before);
     assert!(!s.over_limit());
@@ -211,7 +211,7 @@ fn eager_array_assumptions_cannot_poison_the_live_arena() {
 
     let flag = Arc::new(AtomicBool::new(true));
     s.set_terminate_flag(flag.clone());
-    s.config_mut().term_limit = Config::default().term_limit;
+    s.set_term_limit(Some(Config::default().term_limit));
     assert_eq!(s.certified_cnf_assuming(&[same], 0).err(), Some(Reason::Incomplete("cancelled".into())));
     flag.store(false, Ordering::Relaxed);
     assert_eq!(s.len(), before);
@@ -560,7 +560,7 @@ fn disabled_collection_does_no_proof_work_and_preserves_ordinary_checks() {
 #[test]
 fn unknown_does_not_trigger_a_proof_solve() {
     let (mut s, _, nx) = contradiction();
-    s.config_mut().term_limit = 0;
+    s.set_term_limit(Some(0));
     let mut sink = Recorder::default();
     let result = probe(&mut s, &[nx], &mut sink);
     assert!(matches!(result.solve, SolveResult::Unknown(Reason::TermLimit)));

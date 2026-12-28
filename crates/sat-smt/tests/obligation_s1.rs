@@ -1067,7 +1067,7 @@ fn bool_xor_simplified_by_gf2_at_zero_gates() {
     let qqpl = s_lim.xor(ql, qpl);
     let false_xor = s_lim.xor(pl, qqpl);
     s_lim.assert(false_xor);
-    s_lim.config_mut().term_limit = s_lim.terms().len() as u64;
+    s_lim.set_term_limit(Some(s_lim.terms().len() as u64));
     let res_lim = s_lim.check_sat();
     assert!(matches!(res_lim, SolveResult::Unsat(UnsatCert::SmtUnsat)), "got {res_lim:?}");
     let t_lim = s_lim.last_check_telemetry();
@@ -1096,7 +1096,7 @@ fn bool_ite_avoids_const_interning_and_classifies_via_gf2() {
     let el = false_pair(&mut s, u, v);
     let ite = s.ite(cond, r, el);
     s.assert(ite);
-    s.config_mut().term_limit = s.terms().len() as u64;
+    s.set_term_limit(Some(s.terms().len() as u64));
 
     let res = s.check_sat();
     assert!(matches!(res, SolveResult::Unsat(UnsatCert::SmtUnsat)), "got {res:?}");
@@ -1175,7 +1175,7 @@ fn cached_family_telemetry_matches_fresh_and_preflight_term_limit_skips_scan() {
     assert_eq!(fam.last_check_telemetry().active_uapps, fresh.last_check_telemetry().active_uapps);
 
     // Preflight TermLimit skips full DAG scan and reports active_* == 0.
-    fam.config_mut().term_limit = 0;
+    fam.set_term_limit(Some(0));
     let over = fam.check_sat_assuming(&[extra]);
     assert!(matches!(over, SolveResult::Unknown(Reason::TermLimit)));
     let over_t = fam.last_check_telemetry();

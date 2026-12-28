@@ -369,7 +369,7 @@ impl Terms {
     /// Eager theory instantiation can intern private witnesses and arbitrary
     /// lemma terms. Preserve the input handles in an independent arena, but
     /// start with empty rewrite caches and a distinct cache identity.
-    pub(crate) fn encoding_fork(&self, limit: u64) -> Self {
+    pub(crate) fn encoding_fork(&self, limit: Option<usize>) -> Self {
         Self {
             nodes: self.nodes.clone(),
             args: self.args.clone(),
@@ -383,7 +383,7 @@ impl Terms {
             fp_domains: self.fp_domains.clone(),
             fp_nans: self.fp_nans.clone(),
             fp_hidden: self.fp_hidden.clone(),
-            limit: usize::try_from(limit).ok(),
+            limit,
             ..Self::new()
         }
     }
@@ -3104,7 +3104,7 @@ mod tests {
         assert!(s.proof_ordinals.is_none());
         s.set_proof_origin_index(true);
         assert!(s.proof_ordinals.is_some());
-        assert!(s.encoding_fork(u64::MAX).proof_ordinals.is_none());
+        assert!(s.encoding_fork(None).proof_ordinals.is_none());
         s.set_proof_origin_index(false);
         assert!(s.proof_ordinals.is_none());
     }

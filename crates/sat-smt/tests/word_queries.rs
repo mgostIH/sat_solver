@@ -269,7 +269,7 @@ fn interrupted_store_discovery_and_cached_roots_respect_gate_limits() {
     for lifetime in [true, false] {
         let mut s = engine();
         if lifetime {
-            s.config_mut().gate_limit = 0;
+            s.update_config(|config| config.gate_limit = 0);
         } else {
             s.set_tick_limit(Some(2));
         }
@@ -297,9 +297,11 @@ fn interrupted_store_discovery_and_cached_roots_respect_gate_limits() {
         }
     }
     let mut s = engine();
-    s.config_mut().gate_limit = 0;
     // Force the XOR through the blaster, not the closed parity solver.
-    s.config_mut().linear = None;
+    s.update_config(|config| {
+        config.gate_limit = 0;
+        config.linear = None;
+    });
     let (a, b) = (s.declare_bool("a"), s.declare_bool("b"));
     let root = s.xor(a, b);
     s.begin_family();
@@ -327,7 +329,7 @@ fn an_interrupted_extensionality_lemma_is_completed_before_search() {
 #[test]
 fn initialization_is_part_of_the_first_check_budget() {
     let mut s = engine();
-    s.config_mut().linear = None; // Measure CDCL initialization, not algebraic work.
+    s.update_config(|config| config.linear = None); // Measure CDCL initialization, not algebraic work.
     let x = s.declare_bool("x");
     let nx = s.not(x);
     s.begin_family();
@@ -341,7 +343,7 @@ fn initialization_is_part_of_the_first_check_budget() {
 #[test]
 fn family_rewrites_preserve_the_base_and_do_not_leak() {
     let mut s = engine();
-    s.config_mut().gate_limit = 31;
+    s.update_config(|config| config.gate_limit = 31);
     let (x, y, z) = (s.declare_bv("x", 32), s.declare_bv("y", 32), s.declare_bv("z", 32));
     let (zero, one) = (s.bv_zero(32), s.bv_u64(1, 32));
     let fixed = s.eq(x, zero);
@@ -367,7 +369,7 @@ fn family_rewrites_preserve_the_base_and_do_not_leak() {
 #[test]
 fn family_caches_residual_products_after_cancellation() {
     let mut s = engine();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let [a, b, c, d, e, k] = ["a", "b", "c", "d", "e", "k"].map(|name| s.declare_bv(name, 32));
     let sort = sat_smt::Sort::BitVec(32);
     let f = s.declare_fun("f", &[sort], sort);
@@ -385,7 +387,7 @@ fn family_caches_residual_products_after_cancellation() {
 #[test]
 fn family_matches_before_expanding_a_large_definition() {
     let mut s = engine();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 32));
     let mut sum = s.bv_zero(32);
     for _ in 0..40 {

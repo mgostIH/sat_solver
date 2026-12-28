@@ -1010,7 +1010,7 @@ fn sum_cancellation_does_not_visit_anchor_only_comparisons() {
     let other_sum = s.bvadd(x, delta);
     let anchor = s.eq(n, other_sum);
     s.assert(anchor);
-    s.config_mut().term_limit = s.terms().len() as u64;
+    s.set_term_limit(Some(s.terms().len() as u64));
     let result = s.check_sat();
     assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
 }
@@ -1116,7 +1116,7 @@ fn absent_residual_bounds_do_not_consume_the_term_budget() {
     let (a, b) = (model(zero), model(one));
     let alternatives = s.or2(a, b);
     s.assert(alternatives);
-    s.config_mut().term_limit = s.terms().len() as u64 + 32;
+    s.set_term_limit(Some(s.terms().len() as u64 + 32));
     s.set_tick_limit(Some(20_000_000));
     let result = s.check_sat();
     assert!(matches!(result, SolveResult::Sat(_)), "{result:?}");
@@ -1135,7 +1135,7 @@ fn contradictory_domains_answer_unsat_without_interning_singletons() {
     let (fix_hi, fix_lo) = (s.eq(hi, a), s.eq(lo, five));
     s.assert(fix_hi);
     s.assert(fix_lo);
-    s.config_mut().term_limit = s.terms().len() as u64;
+    s.set_term_limit(Some(s.terms().len() as u64));
     let result = s.check_sat();
     assert!(matches!(result, SolveResult::Unsat(_)), "{result:?}");
 }

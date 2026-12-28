@@ -93,6 +93,12 @@ pub struct Config {
     pub cdcl: sat_cdcl::Config,
 }
 
+impl Config {
+    fn builder_term_limit(&self) -> Option<usize> {
+        usize::try_from(self.term_limit).ok().filter(|&n| n != usize::MAX)
+    }
+}
+
 impl Default for Config {
     fn default() -> Config {
         Config {
@@ -433,7 +439,7 @@ impl Solver {
 
     pub fn with_config(config: Config) -> Solver {
         let mut terms = Terms::new();
-        terms.set_limit(usize::try_from(config.term_limit).ok());
+        terms.set_limit(config.builder_term_limit());
         Solver {
             terms,
             config,
@@ -463,8 +469,16 @@ impl Solver {
         &self.config
     }
 
-    pub fn config_mut(&mut self) -> &mut Config {
-        &mut self.config
+    /// Change solver options and apply builder limits before the next construction.
+    pub fn update_config<R>(&mut self, f: impl FnOnce(&mut Config) -> R) -> R {
+        let result = f(&mut self.config);
+        self.terms.set_limit(self.config.builder_term_limit());
+        result
+    }
+
+    /// Set the lifetime term allowance immediately. `None` means unlimited.
+    pub fn set_term_limit(&mut self, limit: Option<u64>) {
+        self.update_config(|config| config.term_limit = limit.unwrap_or(u64::MAX));
     }
 
     pub fn stats(&self) -> &Stats {
@@ -759,8 +773,8 @@ impl Solver {
         let before = self.telemetry_snapshot();
         let family_active = self.family.is_some();
         self.last_telemetry = CheckTelemetry::default();
-        // The configuration may have changed since the last check.
-        self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
+        // Restore solver policy if the low-level Terms::set_limit was used directly.
+        self.terms.set_limit(self.config.builder_term_limit());
         let preflight_over_limit = self.terms.over_limit();
         let result = if preflight_over_limit {
             SolveResult::Unknown(Reason::TermLimit)
@@ -1919,7 +1933,8 @@ impl Solver {
             || !blaster.selects.is_empty()
             || !blaster.applies.is_empty()
             || !blaster.lazy_roms.is_empty();
-        let mut encoding_terms = needs_theory.then(|| Box::new(self.terms.encoding_fork(self.config.term_limit)));
+        let mut encoding_terms =
+            needs_theory.then(|| Box::new(self.terms.encoding_fork(self.config.builder_term_limit())));
         if let Some(terms) = &mut encoding_terms {
             loop {
                 poll()?;

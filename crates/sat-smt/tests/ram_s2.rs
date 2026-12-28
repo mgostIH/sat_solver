@@ -1243,14 +1243,13 @@ fn masked_rom_select_created_under_term_limit_is_unsat_after_recovery() {
     let addr = s.bv_u64(0x1000, 64);
 
     // Construct the masked ROM read while over the term limit so it stays a raw Kind::Select.
-    s.terms_mut().set_limit(Some(0));
+    s.set_term_limit(Some(0));
     let (read, _) = array::forward_select(s.terms_mut(), rom, addr, &cap0);
     assert_eq!(s.terms().kind(read), Kind::Select);
     assert_eq!(s.terms().arg(read, 0), rom);
 
     // Recover by raising the term limit, assert read == 0, and verify both paths prove Unsat.
-    s.config_mut().term_limit = Config::default().term_limit;
-    s.terms_mut().set_limit(None);
+    s.set_term_limit(Some(Config::default().term_limit));
     let zero = s.bv_u64(0, 8);
     let eq_zero = s.eq(read, zero);
     s.assert(eq_zero);

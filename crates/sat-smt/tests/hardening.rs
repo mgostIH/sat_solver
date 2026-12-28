@@ -62,8 +62,36 @@ fn rewrite_cascades_stop_at_the_term_limit_and_checks_return_unknown() {
     limited.assert(goal);
     assert!(matches!(limited.check_sat(), SolveResult::Unknown(Reason::TermLimit)));
     // A store under its limit answers; a raised limit applies to the next check.
-    limited.config_mut().term_limit = u64::MAX;
+    limited.set_term_limit(None);
     assert!(!matches!(limited.check_sat(), SolveResult::Unknown(Reason::TermLimit)));
+}
+
+#[test]
+fn runtime_limits_change_rewrites_and_proof_capture_before_the_next_check() {
+    use sat_smt::proof::{OriginOp, ProofProfile};
+
+    let mut s = Solver::new();
+    let hi = s.declare_bv("hi", 8);
+    let lo = s.declare_bv("lo", 8);
+    let word = s.concat(hi, lo);
+    s.set_term_limit(Some(0));
+    assert!(s.over_limit());
+    let raw = s.extract(word, 7, 0);
+    let query = s.proof_query(&[], &[raw], ProofProfile::default()).unwrap();
+    let output = &query.expressions()[query.requested_outputs()[0].index()];
+    assert!(matches!(output.op, OriginOp::Builtin(Kind::Extract { .. })));
+
+    let old = s.update_config(|config| std::mem::replace(&mut config.term_limit, 100));
+    assert_eq!(old, 0);
+    assert!(!s.over_limit());
+    assert_eq!(s.extract(word, 7, 0), lo);
+    s.update_config(|config| config.term_limit = 0);
+    let raw = s.extract(word, 15, 8);
+    assert!(matches!(s.kind(raw), Kind::Extract { .. }));
+    s.set_term_limit(None);
+    assert_eq!(s.config().term_limit, u64::MAX);
+    assert_eq!(s.extract(word, 15, 8), hi);
+    assert_eq!(s.stats().checks, 0);
 }
 
 #[test]

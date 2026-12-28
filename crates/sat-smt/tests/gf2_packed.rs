@@ -273,7 +273,7 @@ fn packed_caps_retain_the_residual_and_ticks_are_shared_with_search() {
         (Gf2PackedOptions { max_work: 512, ..defaults }, Decline::WorkCap),
         (Gf2PackedOptions { max_packed_words: 4, ..defaults }, Decline::WordCap),
     ] {
-        s.config_mut().gf2_packed = limits;
+        s.update_config(|config| config.gf2_packed = limits);
         checked_sat(&mut s, &[mutant]);
         let t = s.last_check_telemetry();
         assert_eq!(t.gf2_packed_last_decline, Some(expected));
@@ -286,7 +286,7 @@ fn packed_caps_retain_the_residual_and_ticks_are_shared_with_search() {
     s.set_tick_limit(Some(spent));
     assert!(matches!(s.check_sat_assuming(&[mutant]), SolveResult::Unknown(Reason::TickLimit)));
     assert_eq!(s.last_check_telemetry().gf2_packed_last_decline, Some(Decline::WordCap));
-    s.config_mut().gf2_packed = defaults;
+    s.update_config(|config| config.gf2_packed = defaults);
     s.set_tick_limit(None);
     packed_unsat(&mut s, &[bad]);
     let work = s.last_check_telemetry().gf2_packed_work;
@@ -340,7 +340,7 @@ fn sibling_probes_do_not_share_hints_or_assertions_and_certification_keeps_the_c
     }
     let after = s.certified_cnf(0).unwrap();
     assert_eq!(before.cnf(), after.cnf());
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     assert_eq!(s.certified_cnf(0).err(), Some(Reason::GateLimit));
 }
 
@@ -389,7 +389,7 @@ fn packed_counterexample_validation_spends_ticks_on_every_original_predicate() {
     );
     stop.store(false, Ordering::Relaxed);
     s.set_tick_limit(None);
-    s.config_mut().gf2_packed.max_work = full - 1;
+    s.update_config(|config| config.gf2_packed.max_work = full - 1);
     checked_sat(&mut s, &[mutant]);
     let t = s.last_check_telemetry();
     assert_eq!(t.gf2_packed_last_decline, Some(Decline::WorkCap));
@@ -399,7 +399,7 @@ fn packed_counterexample_validation_spends_ticks_on_every_original_predicate() {
     // The single-column hint sets the unrelated wide input to zero. Once
     // that violates the original predicate, only ordinary search can answer.
     s.reset_assertions();
-    s.config_mut().gf2_packed = Gf2PackedOptions::default();
+    s.update_config(|config| config.gf2_packed = Gf2PackedOptions::default());
     let opposite = s.not(guard);
     s.assert(opposite);
     checked_sat(&mut s, &[mutant]);
@@ -437,7 +437,7 @@ fn disabled_packed_pass_leaves_zero_tick_exhaustive_search_available() {
 #[test]
 fn shared_oversized_cones_are_rejected_once_but_joint_overflow_is_pair_local() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 1);
     let mut probes = Vec::new();
     for i in 0..32 {
@@ -445,14 +445,14 @@ fn shared_oversized_cones_are_rejected_once_but_joint_overflow_is_pair_local() {
         let eq = s.eq(p, v);
         probes.push(s.not(eq));
     }
-    s.config_mut().gf2_packed.max_atoms = 256;
+    s.update_config(|config| config.gf2_packed.max_atoms = 256);
     assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unknown(Reason::GateLimit)));
     let t = s.last_check_telemetry();
     assert_eq!(t.gf2_packed_attempts, 1);
     assert_eq!(t.gf2_packed_last_decline, Some(Decline::AtomCap));
 
     // p and q share their 257 atoms, but p and v together need 258.
-    s.config_mut().gf2_packed.max_atoms = 257;
+    s.update_config(|config| config.gf2_packed.max_atoms = 257);
     let same = s.eq(p, q);
     let bad = s.not(same);
     packed_unsat(&mut s, &[probes[0], bad]);
@@ -462,7 +462,7 @@ fn shared_oversized_cones_are_rejected_once_but_joint_overflow_is_pair_local() {
 #[test]
 fn a_flipped_bit_refutes_equality_even_with_other_symbolic_or_opaque_bits() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let x = s.declare_bv("x", 1);
     let y = s.declare_bv("y", 1);
@@ -483,7 +483,7 @@ fn a_flipped_bit_refutes_equality_even_with_other_symbolic_or_opaque_bits() {
 #[test]
 fn a_positive_family_base_cannot_steal_the_probes_counterexample_hint() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 1);
     let base_var = s.declare_bv("base", 1);
     let a = s.bvxor(q, base_var);
@@ -503,7 +503,7 @@ fn a_positive_family_base_cannot_steal_the_probes_counterexample_hint() {
 #[test]
 fn a_full_comparison_memo_cannot_drop_a_later_disequality_witness() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 1);
     let mut probes = Vec::new();
     for i in 0..256 {
@@ -527,7 +527,7 @@ fn a_full_comparison_memo_cannot_drop_a_later_disequality_witness() {
 #[test]
 fn a_probe_can_use_a_witness_first_computed_in_a_nested_base_equality() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 1);
     let extra = s.declare_bv("extra", 1);
     let rhs = s.bvxor(q, extra);
@@ -545,7 +545,7 @@ fn a_probe_can_use_a_witness_first_computed_in_a_nested_base_equality() {
 #[test]
 fn a_forced_disequality_uses_a_metered_default_model_after_the_obligation_budget() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let x = s.declare_bv("x", 1);
     let one = s.bv_u64(1, 1);
@@ -571,7 +571,7 @@ fn a_forced_disequality_uses_a_metered_default_model_after_the_obligation_budget
 #[test]
 fn a_rejected_one_bit_hint_leaves_the_default_model_available_on_the_same_meter() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let one = s.bv_u64(1, 2);
     let fixed = s.bvxor(q, one);
@@ -599,7 +599,7 @@ fn a_rejected_one_bit_hint_leaves_the_default_model_available_on_the_same_meter(
 
 fn saturated_disequality_query(include_guard_in_and: bool, extra_children: usize) -> (Solver, Vec<Term>) {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let mut probes = Vec::new();
     for i in 0..256 {
@@ -677,7 +677,7 @@ fn more_than_a_full_memo_of_flattened_children_cannot_evict_the_original_disequa
 #[test]
 fn default_hint_finds_an_original_disequality_beyond_both_boolean_scans() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let mask = s.bv_u64(1, 2);
     let rhs = s.bvxor(q, mask);
@@ -716,7 +716,7 @@ fn a_complete_sparse_miss_leaves_zero_tick_exhaustive_search_available() {
 #[test]
 fn a_wide_positive_cannot_exhaust_the_sparse_disequality_scan() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let u = s.declare_bv("u", 16_385);
     let v = s.declare_bv("v", 16_385);
     let wide = s.eq(u, v);
@@ -741,7 +741,7 @@ fn a_wide_positive_cannot_exhaust_the_sparse_disequality_scan() {
 #[test]
 fn deferred_positive_leaves_must_refute_the_whole_disjunction() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let [first, second] = [1, 2].map(|mask| {
         let mask = s.bv_u64(mask, 2);
@@ -771,7 +771,7 @@ fn deferred_positive_leaves_must_refute_the_whole_disjunction() {
 #[test]
 fn deferred_sparse_comparison_can_prove_a_single_wide_msb_flip() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let a = s.declare_bv("a", 2048);
     let b = s.declare_bv("b", 2048);
     let c = s.declare_bv("c", 2048);
@@ -798,7 +798,7 @@ fn deferred_sparse_comparison_can_prove_a_single_wide_msb_flip() {
 #[test]
 fn anchor_membership_exhaustion_does_not_skip_the_next_positive_equality() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     for i in 0..16 {
         let a = s.declare_bv(&format!("a{i}"), 1);
         let b = s.declare_bv(&format!("b{i}"), 1);
@@ -827,7 +827,7 @@ fn anchor_membership_exhaustion_does_not_skip_the_next_positive_equality() {
 #[test]
 fn contradiction_scan_refutes_a_capped_positive_word_equality_after_the_obligation_budget() {
     let mut s = residual_solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let (p, q) = parity_pair(&mut s, 2);
     let mask = s.bv_u64(1, 2);
     let flipped = s.bvxor(q, mask);
@@ -864,7 +864,7 @@ fn deep_left_deep_xor_uses_four_live_words_on_a_small_stack() {
         .stack_size(256 << 10)
         .spawn(|| {
             let mut s = residual_solver();
-            s.config_mut().gf2_packed.max_packed_words = 4;
+            s.update_config(|config| config.gf2_packed.max_packed_words = 4);
             let seed = s.declare_bv("seed", 1);
             let a = s.declare_bv("a", 1);
             let b = s.declare_bv("b", 1);

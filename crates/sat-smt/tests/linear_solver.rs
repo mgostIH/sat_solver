@@ -185,8 +185,10 @@ fn family_re_pivots_lower_valuation_deltas_after_an_unfunded_first_probe() {
 #[test]
 fn hard_normalizer_subcap_discards_the_whole_pass() {
     let mut s = solver();
-    s.config_mut().gate_limit = 0;
-    s.config_mut().eliminate_unconstrained = false;
+    s.update_config(|config| {
+        config.gate_limit = 0;
+        config.eliminate_unconstrained = false;
+    });
     let mut parity = s.declare_bv("x", 1);
     for i in 1..1500 {
         let v = s.declare_bv(&format!("v{i}"), 1);
@@ -261,7 +263,7 @@ fn recovered_words_and_partial_pivots_preserve_nan_and_untouched_bits() {
 fn projection_charges_before_rebuilding_a_deep_residual_and_preserves_the_arena_limit() {
     use sat_smt::Sort;
     let mut s = solver();
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     let x = s.declare_bv("x", 8);
     let y = s.declare_bv("y", 8);
     let three = s.bv_u64(3, 8);
@@ -277,10 +279,10 @@ fn projection_charges_before_rebuilding_a_deep_residual_and_preserves_the_arena_
     s.assert(guard);
 
     // Price the same algebraic scope without applying its recovery plan.
-    s.config_mut().eliminate_unconstrained = false;
+    s.update_config(|config| config.eliminate_unconstrained = false);
     assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
     let bridge = s.last_check_telemetry().linear_work;
-    s.config_mut().eliminate_unconstrained = true;
+    s.update_config(|config| config.eliminate_unconstrained = true);
     let before = s.len();
     let budget = bridge + 64;
     s.set_tick_limit(Some(budget));
@@ -293,13 +295,13 @@ fn projection_charges_before_rebuilding_a_deep_residual_and_preserves_the_arena_
     // residual gate limit. Even the interrupted substitution is charged.
     s.set_tick_limit(None);
     let cap = s.len() + 8;
-    s.config_mut().term_limit = cap as u64;
+    s.set_term_limit(Some(cap as u64));
     assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
     assert!(s.len() <= cap);
     assert!(s.last_check_telemetry().linear_work > budget);
     assert_eq!(s.stats().linear_eliminated_words, 0);
 
-    s.config_mut().term_limit = Config::default().term_limit;
+    s.set_term_limit(Some(Config::default().term_limit));
     assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
     assert_eq!(s.stats().linear_eliminated_words, 1);
     assert!(s.len() >= before + 512);
@@ -313,7 +315,7 @@ fn local_caps_fall_through_without_partial_recovery_or_lost_budget() {
     let product = s.bvmul(x, three);
     let root = pin(&mut s, product, 21);
     s.assert(root);
-    s.config_mut().linear.as_mut().unwrap().gf2.max_nodes = 0;
+    s.update_config(|config| config.linear.as_mut().unwrap().gf2.max_nodes = 0);
     let result = s.check_sat();
     checked(&s, result, &[]);
     assert!(s.stats().sat_calls > 0 && s.stats().linear_work > 0);
@@ -324,7 +326,7 @@ fn local_caps_fall_through_without_partial_recovery_or_lost_budget() {
     s.set_tick_limit(Some(spent));
     assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
     s.set_tick_limit(None);
-    s.config_mut().linear = Config::default().linear;
+    s.update_config(|config| config.linear = Config::default().linear);
     let result = s.check_sat();
     checked(&s, result, &[]);
     assert_eq!(s.stats().linear_sat, 1);
@@ -371,9 +373,9 @@ fn certified_cnf_keeps_the_original_circuit_and_a_replayable_refutation() {
     assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
     assert_eq!(s.stats().linear_unsat, 2);
     no_engine(&s);
-    s.config_mut().gate_limit = 0;
+    s.update_config(|config| config.gate_limit = 0);
     assert_eq!(s.certified_cnf(0).err(), Some(Reason::GateLimit));
-    s.config_mut().gate_limit = 10_000;
+    s.update_config(|config| config.gate_limit = 10_000);
     let cert = s.certified_cnf(0).unwrap();
     let proof = Proof::default();
     let mut sat = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
