@@ -212,7 +212,7 @@ fn certified_model_rejects_another_arena_even_with_identical_slots() {
 }
 
 #[test]
-fn certified_model_rejects_a_missing_false_variable() {
+fn certified_model_requires_exact_assignment_length() {
     let mut s = Solver::new();
     let x = s.declare_bool("x");
     let nx = s.not(x);
@@ -223,7 +223,10 @@ fn certified_model_rejects_a_missing_false_variable() {
     let mut bits: Vec<_> = cnf.cnf().vars().map(|v| sat.model_value(v.positive()) == Some(true)).collect();
     let model = s.certified_model(&cnf, &bits).unwrap();
     assert_eq!(model.eval_bool(&s, x), Some(false));
-    assert_eq!(bits.pop(), Some(false));
+    let (&last, truncated) = bits.split_last().unwrap();
+    assert!(!last);
+    assert!(matches!(s.certified_model(&cnf, truncated), Err(Reason::Internal(_))));
+    bits.push(false);
     assert!(matches!(s.certified_model(&cnf, &bits), Err(Reason::Internal(_))));
 }
 
