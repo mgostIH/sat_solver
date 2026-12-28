@@ -594,6 +594,92 @@ fn a_wide_positive_cannot_exhaust_the_sparse_disequality_scan() {
 }
 
 #[test]
+fn deferred_positive_leaves_must_refute_the_whole_disjunction() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let (p, q) = parity_pair(&mut s, 2);
+    let [first, second] = [1, 2].map(|mask| {
+        let mask = s.bv_u64(mask, 2);
+        let flipped = s.bvxor(q, mask);
+        s.eq(p, flipped)
+    });
+    let either = s.or2(first, second);
+    let off = s.declare_bool("off");
+    let mut probes = vec![s.not(off); 4100];
+    probes.push(either);
+    s.begin_family();
+    packed_unsat(&mut s, &probes);
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0);
+    assert_eq!((t.gf2_attempts, t.gf2_packed_proofs), (0, 2));
+
+    // The first disjunct is still false. The second now has the opposite
+    // polarity, and its assertion independently supplies a validated model.
+    probes.pop();
+    let not_second = s.not(second);
+    probes.push(s.or2(first, not_second));
+    probes.push(not_second);
+    checked_sat(&mut s, &probes);
+    assert_eq!(s.last_check_telemetry().cdcl_calls, 0);
+}
+
+#[test]
+fn deferred_sparse_comparison_can_prove_a_single_wide_msb_flip() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    let a = s.declare_bv("a", 2048);
+    let b = s.declare_bv("b", 2048);
+    let c = s.declare_bv("c", 2048);
+    let ab = s.bvxor(a, b);
+    let bc = s.bvxor(b, c);
+    let lhs = s.bvxor(ab, c);
+    let rhs = s.bvxor(a, bc);
+    let one = s.bv_u64(1, 2048);
+    let amount = s.bv_u64(2047, 2048);
+    let mask = s.bvshl(one, amount);
+    let flipped = s.bvxor(rhs, mask);
+    let eq = s.eq(lhs, flipped);
+    let guard = s.declare_bool("guard");
+    let mut probes = vec![guard; 4100];
+    probes.push(eq);
+    s.begin_family();
+    assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unsat(_)));
+    let t = s.last_check_telemetry();
+    assert!(t.obligation_budget_exits > 0);
+    // Packing all 6144 input bits would hit the atom cap.
+    assert_eq!((t.gf2_attempts, t.gf2_packed_attempts, t.fresh_gates, t.cdcl_calls), (0, 0, 0, 0));
+}
+
+#[test]
+fn anchor_membership_exhaustion_does_not_skip_the_next_positive_equality() {
+    let mut s = residual_solver();
+    s.config_mut().gate_limit = 0;
+    for i in 0..16 {
+        let a = s.declare_bv(&format!("a{i}"), 1);
+        let b = s.declare_bv(&format!("b{i}"), 1);
+        let eq = s.eq(a, b);
+        let negative = s.not(eq);
+        s.assert(negative);
+    }
+    let guard = s.declare_bool("guard");
+    let mut probes = vec![guard; 4100];
+    // Two bit comparisons and 16 mismatched anchor sorts per Eq. After
+    // 3640 complete queries the 65536th comparison falls inside contains_anchor.
+    for i in 0..3641 {
+        let x = s.declare_bv(&format!("x{i}"), 2);
+        let y = s.declare_bv(&format!("y{i}"), 2);
+        probes.push(s.eq(x, y));
+    }
+    let (p, q) = parity_pair(&mut s, 2);
+    let mask = s.bv_u64(1, 2);
+    let flipped = s.bvxor(q, mask);
+    probes.push(s.eq(p, flipped));
+    s.begin_family();
+    packed_unsat(&mut s, &probes);
+    assert!(s.last_check_telemetry().obligation_budget_exits > 0);
+}
+
+#[test]
 fn contradiction_scan_refutes_a_capped_positive_word_equality_after_the_obligation_budget() {
     let mut s = residual_solver();
     s.config_mut().gate_limit = 0;

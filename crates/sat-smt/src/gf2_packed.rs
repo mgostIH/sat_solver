@@ -72,6 +72,9 @@ pub(crate) struct Pass<'q> {
     /// thousands of distinct pairs may still share this one failed cone.
     oversized: FxMap<Term, ()>,
     hint: Option<Hint>,
+    // The most recent proof remains available to its enclosing Not(Eq)
+    // even when the comparison memo is full.
+    last_difference: Option<(Term, Term)>,
     pub attempts: u64,
     pub proofs: u64,
     pub work: u64,
@@ -99,8 +102,6 @@ impl<'q> Pass<'q> {
             return ExactEq::Unknown;
         }
         let pair = (a.min(b), a.max(b));
-        // Eligibility is fixed for the entire check, including all probes
-        // of this call. A memo hit has already considered the same roots.
         if let Some(&answer) = self.memo.get(&pair) {
             return answer;
         }
@@ -139,6 +140,9 @@ impl<'q> Pass<'q> {
         let answer = match result {
             Ok(eq) => {
                 self.proofs += 1;
+                if eq == ExactEq::Different {
+                    self.last_difference = Some(pair);
+                }
                 eq
             }
             Err(reason) => {
@@ -153,6 +157,39 @@ impl<'q> Pass<'q> {
             self.memo.insert(pair, answer);
         }
         answer
+    }
+
+    /// Only a negated equality can use the default witness of Different.
+    /// Never spend a tick on eligibility after proving a positive Eq false.
+    pub(crate) fn consider_default(&mut self, terms: &Terms, root: Term) {
+        if self.hint.is_some() || self.last_difference.is_none() || self.stopped() || terms.kind(root) != Kind::Not {
+            return;
+        }
+        let eq = terms.arg(root, 0);
+        if terms.kind(eq) != Kind::Eq {
+            return;
+        }
+        let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
+        let pair = (a.min(b), a.max(b));
+        if self.last_difference != Some(pair) && self.memo.get(&pair) != Some(&ExactEq::Different) {
+            return;
+        }
+        let ticks = self.ticks.unwrap_or(u64::MAX).saturating_sub(self.work);
+        let local = self.options.max_work.saturating_sub(self.work);
+        let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
+        for &r in self.original {
+            if !meter.charge(1) {
+                break;
+            }
+            if r == root {
+                self.hint = Some(Hint { one: None });
+                break;
+            }
+        }
+        self.work += meter.spent.get();
+        if let Some(reason) = meter_stop(&meter, ticks, local) {
+            self.last_decline = Some(reason);
+        }
     }
 
     /// A family may have spent additional solver ticks building its base since
@@ -519,7 +556,6 @@ fn compare(
         }
     }
     if unconditional_diff {
-        *witness = Some(Hint { one: None });
         return Ok(ExactEq::Different);
     }
     let Some((atom, flip)) = first_mismatch else {
@@ -571,6 +607,35 @@ mod tests {
         assert_eq!(pass.classify(&terms, one, x), ExactEq::Unknown);
         assert_eq!(pass.classify(&terms, one, not_x), ExactEq::Unknown);
         assert_eq!(pass.last_decline, Some(Decline::NotEqual));
+    }
+
+    #[test]
+    fn exact_comparison_budget_preserves_the_positive_refutation() {
+        use crate::{Config, Reason, SolveResult, Solver};
+
+        let mut s = Solver::with_config(Config {
+            gate_limit: 0,
+            linear: None,
+            exhaustive_limit: 0,
+            prop_steps: 0,
+            ..Config::default()
+        });
+        let xs: Vec<_> = (0..257).map(|i| s.declare_bv(&format!("v{i}"), 2)).collect();
+        let lhs = xs.iter().copied().reduce(|a, b| s.bvxor(a, b)).unwrap();
+        let rhs = xs.iter().rev().copied().reduce(|a, b| s.bvxor(a, b)).unwrap();
+        let mask = s.bv_u64(1, 2);
+        let flipped = s.bvxor(rhs, mask);
+        let eq = s.eq(lhs, flipped);
+        s.assert(eq);
+        let mut bare = Pass::default();
+        assert_eq!(bare.classify(&s, lhs, flipped), ExactEq::Different);
+        s.set_tick_limit(Some(bare.work - 1));
+        assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
+        s.set_tick_limit(Some(bare.work));
+        assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+        let t = s.last_check_telemetry();
+        assert_eq!((t.gf2_packed_work, t.gf2_packed_proofs, t.fresh_gates), (bare.work, 1, 0));
+        assert_eq!(t.gf2_packed_last_decline, None);
     }
 
     #[test]
