@@ -616,10 +616,11 @@ fn a_later_disjunction_cannot_displace_an_uncached_direct_disequality() {
     });
     let off = s.declare_bool("off");
     let not_off = s.not(off);
-    // Only the middle proof corresponds to a direct original disequality.
+    // Both appear first under And. Only the repeated term is a direct root.
     let not_child = s.not(child);
-    probes.push(s.and2(not_child, not_off));
-    probes.push(s.not(direct));
+    let not_direct = s.not(direct);
+    probes.push(s.and(&[not_child, not_direct, not_off]));
+    probes.push(not_direct);
     probes.push(s.or2(nested, not_off));
     s.begin_family();
     checked_sat(&mut s, &probes);

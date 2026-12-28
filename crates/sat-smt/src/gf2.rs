@@ -1159,8 +1159,11 @@ impl Anchors {
 /// and hard caps on both collected conjuncts and total traversal visits.
 /// The flag distinguishes a direct root from an And child for witness pinning.
 fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<(Term, bool)> {
-    let mut out = Vec::new();
-    let mut seen: FxMap<Term, ()> = FxMap::default();
+    use std::collections::hash_map::Entry;
+
+    let mut out: Vec<(Term, bool)> = Vec::new();
+    // Expanded And nodes have no output slot.
+    let mut seen: FxMap<Term, Option<usize>> = FxMap::default();
     let mut stack = Vec::new();
     let mut visits = 0usize;
     for &root in roots {
@@ -1174,9 +1177,15 @@ fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<(Term, bool)> {
                 break;
             }
             visits += 1;
-            if seen.insert(t, ()).is_some() {
-                continue;
-            }
+            let slot = match seen.entry(t) {
+                Entry::Occupied(entry) => {
+                    if let Some(i) = *entry.get() {
+                        out[i].1 |= t == root;
+                    }
+                    continue;
+                }
+                Entry::Vacant(entry) => entry.insert(None),
+            };
             if terms.kind(t) == Kind::And {
                 let args = terms.args(t);
                 let room = MAX_CONJUNCT_VISITS.saturating_sub(visits).saturating_sub(stack.len());
@@ -1185,6 +1194,7 @@ fn split_conjuncts(terms: &Terms, roots: &[Term]) -> Vec<(Term, bool)> {
                     continue;
                 }
             }
+            *slot = Some(out.len());
             out.push((t, t == root));
         }
     }
