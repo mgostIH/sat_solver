@@ -1,7 +1,7 @@
 use super::budget::poll;
 use super::{ProofError, ProofLimit, ProofProfile, QueryWork};
 use crate::term::FxMap;
-use crate::{BvVal, Endian, FunId, Kind, RomId, Sort, Term, Terms};
+use crate::{BvVal, Endian, Format, FpOp, FunId, Kind, RomId, Sort, Term, Terms};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -29,9 +29,23 @@ impl DeclarationId {
 /// and signatures, even when only one of them occurs in this query.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub enum Declaration {
-    Variable { name: Option<Box<str>>, sort: Sort, occurrence: u32 },
-    Function { name: Box<str>, domain: Box<[Sort]>, range: Sort, occurrence: u32 },
-    Rom { base: u64, bytes: Arc<[u8]> },
+    Variable {
+        name: Option<Box<str>>,
+        sort: Sort,
+        occurrence: u32,
+    },
+    /// `fp.to_ieee_bv` shares a private NaN encoding per FP format, not per width.
+    NanEncoding(Format),
+    Function {
+        name: Box<str>,
+        domain: Box<[Sort]>,
+        range: Sort,
+        occurrence: u32,
+    },
+    Rom {
+        base: u64,
+        bytes: Arc<[u8]>,
+    },
 }
 
 /// Operators with arena-specific payloads are resolved at capture time.
@@ -72,8 +86,7 @@ pub(super) struct Origins<'a> {
     stack: Vec<(Term, usize)>,
     functions: FxMap<FunId, DeclarationId>,
     roms: FxMap<RomId, DeclarationId>,
-    variable_counts: FxMap<(Option<&'a str>, Sort), u32>,
-    last_variable: Option<Term>,
+    nan_encodings: FxMap<Term, Format>,
     pub declarations: Vec<Declaration>,
     pub expressions: Vec<OriginExpr>,
 }
@@ -89,8 +102,7 @@ impl<'a> Origins<'a> {
             stack: Vec::new(),
             functions: FxMap::default(),
             roms: FxMap::default(),
-            variable_counts: FxMap::default(),
-            last_variable: None,
+            nan_encodings: FxMap::default(),
             declarations: Vec::new(),
             expressions: Vec::new(),
         }
@@ -115,7 +127,12 @@ impl<'a> Origins<'a> {
             return Err(ProofError::BudgetExceeded(ProofLimit::OriginNodes));
         }
         self.work.reserve_origin::<OriginExpr>(1, self.profile)?;
-        self.work.reserve_origin::<OriginExprId>(self.terms.eval_args(term).len(), self.profile)?;
+        let children = self.terms.eval_args(term);
+        self.work.reserve_origin::<OriginExprId>(children.len(), self.profile)?;
+        if self.terms.kind(term) == Kind::Fp(FpOp::ToIeee) {
+            let Sort::Fp(format) = self.terms.sort(children[0]) else { unreachable!() };
+            self.nan_encodings.insert(children[1], format);
+        }
         self.work.origin_nodes += 1;
         self.stack.push((term, 0));
         Ok(())
@@ -147,15 +164,21 @@ impl<'a> Origins<'a> {
 
     fn operator(&mut self, term: Term) -> Result<OriginOp, ProofError> {
         Ok(match self.terms.kind(term) {
-            Kind::Var(_) => {
-                let name = self.terms.var_name(term);
-                let sort = self.terms.sort(term);
+            Kind::Var(index) => {
                 self.work.reserve_origin::<Declaration>(1, self.profile)?;
-                self.work.reserve_origin::<u8>(name.map_or(0, str::len), self.profile)?;
-                self.variable_counts.insert((name, sort), 0);
-                self.last_variable = Some(self.last_variable.map_or(term, |last| last.max(term)));
+                let declaration = if let Some(&format) = self.nan_encodings.get(&term) {
+                    Declaration::NanEncoding(format)
+                } else {
+                    let name = self.terms.var_name(term);
+                    self.work.reserve_origin::<u8>(name.map_or(0, str::len), self.profile)?;
+                    Declaration::Variable {
+                        name: name.map(Into::into),
+                        sort: self.terms.sort(term),
+                        occurrence: self.terms.var_ordinal(index),
+                    }
+                };
                 let id = DeclarationId(self.declarations.len());
-                self.declarations.push(Declaration::Variable { name: name.map(Into::into), sort, occurrence: 0 });
+                self.declarations.push(declaration);
                 OriginOp::Variable(id)
             }
             Kind::Apply(fun) => {
@@ -171,7 +194,7 @@ impl<'a> Origins<'a> {
                     name: f.name.as_str().into(),
                     domain: f.domain.as_slice().into(),
                     range: f.range,
-                    occurrence: 0,
+                    occurrence: self.terms.fun_ordinal(fun),
                 });
                 self.functions.insert(fun, id);
                 OriginOp::Apply(id)
@@ -200,52 +223,5 @@ impl<'a> Origins<'a> {
         self.declarations.push(Declaration::Rom { base: table.base, bytes: table.bytes.clone() });
         self.roms.insert(rom, id);
         Ok(id)
-    }
-
-    /// Compute shadow ordinals in declaration order. A query-local first-use
-    /// number alone would alias two successive checks of different `x`s;
-    /// a global slot would make an unrelated declaration change the identity.
-    pub fn number_declarations(&mut self) -> Result<(), ProofError> {
-        if let Some(last) = self.last_variable {
-            for i in 0..=last.0 {
-                poll(self.stop)?;
-                let t = Term(i);
-                if !self.terms.is_var(t) {
-                    continue;
-                }
-                let key = (self.terms.var_name(t), self.terms.sort(t));
-                if let Some(count) = self.variable_counts.get_mut(&key) {
-                    if let Some(id) = self.seen.get(&t) {
-                        let OriginOp::Variable(d) = self.expressions[id.index()].op else { unreachable!() };
-                        let Declaration::Variable { occurrence, .. } = &mut self.declarations[d.index()] else {
-                            unreachable!()
-                        };
-                        *occurrence = *count;
-                    }
-                    *count += 1;
-                }
-            }
-        }
-        if let Some(last) = self.functions.keys().max() {
-            let signature = |id| {
-                let f = self.terms.fun(id);
-                (f.name.as_str(), f.domain.as_slice(), f.range)
-            };
-            let mut counts: FxMap<_, u32> = self.functions.keys().map(|&id| (signature(id), 0)).collect();
-            for i in 0..=last.0 {
-                poll(self.stop)?;
-                let fun = FunId(i);
-                if let Some(count) = counts.get_mut(&signature(fun)) {
-                    if let Some(id) = self.functions.get(&fun) {
-                        let Declaration::Function { occurrence, .. } = &mut self.declarations[id.index()] else {
-                            unreachable!()
-                        };
-                        *occurrence = *count;
-                    }
-                    *count += 1;
-                }
-            }
-        }
-        Ok(())
     }
 }

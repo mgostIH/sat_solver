@@ -73,7 +73,6 @@ impl ProofQuery {
         let assumptions = origins.roots(assumptions, true)?;
         let constraint_nodes = origins.expressions.len();
         let requested_outputs = origins.roots(outputs, false)?;
-        origins.number_declarations()?;
         let input = Input {
             origin: ProofOrigin::OptimizedTerms,
             declarations: origins.declarations.into_boxed_slice(),

@@ -57,7 +57,8 @@ pub struct QueryWork {
 
 impl QueryWork {
     pub(super) fn record_solve(&mut self, last: &CheckTelemetry) {
-        self.linear_work = last.linear_work - last.gf2_packed_work;
+        debug_assert!(last.linear_work >= last.gf2_packed_work);
+        self.linear_work = last.linear_work.saturating_sub(last.gf2_packed_work);
         self.gf2_packed_work = last.gf2_packed_work;
         self.fresh_gates = last.fresh_gates;
         self.cdcl_ticks = last.cdcl_ticks;

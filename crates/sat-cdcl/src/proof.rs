@@ -10,6 +10,8 @@ pub enum ProofFormat {
     Text,
     /// The compact binary DRAT encoding (`a`/`d` bytes, variable-length literals).
     Binary,
+    /// Text DRAT written directly to a caller that enforces its own byte cap.
+    UnbufferedText,
 }
 
 pub(crate) struct ProofWriter {
@@ -20,7 +22,8 @@ pub(crate) struct ProofWriter {
 
 impl ProofWriter {
     pub fn new(out: Box<dyn Write + Send>, format: ProofFormat) -> ProofWriter {
-        ProofWriter { out: BufWriter::with_capacity(1 << 20, out), format, error: None }
+        let capacity = if format == ProofFormat::UnbufferedText { 0 } else { 1 << 20 };
+        ProofWriter { out: BufWriter::with_capacity(capacity, out), format, error: None }
     }
 
     pub fn add(&mut self, lits: &[Lit]) {
@@ -36,7 +39,7 @@ impl ProofWriter {
             return;
         }
         let result = match self.format {
-            ProofFormat::Text => write_text(&mut self.out, kind, lits),
+            ProofFormat::Text | ProofFormat::UnbufferedText => write_text(&mut self.out, kind, lits),
             ProofFormat::Binary => write_binary(&mut self.out, kind, lits),
         };
         if let Err(e) = result {

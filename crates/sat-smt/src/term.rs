@@ -16,6 +16,7 @@ use crate::fp::{Format, FpOp};
 use crate::rom::{Endian, RomId, RomTable};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic unique ID generator so caches keyed by [`Term`] never alias across arenas.
@@ -163,11 +164,41 @@ struct Node {
     len: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FunDecl {
     pub name: String,
     pub domain: Vec<Sort>,
     pub range: Sort,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VarDecl {
+    name: Option<Arc<str>>,
+    sort: Sort,
+}
+
+/// A fresh ID per declaration, with its stable ordinal among declarations of
+/// exactly the same signature. Share name/domain storage with the index.
+#[derive(Clone)]
+struct Declarations<D> {
+    entries: Vec<(D, u32)>,
+    counts: FxMap<D, u32>,
+}
+
+impl<D: Clone + Eq + Hash> Declarations<D> {
+    fn new() -> Self {
+        Self { entries: Vec::new(), counts: FxMap::default() }
+    }
+
+    fn declare(&mut self, signature: D) -> u32 {
+        let id = self.entries.len() as u32;
+        let entry = self.counts.entry(signature);
+        let signature = entry.key().clone();
+        let ordinal = entry.or_default();
+        self.entries.push((signature, *ordinal));
+        *ordinal += 1;
+        id
+    }
 }
 
 /// Deterministic multiplicative hasher (FxHash).
@@ -201,6 +232,7 @@ impl Hasher for Fx {
 pub(crate) type FxBuild = BuildHasherDefault<Fx>;
 pub(crate) type FxMap<K, V> = HashMap<K, V, FxBuild>;
 
+#[derive(Clone)]
 enum Slot {
     One(Term),
     Many(Vec<Term>),
@@ -257,8 +289,8 @@ pub struct Terms {
     const_ids: FxMap<BvVal, u32>,
     /// Proof and recovery auxiliaries have no public name, even if a caller
     /// declares a symbol with the spelling of an internal witness.
-    vars: Vec<Option<String>>,
-    funs: Vec<FunDecl>,
+    vars: Declarations<VarDecl>,
+    funs: Declarations<Arc<FunDecl>>,
     roms: Vec<RomTable>,
     /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
     /// one shared array, which would otherwise be read once per path.
@@ -299,8 +331,8 @@ impl Default for Terms {
             table: FxMap::default(),
             consts: Vec::new(),
             const_ids: FxMap::default(),
-            vars: Vec::new(),
-            funs: Vec::new(),
+            vars: Declarations::new(),
+            funs: Declarations::new(),
             roms: Vec::new(),
             ite_reads: FxMap::default(),
             extracts: FxMap::default(),
@@ -318,6 +350,28 @@ impl Default for Terms {
 impl Terms {
     pub fn new() -> Terms {
         Terms::default()
+    }
+
+    /// Eager theory instantiation can intern private witnesses and arbitrary
+    /// lemma terms. Preserve the input handles in an independent arena, but
+    /// start with empty rewrite caches and a distinct cache identity.
+    pub(crate) fn encoding_fork(&self, limit: u64) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            args: self.args.clone(),
+            domains: self.domains.clone(),
+            table: self.table.clone(),
+            consts: self.consts.clone(),
+            const_ids: self.const_ids.clone(),
+            vars: self.vars.clone(),
+            funs: self.funs.clone(),
+            roms: self.roms.clone(),
+            fp_domains: self.fp_domains.clone(),
+            fp_nans: self.fp_nans.clone(),
+            fp_hidden: self.fp_hidden.clone(),
+            limit: usize::try_from(limit).ok(),
+            ..Self::new()
+        }
     }
 
     /// Unique identifier of this term store, used to prevent cross-arena cache reuse.
@@ -469,13 +523,21 @@ impl Terms {
 
     pub fn var_name(&self, t: Term) -> Option<&str> {
         match self.kind(t) {
-            Kind::Var(i) => self.vars[i as usize].as_deref(),
+            Kind::Var(i) => self.vars.entries[i as usize].0.name.as_deref(),
             _ => None,
         }
     }
 
+    pub(crate) fn var_ordinal(&self, i: u32) -> u32 {
+        self.vars.entries[i as usize].1
+    }
+
     pub fn fun(&self, f: FunId) -> &FunDecl {
-        &self.funs[f.0 as usize]
+        &self.funs.entries[f.0 as usize].0
+    }
+
+    pub(crate) fn fun_ordinal(&self, f: FunId) -> u32 {
+        self.funs.entries[f.0 as usize].1
     }
 
     pub fn rom(&self, r: RomId) -> &RomTable {
@@ -702,8 +764,7 @@ impl Terms {
         if let Sort::Array { index, .. } = sort {
             assert!((1..=64).contains(&index), "array index width {index} outside 1..=64");
         }
-        let id = self.vars.len() as u32;
-        self.vars.push(name.map(str::to_owned));
+        let id = self.vars.declare(VarDecl { name: name.map(Arc::from), sort });
         self.intern(Kind::Var(id), sort, &[])
     }
 
@@ -723,15 +784,14 @@ impl Terms {
     pub fn declare_fun(&mut self, name: &str, domain: &[Sort], range: Sort) -> FunId {
         assert!(!domain.is_empty(), "nullary functions are constants: use `declare`");
         assert!(domain.iter().chain([&range]).all(|s| !s.is_array()), "function sorts must be Bool or BitVec");
-        let id = FunId(self.funs.len() as u32);
-        self.funs.push(FunDecl { name: name.to_owned(), domain: domain.to_vec(), range });
-        id
+        let signature = FunDecl { name: name.to_owned(), domain: domain.to_vec(), range };
+        FunId(self.funs.declare(Arc::new(signature)))
     }
 
     /// `f(args)`. Floating-point arguments are canonicalized, so every NaN is one
     /// argument value.
     pub fn apply(&mut self, f: FunId, args: &[Term]) -> Term {
-        let decl = &self.funs[f.0 as usize];
+        let decl = self.fun(f);
         assert_eq!(decl.domain.len(), args.len(), "arity of {}", decl.name);
         for (s, &a) in decl.domain.iter().zip(args) {
             assert_eq!(*s, self.sort(a), "argument sort of {}", decl.name);

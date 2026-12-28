@@ -4,7 +4,10 @@
 //! assumptions are *both* units. No optimized SMT inference is imported.
 
 use super::budget::poll;
-use super::{BooleanRefutation, OriginExprId, OriginOp, ProofError, ProofLimit, ProofQuery, QueryWork, Unsupported};
+use super::{
+    BooleanRefutation, OriginExprId, OriginOp, ProofError, ProofInterrupt, ProofLimit, ProofPhase, ProofQuery,
+    QueryWork, Unsupported,
+};
 use crate::Kind;
 use sat_types::{Cnf, Lit, Status, Var};
 use std::io::{self, Write};
@@ -36,7 +39,9 @@ struct Encoding<'a> {
 
 impl Encoding<'_> {
     fn reserve_clause(&mut self, len: usize) -> Result<(), ProofError> {
-        let remaining = (self.limit - *self.used).saturating_sub(size_of::<usize>());
+        let remaining = (self.limit - *self.used)
+            .checked_sub(size_of::<usize>())
+            .ok_or(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))?;
         if len > remaining / size_of::<Lit>() {
             return Err(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes));
         }
@@ -120,8 +125,8 @@ fn encode(query: &ProofQuery, stop: Option<&AtomicBool>, work: &mut QueryWork) -
     Ok(enc.cnf)
 }
 
-// sat-cdcl owns a 'static buffered writer. Keep only the bounded successful
-// writes; do not hand a partial stream to the sink even on a late flush error.
+// Unbuffered text ensures this limit applies before any DRAT data is
+// retained. Do not hand a partial stream to the sink on any write error.
 struct Output {
     bytes: Arc<Mutex<Vec<u8>>>,
     limit: usize,
@@ -142,9 +147,43 @@ impl Write for Output {
     }
 }
 
+fn load_and_solve(
+    sat: &mut sat_cdcl::Solver,
+    cnf: &Cnf,
+    stop: Option<&AtomicBool>,
+    interrupt: Option<ProofInterrupt>,
+    limit: u64,
+) -> Result<Status, ProofError> {
+    // add_cnf does not poll either limit. Reserve the minimum insertion
+    // charge from sat-cdcl's add_internal_clause before growing the variable
+    // store. Propagation can spend more; check again between clauses.
+    for clause in cnf.clauses() {
+        poll(stop)?;
+        if interrupt.as_ref().is_some_and(|f| f(ProofPhase::Loading)) {
+            return Err(ProofError::Cancelled);
+        }
+        let remaining = limit.saturating_sub(sat.stats().work_ticks());
+        if remaining < 2 * clause.len() as u64 + 1 {
+            return Err(ProofError::BudgetExceeded(ProofLimit::ProofTicks));
+        }
+        if !sat.add_clause(clause) {
+            break;
+        }
+    }
+    poll(stop)?;
+    if sat.stats().work_ticks() > limit {
+        return Err(ProofError::BudgetExceeded(ProofLimit::ProofTicks));
+    }
+    if let Some(interrupt) = interrupt {
+        sat.set_terminate_callback(Some(Arc::new(move || interrupt(ProofPhase::Solving))));
+    }
+    Ok(sat.solve())
+}
+
 pub(super) fn refute(
     query: ProofQuery,
     flag: Option<&Arc<AtomicBool>>,
+    interrupt: Option<ProofInterrupt>,
     work: &mut QueryWork,
 ) -> Result<BooleanRefutation, ProofError> {
     let stop = flag.map(Arc::as_ref);
@@ -154,16 +193,20 @@ pub(super) fn refute(
     }
     let cnf = encode(&query, stop, work)?;
     poll(stop)?;
+    let limit = profile.max_evidence_bytes - work.evidence_bytes;
+    // Even an immediate root conflict must emit the empty clause.
+    if limit < b"0\n".len() {
+        return Err(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes));
+    }
     let bytes = Arc::new(Mutex::new(Vec::new()));
-    let out = Output { bytes: bytes.clone(), limit: profile.max_evidence_bytes - work.evidence_bytes };
+    let out = Output { bytes: bytes.clone(), limit };
     let mut sat = sat_cdcl::Solver::new(sat_cdcl::Config::baseline());
     if let Some(flag) = flag {
         sat.set_terminate_flag(flag.clone());
     }
     sat.set_tick_limit(Some(profile.max_proof_ticks));
-    sat.set_proof(Box::new(out), sat_cdcl::ProofFormat::Text);
-    sat.add_cnf(&cnf);
-    let status = sat.solve();
+    sat.set_proof(Box::new(out), sat_cdcl::ProofFormat::UnbufferedText);
+    let status = load_and_solve(&mut sat, &cnf, stop, interrupt, profile.max_proof_ticks);
     let finish = sat.finish_proof();
     work.proof_cdcl_ticks = sat.stats().work_ticks();
     drop(sat);
@@ -177,11 +220,33 @@ pub(super) fn refute(
             error.into()
         });
     }
-    if status == Status::Unknown || work.proof_cdcl_ticks > profile.max_proof_ticks {
+    let status = status?;
+    if work.proof_cdcl_ticks > profile.max_proof_ticks
+        || (status == Status::Unknown && work.proof_cdcl_ticks == profile.max_proof_ticks)
+    {
         return Err(ProofError::BudgetExceeded(ProofLimit::ProofTicks));
+    }
+    // With no deadline or conflict limit, the only other Unknown here is
+    // cooperative cancellation, including a one-shot callback already latched.
+    if status == Status::Unknown {
+        return Err(ProofError::Cancelled);
     }
     if status != Status::Unsat {
         return Err(ProofError::InconsistentVerdict);
     }
     Ok(BooleanRefutation { query, cnf, drat })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_an_empty_clause_needs_an_end_offset() {
+        let mut used = 0;
+        let mut enc = Encoding { cnf: Cnf::new(), used: &mut used, limit: size_of::<usize>() - 1 };
+        assert!(matches!(enc.clause(&[]), Err(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))));
+        assert_eq!(enc.cnf.num_clauses(), 0);
+        assert_eq!(used, 0);
+    }
 }

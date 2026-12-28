@@ -2,6 +2,7 @@ use super::{OriginExpr, OriginExprId, ProofLimit, ProofQuery};
 use crate::SolveResult;
 use sat_types::Cnf;
 use std::io;
+use std::sync::Arc;
 
 /// Sink-local transaction and derivation handles, never theorem identities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,11 @@ pub enum ProofError {
     WrongExpressionId,
     /// The fresh Boolean instance contradicted the fast solver's verdict.
     InconsistentVerdict,
+    /// Keep the cause of the abort even if the recorder cannot roll it back.
+    AbortFailed {
+        primary: Box<ProofError>,
+        cleanup: Box<ProofError>,
+    },
 }
 
 impl From<io::Error> for ProofError {
@@ -59,6 +65,15 @@ impl From<io::Error> for ProofError {
         Self::Writer(error)
     }
 }
+
+/// Interruption points in the independent, one-shot CDCL run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofPhase {
+    Loading,
+    Solving,
+}
+
+pub type ProofInterrupt = Arc<dyn Fn(ProofPhase) -> bool + Send + Sync>;
 
 /// Transactional evidence recorder, not a checker. Stage records under a fresh
 /// ID. A successful begin gets exactly one finish. Publish atomically only on
@@ -70,6 +85,12 @@ pub trait ProofSink {
     fn expression(&mut self, event: ExpressionEvent<'_>) -> Result<OriginExprId, ProofError>;
     fn derive(&mut self, event: DerivationEvent<'_>) -> Result<ProofNodeId, ProofError>;
     fn finish_query(&mut self, result: ProofResult) -> Result<(), ProofError>;
+
+    /// Optional proof-only cancellation (e.g. a recorder that lost its
+    /// consumer). A `true` poll aborts the transaction, not the SMT check.
+    fn interrupt(&self) -> Option<ProofInterrupt> {
+        None
+    }
 }
 
 /// Complete, independently replayable **proposal**, not a checked theorem.

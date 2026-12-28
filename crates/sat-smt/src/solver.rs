@@ -1889,9 +1889,12 @@ impl Solver {
     /// Like [`Self::certified_cnf`], but also encode this call's assumptions as
     /// root units of the fresh instance. No assumption is retained by `self`.
     /// A later `certified_cnf()` alone cannot certify a previous probe.
-    pub fn certified_cnf_assuming(&mut self, assumptions: &[Term], rom_limit: u64) -> Result<CertifiedCnf, Reason> {
-        self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
-        if self.terms.over_limit() {
+    pub fn certified_cnf_assuming(&self, assumptions: &[Term], rom_limit: u64) -> Result<CertifiedCnf, Reason> {
+        let poll = || {
+            if self.cancelled() { Err(Reason::Incomplete("cancelled".into())) } else { Ok(()) }
+        };
+        poll()?;
+        if self.terms.len() as u64 > self.config.term_limit {
             return Err(Reason::TermLimit);
         }
         let mut roots = Vec::with_capacity(self.assertions.len() + assumptions.len());
@@ -1905,37 +1908,53 @@ impl Solver {
         let mut theory = Theory::new(u32::MAX, 0);
         let mut units = Vec::new();
         for &r in &roots {
+            poll()?;
             blaster.blast(&self.terms, r).map_err(|GateLimit| Reason::GateLimit)?;
             units.push(r);
         }
-        loop {
-            let lemmas = theory.saturate(&mut self.terms, &blaster, rom_limit)?;
-            if self.terms.over_limit() {
-                return Err(Reason::TermLimit);
-            }
-            if let Some(why) = theory.incomplete.take() {
-                return Err(Reason::Incomplete(why));
-            }
-            if lemmas.is_empty() {
-                break;
-            }
-            for &l in &lemmas {
-                blaster.blast(&self.terms, l).map_err(|GateLimit| Reason::GateLimit)?;
-                units.push(l);
+        // Scalar circuits need no mutable store. Theory lemmas, including
+        // their private indices, must never consume the live term allowance.
+        poll()?;
+        let needs_theory = !blaster.array_eqs.is_empty()
+            || !blaster.selects.is_empty()
+            || !blaster.applies.is_empty()
+            || !blaster.lazy_roms.is_empty();
+        let mut encoding_terms = needs_theory.then(|| Box::new(self.terms.encoding_fork(self.config.term_limit)));
+        if let Some(terms) = &mut encoding_terms {
+            loop {
+                poll()?;
+                let lemmas = theory.saturate(terms, &blaster, rom_limit)?;
+                if terms.over_limit() {
+                    return Err(Reason::TermLimit);
+                }
+                if let Some(why) = theory.incomplete.take() {
+                    return Err(Reason::Incomplete(why));
+                }
+                if lemmas.is_empty() {
+                    break;
+                }
+                for l in lemmas {
+                    poll()?;
+                    blaster.blast(terms, l).map_err(|GateLimit| Reason::GateLimit)?;
+                    units.push(l);
+                }
             }
         }
         for r in units {
+            poll()?;
             let l = blaster.lit(r);
             blaster.sink.add_clause(&[l]);
         }
-        Ok(CertifiedCnf { blaster, theory, roots })
+        poll()?;
+        Ok(CertifiedCnf { blaster, theory, roots, encoding_terms })
     }
 
     /// The model of a satisfying assignment of [`CertifiedCnf::cnf`] (indexed by
     /// variable), validated against the assertions the CNF was built from.
     pub fn certified_model(&self, cnf: &CertifiedCnf, assignment: &[bool]) -> Result<Model, Reason> {
-        let mut model = build_model(&self.terms, &cnf.blaster, assignment, &cnf.theory);
-        model.discard_auxiliaries(&self.terms);
+        let terms = cnf.encoding_terms.as_deref().unwrap_or(&self.terms);
+        let mut model = build_model(terms, &cnf.blaster, assignment, &cnf.theory);
+        model.discard_auxiliaries(terms);
         let mut memo = FxMap::default();
         for &r in &cnf.roots {
             if model.eval_memo(&self.terms, r, &mut memo).as_bool() != Some(true) {
@@ -1951,6 +1970,7 @@ pub struct CertifiedCnf {
     blaster: Blaster<CnfSink>,
     theory: Theory,
     roots: Vec<Term>,
+    encoding_terms: Option<Box<Terms>>,
 }
 
 impl CertifiedCnf {

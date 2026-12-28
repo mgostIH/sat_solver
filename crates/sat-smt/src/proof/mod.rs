@@ -11,8 +11,8 @@ mod support;
 
 pub use budget::{ProofLimit, ProofProfile, QueryWork};
 pub use event::{
-    BooleanRefutation, CertifiedQueryResult, DerivationEvent, EvidenceResult, ExpressionEvent, ProofError, ProofNodeId,
-    ProofResult, ProofSink, QueryId, Unsupported,
+    BooleanRefutation, CertifiedQueryResult, DerivationEvent, EvidenceResult, ExpressionEvent, ProofError,
+    ProofInterrupt, ProofNodeId, ProofPhase, ProofResult, ProofSink, QueryId, Unsupported,
 };
 pub use origin::{Declaration, DeclarationId, OriginExpr, OriginExprId, OriginOp};
 pub use query::{InputIdentity, ProofOrigin, ProofQuery};
@@ -87,7 +87,7 @@ fn record(
                 if let Some(reason) = support::unsupported(&query) {
                     (ProofResult::Unsupported { query: id, reason }, EvidenceResult::Unsupported(reason))
                 } else {
-                    let proof = support::refute(query, flag, work)?;
+                    let proof = support::refute(query, flag, sink.interrupt(), work)?;
                     poll(stop)?;
                     let node = sink.derive(DerivationEvent { query: id, cnf: proof.cnf(), drat: proof.drat() })?;
                     (ProofResult::Refutation { query: id, node }, EvidenceResult::Complete(proof))
@@ -103,9 +103,9 @@ fn record(
             sink.finish_query(result)?;
             Ok(evidence)
         }
-        Err(error) => {
-            sink.finish_query(ProofResult::Aborted(id))?;
-            Err(error)
-        }
+        Err(primary) => match sink.finish_query(ProofResult::Aborted(id)) {
+            Ok(()) => Err(primary),
+            Err(cleanup) => Err(ProofError::AbortFailed { primary: Box::new(primary), cleanup: Box::new(cleanup) }),
+        },
     }
 }
