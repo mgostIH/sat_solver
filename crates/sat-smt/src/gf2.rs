@@ -1086,6 +1086,9 @@ impl Anchors {
                 {
                     return true;
                 }
+                if packed.stopped() {
+                    return false;
+                }
             }
         }
 

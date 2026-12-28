@@ -110,13 +110,23 @@ pub struct ModelEvaluator<'a> {
 
 impl<'a> ModelEvaluator<'a> {
     pub fn eval(&mut self, root: Term) -> Value {
+        self.eval_while(root, |_| true).expect("unlimited evaluation")
+    }
+
+    /// Like `eval`, but allow the caller to stop before visiting a frame,
+    /// queuing a child or copying an operand. Only complete values enter the
+    /// memo, including across interrupted evaluations.
+    pub(crate) fn eval_while(&mut self, root: Term, mut visit: impl FnMut(Term) -> bool) -> Option<Value> {
         if let Some(v) = self.memo.get(&root) {
             self.stats.memo_hits += 1;
-            return v.clone();
+            return visit(root).then(|| v.clone());
         }
         self.stack.clear();
         self.stack.push((root, false));
         while let Some((t, ready)) = self.stack.pop() {
+            if !visit(t) {
+                return None;
+            }
             if !ready {
                 if self.memo.contains_key(&t) {
                     self.stats.memo_hits += 1;
@@ -125,6 +135,9 @@ impl<'a> ModelEvaluator<'a> {
                 self.stats.visits += 1;
                 self.stack.push((t, true));
                 for &a in self.terms.eval_args(t).iter().rev() {
+                    if !visit(a) {
+                        return None;
+                    }
                     if self.memo.contains_key(&a) {
                         self.stats.memo_hits += 1;
                     } else {
@@ -138,12 +151,15 @@ impl<'a> ModelEvaluator<'a> {
             }
             self.args_scratch.clear();
             for &a in self.terms.eval_args(t) {
+                if !visit(a) {
+                    return None;
+                }
                 self.args_scratch.push(self.memo[&a].clone());
             }
             let v = self.model.apply(self.terms, t, &self.args_scratch);
             self.memo.insert(t, v);
         }
-        self.memo[&root].clone()
+        Some(self.memo[&root].clone())
     }
 
     pub fn eval_bool(&mut self, t: Term) -> Option<bool> {

@@ -1,7 +1,9 @@
 //! Regression for the industrial CRC32C projection and the exact boundary
 //! between packed identities, counterexample hints and ordinary residuals.
 
-use sat_smt::{BvVal, Config, Gf2PackedDecline as Decline, Gf2PackedOptions, Reason, SolveResult, Solver, Term, Terms};
+use sat_smt::{
+    BvVal, Config, Gf2PackedDecline as Decline, Gf2PackedOptions, Reason, SolveResult, Solver, Term, Terms, UnsatCert,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -340,6 +342,96 @@ fn sibling_probes_do_not_share_hints_or_assertions_and_certification_keeps_the_c
     assert_eq!(before.cnf(), after.cnf());
     s.config_mut().gate_limit = 0;
     assert_eq!(s.certified_cnf(0).err(), Some(Reason::GateLimit));
+}
+
+#[test]
+fn packed_counterexample_validation_spends_ticks_on_every_original_predicate() {
+    let mut s = residual_solver();
+    let (p, _) = parity_pair(&mut s, 1);
+    let extra = s.declare_bv("extra", 1);
+    let other = s.bvxor(p, extra);
+    let eq = s.eq(p, other);
+    let mutant = s.not(eq);
+    checked_sat(&mut s, &[mutant]);
+    let plain = s.last_check_telemetry().gf2_packed_work;
+    let wide = s.declare_bv("wide", 4096);
+    let one = s.bv_u64(1, 4096);
+    let mut x = wide;
+    for _ in 0..64 {
+        x = s.bvxor(x, one);
+    }
+    let bound = s.bv_u64(42, 4096);
+    let guard = s.bvult(x, bound);
+    s.assert(guard);
+    checked_sat(&mut s, &[mutant]);
+    let full = s.last_check_telemetry().gf2_packed_work;
+    assert!(full >= plain + 64 * 64);
+    assert_eq!(s.last_check_telemetry().cdcl_calls, 0);
+    for family in [false, true] {
+        if family {
+            s.begin_family();
+        }
+        for ticks in [plain, full - 1] {
+            s.set_tick_limit(Some(ticks));
+            assert!(matches!(s.check_sat_assuming(&[mutant]), SolveResult::Unknown(Reason::TickLimit)));
+            let t = s.last_check_telemetry();
+            assert_eq!(t.gf2_packed_last_decline, Some(Decline::TickLimit));
+            assert_eq!((t.gf2_packed_work, t.linear_work, t.cdcl_calls), (ticks, ticks, 0));
+        }
+        s.set_tick_limit(Some(full));
+        checked_sat(&mut s, &[mutant]);
+        assert_eq!(s.last_check_telemetry().gf2_packed_work, full);
+    }
+    let stop = Arc::new(AtomicBool::new(true));
+    s.set_terminate_flag(stop.clone());
+    assert!(
+        matches!(s.check_sat_assuming(&[mutant]), SolveResult::Unknown(Reason::Incomplete(msg)) if msg == "cancelled")
+    );
+    stop.store(false, Ordering::Relaxed);
+    s.set_tick_limit(None);
+    s.config_mut().gf2_packed.max_work = full - 1;
+    checked_sat(&mut s, &[mutant]);
+    let t = s.last_check_telemetry();
+    assert_eq!(t.gf2_packed_last_decline, Some(Decline::WorkCap));
+    assert_eq!(t.gf2_packed_work, full - 1);
+    assert!(t.cdcl_calls > 0);
+
+    // The single-column hint sets the unrelated wide input to zero. Once
+    // that violates the original predicate, only ordinary search can answer.
+    s.reset_assertions();
+    s.config_mut().gf2_packed = Gf2PackedOptions::default();
+    let opposite = s.not(guard);
+    s.assert(opposite);
+    checked_sat(&mut s, &[mutant]);
+    assert!(s.last_check_telemetry().cdcl_calls > 0);
+}
+
+#[test]
+fn disabled_packed_pass_leaves_zero_tick_exhaustive_search_available() {
+    let mut s = Solver::with_config(Config {
+        gf2_packed: Gf2PackedOptions { max_work: 0, ..Gf2PackedOptions::default() },
+        tick_limit: Some(0),
+        exhaustive_limit: 8,
+        prop_steps: 0,
+        eliminate_unconstrained: false,
+        ..Config::default()
+    });
+    let x = s.declare_bv("x", 1);
+    let y = s.declare_bv("y", 1);
+    let z = s.declare_bv("z", 1);
+    let mut parity = x;
+    for _ in 0..17_000 {
+        parity = s.bvxor(parity, y);
+        parity = s.bvxor(parity, z);
+    }
+    let same = s.eq(parity, x);
+    let bad = s.not(same);
+    assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: 8 })));
+    let t = s.last_check_telemetry();
+    assert!(t.gf2_cap_exits > 0);
+    assert_eq!((t.gf2_packed_attempts, t.gf2_packed_proofs, t.gf2_packed_work), (0, 0, 0));
+    assert_eq!(t.gf2_packed_last_decline, None);
+    assert_eq!(t.exhaustive_points, 8);
 }
 
 #[test]

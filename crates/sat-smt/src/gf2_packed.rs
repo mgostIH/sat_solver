@@ -24,7 +24,8 @@ pub struct Gf2PackedOptions {
     pub max_packed_nodes: usize,
     /// Peak packed row storage, in u64s, including slots awaiting reuse.
     pub max_packed_words: usize,
-    /// Traversal and packed-word work across all attempts. Zero disables the pass.
+    /// Traversal, packed words and speculative model validation across all
+    /// attempts. Zero disables the pass.
     pub max_work: u64,
 }
 
@@ -89,7 +90,7 @@ impl Pass {
     pub(crate) fn classify(&mut self, terms: &Terms, a: Term, b: Term) -> ExactEq {
         debug_assert_eq!(terms.sort(a), terms.sort(b));
         debug_assert!(terms.sort(a).is_bool() || terms.sort(a).is_bv());
-        if self.stopped() {
+        if self.options.max_work == 0 || self.stopped() {
             return ExactEq::Unknown;
         }
         let pair = (a.min(b), a.max(b));
@@ -111,13 +112,7 @@ impl Pass {
                 eq
             }
             Err(reason) => {
-                self.last_decline = Some(if meter.cancelled.get() {
-                    Decline::Cancelled
-                } else if meter.exhausted.get() && ticks <= local {
-                    Decline::TickLimit
-                } else {
-                    reason
-                });
+                self.last_decline = Some(meter_stop(&meter, ticks, local).unwrap_or(reason));
                 ExactEq::Unknown
             }
         };
@@ -127,23 +122,62 @@ impl Pass {
         answer
     }
 
-    /// For an asserted negated equality, try the zero vector or a single
-    /// differing column. Never turn a candidate into a universal conclusion.
-    pub(crate) fn candidate(&self, terms: &Terms, original: &[Term]) -> Option<Model> {
+    /// A family may have spent additional solver ticks building its base since
+    /// classification. The caller supplies the remaining allowance, not the
+    /// original check limit.
+    pub(crate) fn candidate(&mut self, terms: &Terms, original: &[Term], ticks: u64) -> Option<Model> {
         let hint = self.hint.as_ref()?;
-        if !original.iter().any(|&r| {
-            if terms.kind(r) != Kind::Not {
-                return false;
-            }
-            let eq = terms.arg(r, 0);
-            terms.kind(eq) == Kind::Eq
-                && (terms.args(eq) == [hint.pair.0, hint.pair.1] || terms.args(eq) == [hint.pair.1, hint.pair.0])
-        }) {
+        let local = self.options.max_work.saturating_sub(self.work);
+        let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
+        let model = hint.validate(terms, original, |n| meter.charge(n));
+        self.work += meter.spent.get();
+        if let Some(reason) = meter_stop(&meter, ticks, local) {
+            self.last_decline = Some(reason);
             return None;
         }
+        model
+    }
+}
+
+fn meter_stop(meter: &Meter, ticks: u64, local: u64) -> Option<Decline> {
+    if meter.cancelled.get() {
+        Some(Decline::Cancelled)
+    } else if meter.exhausted.get() {
+        Some(if ticks <= local { Decline::TickLimit } else { Decline::WorkCap })
+    } else {
+        None
+    }
+}
+
+impl Hint {
+    /// Try zero or one differing column only for an asserted disequality.
+    /// This model contains at most one named input, never auxiliaries or
+    /// projected variables. Check *all* original roots with the reference
+    /// evaluator, without any recovery or assumptions about other predicates.
+    fn validate(&self, terms: &Terms, original: &[Term], mut charge: impl FnMut(usize) -> bool) -> Option<Model> {
+        let mut roots = original.iter();
+        loop {
+            let &r = roots.next()?;
+            if !charge(1) {
+                return None;
+            }
+            if terms.kind(r) != Kind::Not {
+                continue;
+            }
+            let eq = terms.arg(r, 0);
+            if terms.kind(eq) == Kind::Eq {
+                let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
+                if (a.min(b), a.max(b)) == self.pair {
+                    break;
+                }
+            }
+        }
         let mut model = Model::default();
-        if let Some(BitAtom { term, bit }) = hint.one {
+        if let Some(BitAtom { term, bit }) = self.one {
             terms.var_name(term)?;
+            if !charge(1 + (terms.width(term) as usize).div_ceil(64)) {
+                return None;
+            }
             let value = if terms.sort(term).is_bool() {
                 Value::Bool(true)
             } else {
@@ -152,6 +186,25 @@ impl Pass {
                 Value::Bv(value)
             };
             model.vars.insert(term, value);
+        }
+        let mut evaluator = model.evaluator(terms);
+        let mut visit = |t| {
+            // Account for value copies as well as visits. Bound quadratic
+            // arithmetic conservatively. Array extensionality and soft FP
+            // aren't bounded by result width, so leave those to the solver.
+            let width = terms.width(t) as usize;
+            let words = width.div_ceil(64);
+            let cost = match terms.kind(t) {
+                Kind::BvMul => words.saturating_mul(words),
+                Kind::BvUdiv | Kind::BvUrem | Kind::BvSdiv | Kind::BvSrem | Kind::BvSmod => width.saturating_mul(words),
+                _ => words,
+            };
+            charge(cost.saturating_add(1)) && !terms.sort(t).is_array() && !matches!(terms.kind(t), Kind::Fp(_))
+        };
+        for &root in original {
+            if evaluator.eval_while(root, &mut visit)?.as_bool() != Some(true) {
+                return None;
+            }
         }
         Some(model)
     }
@@ -262,11 +315,11 @@ impl Rows {
     fn new(plan: &Plan, limits: Gf2PackedOptions) -> Self {
         // A non-affine ITE can introduce one additional opaque atom. Reserve
         // space in the stride, but count only actual atoms against max_atoms.
-        let columns = (plan.atoms + plan.conditional_atoms).min(limits.max_atoms);
+        let columns = plan.atoms.saturating_add(plan.conditional_atoms).min(limits.max_atoms);
         Self {
             words: Vec::new(),
             free: Vec::new(),
-            stride: (columns + 1).div_ceil(64),
+            stride: columns / 64 + 1, // include column zero without overflowing
             columns: Vec::with_capacity(plan.atoms),
             opaque: false,
             limits,
@@ -291,6 +344,16 @@ impl Rows {
         let end = slot.checked_add(self.stride).ok_or(Decline::WordCap)?;
         if end > self.limits.max_packed_words || slot > u32::MAX as usize {
             return Err(Decline::WordCap);
+        }
+        // `resize` alone may double the allocation beyond the storage cap.
+        // Keep geometric growth, but request exactly the bounded capacity.
+        let capacity = self.words.capacity();
+        if end > capacity {
+            let target = capacity.saturating_mul(2).max(end).min(self.limits.max_packed_words);
+            self.words.try_reserve_exact(target - slot).map_err(|_| Decline::WordCap)?;
+            if self.words.capacity() > self.limits.max_packed_words {
+                return Err(Decline::WordCap);
+            }
         }
         self.words.resize(end, 0);
         Ok(slot)
@@ -441,6 +504,57 @@ fn compare(
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn geometric_growth_respects_a_three_row_word_cap() {
+        let limits = Gf2PackedOptions { max_packed_words: 15, ..Gf2PackedOptions::default() };
+        let plan = Plan { atoms: 256, ..Plan::default() };
+        let mut rows = Rows::new(&plan, limits);
+        for offset in [0, 5, 10] {
+            assert_eq!(rows.allocate(), Ok(offset));
+            assert!(rows.words.capacity() <= limits.max_packed_words);
+        }
+        assert_eq!(rows.allocate(), Err(Decline::WordCap));
+        assert!(rows.words.capacity() <= limits.max_packed_words);
+    }
+
+    #[test]
+    fn candidate_polls_during_wide_original_validation_and_reports_hard_stops() {
+        let mut terms = Terms::new();
+        let a = terms.declare_bv("a", 1);
+        let b = terms.declare_bv("b", 1);
+        let eq = terms.eq(a, b);
+        let mutant = terms.not(eq);
+        let wide = terms.declare_bv("wide", 4096);
+        let bound = terms.bv_u64(42, 4096);
+        let predicate = terms.bvult(wide, bound);
+        let original = [mutant, predicate];
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pass = Pass::new(Gf2PackedOptions::default(), None, Some(stop.clone()));
+        assert_eq!(pass.classify(&terms, a, b), ExactEq::Unknown);
+        assert_eq!(pass.last_decline, Some(Decline::NotEqual));
+        let meter = Meter { limit: Some(10_000), stop: Some(&stop), ..Meter::default() };
+        // Cancel only once the evaluator reaches the separate wide cone.
+        let model = pass.hint.as_ref().unwrap().validate(&terms, &original, |n| {
+            if n >= 64 {
+                stop.store(true, Ordering::Relaxed);
+            }
+            meter.charge(n)
+        });
+        assert!(model.is_none());
+        assert!(meter.cancelled.get() && meter.spent.get() > 0);
+        let before = pass.work;
+        assert!(pass.candidate(&terms, &original, 1000).is_none());
+        assert_eq!(pass.last_decline, Some(Decline::Cancelled));
+        assert_eq!(pass.work, before);
+        stop.store(false, Ordering::Relaxed);
+        let mut pass = Pass::default();
+        assert_eq!(pass.classify(&terms, a, b), ExactEq::Unknown);
+        let before = pass.work;
+        assert!(pass.candidate(&terms, &original, 0).is_none());
+        assert_eq!(pass.last_decline, Some(Decline::TickLimit));
+        assert_eq!(pass.work, before);
+    }
 
     #[test]
     fn cancellation_between_planning_and_evaluation_stops_before_row_allocation() {

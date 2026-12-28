@@ -181,11 +181,11 @@ impl SolveResult {
 pub struct Stats {
     pub checks: u64,
     pub rewriter_unsat: u64,
-    /// Distinct packed equality attempts, including declines.
+    /// Packed equality attempts, including declines.
     pub gf2_packed_attempts: u64,
     /// Exact identities or nonzero constant differences.
     pub gf2_packed_proofs: u64,
-    /// Packed traversal and word ticks, included in `linear_work`.
+    /// Packed traversal, word and speculative validation ticks, included in `linear_work`.
     pub gf2_packed_work: u64,
     /// Last packed decline over the solver's lifetime.
     pub gf2_packed_last_decline: Option<Gf2PackedDecline>,
@@ -877,8 +877,8 @@ impl Solver {
         base.evaluate.extend_from_slice(&probes);
         // Every exit, including a direct algebraic verdict, rejoins the same
         // truncation below. Only immutable basis data goes into the delta solve.
-        let result = if let Some(sat) = self.packed_candidate(&ob_budget.packed, &f.original) {
-            sat
+        let result = if let Some(result) = self.packed_candidate(&mut ob_budget.packed, &f.original) {
+            result
         } else if try_delta && let Err(result) = self.linear(base, &f.original, Scope::Probe(context.linear.as_deref()))
         {
             result
@@ -1051,8 +1051,8 @@ impl Solver {
         }
     }
 
-    /// All packed calls precede system factorization. Debit only the new work
-    /// since the previous checkpoint (a family can simplify the base and probes).
+    /// Debit only new work since the previous checkpoint. A family can
+    /// simplify its base and probes, then validate a hint after factoring the base.
     fn account_packed(&mut self, pass: &gf2_packed::Pass) -> Result<(), SolveResult> {
         let last = &mut self.last_telemetry;
         let spent = pass.work - last.gf2_packed_work;
@@ -1069,12 +1069,13 @@ impl Solver {
         }
     }
 
-    fn packed_candidate(&mut self, pass: &gf2_packed::Pass, original: &[Term]) -> Option<SolveResult> {
-        let model = pass.candidate(&self.terms, original)?;
-        match self.finish_model(model, original, &[]) {
-            sat @ SolveResult::Sat(_) => Some(sat),
-            _ => None,
+    fn packed_candidate(&mut self, pass: &mut gf2_packed::Pass, original: &[Term]) -> Option<SolveResult> {
+        let ticks = self.config.tick_limit.unwrap_or(u64::MAX).saturating_sub(self.last_telemetry.linear_work);
+        let validated = pass.candidate(&self.terms, original, ticks);
+        if let Err(stop) = self.account_packed(pass) {
+            return Some(stop);
         }
+        validated.map(SolveResult::Sat)
     }
 
     fn simplify_roots(
@@ -1210,8 +1211,8 @@ impl Solver {
             subst.extend(definitions);
             context.memo = subst;
         } else {
-            if let Some(sat) = self.packed_candidate(&ob_budget.packed, original) {
-                return Err(sat);
+            if let Some(result) = self.packed_candidate(&mut ob_budget.packed, original) {
+                return Err(result);
             }
             self.linear(&mut prepared, original, Scope::Single)?;
             if self.config.eliminate_unconstrained {
