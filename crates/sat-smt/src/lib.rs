@@ -31,6 +31,7 @@ pub mod linear_bridge;
 pub mod mod_linear;
 mod model;
 mod obligation;
+pub mod proof;
 mod prop;
 mod rom;
 pub mod smtlib;

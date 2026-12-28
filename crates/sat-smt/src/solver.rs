@@ -701,6 +701,10 @@ impl Solver {
         &self.assertions
     }
 
+    pub(crate) fn proof_context(&self) -> (&[usize], Option<&Arc<AtomicBool>>) {
+        (&self.scopes, self.terminate.as_ref())
+    }
+
     pub fn push(&mut self) {
         self.scopes.push(self.assertions.len());
     }
@@ -1879,11 +1883,23 @@ impl Solver {
     /// A store over [`Config::term_limit`], before or after the lemmas, is
     /// [`Reason::TermLimit`].
     pub fn certified_cnf(&mut self, rom_limit: u64) -> Result<CertifiedCnf, Reason> {
+        self.certified_cnf_assuming(&[], rom_limit)
+    }
+
+    /// Like [`Self::certified_cnf`], but also encode this call's assumptions as
+    /// root units of the fresh instance. No assumption is retained by `self`.
+    /// A later `certified_cnf()` alone cannot certify a previous probe.
+    pub fn certified_cnf_assuming(&mut self, assumptions: &[Term], rom_limit: u64) -> Result<CertifiedCnf, Reason> {
         self.terms.set_limit(usize::try_from(self.config.term_limit).ok());
         if self.terms.over_limit() {
             return Err(Reason::TermLimit);
         }
-        let roots = self.assertions.clone();
+        let mut roots = Vec::with_capacity(self.assertions.len() + assumptions.len());
+        roots.extend_from_slice(&self.assertions);
+        for &a in assumptions {
+            assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
+            roots.push(a);
+        }
         let mut blaster = Blaster::new(CnfSink::default(), self.config.gate_limit, self.config.rom_inline_limit);
         blaster.slice_shifts = self.config.slice_shifts;
         let mut theory = Theory::new(u32::MAX, 0);
