@@ -963,6 +963,42 @@ fn packed_work_is_not_charged_twice_or_carried_to_the_next_query() {
 }
 
 #[test]
+fn mixed_linear_work_is_disjoint_and_shares_one_tick_limit() {
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", 5);
+    let three = s.bv_u64(3, 5);
+    let product = s.bvmul(x, three);
+    let nine = s.bv_u64(9, 5);
+    let twelve = s.bv_u64(12, 5);
+    let a = s.eq(product, nine);
+    let b = s.eq(product, twelve);
+    s.assert(a);
+    let mut sink = Recorder::default();
+    let baseline = probe(&mut s, &[b], &mut sink);
+    assert!(matches!(baseline.solve, SolveResult::Unsat(_)));
+    assert!(baseline.work.linear_work > 0);
+    assert_eq!(baseline.work.gf2_packed_work, 0);
+
+    let xs: Vec<_> = (0..257).map(|i| s.declare_bv(&format!("v{i}"), 2)).collect();
+    let left = xs.iter().copied().reduce(|a, b| s.bvxor(a, b)).unwrap();
+    let right = xs.iter().rev().copied().reduce(|a, b| s.bvxor(a, b)).unwrap();
+    let same = s.eq(left, right);
+    let mixed = probe(&mut s, &[b, same], &mut sink);
+    assert!(matches!(mixed.solve, SolveResult::Unsat(_)));
+    assert_eq!(mixed.work.linear_work, baseline.work.linear_work);
+    assert!(mixed.work.gf2_packed_work > 0);
+    let cost = mixed.work.linear_work + mixed.work.gf2_packed_work;
+    assert_eq!(s.last_check_telemetry().linear_work, cost);
+    assert_eq!(s.stats().linear_work, baseline.work.linear_work + cost);
+    s.set_tick_limit(Some(cost - 1));
+    let short = probe(&mut s, &[b, same], &mut sink);
+    assert!(matches!(short.solve, SolveResult::Unknown(Reason::TickLimit)));
+    assert_eq!(short.work.gf2_packed_work, mixed.work.gf2_packed_work);
+    assert_eq!(short.work.linear_work + 1, mixed.work.linear_work);
+    assert_eq!(s.telemetry().linear_work, s.stats().linear_work);
+}
+
+#[test]
 fn boolean_definitions_are_exact_not_just_an_unsatisfiable_cnf() {
     let mut s = Solver::new();
     let [c, x, y] = ["c", "x", "y"].map(|name| s.declare_bool(name));

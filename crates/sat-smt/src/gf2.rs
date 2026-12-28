@@ -16,7 +16,7 @@
 //!   prepared base; sibling probe checks pass `cache: None` so nothing leaks.
 
 use crate::bv::{BvVal, mask64};
-use crate::gf2_packed;
+use crate::gf2_packed::{self, HardStop, PackedOutcome};
 use crate::obligation::ExactEq;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use std::rc::Rc;
@@ -899,27 +899,23 @@ pub(crate) fn classify_equality(
     rhs: Term,
     ctx: &Anchors,
     budget: &mut Gf2WorkBudget,
-    packed: &mut gf2_packed::Pass,
-) -> ExactEq {
+) -> Result<ExactEq, Limit> {
     budget.cap_hit = false;
     if lhs == rhs {
-        return ExactEq::Equal;
+        return Ok(ExactEq::Equal);
     }
     let sa = terms.sort(lhs);
     if sa != terms.sort(rhs) || (!sa.is_bool() && !sa.is_bv()) {
-        return ExactEq::Unknown;
+        return Ok(ExactEq::Unknown);
     }
-    if !budget.exhausted() {
-        let mut norm = Normalizer::with_budget(terms, budget);
-        let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
-        apply_norm_budget(budget, &norm, outcome.is_err());
-        if let Ok(eq) = outcome {
-            return eq;
-        }
+    if budget.exhausted() {
+        budget.cap_hit = true;
+        return Err(Limit);
     }
-    // Drop the sparse scratch before entering the independent packed pass.
-    budget.cap_hit = true;
-    packed.classify(terms, lhs, rhs)
+    let mut norm = Normalizer::with_budget(terms, budget);
+    let outcome = classify_with_norm(&mut norm, lhs, rhs, ctx);
+    apply_norm_budget(budget, &norm, outcome.is_err());
+    outcome
 }
 
 /// Bounded, read-only GF(2) constant classification for a Boolean term.
@@ -971,13 +967,13 @@ impl Anchors {
         roots: &[Term],
         cache: Option<&mut Self>,
         packed: &mut gf2_packed::Pass,
-    ) -> bool {
+    ) -> Result<bool, HardStop> {
         let conjuncts = split_conjuncts(terms, roots);
         if conjuncts.is_empty() {
             if let Some(cache) = cache {
                 *cache = Self::default();
             }
-            return false;
+            return Ok(false);
         }
         // Pass 1: fast tautology / base-anchor refutation on each root (stops at the
         // first mismatching bit; allocates zero anchor storage on hits).
@@ -996,13 +992,10 @@ impl Anchors {
                 &[],
                 packed,
                 Wide::Collect(&mut deferred[i]),
-            ) {
-                return true;
+            )? {
+                return Ok(true);
             }
             packed.note_disequality(terms, root);
-            if packed.stopped() {
-                return false;
-            }
         }
         drop(norm);
         // Pass 2: bounded anchor extraction, base-vs-probe cross-matching, and
@@ -1030,14 +1023,14 @@ impl Anchors {
                 }
             };
             if diff.1.iter().any(AffineBit::is_true) {
-                return true;
+                return Ok(true);
             }
             if diff.1.iter().all(AffineBit::is_false) {
                 continue;
             }
             let anchor = Anchor { sort: diff.0, bits: diff.1 };
             match anorm.contains_anchor(&self.negative, &anchor) {
-                Ok(true) => return true,
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(Limit) => {
                     checked_until = i;
@@ -1068,19 +1061,19 @@ impl Anchors {
                 Err(Limit) => break,
             };
             if diff.1.iter().all(AffineBit::is_false) {
-                return true;
+                return Ok(true);
             }
             if diff.1.iter().any(AffineBit::is_true) {
                 continue;
             }
             let anchor = Anchor { sort: diff.0, bits: diff.1 };
             match anorm.contains_anchor(&self.positive, &anchor) {
-                Ok(true) => return true,
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(Limit) => break,
             }
             match anorm.contains_anchor(&local.positive, &anchor) {
-                Ok(true) => return true,
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(Limit) => break,
             }
@@ -1107,12 +1100,9 @@ impl Anchors {
                         &local.negative,
                         packed,
                         Wide::Collect(&mut deferred[i]),
-                    )
+                    )?
                 {
-                    return true;
-                }
-                if packed.stopped() {
-                    return false;
+                    return Ok(true);
                 }
             }
         }
@@ -1138,18 +1128,15 @@ impl Anchors {
                 &local.negative,
                 packed,
                 Wide::Resolve(&mut checked),
-            ) {
-                return true;
-            }
-            if packed.stopped() {
-                return false;
+            )? {
+                return Ok(true);
             }
         }
 
         if let Some(cache) = cache {
             *cache = local;
         }
-        false
+        Ok(false)
     }
 }
 
@@ -1235,27 +1222,32 @@ enum Wide<'a> {
 }
 
 impl Wide<'_> {
-    fn different(&mut self, norm: &mut Normalizer<'_>, eq: Term, packed: &mut gf2_packed::Pass) -> bool {
+    fn different(
+        &mut self,
+        norm: &mut Normalizer<'_>,
+        eq: Term,
+        packed: &mut gf2_packed::Pass,
+    ) -> Result<bool, HardStop> {
         match self {
             Self::Collect(first) => {
                 first.get_or_insert(eq);
-                false
+                Ok(false)
             }
             Self::Resolve(checked) => {
                 if let Some(&known) = checked.get(&eq) {
-                    return known;
+                    return Ok(known);
                 }
                 if checked.len() >= MAX_CONJUNCTS {
-                    return false;
+                    return Ok(false);
                 }
                 let terms = norm.terms;
                 let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
                 let different = match norm.prove_unequal(a, b) {
                     Ok(proved) => proved,
-                    Err(Limit) => packed.classify(terms, a, b) == ExactEq::Different,
+                    Err(Limit) => matches!(packed.classify(terms, a, b)?, PackedOutcome::Different { .. }),
                 };
                 checked.insert(eq, different);
-                different
+                Ok(different)
             }
         }
     }
@@ -1274,8 +1266,8 @@ fn forced_bool(
     neg_b: &[Anchor],
     packed: &mut gf2_packed::Pass,
     wide: Wide<'_>,
-) -> bool {
-    forced_bool_counted(norm, root, root_target, pos_a, pos_b, neg_a, neg_b, packed, wide).0
+) -> Result<bool, HardStop> {
+    Ok(forced_bool_counted(norm, root, root_target, pos_a, pos_b, neg_a, neg_b, packed, wide)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1289,24 +1281,21 @@ fn forced_bool_counted(
     neg_b: &[Anchor],
     packed: &mut gf2_packed::Pass,
     mut wide: Wide<'_>,
-) -> (bool, usize) {
+) -> Result<(bool, usize), HardStop> {
     let terms = norm.terms;
     if !terms.sort(root).is_bool() {
-        return (false, 0);
+        return Ok((false, 0));
     }
     let mut memo: FxMap<(Term, bool), bool> = FxMap::default();
     let mut stack = vec![BoolFrame::Enter { term: root, target: root_target }];
     let mut visits = 0usize;
 
     while let Some(frame) = stack.pop() {
-        if packed.stopped() {
-            return (false, visits);
-        }
         match frame {
             BoolFrame::Enter { term, target } => {
                 visits += 1;
                 if visits > MAX_BOOL_NODES {
-                    return (false, visits);
+                    return Ok((false, visits));
                 }
                 if memo.contains_key(&(term, target)) {
                     continue;
@@ -1320,7 +1309,7 @@ fn forced_bool_counted(
                         if let Some(&val) = memo.get(&(inner, !target)) {
                             visits += 1;
                             if visits > MAX_BOOL_NODES {
-                                return (false, visits);
+                                return Ok((false, visits));
                             }
                             memo.insert((term, target), val);
                         } else {
@@ -1373,15 +1362,15 @@ fn forced_bool_counted(
                         } else {
                             // A negated Eq needs an equality proof. Only defer
                             // multi-bit leaves where we need to prove Eq false.
-                            let (proof, expected, first, second) = if target {
-                                (norm.prove_equal(a, b), ExactEq::Equal, pos_a, pos_b)
+                            let (proof, first, second) = if target {
+                                (norm.prove_equal(a, b), pos_a, pos_b)
                             } else {
                                 let proof = if sa.width() == 1 {
                                     norm.prove_unequal(a, b)
                                 } else {
-                                    Ok(wide.different(norm, term, packed))
+                                    Ok(wide.different(norm, term, packed)?)
                                 };
-                                (proof, ExactEq::Different, neg_a, neg_b)
+                                (proof, neg_a, neg_b)
                             };
                             match proof {
                                 Ok(true) => true,
@@ -1389,11 +1378,15 @@ fn forced_bool_counted(
                                     Ok(true) => true,
                                     Ok(false) => match norm.matches_any_anchor(second, a, b) {
                                         Ok(v) => v,
-                                        Err(Limit) => return (false, visits),
+                                        Err(Limit) => return Ok((false, visits)),
                                     },
-                                    Err(Limit) => return (false, visits),
+                                    Err(Limit) => return Ok((false, visits)),
                                 },
-                                Err(Limit) => packed.classify(terms, a, b) == expected,
+                                Err(Limit) => match packed.classify(terms, a, b)? {
+                                    PackedOutcome::Equal => target,
+                                    PackedOutcome::Different { .. } => !target,
+                                    PackedOutcome::Mismatch(_) | PackedOutcome::Declined(_) => false,
+                                },
                             }
                         };
                         memo.insert((term, target), ok);
@@ -1433,7 +1426,7 @@ fn forced_bool_counted(
                 if let Some(&val) = memo.get(&(child, child_target)) {
                     visits += 1;
                     if visits > MAX_BOOL_NODES {
-                        return (false, visits);
+                        return Ok((false, visits));
                     }
                     if is_all && !val {
                         memo.insert((term, target), false);
@@ -1465,7 +1458,7 @@ fn forced_bool_counted(
             }
         }
     }
-    (memo.get(&(root, root_target)).copied().unwrap_or(false), visits)
+    Ok((memo.get(&(root, root_target)).copied().unwrap_or(false), visits))
 }
 
 #[cfg(test)]
@@ -1660,7 +1653,8 @@ mod tests {
         let mut norm = Normalizer::new(&t, MAX_NODES);
         let mut packed = gf2_packed::Pass::default();
         let (proved, visits) =
-            forced_bool_counted(&mut norm, x, false, &[], &[], &[], &[], &mut packed, Wide::Collect(&mut None));
+            forced_bool_counted(&mut norm, x, false, &[], &[], &[], &[], &mut packed, Wide::Collect(&mut None))
+                .unwrap();
         eprintln!("[gf2-unit] bool_xor_99_enter_hits: proved={proved} visits={visits}");
         assert!(!proved);
         assert_eq!(visits, MAX_BOOL_NODES + 1);

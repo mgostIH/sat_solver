@@ -52,7 +52,7 @@ impl Solver {
             (sink, query)
         });
         let solve = self.check_sat_assuming(assumptions);
-        work.record_solve(self.last_check_telemetry());
+        work.record_solve(self);
         let evidence = match pending {
             None => EvidenceResult::NotRequested,
             Some((sink, query)) => query

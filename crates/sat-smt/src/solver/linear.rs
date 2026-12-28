@@ -61,7 +61,7 @@ impl Solver {
         if matches!(scope, Scope::Probe(Some(_))) {
             self.stats.linear_basis_reuses += 1;
         }
-        let remaining = self.config.tick_limit.unwrap_or(u64::MAX).saturating_sub(self.last_telemetry.linear_work);
+        let remaining = self.work.remaining_ticks().unwrap_or(u64::MAX);
         let meter = Meter { limit: Some(remaining), stop: self.terminate.as_deref(), ..Meter::default() };
         // Partial-domain narrowing replaces a word by a concat of constants
         // and slices, hiding ring equations such as 2*x=2 with x's MSB set.
@@ -80,9 +80,7 @@ impl Solver {
             self.stats.linear_eliminated_words += projection.word_count as u64;
             self.stats.linear_eliminated_bits += projection.bit_count as u64;
         }
-        let spent = meter.spent.get();
-        self.stats.linear_work = self.stats.linear_work.saturating_add(spent);
-        self.last_telemetry.linear_work += spent;
+        self.work.other_linear_work += meter.spent.get();
         if meter.cancelled.get() || self.cancelled() {
             self.stats.linear_declined(LinearFallback::Cancelled);
             return Err(Self::interrupted());

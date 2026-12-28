@@ -1,5 +1,5 @@
 use super::ProofError;
-use crate::CheckTelemetry;
+use crate::Solver;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Proof-production policy, **not** part of the mathematical input identity.
@@ -46,7 +46,7 @@ pub enum ProofLimit {
 }
 
 /// Deltas for one check, including unsuccessful proof attempts. Unlike
-/// [`CheckTelemetry`] and [`crate::Stats`], these linear counters are disjoint:
+/// [`crate::CheckTelemetry`] and [`crate::Stats`], these linear counters are disjoint:
 /// `linear_work + gf2_packed_work` is the old inclusive `linear_work`. Sparse
 /// system, modular and bridge work stay in `linear_work`. Proof CDCL never
 /// contributes to the normal engine's ticks or telemetry.
@@ -65,10 +65,9 @@ pub struct QueryWork {
 }
 
 impl QueryWork {
-    pub(super) fn record_solve(&mut self, last: &CheckTelemetry) {
-        debug_assert!(last.linear_work >= last.gf2_packed_work);
-        self.linear_work = last.linear_work.saturating_sub(last.gf2_packed_work);
-        self.gf2_packed_work = last.gf2_packed_work;
+    pub(super) fn record_solve(&mut self, solver: &Solver) {
+        (self.linear_work, self.gf2_packed_work) = solver.disjoint_linear_work();
+        let last = solver.last_check_telemetry();
         self.fresh_gates = last.fresh_gates;
         self.cdcl_ticks = last.cdcl_ticks;
     }

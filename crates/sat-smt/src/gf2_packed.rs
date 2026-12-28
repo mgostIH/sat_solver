@@ -7,7 +7,6 @@
 
 use crate::gf2::{BitAtom, BitOp, Key, bit_op};
 use crate::linear_bridge::Meter;
-use crate::obligation::ExactEq;
 use crate::term::FxMap;
 use crate::{BvVal, Kind, Model, Term, Terms, Value};
 use std::collections::hash_map::Entry;
@@ -51,26 +50,96 @@ pub enum Gf2PackedDecline {
     Cancelled,
 }
 
-use Gf2PackedDecline as Decline;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalDecline {
+    AtomCap,
+    NodeCap,
+    WordCap,
+    WorkCap,
+    NonAffine,
+}
+
+use LocalDecline as Decline;
+
+impl From<LocalDecline> for Gf2PackedDecline {
+    fn from(reason: LocalDecline) -> Self {
+        match reason {
+            Decline::AtomCap => Self::AtomCap,
+            Decline::NodeCap => Self::NodeCap,
+            Decline::WordCap => Self::WordCap,
+            Decline::WorkCap => Self::WorkCap,
+            Decline::NonAffine => Self::NonAffine,
+        }
+    }
+}
 
 /// No bit set means try the default assignment. Neither kind of hint
 /// stands as a model without validation against the original query.
-struct Hint {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hint {
     one: Option<BitAtom>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PackedOutcome {
+    Equal,
+    Different { bit: u32 },
+    Mismatch(Hint),
+    Declined(LocalDecline),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HardStop {
+    TickLimit,
+    Cancelled,
+}
+
+/// Remaining allowances and newly metered work since the last checkpoint.
+/// A hard stop survives even if the caller clears the cancellation flag.
+struct Budget {
+    ticks: u64,
+    local: u64,
+    pending: u64,
+    stopped: Option<HardStop>,
+}
+
+impl Budget {
+    fn limit(&self) -> Result<u64, HardStop> {
+        match self.stopped {
+            Some(stop) => Err(stop),
+            None => Ok(self.ticks.min(self.local)),
+        }
+    }
+
+    fn finish(&mut self, meter: &Meter) -> Result<(), HardStop> {
+        let spent = meter.spent.get();
+        self.pending += spent;
+        self.ticks -= spent;
+        self.local -= spent;
+        // Spending the last tick is legal. Only a failed reservation stops us.
+        let stop = if meter.cancelled.get() {
+            HardStop::Cancelled
+        } else if meter.exhausted.get() && self.ticks == 0 {
+            HardStop::TickLimit
+        } else {
+            return Ok(());
+        };
+        self.stopped = Some(stop);
+        Err(stop)
+    }
 }
 
 /// Local to one check, even in a family. Only context-free classifications are
 /// memoized, so an obligation and the later contradiction scan can share them.
-#[derive(Default)]
 pub(crate) struct Pass<'q> {
     options: Gf2PackedOptions,
-    ticks: Option<u64>,
+    budget: Budget,
     stop: Option<Arc<AtomicBool>>,
     original: &'q [Term],
-    memo: FxMap<(Term, Term), ExactEq>,
+    memo: FxMap<(Term, Term), PackedOutcome>,
     /// An operand can be too large by itself. After definition substitution
     /// thousands of distinct pairs may still share this one failed cone.
-    oversized: FxMap<Term, ()>,
+    oversized: FxMap<Term, LocalDecline>,
     hint: Option<Hint>,
     // The latest proof may match a probe beyond both Boolean scans.
     last_difference: Option<(Term, Term)>,
@@ -79,8 +148,13 @@ pub(crate) struct Pass<'q> {
     uncached_differences: FxMap<(Term, Term), ()>,
     pub attempts: u64,
     pub proofs: u64,
-    pub work: u64,
-    pub last_decline: Option<Decline>,
+    last_miss: Option<Gf2PackedDecline>,
+}
+
+impl Default for Pass<'_> {
+    fn default() -> Self {
+        Self::new(Gf2PackedOptions::default(), None, None, &[])
+    }
 }
 
 impl<'q> Pass<'q> {
@@ -90,36 +164,56 @@ impl<'q> Pass<'q> {
         stop: Option<Arc<AtomicBool>>,
         original: &'q [Term],
     ) -> Self {
-        Self { options, ticks, stop, original, ..Self::default() }
+        Self {
+            options,
+            budget: Budget { ticks: ticks.unwrap_or(u64::MAX), local: options.max_work, pending: 0, stopped: None },
+            stop,
+            original,
+            memo: FxMap::default(),
+            oversized: FxMap::default(),
+            hint: None,
+            last_difference: None,
+            uncached_differences: FxMap::default(),
+            attempts: 0,
+            proofs: 0,
+            last_miss: None,
+        }
     }
 
-    pub(crate) fn stopped(&self) -> bool {
-        matches!(self.last_decline, Some(Decline::TickLimit | Decline::Cancelled))
+    pub(crate) fn take_work(&mut self) -> u64 {
+        std::mem::take(&mut self.budget.pending)
     }
 
-    pub(crate) fn classify(&mut self, terms: &Terms, a: Term, b: Term) -> ExactEq {
+    pub(crate) fn last_decline(&self) -> Option<Gf2PackedDecline> {
+        match self.budget.stopped {
+            Some(HardStop::TickLimit) => Some(Gf2PackedDecline::TickLimit),
+            Some(HardStop::Cancelled) => Some(Gf2PackedDecline::Cancelled),
+            None => self.last_miss,
+        }
+    }
+
+    pub(crate) fn classify(&mut self, terms: &Terms, a: Term, b: Term) -> Result<PackedOutcome, HardStop> {
         debug_assert_eq!(terms.sort(a), terms.sort(b));
         debug_assert!(terms.sort(a).is_bool() || terms.sort(a).is_bv());
-        if self.options.max_work == 0 || self.stopped() {
-            return ExactEq::Unknown;
+        let limit = self.budget.limit()?;
+        if self.options.max_work == 0 {
+            return Ok(PackedOutcome::Declined(Decline::WorkCap));
         }
         let pair = (a.min(b), a.max(b));
         if let Some(&answer) = self.memo.get(&pair) {
-            return answer;
+            return Ok(answer);
         }
-        if self.oversized.contains_key(&a) || self.oversized.contains_key(&b) {
-            return ExactEq::Unknown;
+        if let Some(&reason) = self.oversized.get(&a).or_else(|| self.oversized.get(&b)) {
+            return Ok(PackedOutcome::Declined(reason));
         }
         self.attempts += 1;
-        let ticks = self.ticks.unwrap_or(u64::MAX).saturating_sub(self.work);
-        let local = self.options.max_work.saturating_sub(self.work);
-        let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
-        let mut witness = None;
-        let result = compare(terms, pair, self.options, &meter, &mut self.oversized, &mut witness);
+        let meter = Meter { limit: Some(limit), stop: self.stop.as_deref(), ..Meter::default() };
+        let mut answer =
+            compare(terms, pair, self.options, &meter, &mut self.oversized).unwrap_or_else(PackedOutcome::Declined);
         // Keep a single eligible witness even after the bounded memo fills.
         // Eligibility never participates in an equality proof.
         if self.hint.is_none()
-            && let Some(hint) = witness
+            && let PackedOutcome::Mismatch(hint) = answer
         {
             for &r in self.original {
                 if !meter.charge(1) {
@@ -131,27 +225,23 @@ impl<'q> Pass<'q> {
                 }
             }
         }
-        self.work += meter.spent.get();
-        let answer = match result {
-            Ok(eq) => {
+        self.budget.finish(&meter)?;
+        if meter.exhausted.get() {
+            answer = PackedOutcome::Declined(Decline::WorkCap);
+        }
+        match answer {
+            PackedOutcome::Equal => self.proofs += 1,
+            PackedOutcome::Different { .. } => {
                 self.proofs += 1;
-                if eq == ExactEq::Different {
-                    self.last_difference = Some(pair);
-                }
-                eq
+                self.last_difference = Some(pair);
             }
-            Err(reason) => {
-                self.last_decline = Some(reason);
-                ExactEq::Unknown
-            }
-        };
-        if let Some(reason) = meter_stop(&meter, ticks, local) {
-            self.last_decline = Some(reason);
+            PackedOutcome::Mismatch(_) => self.last_miss = Some(Gf2PackedDecline::NotEqual),
+            PackedOutcome::Declined(reason) => self.last_miss = Some(reason.into()),
         }
         if self.memo.len() < crate::obligation::DEFAULT_MAX_EQ_CALLS {
             self.memo.insert(pair, answer);
         }
-        answer
+        Ok(answer)
     }
 
     /// Prepared roots may have been split or rewritten. Retain the proof, not
@@ -179,7 +269,7 @@ impl<'q> Pass<'q> {
             };
             if pair == last
                 || self.uncached_differences.contains_key(&pair)
-                || self.memo.get(&pair) == Some(&ExactEq::Different)
+                || matches!(self.memo.get(&pair), Some(PackedOutcome::Different { .. }))
             {
                 return Some(Hint { one: None });
             }
@@ -190,27 +280,29 @@ impl<'q> Pass<'q> {
     /// A family may have spent additional solver ticks building its base since
     /// classification. The caller supplies the remaining allowance, not the
     /// original check limit.
-    pub(crate) fn candidate(&mut self, terms: &Terms, ticks: u64) -> Option<Model> {
+    pub(crate) fn candidate(&mut self, terms: &Terms, ticks: u64) -> Result<Option<Model>, HardStop> {
+        self.budget.ticks = self.budget.ticks.min(ticks);
+        let limit = self.budget.limit()?;
         if self.hint.is_none() && self.last_difference.is_none() {
-            return None;
+            return Ok(None);
         }
-        let local = self.options.max_work.saturating_sub(self.work);
-        let meter = Meter { limit: Some(ticks.min(local)), stop: self.stop.as_deref(), ..Meter::default() };
+        let meter = Meter { limit: Some(limit), stop: self.stop.as_deref(), ..Meter::default() };
         let validate = |hint: &Hint| hint.validate(terms, self.original, |n| meter.charge(n));
         let mut model = self.hint.as_ref().and_then(validate);
         if model.is_none()
-            && self.hint.as_ref().is_none_or(|hint| hint.one.is_some() && meter.spent.get() < ticks.min(local))
-            && meter_stop(&meter, ticks, local).is_none()
+            && self.hint.as_ref().is_none_or(|hint| hint.one.is_some() && meter.spent.get() < limit)
+            && !meter.cancelled.get()
+            && !meter.exhausted.get()
             && let Some(default) = self.default_hint(terms, &meter)
         {
             model = validate(&default);
         }
-        self.work += meter.spent.get();
-        if let Some(reason) = meter_stop(&meter, ticks, local) {
-            self.last_decline = Some(reason);
-            return None;
+        self.budget.finish(&meter)?;
+        if meter.exhausted.get() {
+            self.last_miss = Some(Gf2PackedDecline::WorkCap);
+            return Ok(None);
         }
-        model
+        Ok(model)
     }
 }
 
@@ -224,16 +316,6 @@ fn negated_pair(terms: &Terms, root: Term) -> Option<(Term, Term)> {
     }
     let (a, b) = (terms.arg(eq, 0), terms.arg(eq, 1));
     Some((a.min(b), a.max(b)))
-}
-
-fn meter_stop(meter: &Meter, ticks: u64, local: u64) -> Option<Decline> {
-    if meter.cancelled.get() {
-        Some(Decline::Cancelled)
-    } else if meter.exhausted.get() {
-        Some(if ticks <= local { Decline::TickLimit } else { Decline::WorkCap })
-    } else {
-        None
-    }
 }
 
 impl Hint {
@@ -532,9 +614,8 @@ fn compare(
     pair: (Term, Term),
     limits: Gf2PackedOptions,
     meter: &Meter,
-    oversized: &mut FxMap<Term, ()>,
-    witness: &mut Option<Hint>,
-) -> Result<ExactEq, Decline> {
+    oversized: &mut FxMap<Term, LocalDecline>,
+) -> Result<PackedOutcome, LocalDecline> {
     let (a, b) = pair;
     let width = terms.width(a);
     let mut plan = Plan::default();
@@ -547,7 +628,7 @@ fn compare(
             if matches!(reason, Decline::AtomCap | Decline::NodeCap)
                 && oversized.len() < crate::obligation::DEFAULT_MAX_EQ_CALLS
             {
-                oversized.insert(first, ());
+                oversized.insert(first, reason);
             }
             return Err(reason);
         }
@@ -557,7 +638,7 @@ fn compare(
     }
     let mut rows = Rows::new(&plan, limits);
     rows.evaluate(terms, &mut plan, meter)?;
-    let mut unconditional_diff = false;
+    let mut unconditional_diff = None;
     let mut first_mismatch = None;
     for bit in (0..width).rev() {
         charge(meter, rows.stride)?;
@@ -566,24 +647,23 @@ fn compare(
         let flip = (rows.words[left] ^ rows.words[right]) & 1 != 0;
         if let Some(atom) = rows.mismatch(left, right) {
             first_mismatch.get_or_insert((atom, flip));
-        } else {
+        } else if flip {
             // One identically flipped bit refutes word equality even when
             // other bits depend on unknown or nonlinear expressions.
-            unconditional_diff |= flip;
+            unconditional_diff.get_or_insert(bit);
         }
     }
-    if unconditional_diff {
-        return Ok(ExactEq::Different);
+    if let Some(bit) = unconditional_diff {
+        return Ok(PackedOutcome::Different { bit });
     }
     let Some((atom, flip)) = first_mismatch else {
-        return Ok(ExactEq::Equal);
+        return Ok(PackedOutcome::Equal);
     };
     if rows.opaque {
         return Err(Decline::NonAffine);
     }
     // A flipped constant works at zero, otherwise toggle a differing column.
-    *witness = Some(Hint { one: (!flip).then_some(atom) });
-    Err(Decline::NotEqual)
+    Ok(PackedOutcome::Mismatch(Hint { one: (!flip).then_some(atom) }))
 }
 
 #[cfg(test)]
@@ -610,20 +690,21 @@ mod tests {
         let zero = terms.bv_zero(2);
         let one = terms.bv_u64(1, 1);
         let x = terms.declare_bv("x", 1);
-        for diff in [terms.concat(one, x), terms.concat(x, one)] {
+        for (diff, bit) in [(terms.concat(one, x), 1), (terms.concat(x, one), 0)] {
             let mut pass = Pass::default();
-            assert_eq!(pass.classify(&terms, zero, diff), ExactEq::Different);
-            assert_eq!(pass.last_decline, None);
-            let mut short = Pass::new(Gf2PackedOptions::default(), Some(pass.work - 1), None, &[]);
-            assert_eq!(short.classify(&terms, zero, diff), ExactEq::Unknown);
-            assert_eq!(short.last_decline, Some(Decline::TickLimit));
+            assert_eq!(pass.classify(&terms, zero, diff), Ok(PackedOutcome::Different { bit }));
+            assert_eq!(pass.last_decline(), None);
+            let mut short = Pass::new(Gf2PackedOptions::default(), Some(pass.take_work() - 1), None, &[]);
+            assert_eq!(short.classify(&terms, zero, diff), Err(HardStop::TickLimit));
+            assert_eq!(short.last_decline(), Some(Gf2PackedDecline::TickLimit));
         }
         // A flipped constant in the mismatching row itself proves nothing.
         let not_x = terms.bvnot(x);
         let mut pass = Pass::default();
-        assert_eq!(pass.classify(&terms, one, x), ExactEq::Unknown);
-        assert_eq!(pass.classify(&terms, one, not_x), ExactEq::Unknown);
-        assert_eq!(pass.last_decline, Some(Decline::NotEqual));
+        assert_eq!(pass.classify(&terms, one, x), Ok(PackedOutcome::Mismatch(Hint { one: None })));
+        let hint = Hint { one: Some(BitAtom { term: x, bit: 0 }) };
+        assert_eq!(pass.classify(&terms, one, not_x), Ok(PackedOutcome::Mismatch(hint)));
+        assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::NotEqual));
     }
 
     #[test]
@@ -645,13 +726,14 @@ mod tests {
         let eq = s.eq(lhs, flipped);
         s.assert(eq);
         let mut bare = Pass::default();
-        assert_eq!(bare.classify(&s, lhs, flipped), ExactEq::Different);
-        s.set_tick_limit(Some(bare.work - 1));
+        assert_eq!(bare.classify(&s, lhs, flipped), Ok(PackedOutcome::Different { bit: 0 }));
+        let cost = bare.take_work();
+        s.set_tick_limit(Some(cost - 1));
         assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
-        s.set_tick_limit(Some(bare.work));
+        s.set_tick_limit(Some(cost));
         assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
         let t = s.last_check_telemetry();
-        assert_eq!((t.gf2_packed_work, t.gf2_packed_proofs, t.fresh_gates), (bare.work, 1, 0));
+        assert_eq!((t.gf2_packed_work, t.gf2_packed_proofs, t.fresh_gates), (cost, 1, 0));
         assert_eq!(t.gf2_packed_last_decline, None);
     }
 
@@ -671,15 +753,15 @@ mod tests {
         let eq = terms.eq(word, other);
         let original = [terms.not(fixed), terms.not(eq), terms.eq(x, zero)];
         let mut pass = Pass::new(Gf2PackedOptions::default(), None, None, &original);
-        assert_eq!(pass.classify(&terms, word, rhs), ExactEq::Different);
-        assert_eq!(pass.classify(&terms, word, other), ExactEq::Unknown);
+        assert_eq!(pass.classify(&terms, word, rhs), Ok(PackedOutcome::Different { bit: 0 }));
+        assert!(matches!(pass.classify(&terms, word, other), Ok(PackedOutcome::Mismatch(_))));
         let meter = Meter { limit: Some(1000), ..Meter::default() };
         let hint = pass.hint.as_ref().unwrap();
         assert!(hint.validate(&terms, &original, |n| meter.charge(n)).is_none());
-        let before = pass.work;
-        assert!(pass.candidate(&terms, meter.spent.get()).is_none());
-        assert_eq!(pass.work - before, meter.spent.get());
-        assert_eq!(pass.last_decline, Some(Decline::NotEqual));
+        pass.take_work();
+        assert!(matches!(pass.candidate(&terms, meter.spent.get()), Ok(None)));
+        assert_eq!(pass.take_work(), meter.spent.get());
+        assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::NotEqual));
     }
 
     #[test]
@@ -700,16 +782,16 @@ mod tests {
                 let predicate = terms.eq(rotated, zero);
                 let original = [mutant, predicate];
                 let mut pass = Pass::new(Gf2PackedOptions::default(), None, None, &original);
-                assert_eq!(pass.classify(&terms, a, b), ExactEq::Unknown);
-                let before = pass.work;
+                assert!(matches!(pass.classify(&terms, a, b), Ok(PackedOutcome::Mismatch(_))));
+                pass.take_work();
                 let candidate = pass.candidate(&terms, 10_000);
                 if width == 64 {
-                    let model = candidate.expect("word-sized rotation");
+                    let model = candidate.unwrap().expect("word-sized rotation");
                     assert_eq!(model.eval_bool(&terms, predicate), Some(true));
                 } else {
-                    assert!(candidate.is_none());
-                    assert_eq!(pass.last_decline, Some(Decline::TickLimit));
-                    assert_eq!(pass.work - before, 10_000);
+                    assert!(matches!(candidate, Err(HardStop::TickLimit)));
+                    assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::TickLimit));
+                    assert_eq!(pass.take_work(), 10_000);
                 }
             }
         }
@@ -728,8 +810,8 @@ mod tests {
         let original = [mutant, predicate];
         let stop = Arc::new(AtomicBool::new(false));
         let mut pass = Pass::new(Gf2PackedOptions::default(), None, Some(stop.clone()), &original);
-        assert_eq!(pass.classify(&terms, a, b), ExactEq::Unknown);
-        assert_eq!(pass.last_decline, Some(Decline::NotEqual));
+        assert!(matches!(pass.classify(&terms, a, b), Ok(PackedOutcome::Mismatch(_))));
+        assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::NotEqual));
         let meter = Meter { limit: Some(10_000), stop: Some(&stop), ..Meter::default() };
         // Cancel only once the evaluator reaches the separate wide cone.
         let model = pass.hint.as_ref().unwrap().validate(&terms, &original, |n| {
@@ -740,17 +822,31 @@ mod tests {
         });
         assert!(model.is_none());
         assert!(meter.cancelled.get() && meter.spent.get() > 0);
-        let before = pass.work;
-        assert!(pass.candidate(&terms, 1000).is_none());
-        assert_eq!(pass.last_decline, Some(Decline::Cancelled));
-        assert_eq!(pass.work, before);
+        pass.take_work();
+        assert!(matches!(pass.candidate(&terms, 1000), Err(HardStop::Cancelled)));
+        assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::Cancelled));
         stop.store(false, Ordering::Relaxed);
+        assert_eq!(pass.classify(&terms, a, b), Err(HardStop::Cancelled));
+        assert_eq!(pass.take_work(), 0);
         let mut pass = Pass::new(Gf2PackedOptions::default(), None, None, &original);
-        assert_eq!(pass.classify(&terms, a, b), ExactEq::Unknown);
-        let before = pass.work;
-        assert!(pass.candidate(&terms, 0).is_none());
-        assert_eq!(pass.last_decline, Some(Decline::TickLimit));
-        assert_eq!(pass.work, before);
+        assert!(matches!(pass.classify(&terms, a, b), Ok(PackedOutcome::Mismatch(_))));
+        pass.take_work();
+        assert!(matches!(pass.candidate(&terms, 0), Err(HardStop::TickLimit)));
+        assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::TickLimit));
+        assert_eq!(pass.classify(&terms, a, b), Err(HardStop::TickLimit));
+        assert_eq!(pass.take_work(), 0);
+    }
+
+    #[test]
+    fn a_local_decline_does_not_stop_later_comparisons() {
+        let mut terms = Terms::new();
+        let x = terms.declare_bv("x", 2);
+        let y = terms.declare_bv("y", 2);
+        let options = Gf2PackedOptions { max_atoms: 2, ..Gf2PackedOptions::default() };
+        let mut pass = Pass::new(options, None, None, &[]);
+        assert_eq!(pass.classify(&terms, x, y), Ok(PackedOutcome::Declined(Decline::AtomCap)));
+        assert_eq!(pass.classify(&terms, x, x), Ok(PackedOutcome::Equal));
+        assert_eq!(pass.last_decline(), Some(Gf2PackedDecline::AtomCap));
     }
 
     #[test]

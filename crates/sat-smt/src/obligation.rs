@@ -17,7 +17,7 @@
 
 use crate::affine;
 use crate::gf2;
-use crate::gf2_packed;
+use crate::gf2_packed::{self, HardStop, PackedOutcome};
 use crate::term::{FxMap, Kind, Term, Terms};
 
 /// Default cap on Boolean DAG node visits (including memo hits) per check.
@@ -170,54 +170,54 @@ impl<'a, 'q> Simplifier<'a, 'q> {
         self.memo.insert(orig, value);
     }
 
-    fn fallback_root(&mut self, root: Term) -> SimplifiedObligation {
+    fn fallback_root(&mut self, root: Term) -> Result<SimplifiedObligation, HardStop> {
         self.stack.clear();
-        SimplifiedObligation::Term(root)
+        Ok(SimplifiedObligation::Term(root))
     }
 
-    fn classify_bool_eq(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+    fn classify_bool_eq(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> Result<ExactEq, HardStop> {
         if lhs == rhs {
-            return ExactEq::Equal;
+            return Ok(ExactEq::Equal);
         }
         if self.budget.eq_calls_used >= self.budget.max_eq_calls {
             self.telemetry.budget_exits += 1;
-            return ExactEq::Unknown;
+            return Ok(ExactEq::Unknown);
         }
         self.budget.eq_calls_used += 1;
         self.try_gf2(terms, lhs, rhs)
     }
 
-    fn classify_bv_eq(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
-        let eq = self.classify_bv_pair(terms, lhs, rhs);
+    fn classify_bv_eq(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> Result<ExactEq, HardStop> {
+        let eq = self.classify_bv_pair(terms, lhs, rhs)?;
         if eq != ExactEq::Unknown {
-            return eq;
+            return Ok(eq);
         }
         // Single-level split for matching-condition BV ITEs (e.g. modular arm + GF(2) arm).
         if terms.kind(lhs) == Kind::Ite && terms.kind(rhs) == Kind::Ite && terms.arg(lhs, 0) == terms.arg(rhs, 0) {
-            let then_eq = self.classify_bv_pair(terms, terms.arg(lhs, 1), terms.arg(rhs, 1));
+            let then_eq = self.classify_bv_pair(terms, terms.arg(lhs, 1), terms.arg(rhs, 1))?;
             if then_eq == ExactEq::Unknown {
-                return ExactEq::Unknown;
+                return Ok(ExactEq::Unknown);
             }
-            let else_eq = self.classify_bv_pair(terms, terms.arg(lhs, 2), terms.arg(rhs, 2));
+            let else_eq = self.classify_bv_pair(terms, terms.arg(lhs, 2), terms.arg(rhs, 2))?;
             if else_eq == then_eq {
-                return then_eq;
+                return Ok(then_eq);
             }
         }
-        ExactEq::Unknown
+        Ok(ExactEq::Unknown)
     }
 
-    fn classify_bv_pair(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+    fn classify_bv_pair(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> Result<ExactEq, HardStop> {
         if lhs == rhs {
-            return ExactEq::Equal;
+            return Ok(ExactEq::Equal);
         }
         if self.budget.eq_calls_used >= self.budget.max_eq_calls {
             self.telemetry.budget_exits += 1;
-            return ExactEq::Unknown;
+            return Ok(ExactEq::Unknown);
         }
         self.budget.eq_calls_used += 1;
         let aff = self.try_affine(terms, lhs, rhs);
         if aff != ExactEq::Unknown {
-            return aff;
+            return Ok(aff);
         }
         self.try_gf2(terms, lhs, rhs)
     }
@@ -238,17 +238,23 @@ impl<'a, 'q> Simplifier<'a, 'q> {
         result
     }
 
-    fn try_gf2(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> ExactEq {
+    fn try_gf2(&mut self, terms: &Terms, lhs: Term, rhs: Term) -> Result<ExactEq, HardStop> {
         self.telemetry.gf2_attempts += 1;
-        let result =
-            gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut self.budget.gf2, &mut self.budget.packed);
-        if self.budget.gf2.cap_hit {
-            self.telemetry.gf2_cap_exits += 1;
-        }
+        let result = match gf2::classify_equality(terms, lhs, rhs, self.ctx.gf2, &mut self.budget.gf2) {
+            Ok(eq) => eq,
+            Err(gf2::Limit) => {
+                self.telemetry.gf2_cap_exits += 1;
+                match self.budget.packed.classify(terms, lhs, rhs)? {
+                    PackedOutcome::Equal => ExactEq::Equal,
+                    PackedOutcome::Different { .. } => ExactEq::Different,
+                    PackedOutcome::Mismatch(_) | PackedOutcome::Declined(_) => ExactEq::Unknown,
+                }
+            }
+        };
         if result != ExactEq::Unknown {
             self.telemetry.gf2_proved += 1;
         }
-        result
+        Ok(result)
     }
 
     fn try_gf2_bool_const(&mut self, terms: &Terms, term: Term) -> Option<bool> {
@@ -268,23 +274,20 @@ impl<'a, 'q> Simplifier<'a, 'q> {
         result
     }
 
-    fn simplify_root(&mut self, terms: &mut Terms, root: Term) -> SimplifiedObligation {
+    fn simplify_root(&mut self, terms: &mut Terms, root: Term) -> Result<SimplifiedObligation, HardStop> {
         debug_assert!(terms.sort(root).is_bool());
-        if terms.over_limit() {
-            return SimplifiedObligation::Term(root);
-        }
-        if !self.charge_node() {
-            return SimplifiedObligation::Term(root);
+        if terms.over_limit() || !self.charge_node() {
+            return Ok(SimplifiedObligation::Term(root));
         }
         if let Some(&cached) = self.memo.get(&root) {
-            return cached;
+            return Ok(cached);
         }
         self.stack.clear();
         self.stack.push(Frame::Enter(root));
         // Root already paid for its initial Enter check.
         let mut root_entered = false;
         'frames: while let Some(frame) = self.stack.pop() {
-            if terms.over_limit() || self.budget.packed.stopped() {
+            if terms.over_limit() {
                 return self.fallback_root(root);
             }
             match frame {
@@ -383,7 +386,7 @@ impl<'a, 'q> Simplifier<'a, 'q> {
                                     self.stack.push(Frame::Enter(lhs));
                                 }
                             } else if terms.sort(lhs).is_bv() {
-                                let res = match self.classify_bv_eq(terms, lhs, rhs) {
+                                let res = match self.classify_bv_eq(terms, lhs, rhs)? {
                                     ExactEq::Equal => SimplifiedObligation::True,
                                     ExactEq::Different => SimplifiedObligation::False,
                                     ExactEq::Unknown => SimplifiedObligation::Term(t),
@@ -482,9 +485,9 @@ impl<'a, 'q> Simplifier<'a, 'q> {
                         continue;
                     };
                     let res = if is_eq {
-                        self.eval_bool_eq(terms, orig, lhs, rhs, lv, rv)
+                        self.eval_bool_eq(terms, orig, lhs, rhs, lv, rv)?
                     } else {
-                        self.eval_xor(terms, orig, lhs, rhs, lv, rv)
+                        self.eval_xor(terms, orig, lhs, rhs, lv, rv)?
                     };
                     self.finish(orig, res);
                 }
@@ -571,7 +574,7 @@ impl<'a, 'q> Simplifier<'a, 'q> {
                 }
             }
         }
-        self.memo[&root]
+        Ok(self.memo[&root])
     }
 
     fn eval_not(&self, terms: &mut Terms, orig: Term, child: Term, val: SimplifiedObligation) -> SimplifiedObligation {
@@ -594,8 +597,8 @@ impl<'a, 'q> Simplifier<'a, 'q> {
         rhs: Term,
         lv: SimplifiedObligation,
         rv: SimplifiedObligation,
-    ) -> SimplifiedObligation {
-        match (lv, rv) {
+    ) -> Result<SimplifiedObligation, HardStop> {
+        Ok(match (lv, rv) {
             (SimplifiedObligation::True, SimplifiedObligation::True)
             | (SimplifiedObligation::False, SimplifiedObligation::False) => SimplifiedObligation::False,
             (SimplifiedObligation::True, SimplifiedObligation::False)
@@ -609,7 +612,7 @@ impl<'a, 'q> Simplifier<'a, 'q> {
             | (SimplifiedObligation::Term(y), SimplifiedObligation::False) => SimplifiedObligation::Term(y),
             (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) if x == y => SimplifiedObligation::False,
             (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) => {
-                match self.classify_bool_eq(terms, x, y) {
+                match self.classify_bool_eq(terms, x, y)? {
                     ExactEq::Equal => SimplifiedObligation::False,
                     ExactEq::Different => SimplifiedObligation::True,
                     ExactEq::Unknown if x == lhs && y == rhs => SimplifiedObligation::Term(orig),
@@ -619,7 +622,7 @@ impl<'a, 'q> Simplifier<'a, 'q> {
                     }
                 }
             }
-        }
+        })
     }
 
     fn eval_bool_eq(
@@ -630,8 +633,8 @@ impl<'a, 'q> Simplifier<'a, 'q> {
         rhs: Term,
         lv: SimplifiedObligation,
         rv: SimplifiedObligation,
-    ) -> SimplifiedObligation {
-        match (lv, rv) {
+    ) -> Result<SimplifiedObligation, HardStop> {
+        Ok(match (lv, rv) {
             (SimplifiedObligation::True, SimplifiedObligation::True)
             | (SimplifiedObligation::False, SimplifiedObligation::False) => SimplifiedObligation::True,
             (SimplifiedObligation::True, SimplifiedObligation::False)
@@ -644,7 +647,7 @@ impl<'a, 'q> Simplifier<'a, 'q> {
                 SimplifiedObligation::from_term(terms, flipped)
             }
             (SimplifiedObligation::Term(x), SimplifiedObligation::Term(y)) => {
-                match self.classify_bool_eq(terms, x, y) {
+                match self.classify_bool_eq(terms, x, y)? {
                     ExactEq::Equal => SimplifiedObligation::True,
                     ExactEq::Different => SimplifiedObligation::False,
                     ExactEq::Unknown if x == lhs && y == rhs => SimplifiedObligation::Term(orig),
@@ -654,7 +657,7 @@ impl<'a, 'q> Simplifier<'a, 'q> {
                     }
                 }
             }
-        }
+        })
     }
 }
 
@@ -672,7 +675,7 @@ pub(crate) fn simplify_obligation(
         return SimplifiedObligation::Term(root);
     }
     let mut simplifier = Simplifier::new(ctx, budget, telemetry);
-    let res = simplifier.simplify_root(terms, root);
+    let res = simplifier.simplify_root(terms, root).unwrap();
     if terms.over_limit() {
         telemetry.budget_exits += 1;
         return SimplifiedObligation::Term(root);
@@ -688,33 +691,32 @@ pub(crate) fn simplify_obligations(
     ctx: ObligationContext<'_>,
     budget: &mut ObligationBudget,
     telemetry: &mut ObligationTelemetry,
-) -> (Vec<Term>, bool) {
+) -> Result<(Vec<Term>, bool), HardStop> {
     if roots.is_empty() {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     }
     if terms.over_limit() {
         telemetry.budget_exits += 1;
-        return (roots.to_vec(), false);
+        return Ok((roots.to_vec(), false));
     }
     let mut simplifier = Simplifier::new(ctx, budget, telemetry);
     let mut out = Vec::with_capacity(roots.len());
     for (i, &root) in roots.iter().enumerate() {
-        let simplified = simplifier.simplify_root(terms, root);
-        if terms.over_limit() || simplifier.budget.packed.stopped() {
+        let simplified =
+            simplifier.simplify_root(terms, root).inspect_err(|_| simplifier.telemetry.budget_exits += 1)?;
+        if terms.over_limit() {
             telemetry.budget_exits += 1;
             out.push(root);
             out.extend_from_slice(&roots[i + 1..]);
-            return (out, false);
+            return Ok((out, false));
         }
         match simplified {
             SimplifiedObligation::True => simplifier.budget.packed.note_disequality(terms, root),
-            SimplifiedObligation::False => {
-                return (Vec::new(), true);
-            }
+            SimplifiedObligation::False => return Ok((Vec::new(), true)),
             SimplifiedObligation::Term(t) => out.push(t),
         }
     }
-    (out, false)
+    Ok((out, false))
 }
 
 #[cfg(test)]
@@ -807,7 +809,7 @@ mod tests {
         gf2_budget.xor_work = 6_000;
         let mut budget = ObligationBudget { gf2: gf2_budget, ..ObligationBudget::default() };
         let mut tel = ObligationTelemetry::default();
-        let (out, unsat) = simplify_obligations(&mut terms, &leaves, ctx, &mut budget, &mut tel);
+        let (out, unsat) = simplify_obligations(&mut terms, &leaves, ctx, &mut budget, &mut tel).unwrap();
         assert!(!unsat);
         assert_eq!(out, leaves);
         assert!(tel.gf2_cap_exits >= 1, "expected GF(2) work cap exit: {tel:?}");
@@ -832,7 +834,7 @@ mod tests {
         let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
         let mut budget = ObligationBudget::default();
         let mut tel = ObligationTelemetry::default();
-        let (out, unsat) = simplify_obligations(&mut terms, &roots, ctx, &mut budget, &mut tel);
+        let (out, unsat) = simplify_obligations(&mut terms, &roots, ctx, &mut budget, &mut tel).unwrap();
         assert!(!unsat);
         assert_eq!(out, roots);
         assert_eq!(tel.budget_exits, 1, "expected a single budget exit on term limit: {tel:?}");
@@ -863,7 +865,7 @@ mod tests {
         let ctx = ObligationContext { affine: &aff, gf2: &gf2 };
         let mut budget = ObligationBudget::default();
         let mut tel = ObligationTelemetry::default();
-        let (out, unsat) = simplify_obligations(&mut terms, &[root], ctx, &mut budget, &mut tel);
+        let (out, unsat) = simplify_obligations(&mut terms, &[root], ctx, &mut budget, &mut tel).unwrap();
         assert!(terms.over_limit(), "expected final rebuild to cross term limit");
         assert!(!unsat);
         assert_eq!(out, [root]);

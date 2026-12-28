@@ -18,7 +18,7 @@ use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
 use crate::gf2;
 use crate::gf2_linear::assignable;
-use crate::gf2_packed::{self, Gf2PackedDecline, Gf2PackedOptions};
+use crate::gf2_packed::{self, Gf2PackedDecline, Gf2PackedOptions, HardStop};
 use crate::linear_bridge::{Basis, BridgeOptions, Scope};
 use crate::model::{ArrayModel, Model, Value};
 use crate::obligation::{self, ObligationBudget, ObligationContext, ObligationTelemetry};
@@ -290,6 +290,44 @@ pub struct CheckTelemetry {
     pub family_active: bool,
 }
 
+/// Per-check accounting. Neither public telemetry view is a budget or a watermark.
+#[derive(Default)]
+struct CheckWork {
+    tick_limit: Option<u64>,
+    gf2_packed_work: u64,
+    other_linear_work: u64,
+    packed_attempts: u64,
+    packed_proofs: u64,
+    packed_last_decline: Option<Gf2PackedDecline>,
+}
+
+impl CheckWork {
+    fn total_linear(&self) -> u64 {
+        self.gf2_packed_work + self.other_linear_work
+    }
+
+    fn remaining_ticks(&self) -> Option<u64> {
+        self.tick_limit.map(|limit| limit - self.total_linear())
+    }
+
+    /// Base, probe and validation may all share one pass. Drain each delta
+    /// exactly once, including work spent before an interruption.
+    fn account_packed<T>(
+        &mut self,
+        pass: &mut gf2_packed::Pass,
+        result: Result<T, HardStop>,
+    ) -> Result<T, SolveResult> {
+        self.gf2_packed_work += pass.take_work();
+        self.packed_attempts = pass.attempts;
+        self.packed_proofs = pass.proofs;
+        self.packed_last_decline = pass.last_decline();
+        result.map_err(|stop| match stop {
+            HardStop::Cancelled => Solver::interrupted(),
+            HardStop::TickLimit => SolveResult::Unknown(Reason::TickLimit),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct TelemetrySnapshot {
     gates: u64,
@@ -406,6 +444,7 @@ pub struct Solver {
     evaluator: Box<dyn WordEvaluator>,
     terminate: Option<Arc<AtomicBool>>,
     stats: Stats,
+    work: CheckWork,
     last_telemetry: CheckTelemetry,
     cumulative_telemetry: CheckTelemetry,
     last_ram_diff: RamDiffStats,
@@ -450,6 +489,7 @@ impl Solver {
             evaluator: Box::new(CpuWordEvaluator),
             terminate: None,
             stats: Stats::default(),
+            work: CheckWork::default(),
             last_telemetry: CheckTelemetry::default(),
             cumulative_telemetry: CheckTelemetry::default(),
             last_ram_diff: RamDiffStats::default(),
@@ -487,6 +527,10 @@ impl Solver {
 
     pub fn last_check_telemetry(&self) -> &CheckTelemetry {
         &self.last_telemetry
+    }
+
+    pub(crate) fn disjoint_linear_work(&self) -> (u64, u64) {
+        (self.work.other_linear_work, self.work.gf2_packed_work)
     }
 
     pub fn telemetry(&self) -> &CheckTelemetry {
@@ -617,6 +661,11 @@ impl Solver {
         let exh_delta = after.exhaustive_points.saturating_sub(before.exhaustive_points);
 
         let last = &mut self.last_telemetry;
+        last.linear_work = self.work.total_linear();
+        last.gf2_packed_work = self.work.gf2_packed_work;
+        last.gf2_packed_attempts = self.work.packed_attempts;
+        last.gf2_packed_proofs = self.work.packed_proofs;
+        last.gf2_packed_last_decline = self.work.packed_last_decline;
         last.fresh_gates = after.gates.saturating_sub(before.gates);
         last.cdcl_calls = after.sat_calls.saturating_sub(before.sat_calls);
         last.cdcl_ticks = after.cdcl_ticks.saturating_sub(before.cdcl_ticks);
@@ -652,6 +701,7 @@ impl Solver {
         self.stats.gf2_packed_work = total.gf2_packed_work;
         self.stats.gf2_packed_last_decline = total.gf2_packed_last_decline;
         total.linear_work = total.linear_work.saturating_add(last.linear_work);
+        self.stats.linear_work = total.linear_work;
         total.fresh_gates = total.fresh_gates.saturating_add(last.fresh_gates);
         total.cdcl_calls = total.cdcl_calls.saturating_add(last.cdcl_calls);
         total.cdcl_ticks = total.cdcl_ticks.saturating_add(last.cdcl_ticks);
@@ -772,6 +822,7 @@ impl Solver {
         self.stats.checks += 1;
         let before = self.telemetry_snapshot();
         let family_active = self.family.is_some();
+        self.work = CheckWork { tick_limit: self.config.tick_limit, ..CheckWork::default() };
         self.last_telemetry = CheckTelemetry::default();
         // Restore solver policy if the low-level Terms::set_limit was used directly.
         self.terms.set_limit(self.config.builder_term_limit());
@@ -801,7 +852,7 @@ impl Solver {
         ObligationBudget {
             packed: gf2_packed::Pass::new(
                 self.config.gf2_packed,
-                self.config.tick_limit,
+                self.work.remaining_ticks(),
                 self.terminate.clone(),
                 original,
             ),
@@ -1082,31 +1133,12 @@ impl Solver {
         }
     }
 
-    /// Debit only new work since the previous checkpoint. A family can
-    /// simplify its base and probes, then validate a hint after factoring the base.
-    fn account_packed(&mut self, pass: &gf2_packed::Pass) -> Result<(), SolveResult> {
-        let last = &mut self.last_telemetry;
-        let spent = pass.work - last.gf2_packed_work;
-        last.gf2_packed_attempts = pass.attempts;
-        last.gf2_packed_proofs = pass.proofs;
-        last.gf2_packed_work = pass.work;
-        last.gf2_packed_last_decline = pass.last_decline;
-        last.linear_work += spent;
-        self.stats.linear_work = self.stats.linear_work.saturating_add(spent);
-        match pass.last_decline {
-            Some(Gf2PackedDecline::Cancelled) => Err(Self::interrupted()),
-            Some(Gf2PackedDecline::TickLimit) => Err(SolveResult::Unknown(Reason::TickLimit)),
-            _ => Ok(()),
-        }
-    }
-
     fn packed_candidate(&mut self, pass: &mut gf2_packed::Pass) -> Option<SolveResult> {
-        let ticks = self.config.tick_limit.unwrap_or(u64::MAX).saturating_sub(self.last_telemetry.linear_work);
-        let validated = pass.candidate(&self.terms, ticks);
-        if let Err(stop) = self.account_packed(pass) {
-            return Some(stop);
+        let validated = pass.candidate(&self.terms, self.work.remaining_ticks().unwrap_or(u64::MAX));
+        match self.work.account_packed(pass, validated) {
+            Ok(model) => model.map(SolveResult::Sat),
+            Err(stop) => Some(stop),
         }
-        validated.map(SolveResult::Sat)
     }
 
     fn simplify_roots(
@@ -1116,15 +1148,15 @@ impl Solver {
         budget: &mut ObligationBudget,
         check_contradiction: bool,
     ) -> Result<Vec<Term>, SolveResult> {
-        let (roots, unsat) = simplify_obligation_roots(&mut self.terms, roots, ctx, budget, &mut self.last_telemetry);
-        let contradiction = unsat
-            || (check_contradiction
-                && !roots.is_empty()
-                && !self.terms.over_limit()
-                && !budget.packed.stopped()
-                && (ctx.affine.contradiction(&self.terms, &roots, None)
-                    || ctx.gf2.contradiction(&self.terms, &roots, None, &mut budget.packed)));
-        self.account_packed(&budget.packed)?;
+        let result = simplify_obligation_roots(
+            &mut self.terms,
+            roots,
+            ctx,
+            budget,
+            &mut self.last_telemetry,
+            check_contradiction,
+        );
+        let (roots, contradiction) = self.work.account_packed(&mut budget.packed, result)?;
         if self.terms.over_limit() {
             return Err(SolveResult::Unknown(Reason::TermLimit));
         }
@@ -1260,10 +1292,12 @@ impl Solver {
         // Cancellation can expose new equalities between residuals. Cache the
         // actual family roots, not the pre-cancellation forms.
         if let Some(context) = context {
-            let contradiction = empty_affine.contradiction(&self.terms, roots, Some(&mut context.anchors))
-                || empty_gf2.contradiction(&self.terms, roots, Some(&mut context.gf2_anchors), &mut ob_budget.packed);
-            self.account_packed(&ob_budget.packed)?;
-            if contradiction {
+            let contradiction = if empty_affine.contradiction(&self.terms, roots, Some(&mut context.anchors)) {
+                Ok(true)
+            } else {
+                empty_gf2.contradiction(&self.terms, roots, Some(&mut context.gf2_anchors), &mut ob_budget.packed)
+            };
+            if self.work.account_packed(&mut ob_budget.packed, contradiction)? {
                 self.stats.rewriter_unsat += 1;
                 return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
             }
@@ -1691,7 +1725,7 @@ impl Solver {
     }
 
     fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
-        let budget = self.config.tick_limit.map(|b| b.saturating_sub(self.last_telemetry.linear_work));
+        let budget = self.work.remaining_ticks();
         let max_refinements = self.config.max_refinements;
         // The distinguished true literal costs CDCL work on the first check.
         let start_ticks = self.stats.cdcl_ticks;
@@ -2022,10 +2056,11 @@ fn simplify_obligation_roots(
     ctx: ObligationContext<'_>,
     budget: &mut ObligationBudget,
     telemetry: &mut CheckTelemetry,
-) -> (Vec<Term>, bool) {
+    check_contradiction: bool,
+) -> Result<(Vec<Term>, bool), HardStop> {
     telemetry.prepared_roots = telemetry.prepared_roots.saturating_add(roots.len() as u64);
     let mut ob_tel = ObligationTelemetry::default();
-    let (simplified, unsat) = obligation::simplify_obligations(terms, roots, ctx, budget, &mut ob_tel);
+    let result = obligation::simplify_obligations(terms, roots, ctx, budget, &mut ob_tel);
     telemetry.obligation_rewrites = telemetry.obligation_rewrites.saturating_add(ob_tel.rewrites);
     telemetry.obligation_budget_exits = telemetry.obligation_budget_exits.saturating_add(ob_tel.budget_exits);
     telemetry.affine_attempts = telemetry.affine_attempts.saturating_add(ob_tel.affine_attempts);
@@ -2034,7 +2069,14 @@ fn simplify_obligation_roots(
     telemetry.gf2_attempts = telemetry.gf2_attempts.saturating_add(ob_tel.gf2_attempts);
     telemetry.gf2_proved = telemetry.gf2_proved.saturating_add(ob_tel.gf2_proved);
     telemetry.gf2_cap_exits = telemetry.gf2_cap_exits.saturating_add(ob_tel.gf2_cap_exits);
-    (simplified, unsat)
+    let (simplified, unsat) = result?;
+    let contradiction = unsat
+        || (check_contradiction
+            && !simplified.is_empty()
+            && !terms.over_limit()
+            && (ctx.affine.contradiction(terms, &simplified, None)
+                || ctx.gf2.contradiction(terms, &simplified, None, &mut budget.packed)?));
+    Ok((simplified, contradiction))
 }
 
 fn build_base_cone(terms: &Terms, assertions: &[Term]) -> BaseCone {
