@@ -85,7 +85,7 @@ pub(super) struct Origins<'a> {
     seen: FxMap<Term, OriginExprId>,
     stack: Vec<(Term, usize)>,
     functions: FxMap<FunId, DeclarationId>,
-    fallback: DeclarationOrdinals,
+    fallback: DeclarationOrdinals<'a>,
     roms: FxMap<RomId, DeclarationId>,
     nan_encodings: FxMap<Term, Format>,
     pub declarations: Vec<Declaration>,

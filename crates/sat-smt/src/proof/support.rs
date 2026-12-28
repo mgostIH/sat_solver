@@ -11,7 +11,7 @@ use super::{
 use crate::Kind;
 use sat_types::{Cnf, Lit, Status, Var};
 use std::io::{self, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(super) fn unsupported(query: &ProofQuery) -> Option<Unsupported> {
@@ -153,9 +153,21 @@ fn load_and_solve(
     interrupt: Option<ProofInterrupt>,
     work: &mut QueryWork,
 ) -> Result<Status, ProofError> {
-    if let Some(callback) = interrupt.clone() {
-        sat.set_terminate_callback(Some(Arc::new(move || callback(ProofPhase::Loading))));
-    }
+    // CDCL may finish a root refutation while cleaning up an interrupted
+    // pass. The recorder's cancellation must outlive the CDCL verdict.
+    let hook = interrupt.map(|callback| (callback, Arc::new(AtomicBool::new(false))));
+    let install = |sat: &mut sat_cdcl::Solver, phase| {
+        if let Some((callback, cancelled)) = hook.clone() {
+            sat.set_terminate_callback(Some(Arc::new(move || {
+                let stop = callback(phase);
+                if stop {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                stop
+            })));
+        }
+    };
+    install(&mut sat, ProofPhase::Loading);
     let mut sat = sat.load_cnf_bounded(cnf).map_err(|why| match why {
         sat_cdcl::LoadStop::TickLimit(ticks) => {
             work.proof_cdcl_ticks = ticks;
@@ -166,13 +178,15 @@ fn load_and_solve(
             ProofError::Cancelled
         }
     })?;
-    if let Some(interrupt) = interrupt {
-        sat.set_terminate_callback(Some(Arc::new(move || interrupt(ProofPhase::Solving))));
-    }
+    install(&mut sat, ProofPhase::Solving);
     let status = sat.solve();
     work.proof_cdcl_ticks = sat.stats().work_ticks();
     work.proof_cdcl_decisions = sat.stats().decisions;
-    if let Err(error) = sat.finish_proof() {
+    let finish = sat.finish_proof();
+    if hook.is_some_and(|(_, cancelled)| cancelled.load(Ordering::Relaxed)) {
+        return Err(ProofError::Cancelled);
+    }
+    if let Err(error) = finish {
         return Err(if error.kind() == io::ErrorKind::FileTooLarge {
             ProofError::BudgetExceeded(ProofLimit::EvidenceBytes)
         } else {

@@ -14,9 +14,9 @@ use crate::domain::{self, Domain};
 use crate::fp::domain::FpDomain;
 use crate::fp::{Format, FpOp};
 use crate::rom::{Endian, RomId, RomTable};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic unique ID generator so caches keyed by [`Term`] never alias across arenas.
@@ -171,12 +171,6 @@ pub struct FunDecl {
     pub range: Sort,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct VarDecl {
-    name: Option<Arc<str>>,
-    sort: Sort,
-}
-
 /// Ordinals among identical signatures. The same index serves an explicitly
 /// indexed store and a metered prefix local to a single unindexed snapshot.
 struct Ordinals<D> {
@@ -190,26 +184,33 @@ impl<D> Default for Ordinals<D> {
     }
 }
 
-impl<D: Clone + Eq + Hash> Ordinals<D> {
-    fn record(&mut self, signature: &D) {
-        let ordinal = self.counts.entry(signature.clone()).or_default();
+impl<D: Eq + Hash> Ordinals<D> {
+    fn record(&mut self, signature: D) {
+        let ordinal = self.counts.entry(signature).or_default();
         self.occurrences.push(*ordinal);
         *ordinal += 1;
     }
 
-    fn scan<E>(&mut self, entries: &[D], id: usize, mut charge: impl FnMut() -> Result<(), E>) -> Result<u32, E> {
+    fn scan<E>(
+        &mut self,
+        id: usize,
+        mut charge: impl FnMut() -> Result<(), E>,
+        signature: impl Fn(usize) -> D,
+    ) -> Result<u32, E> {
         while self.occurrences.len() <= id {
             charge()?;
-            self.record(&entries[self.occurrences.len()]);
+            self.record(signature(self.occurrences.len()));
         }
         Ok(self.occurrences[id])
     }
 }
 
+/// A query-local prefix borrows names and functions. Only an explicitly
+/// enabled, persistent index owns its keys across mutations of the arena.
 #[derive(Default)]
-pub(crate) struct DeclarationOrdinals {
-    vars: Ordinals<VarDecl>,
-    funs: Ordinals<Arc<FunDecl>>,
+pub(crate) struct DeclarationOrdinals<'a> {
+    vars: Ordinals<(Option<Cow<'a, str>>, Sort)>,
+    funs: Ordinals<Cow<'a, FunDecl>>,
 }
 
 /// Deterministic multiplicative hasher (FxHash).
@@ -300,9 +301,9 @@ pub struct Terms {
     const_ids: FxMap<BvVal, u32>,
     /// Proof and recovery auxiliaries have no public name, even if a caller
     /// declares a symbol with the spelling of an internal witness.
-    vars: Vec<VarDecl>,
-    funs: Vec<Arc<FunDecl>>,
-    proof_ordinals: Option<Box<DeclarationOrdinals>>,
+    vars: Vec<Option<String>>,
+    funs: Vec<FunDecl>,
+    proof_ordinals: Option<Box<DeclarationOrdinals<'static>>>,
     roms: Vec<RomTable>,
     /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
     /// one shared array, which would otherwise be read once per path.
@@ -404,11 +405,11 @@ impl Terms {
             self.proof_ordinals = None;
         } else if self.proof_ordinals.is_none() {
             let mut index = Box::<DeclarationOrdinals>::default();
-            for var in &self.vars {
-                index.vars.record(var);
+            for (id, name) in self.vars.iter().enumerate() {
+                index.vars.record((name.clone().map(Cow::Owned), self.var_sort(id)));
             }
             for fun in &self.funs {
-                index.funs.record(fun);
+                index.funs.record(Cow::Owned(fun.clone()));
             }
             self.proof_ordinals = Some(index);
         }
@@ -563,20 +564,29 @@ impl Terms {
 
     pub fn var_name(&self, t: Term) -> Option<&str> {
         match self.kind(t) {
-            Kind::Var(i) => self.vars[i as usize].name.as_deref(),
+            Kind::Var(i) => self.vars[i as usize].as_deref(),
             _ => None,
         }
     }
 
-    pub(crate) fn var_ordinal<E>(
-        &self,
+    // Kind::Var carries a fresh declaration ID. The existing interning
+    // table recovers its node without a second sort or a lifetime DAG scan.
+    fn var_sort(&self, id: usize) -> Sort {
+        let var = self.find(Kind::Var(id as u32), &[]).expect("interned variable declaration");
+        self.sort(var)
+    }
+
+    pub(crate) fn var_ordinal<'a, E>(
+        &'a self,
         id: u32,
-        fallback: &mut DeclarationOrdinals,
+        fallback: &mut DeclarationOrdinals<'a>,
         charge: impl FnMut() -> Result<(), E>,
     ) -> Result<u32, E> {
         match &self.proof_ordinals {
             Some(index) => Ok(index.vars.occurrences[id as usize]),
-            None => fallback.vars.scan(&self.vars, id as usize, charge),
+            None => fallback
+                .vars
+                .scan(id as usize, charge, |i| (self.vars[i].as_deref().map(Cow::Borrowed), self.var_sort(i))),
         }
     }
 
@@ -584,15 +594,15 @@ impl Terms {
         &self.funs[f.0 as usize]
     }
 
-    pub(crate) fn fun_ordinal<E>(
-        &self,
+    pub(crate) fn fun_ordinal<'a, E>(
+        &'a self,
         f: FunId,
-        fallback: &mut DeclarationOrdinals,
+        fallback: &mut DeclarationOrdinals<'a>,
         charge: impl FnMut() -> Result<(), E>,
     ) -> Result<u32, E> {
         match &self.proof_ordinals {
             Some(index) => Ok(index.funs.occurrences[f.0 as usize]),
-            None => fallback.funs.scan(&self.funs, f.0 as usize, charge),
+            None => fallback.funs.scan(f.0 as usize, charge, |i| Cow::Borrowed(&self.funs[i])),
         }
     }
 
@@ -821,11 +831,10 @@ impl Terms {
             assert!((1..=64).contains(&index), "array index width {index} outside 1..=64");
         }
         let id = self.vars.len() as u32;
-        let var = VarDecl { name: name.map(Arc::from), sort };
         if let Some(index) = &mut self.proof_ordinals {
-            index.vars.record(&var);
+            index.vars.record((name.map(|n| Cow::Owned(n.to_owned())), sort));
         }
-        self.vars.push(var);
+        self.vars.push(name.map(str::to_owned));
         self.intern(Kind::Var(id), sort, &[])
     }
 
@@ -846,9 +855,9 @@ impl Terms {
         assert!(!domain.is_empty(), "nullary functions are constants: use `declare`");
         assert!(domain.iter().chain([&range]).all(|s| !s.is_array()), "function sorts must be Bool or BitVec");
         let id = FunId(self.funs.len() as u32);
-        let fun = Arc::new(FunDecl { name: name.to_owned(), domain: domain.to_vec(), range });
+        let fun = FunDecl { name: name.to_owned(), domain: domain.to_vec(), range };
         if let Some(index) = &mut self.proof_ordinals {
-            index.funs.record(&fun);
+            index.funs.record(Cow::Owned(fun.clone()));
         }
         self.funs.push(fun);
         id
@@ -3086,6 +3095,10 @@ mod tests {
         let x = s.declare_bool("x");
         let f = s.declare_fun("f", &[Sort::Bool], Sort::Bool);
         let fx = s.apply(f, &[x]);
+        // Original declaration payloads, plus one nullable pointer per store.
+        assert_eq!(size_of_val(&s.vars[0]), size_of::<Option<String>>());
+        assert_eq!(size_of_val(&s.funs[0]), size_of::<FunDecl>());
+        assert_eq!(size_of_val(&s.proof_ordinals), size_of::<usize>());
         assert!(s.proof_ordinals.is_none());
         s.proof_query(&[fx], &[], crate::proof::ProofProfile::default()).unwrap();
         assert!(s.proof_ordinals.is_none());

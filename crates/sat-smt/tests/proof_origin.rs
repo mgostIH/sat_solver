@@ -449,6 +449,53 @@ fn needs_search() -> Solver {
 }
 
 #[test]
+fn interrupted_subsumption_cannot_publish_its_cleanup_conflict() {
+    let mut s = Solver::new();
+    let [x, y, z, w, a, b] = ["x", "y", "z", "w", "a", "b"].map(|name| s.declare_bool(name));
+    // Shortening yields (!x | y) and (x | y). Self-subsumption enqueues
+    // y; propagating it then forces both w and !w.
+    let first = s.ite(x, y, z);
+    let second = s.or2(x, y);
+    let positive = s.ite(y, w, a);
+    let nw = s.not(w);
+    let negative = s.ite(y, nw, b);
+    for root in [first, second, positive, negative] {
+        s.assert(root);
+    }
+    // Keep the candidate loop running until its next interruption poll.
+    for _ in 0..2000 {
+        let p = s.declare_bool("p");
+        let q = s.declare_bool("q");
+        let padding = s.or2(p, q);
+        s.assert(padding);
+    }
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let count = polls.clone();
+    let interrupt: ProofInterrupt =
+        Arc::new(move |phase| phase == ProofPhase::Solving && count.fetch_add(1, Ordering::Relaxed) == 3);
+
+    // Check that this is the late-UNSAT case, not an ordinary Unknown.
+    let completed = probe(&mut s, &[], &mut Recorder::default());
+    let cnf = replay(&completed).cnf();
+    let mut raw = sat_cdcl::Solver::new(sat_cdcl::Config::baseline()).load_cnf_bounded(cnf).unwrap();
+    let callback = interrupt.clone();
+    raw.set_terminate_callback(Some(Arc::new(move || callback(ProofPhase::Solving))));
+    assert_eq!(raw.solve(), Status::Unsat);
+    assert_eq!(polls.swap(0, Ordering::Relaxed), 4);
+    assert!(raw.stats().subsume_units > 0);
+    assert_eq!(raw.stats().decisions, 0);
+
+    let mut sink = Recorder { interrupt: Some(interrupt), ..Recorder::default() };
+    let result = probe(&mut s, &[], &mut sink);
+    assert_eq!(polls.load(Ordering::Relaxed), 4);
+    assert!(matches!(result.solve, SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert_eq!((sink.derivations, sink.aborted), (0, 1));
+    assert!(sink.pending.is_none() && sink.committed.is_empty());
+}
+
+#[test]
 fn one_shot_interruption_inside_proof_solve_is_not_tick_exhaustion() {
     let mut s = needs_search();
     // Locate the final search poll without pinning how often preprocessing

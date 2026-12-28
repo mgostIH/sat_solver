@@ -18,7 +18,8 @@ pub struct ProofProfile {
     pub max_declaration_scans: usize,
     /// CNF literals and clause ends plus the text DRAT stream.
     pub max_evidence_bytes: usize,
-    /// Independent of the ordinary SMT check's tick allowance.
+    /// Strict publication cap, independent of SMT ticks. Loading reserves work up front;
+    /// solve can overshoot between polls during subsumption, propagation or conflict handling.
     pub max_proof_ticks: u64,
 }
 
