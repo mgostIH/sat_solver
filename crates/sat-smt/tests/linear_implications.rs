@@ -97,6 +97,108 @@ fn only_the_goal_component_is_factored_and_all_bits_must_follow() {
 }
 
 #[test]
+fn oversized_first_probe_cannot_hide_a_base_only_demand() {
+    let mut s = solver();
+    s.update_config(|cfg| cfg.gate_limit = 0);
+    let (premises, xz) = chain(&mut s);
+    let goal = pin(&mut s, xz, EXPECTED);
+    let bad = s.not(goal);
+    for root in [premises[0], premises[1], bad] {
+        s.assert(root);
+    }
+    let unrelated = s.declare_bool("unrelated");
+    s.begin_family();
+    // The suffix alone exceeds the 4096-node demand allowance. Its budget
+    // must not suppress the immutable prefix on this or a later empty check.
+    assert!(matches!(s.check_sat_assuming(&[unrelated; 4097]), SolveResult::Unsat(_)));
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+    assert_eq!((s.stats().linear_unsat, s.stats().sat_calls), (2, 0));
+}
+
+#[test]
+fn unrelated_cached_imports_do_not_crowd_out_a_full_gf2_matrix() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.gate_limit = 0;
+        cfg.linear.as_mut().unwrap().gf2.max_rows = 32;
+    });
+    let independent = s.declare_bv("independent", 8);
+    let three = s.bv_u64(3, 8);
+    let product = s.bvmul(three, independent);
+    let root = pin(&mut s, product, 9);
+    s.assert(root);
+    let ([xy, yz], xz) = chain(&mut s);
+    let bad = pin(&mut s, xz, EXPECTED ^ 1);
+    s.begin_family();
+    let model = checked(&mut s, &[]);
+    assert_eq!(model.eval_bv(&s, independent), Some(BvVal::from_u64(3, 8)));
+    assert!(s.stats().linear_exchanges > 0);
+    // Eight base rows plus 24 probe rows fit exactly, but the optional
+    // eight-row constant for `independent` belongs to another component.
+    assert!(matches!(s.check_sat_assuming(&[xy, yz, bad]), SolveResult::Unsat(_)));
+    assert_eq!((s.stats().linear_basis_builds, s.stats().linear_unsat, s.stats().sat_calls), (1, 1, 0));
+    checked(&mut s, &[]);
+}
+
+#[test]
+fn direct_family_refutations_need_no_optional_exchange_work() {
+    for joint in [false, true] {
+        let mut s = solver();
+        s.update_config(|cfg| {
+            cfg.gate_limit = 0;
+            cfg.linear.as_mut().unwrap().max_work = 0;
+        });
+        let (premises, xz) = chain(&mut s);
+        let bad = pin(&mut s, xz, EXPECTED ^ 1);
+        for p in premises {
+            s.assert(p);
+        }
+        if !joint {
+            s.assert(bad);
+        }
+        s.begin_family();
+        // In the joint case optional closure construction on the consistent
+        // prefix declines. The uncached delta still has a direct witness.
+        let assumptions = if joint { std::slice::from_ref(&bad) } else { &[] };
+        assert!(matches!(s.check_sat_assuming(assumptions), SolveResult::Unsat(_)));
+        assert_eq!((s.stats().linear_unsat, s.stats().sat_calls, s.stats().gates), (1, 0, 0));
+    }
+}
+
+#[test]
+fn prefix_only_and_refuting_sibling_rewrites_do_not_intern_residual_disjunctions() {
+    let mut s = solver();
+    let mut alternatives = vec![s.declare_bool("a")];
+    let mut pins = Vec::new();
+    let mut conflicts = Vec::new();
+    for i in 0..8 {
+        let x = s.declare_bv(&format!("x{i}"), 8);
+        alternatives.push(pin(&mut s, x, 0));
+        pins.push(pin(&mut s, x, 1));
+        let two = pin(&mut s, x, 2);
+        let three = pin(&mut s, x, 3);
+        conflicts.push(s.or2(two, three));
+    }
+    let prefix = s.or(&alternatives);
+    s.assert(prefix);
+    s.begin_family();
+    checked(&mut s, &[]);
+    let before = s.len();
+    for n in 1..pins.len() {
+        let mut refuting = pins[..n].to_vec();
+        refuting.push(conflicts[n - 1]);
+        // Rebuilding the prefix creates a smaller OR before the suffix
+        // refutes. Neither that OR nor a prefix-only rewrite may survive.
+        assert!(matches!(s.check_sat_assuming(&refuting), SolveResult::Unsat(_)));
+        assert_eq!(s.last_check_telemetry().cdcl_calls, 0);
+        assert_eq!(s.len(), before, "refuting probe {n}");
+        checked(&mut s, &pins[..n]);
+        assert_eq!(s.len(), before, "prefix-only probe {n}");
+    }
+    assert_eq!(s.stats().linear_unsat, (pins.len() - 1) as u64);
+}
+
+#[test]
 fn a_false_disjunct_is_not_a_refutation_and_a_late_fixed_difference_beats_a_free_low_bit() {
     let mut s = solver();
     let (premises, xz) = chain(&mut s);

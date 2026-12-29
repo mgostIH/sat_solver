@@ -1061,17 +1061,24 @@ impl Solver {
         if context.linear.as_ref().is_some_and(|b| Some(b.options) != self.config.linear) {
             context.linear = None;
         }
-        // Contextual rewrites may change the probe, never the prefix already
-        // represented by family literals. A false base goal still refutes this check.
-        match self.gf2_obligations(&base.roots, &probes, context.linear.is_none()) {
-            Ok(Some(rewritten)) => probes = std::borrow::Cow::Owned(rewritten),
-            Ok(None) => {}
-            Err(stop) => return stop,
+        // Check the prefix with its own demand allowance before installing a
+        // basis. Even an oversized first probe cannot hide a base refutation.
+        if context.linear.is_none()
+            && !base.roots.is_empty()
+            && let Err(stop) = self.gf2_obligations(&base.roots, &[], true)
+        {
+            return stop;
+        }
+        // Only the suffix may change. New premises can still force base goals.
+        if !probes.is_empty() {
+            match self.gf2_obligations(&base.roots, &probes, false) {
+                Ok(Some(rewritten)) => probes = std::borrow::Cow::Owned(rewritten),
+                Ok(None) => {}
+                Err(stop) => return stop,
+            }
         }
         // Build only on the first funded check. A zero-tick probe may have
         // prepared the word-level base without funding either factorization.
-        // Never install a partially built basis or repeat a declined pass on
-        // the larger joint system during the same check.
         if !self.work.proof_mode && !base.roots.is_empty() && context.linear.is_none() {
             let mut basis = None;
             if let Err(result) = self.linear(base, assertions, Scope::Base(&mut basis)) {
@@ -1079,7 +1086,9 @@ impl Solver {
             }
             context.linear = basis;
         }
-        let try_delta = self.work.proof_mode || base.roots.is_empty() || context.linear.is_some();
+        // An optional closure limit cannot rule out a direct refutation of
+        // the joint rows. With no basis, factor those rows from scratch.
+        let try_delta = self.work.proof_mode || context.linear.is_some() || !probes.is_empty();
         let scope = ProbeScope { roots: base.roots.len(), evaluate: base.evaluate.len(), base, lits: &mut f.lits };
         scope.base.roots.extend_from_slice(&probes);
         scope.base.evaluate.extend_from_slice(&probes);

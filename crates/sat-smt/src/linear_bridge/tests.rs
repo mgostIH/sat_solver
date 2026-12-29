@@ -236,6 +236,31 @@ fn opaque_and_nonconjunctive_boundaries() {
 }
 
 #[test]
+fn inactive_cached_constants_do_not_enter_a_probe_recovery_plan() {
+    let mut t = Terms::new();
+    let [x, y] = ["x", "y"].map(|name| t.declare_bv(name, 8));
+    let [one, three, nine] = [1, 3, 9].map(|v| t.bv_u64(v, 8));
+    let triple = t.bvmul(x, three);
+    let roots = [t.eq(triple, nine), t.eq(y, one)];
+    let opts = BridgeOptions::default();
+    let mut basis = None;
+    solve_metered(&t, &roots[..1], opts, Scope::Base(&mut basis), &Meter::default());
+    let base = basis.as_deref().unwrap();
+    let constant = WordFact::Constant { term: x, value: BvVal::from_u64(3, 8) };
+    assert!(base.closure.iter().any(|e| e.fact == constant));
+
+    // The full modular model is valid independently of optional imports.
+    // The probe plan alone must neither pin x nor validate a wrong x.
+    let probe = solve_metered(&t, &roots, opts, Scope::Probe(Some(base)), &Meter::default());
+    assert_closed(&t, &roots, &probe);
+    let plan = probe.recovery.unwrap();
+    assert!(plan.words().iter().all(|word| word.target != x));
+    assert!(plan.checked_model(&t, assigned(&[(x, 0)], 8)).is_none());
+    let recovered = plan.checked_model(&t, assigned(&[(x, 3)], 8)).unwrap();
+    assert!(roots.iter().all(|&root| recovered.eval_bool(&t, root) == Some(true)));
+}
+
+#[test]
 fn recovery_excludes_private_witnesses_and_checks_every_root() {
     let mut t = Terms::new();
     let nan = t.fp_nan(Format::new(8, 24).unwrap());

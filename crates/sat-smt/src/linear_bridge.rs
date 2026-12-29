@@ -255,9 +255,14 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn import_base(&mut self, closure: &[Exchange]) -> Result<(), BridgeLimit> {
+    fn import_base(&mut self, closure: &[Exchange], active: &BTreeSet<Term>) -> Result<(), BridgeLimit> {
+        self.charge(closure.len())?;
         for exchange in closure {
-            self.charge(1 + (exchange.fact.parts().3 as usize).div_ceil(64))?;
+            let (left, right, _, bits) = exchange.fact.parts();
+            if !active.contains(&left) && right.is_none_or(|t| !active.contains(&t)) {
+                continue;
+            }
+            self.charge((bits as usize).div_ceil(64))?;
             self.seen.insert(exchange.fact.clone());
             match exchange.direction {
                 Direction::ModToGf2 => self.to_gf2.push(exchange.fact.clone()),
@@ -280,6 +285,23 @@ impl<'a> Work<'a> {
             return Err(BridgeLimit::Work);
         }
         Ok(())
+    }
+
+    fn modular_consequences(
+        &mut self,
+        terms: &Terms,
+        modular: &mut ModBlock,
+        trace: Option<&mut Trace>,
+    ) -> Result<Vec<WordFact>, BridgeLimit> {
+        let before = modular.work.limb_work;
+        let remaining = self.options.max_work - self.stats.work;
+        let facts =
+            modular.consequences(terms, self.options.modular, remaining, self.meter, self.active.as_ref(), trace);
+        *self.stats.modular.last_mut().expect("queries follow extraction") = modular.work;
+        // The shared meter already charged these limbs. Debit the bridge
+        // allowance too, including the first rejected charge on failure.
+        self.account(modular.work.limb_work - before)?;
+        facts.map_err(BridgeLimit::Modular)
     }
 
     fn publish(&mut self, direction: Direction, fact: WordFact) -> Result<(), BridgeLimit> {
@@ -651,14 +673,14 @@ fn recovery(
     roots: &[Term],
     modular: &ModBlock,
     mut bits: Gf2Recovery,
-    prior: &[Exchange],
     work: &mut Work,
 ) -> Result<BridgeRecovery, BridgeLimit> {
     let mut words = Vec::new();
     let mut reserved = BTreeSet::new();
-    // Full constants first; a partial prefix must not overwrite free high bits.
-    for exchange in prior.iter().chain(&work.exchanges) {
-        if let WordFact::Constant { term, value } = &exchange.fact
+    // Only imported base facts and verified discoveries of this run are
+    // eligible. A partial prefix must not overwrite free high bits.
+    for fact in &work.seen {
+        if let WordFact::Constant { term, value } = fact
             && assignable(terms, *term)
             && terms.width(*term) == value.width()
             && reserved.insert(*term)
@@ -711,10 +733,14 @@ fn run(
             // premise, and no closed model possible: nothing to exchange.
             return Ok((BridgeOutcome::Simplified, None));
         }
-        work.active = Some(base.components.connected(terms, &rows, work)?);
-        work.import_base(&base.closure)?;
+        let active = base.components.connected(terms, &rows, work)?;
+        if !active.is_empty() {
+            work.import_base(&base.closure, &active)?;
+        }
+        work.active = Some(active);
     }
     let query = work.active.as_ref().is_none_or(|columns| !columns.is_empty());
+    let family = !matches!(scope, Scope::Single);
     let mut building: Option<Box<Basis>> = None;
     for round in 1..=work.options.max_rounds {
         let base = cached.or(building.as_deref());
@@ -734,8 +760,8 @@ fn run(
             work.stats.modular.push(e.work);
             BridgeLimit::Modular(e.reason)
         })?;
+        work.stats.modular.push(modular.work);
         if modular.groups().values().any(|g| matches!(g.factorization().status, ModStatus::Inconsistent { .. })) {
-            work.stats.modular.push(modular.work);
             let witness = BridgeWitness::Modular(Box::new(modular));
             // In proof mode reuse reduce's metered check on the unreduced rows.
             if trace.is_none() && !witness.verify() {
@@ -743,26 +769,12 @@ fn run(
             }
             return Ok((BridgeOutcome::Unsat(witness), None));
         }
-        // The modular meter enforces this allowance at each proof step. Debit
-        // the delta even on failure, before GF(2) can return a verdict.
-        let before = modular.work.limb_work;
-        let remaining = work.options.max_work - work.stats.work;
-        let from_mod = if query {
-            modular.consequences(
-                terms,
-                work.options.modular,
-                remaining,
-                work.meter,
-                work.active.as_ref(),
-                trace.as_deref_mut(),
-            )
-        } else {
-            Ok(Vec::new())
-        };
-        work.stats.modular.push(modular.work);
-        // The shared meter already charged these limbs in the modular pass.
-        work.account(modular.work.limb_work - before)?;
-        let from_mod = from_mod.map_err(BridgeLimit::Modular)?;
+        // Preserve the single-check/proof order. Families check both direct
+        // contradictions before spending any optional prefix-query allowance.
+        let mut from_mod = Vec::new();
+        if !family {
+            from_mod = work.modular_consequences(terms, &mut modular, trace.as_deref_mut())?;
+        }
         let mut proofs = Vec::new();
         let output = match scope {
             Scope::Base(_) => gf2_linear::Output::Queries,
@@ -798,10 +810,13 @@ fn run(
             return Ok((BridgeOutcome::Unsat(witness), None));
         }
         let previous = work.exchanges.len();
-        for fact in from_mod {
-            work.publish(Direction::ModToGf2, fact)?;
-        }
         if query {
+            if family {
+                from_mod = work.modular_consequences(terms, &mut modular, None)?;
+            }
+            for fact in from_mod {
+                work.publish(Direction::ModToGf2, fact)?;
+            }
             gf2_consequences(terms, &gf2, &proofs, &modular, work, trace.as_deref_mut())?;
         }
         let done = previous == work.exchanges.len() || round == work.options.max_rounds;
@@ -839,8 +854,7 @@ fn run(
                 return Ok((BridgeOutcome::Simplified, None));
             }
             let model = if covered { modular.closed_model(terms).or_else(|| gf2.closed_model(terms)) } else { None };
-            let prior = cached.map_or(&[][..], |base| base.closure.as_slice());
-            let plan = recovery(terms, roots, &modular, gf2.into_recovery(), prior, work)?;
+            let plan = recovery(terms, roots, &modular, gf2.into_recovery(), work)?;
             let model = model.or_else(|| covered.then(|| plan.checked_model(terms, Model::default())).flatten());
             let outcome = model.map_or(BridgeOutcome::Simplified, BridgeOutcome::ClosedSat);
             return Ok((outcome, Some(plan)));

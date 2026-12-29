@@ -58,6 +58,7 @@ impl Solver {
         let limit = remaining.min(options.max_work as u64).min(1 << 23);
         let meter = Meter { limit: Some(limit), stop: self.terminate.as_deref(), ..Meter::default() };
         let mut stats = crate::gf2_linear::Gf2WorkStats::default();
+        let mut refuted = false;
         let rewritten = (|| {
             let Demands { premises, goals, mut memo, inspect_base } =
                 Demands::collect(&self.terms, base, roots, inspect_base, &meter)?;
@@ -80,14 +81,17 @@ impl Solver {
                     for &t in group {
                         let new = terms.substitute_one_metered::<true>(t, &mut memo, |_, n| meter.charge(n))?;
                         if terms.bool_value(new) == Some(false) {
-                            return Some(Err(()));
+                            refuted = true;
+                            return None;
                         }
                         if !prefix {
                             rewritten.push(new);
                         }
                     }
                 }
-                Some(Ok(rewritten))
+                // Prefix-only simplifications have no retained root. Roll
+                // back their interned nodes just as for a refutation.
+                (rewritten != roots).then_some(rewritten)
             })
         })();
         self.stats.linear_row_ops += stats.row_ops as u64;
@@ -101,14 +105,15 @@ impl Solver {
             self.stats.linear_declined(LinearFallback::TickLimit);
             return Err(SolveResult::Unknown(Reason::TickLimit));
         }
-        let Some(rewritten) = rewritten else { return Ok(None) };
-        if let Ok(rewritten) = rewritten {
-            let changes = roots.iter().zip(&rewritten).filter(|(old, new)| old != new).count();
-            self.last_telemetry.obligation_rewrites += changes as u64;
-            return Ok((changes != 0).then_some(rewritten));
+        if refuted {
+            self.stats.linear_unsat += 1;
+            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
-        self.stats.linear_unsat += 1;
-        Err(SolveResult::Unsat(UnsatCert::SmtUnsat))
+        if let Some(new) = &rewritten {
+            let changes = roots.iter().zip(new).filter(|(old, new)| old != new).count();
+            self.last_telemetry.obligation_rewrites += changes as u64;
+        }
+        Ok(rewritten)
     }
 
     pub(super) fn linear(
