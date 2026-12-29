@@ -266,6 +266,67 @@ fn uncached_visit_cap_declines_before_debiting_the_exhaustive_budget() {
 }
 
 #[test]
+fn nested_visit_cap_past_bounds_root_limit_declines_before_charging_children() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        let linear = cfg.linear.as_mut().unwrap();
+        linear.max_work = 0;
+        linear.modular.max_visits = 16;
+        cfg.exhaustive_limit = 512;
+        cfg.gate_limit = 0;
+    });
+    let [x, u, v] = ["x", "u", "v"].map(|name| s.declare_bv(name, 3));
+    let three = s.bv_u64(3, 3);
+    let triple = s.bvmul(three, x);
+    let root = pin(&mut s, triple, 1);
+    let residual = s.bvult(u, v);
+    let reverse = s.bvult(v, u);
+    // Exceed B1's 512-conjunct root cap inside one nested And so execution
+    // reaches `linear_bridge::has_row`'s child-visit check (1 base + 15 probes = 16).
+    let mut parts = vec![residual, reverse];
+    for a in 0..8 {
+        for b in 0..8 {
+            for c in 0..8 {
+                let ua = pin(&mut s, u, a);
+                let vb = pin(&mut s, v, b);
+                let xc = pin(&mut s, x, c);
+                parts.push(s.or(&[ua, vb, xc]));
+            }
+        }
+    }
+    let big_and = s.and(&parts);
+    s.assert(root);
+    s.begin_family();
+    checked(&mut s, &[]);
+    let cost = s.last_check_telemetry().linear_work;
+    assert!(cost > 0);
+
+    let mut exact = [residual; 15];
+    exact[0] = big_and;
+    // Fund the base retry, B1's bounded split before MAX_ROOTS, and exactly
+    // 15 top-level probe visits; charging `big_and`'s 514 children would hit TickLimit.
+    let model_probe = checked(&mut s, &[residual; 15]);
+    assert_eq!(model_probe.eval_bv(&s, x), Some(BvVal::from_u64(3, 3)));
+    let exact_base_plus_15 = s.last_check_telemetry().linear_work;
+    assert_eq!(exact_base_plus_15, cost + 15);
+    assert!(matches!(s.check_sat_assuming(&exact), SolveResult::Unsat(_)));
+    let t = s.last_check_telemetry();
+    assert_eq!((t.bounds_discharged, t.bounds_cap_exits), (0, 1));
+    let bounds_work = t.bounds_work;
+    assert_eq!(t.linear_work - bounds_work, cost + 15);
+    assert_eq!(t.exhaustive_points, 512);
+    assert_eq!(s.stats().sat_calls, 0);
+
+    // Re-run tightly capped at `cost + 15 + bounds_work`: any child debit fails with TickLimit.
+    s.set_tick_limit(Some(cost + 15 + bounds_work));
+    assert!(matches!(s.check_sat_assuming(&exact), SolveResult::Unsat(_)));
+    let t2 = s.last_check_telemetry();
+    assert_eq!(t2.linear_work, cost + 15 + bounds_work);
+    assert_eq!(t2.exhaustive_points, 512);
+    assert_eq!(s.stats().sat_calls, 0);
+}
+
+#[test]
 fn declined_closure_does_not_refactor_an_unchanged_matrix_before_exhaustion() {
     let mut s = solver();
     s.update_config(|cfg| {
