@@ -1070,11 +1070,15 @@ impl Solver {
             return stop;
         }
         // Only the suffix may change. New premises can still force base goals.
+        let mut probe_rows = Some(false);
         if !probes.is_empty() {
-            match self.gf2_obligations(&base.roots, &probes, false) {
-                Ok(Some(rewritten)) => probes = std::borrow::Cow::Owned(rewritten),
-                Ok(None) => {}
+            let check = match self.gf2_obligations(&base.roots, &probes, false) {
+                Ok(check) => check,
                 Err(stop) => return stop,
+            };
+            probe_rows = check.has_rows;
+            if let Some(rewritten) = check.rewritten {
+                probes = std::borrow::Cow::Owned(rewritten);
             }
         }
         // Build only on the first funded check. A zero-tick probe may have
@@ -1086,9 +1090,23 @@ impl Solver {
             }
             context.linear = basis;
         }
-        // An optional closure limit cannot rule out a direct refutation of
-        // the joint rows. With no basis, factor those rows from scratch.
-        let try_delta = self.work.proof_mode || context.linear.is_some() || !probes.is_empty();
+        // A declined closure still permits a direct joint refutation, but
+        // don't refactor the same prefix for purely residual assumptions.
+        let try_delta = if self.work.proof_mode || context.linear.is_some() {
+            true
+        } else {
+            // Match linear()'s choice of pre-narrowing roots.
+            let (delta, scanned) =
+                if matches!(probes, std::borrow::Cow::Owned(_)) && base.domains.values().any(|d| d.value().is_none()) {
+                    (assumptions, None)
+                } else {
+                    (probes.as_ref(), probe_rows)
+                };
+            match self.uncached_delta(delta, scanned) {
+                Ok(found) => found,
+                Err(stop) => return stop,
+            }
+        };
         let scope = ProbeScope { roots: base.roots.len(), evaluate: base.evaluate.len(), base, lits: &mut f.lits };
         scope.base.roots.extend_from_slice(&probes);
         scope.base.evaluate.extend_from_slice(&probes);
@@ -1391,7 +1409,7 @@ impl Solver {
         let rest = self.simplify_roots(&rest, ob_ctx, ob_budget, context.is_none())?;
         let mut rest = self.cancel_context_sums(rest)?;
         if context.is_none()
-            && let Some(rewritten) = self.gf2_obligations(&defining, &rest, false)?
+            && let Some(rewritten) = self.gf2_obligations(&defining, &rest, false)?.rewritten
         {
             rest = rewritten;
         }

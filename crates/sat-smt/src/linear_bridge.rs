@@ -61,6 +61,8 @@ pub(crate) struct Basis {
     components: Components,
     roots: usize,
     open: bool,
+    /// Neither import-free domain alone represents the whole base.
+    mixed: bool,
 }
 
 pub(crate) enum Scope<'a> {
@@ -255,15 +257,22 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn import_base(&mut self, closure: &[Exchange], active: &BTreeSet<Term>) -> Result<(), BridgeLimit> {
+    fn import_base(&mut self, closure: &[Exchange], active: Option<&BTreeSet<Term>>) -> Result<(), BridgeLimit> {
         self.charge(closure.len())?;
         for exchange in closure {
             let (left, right, _, bits) = exchange.fact.parts();
-            if !active.contains(&left) && right.is_none_or(|t| !active.contains(&t)) {
+            if let Some(active) = active {
+                if !active.contains(&left) && right.is_none_or(|t| !active.contains(&t)) {
+                    continue;
+                }
+            } else if self.seen.contains(&exchange.fact) {
                 continue;
             }
             self.charge((bits as usize).div_ceil(64))?;
             self.seen.insert(exchange.fact.clone());
+            if self.seen.len() > self.options.max_facts {
+                return Err(BridgeLimit::Facts);
+            }
             match exchange.direction {
                 Direction::ModToGf2 => self.to_gf2.push(exchange.fact.clone()),
                 Direction::Gf2ToMod => self.to_mod.push(exchange.fact.clone()),
@@ -394,8 +403,12 @@ impl Components {
 /// Split only asserted conjunctions, exactly as extraction does. Anything
 /// missed by GF(2) is also missed by modular extraction, so precludes a
 /// closed-block model; it remains a constraint for ordinary search.
-fn linear_rows(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(Vec<Term>, bool), BridgeLimit> {
-    work.charge(roots.len())?;
+fn linear_rows(
+    terms: &Terms,
+    roots: &[Term],
+    mut charge: impl FnMut(usize) -> Result<(), BridgeLimit>,
+) -> Result<(Vec<Term>, bool), BridgeLimit> {
+    charge(roots.len())?;
     let mut pending = roots.to_vec();
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
@@ -408,7 +421,7 @@ fn linear_rows(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(Vec<Te
             Kind::Bool(true) => {}
             Kind::And => {
                 let args = terms.args(t);
-                work.charge(args.len())?;
+                charge(args.len())?;
                 pending.extend_from_slice(args);
             }
             _ if gf2_linear::equation(terms, t).is_some() => rows.push(t),
@@ -416,6 +429,14 @@ fn linear_rows(terms: &Terms, roots: &[Term], work: &mut Work) -> Result<(Vec<Te
         }
     }
     Ok((rows, open))
+}
+
+/// A capped demand traversal or a changed suffix has no reusable row
+/// classification. Charge its scan to the check, not to optional exchanges:
+/// a zero exchange budget still permits a direct joint refutation.
+pub(crate) fn has_row(terms: &Terms, roots: &[Term], meter: &Meter) -> bool {
+    linear_rows(terms, roots, |n| meter.charge(n).then_some(()).ok_or(BridgeLimit::Work))
+        .is_ok_and(|(rows, _)| !rows.is_empty())
 }
 
 struct Queries<'a> {
@@ -726,20 +747,28 @@ fn run(
         Scope::Probe(basis) => *basis,
         _ => None,
     };
+    let mut deferred = None;
     if let Some(base) = cached {
-        let (rows, open) = linear_rows(terms, &roots[base.roots..], work)?;
+        let (rows, open) = linear_rows(terms, &roots[base.roots..], |n| work.charge(n))?;
         if rows.is_empty() && (base.open || open) {
             // Demanded leaves were queried separately. No additional linear
             // premise, and no closed model possible: nothing to exchange.
             return Ok((BridgeOutcome::Simplified, None));
         }
         let active = base.components.connected(terms, &rows, work)?;
-        if !active.is_empty() {
-            work.import_base(&base.closure, &active)?;
+        if rows.is_empty() && base.mixed {
+            // No new row can be crowded out. The only task left is to
+            // recover a model of the mixed prefix, even at a one-round cap.
+            work.import_base(&base.closure, None)?;
+        } else if !active.is_empty() {
+            work.import_base(&base.closure, Some(&active))?;
+        }
+        if !base.open && !open && work.seen.len() < base.closure.len() {
+            deferred = Some(base.closure.as_slice());
         }
         work.active = Some(active);
     }
-    let query = work.active.as_ref().is_none_or(|columns| !columns.is_empty());
+    let mut query = work.active.as_ref().is_none_or(|columns| !columns.is_empty());
     let family = !matches!(scope, Scope::Single);
     let mut building: Option<Box<Basis>> = None;
     for round in 1..=work.options.max_rounds {
@@ -822,10 +851,11 @@ fn run(
         let done = previous == work.exchanges.len() || round == work.options.max_rounds;
         if let Scope::Base(slot) = &mut scope {
             if building.is_none() {
-                let (rows, open) = linear_rows(terms, roots, work)?;
+                let (rows, open) = linear_rows(terms, roots, |n| work.charge(n))?;
                 let components = Components::index(terms, &rows, work)?;
                 building = Some(Box::new(Basis {
                     options: work.options,
+                    mixed: !modular.is_closed() && !gf2.is_closed(),
                     modular,
                     gf2: gf2_linear::Basis::new(gf2, proofs),
                     closure: Vec::new(),
@@ -856,6 +886,18 @@ fn run(
             let model = if covered { modular.closed_model(terms).or_else(|| gf2.closed_model(terms)) } else { None };
             let plan = recovery(terms, roots, &modular, gf2.into_recovery(), work)?;
             let model = model.or_else(|| covered.then(|| plan.checked_model(terms, Model::default())).flatten());
+            // A mixed component can need a base word fact to orient its bit
+            // pivots even when the probe never touched it. Give the direct
+            // matrices and their checked model first claim on the row caps.
+            // Only a failed closed model warrants a final, query-free round.
+            if model.is_none()
+                && round < work.options.max_rounds
+                && let Some(closure) = deferred.take()
+            {
+                work.import_base(closure, None)?;
+                query = false;
+                continue;
+            }
             let outcome = model.map_or(BridgeOutcome::Simplified, BridgeOutcome::ClosedSat);
             return Ok((outcome, Some(plan)));
         }

@@ -40,6 +40,13 @@ impl Stats {
     }
 }
 
+#[derive(Default)]
+pub(super) struct DemandCheck {
+    pub rewritten: Option<Vec<Term>>,
+    /// None when the scan was capped or its roots have since changed.
+    pub has_rows: Option<bool>,
+}
+
 impl Solver {
     /// A demand proof is valid only while all its anchors are retained. The
     /// prefix is immutable (possibly already blasted); only return new suffix
@@ -49,19 +56,24 @@ impl Solver {
         base: &[Term],
         roots: &[Term],
         inspect_base: bool,
-    ) -> Result<Option<Vec<Term>>, SolveResult> {
-        let Some(options) = self.config.linear else { return Ok(None) };
+    ) -> Result<DemandCheck, SolveResult> {
+        let mut check = DemandCheck::default();
+        let Some(options) = self.config.linear else { return Ok(check) };
         if self.work.proof_mode || self.config.tick_limit == Some(0) || options.max_rounds == 0 {
-            return Ok(None);
+            return Ok(check);
         }
         let remaining = self.work.remaining_ticks();
         let limit = remaining.min(options.max_work as u64).min(1 << 23);
         let meter = Meter { limit: Some(limit), stop: self.terminate.as_deref(), ..Meter::default() };
         let mut stats = crate::gf2_linear::Gf2WorkStats::default();
         let mut refuted = false;
-        let rewritten = (|| {
-            let Demands { premises, goals, mut memo, inspect_base } =
+        check.rewritten = (|| {
+            let Demands { premises, goals, mut memo, inspect_base, has_rows } =
                 Demands::collect(&self.terms, base, roots, inspect_base, &meter)?;
+            check.has_rows = Some(has_rows);
+            if goals.is_empty() || premises.is_empty() {
+                return None;
+            }
             let forced =
                 linear_bridge::implications(&self.terms, premises, &goals, options, &meter, &mut stats).ok()?;
             if forced.is_empty() {
@@ -109,11 +121,34 @@ impl Solver {
             self.stats.linear_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
         }
-        if let Some(new) = &rewritten {
+        if let Some(new) = &check.rewritten {
+            check.has_rows = None;
             let changes = roots.iter().zip(new).filter(|(old, new)| old != new).count();
             self.last_telemetry.obligation_rewrites += changes as u64;
         }
-        Ok(rewritten)
+        Ok(check)
+    }
+
+    pub(super) fn uncached_delta(&mut self, roots: &[Term], scanned: Option<bool>) -> Result<bool, SolveResult> {
+        if let Some(has_rows) = scanned {
+            return Ok(has_rows);
+        }
+        if self.config.tick_limit == Some(0) || self.config.linear.is_none_or(|opts| opts.max_rounds == 0) {
+            return Ok(false);
+        }
+        let meter =
+            Meter { limit: Some(self.work.remaining_ticks()), stop: self.terminate.as_deref(), ..Meter::default() };
+        let found = linear_bridge::has_row(&self.terms, roots, &meter);
+        self.work.other_linear_work += meter.spent.get();
+        if meter.cancelled.get() {
+            self.stats.linear_declined(LinearFallback::Cancelled);
+            return Err(Self::interrupted());
+        }
+        if meter.exhausted.get() {
+            self.stats.linear_declined(LinearFallback::TickLimit);
+            return Err(SolveResult::Unknown(Reason::TickLimit));
+        }
+        Ok(found)
     }
 
     pub(super) fn linear(

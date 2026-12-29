@@ -136,6 +136,7 @@ pub(crate) struct Demands {
     pub goals: Vec<Term>,
     pub memo: FxMap<Term, Term>,
     pub inspect_base: bool,
+    pub has_rows: bool,
 }
 
 impl Demands {
@@ -146,7 +147,8 @@ impl Demands {
         inspect_base: bool,
         meter: &crate::linear_bridge::Meter,
     ) -> Option<Self> {
-        let mut result = Self { premises: Vec::new(), goals: Vec::new(), memo: FxMap::default(), inspect_base };
+        let mut result =
+            Self { premises: Vec::new(), goals: Vec::new(), memo: FxMap::default(), inspect_base, has_rows: false };
         let mut seen = FxMap::default();
         let mut left = DEFAULT_MAX_NODES;
         let mut pending = Vec::new();
@@ -156,7 +158,7 @@ impl Demands {
                 // A pure residual delta need not even walk the base.
                 result.inspect_base |= !result.premises.is_empty();
                 if !result.inspect_base && result.goals.is_empty() {
-                    return None;
+                    break;
                 }
             }
             left = left.checked_sub(group.len())?;
@@ -165,6 +167,11 @@ impl Demands {
             while let Some((t, asserted)) = pending.pop() {
                 if seen.insert((t, asserted), ()).is_some() {
                     continue;
+                }
+                // Reuse this metered traversal for the uncached retry gate.
+                // Only asserted conjuncts are rows, including Boolean parity.
+                if !prefix && asserted && !result.has_rows {
+                    result.has_rows = crate::gf2_linear::equation(terms, t).is_some();
                 }
                 let kind = terms.kind(t);
                 if matches!(kind, Kind::And | Kind::Or | Kind::Not | Kind::Xor | Kind::Ite) {
@@ -193,7 +200,7 @@ impl Demands {
         // The same hash-consed Eq may be both asserted and used below a
         // negation. Never override an anchor's identity entry in the memo.
         result.goals.retain(|&t| !seen.contains_key(&(t, true)));
-        (!result.goals.is_empty() && !result.premises.is_empty()).then_some(result)
+        Some(result)
     }
 }
 

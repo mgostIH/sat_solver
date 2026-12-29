@@ -116,6 +116,72 @@ fn oversized_first_probe_cannot_hide_a_base_only_demand() {
 }
 
 #[test]
+fn closed_mixed_base_recovers_untouched_words_without_search() {
+    let mut s = solver();
+    s.update_config(|cfg| cfg.gate_limit = 0);
+    let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 8));
+    let three = s.bv_u64(3, 8);
+    let triple = s.bvmul(three, x);
+    let parity = s.bvxor(x, y);
+    let independent = pin(&mut s, z, 42);
+    for root in [pin(&mut s, triple, 9), pin(&mut s, parity, 5)] {
+        s.assert(root);
+    }
+    s.begin_family();
+    for probe in [&[][..], &[independent][..], &[][..]] {
+        let model = checked(&mut s, probe);
+        assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 8)));
+        assert_eq!(model.eval_bv(&s, y), Some(BvVal::from_u64(6, 8)));
+        s.reset_engine();
+    }
+    assert_eq!(s.stats().linear_basis_builds, 1);
+    // An empty delta needs no preliminary touched-only round.
+    s.update_config(|cfg| cfg.linear.as_mut().unwrap().max_rounds = 1);
+    checked(&mut s, &[]);
+    assert_eq!((s.stats().linear_sat, s.stats().sat_calls, s.stats().gates), (4, 0, 0));
+}
+
+#[test]
+fn declined_closure_does_not_refactor_an_unchanged_matrix_before_exhaustion() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.linear.as_mut().unwrap().max_facts = 0;
+        cfg.exhaustive_limit = 512;
+        cfg.gate_limit = 0;
+    });
+    let [x, u, v] = ["x", "u", "v"].map(|name| s.declare_bv(name, 3));
+    let three = s.bv_u64(3, 3);
+    let triple = s.bvmul(three, x);
+    let root = pin(&mut s, triple, 1);
+    let residual = s.bvult(u, v);
+    s.assert(root);
+    s.begin_family();
+    checked(&mut s, &[]);
+    let cost = s.last_check_telemetry().linear_work;
+    let rounds = s.stats().linear_rounds;
+    assert!(cost > 0 && rounds > 0);
+    assert_eq!(s.stats().linear_basis_builds, 0);
+
+    // Fund exactly one visit to the residual in addition to the base pass.
+    // The independently budgeted evaluator can still check all 8^3 points.
+    s.set_tick_limit(Some(cost + 1));
+    let model = checked(&mut s, &[residual]);
+    assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 3)));
+    assert_eq!(s.last_check_telemetry().linear_work, cost + 1);
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+    assert_eq!(s.stats().linear_rounds, 2 * rounds);
+    assert_eq!(s.stats().sat_calls, 0);
+
+    // A row under a positive conjunction must still trigger the retry.
+    s.set_tick_limit(None);
+    s.set_exhaustive_limit(0);
+    let wrong = pin(&mut s, x, 2);
+    let joint = s.and2(residual, wrong);
+    assert!(matches!(s.check_sat_assuming(&[joint]), SolveResult::Unsat(_)));
+    assert_eq!(s.stats().linear_unsat, 1);
+}
+
+#[test]
 fn unrelated_cached_imports_do_not_crowd_out_a_full_gf2_matrix() {
     let mut s = solver();
     s.update_config(|cfg| {
