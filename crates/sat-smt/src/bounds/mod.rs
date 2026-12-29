@@ -261,9 +261,8 @@ pub(crate) fn simplify(
     telemetry.bounds_work += meter.spent.get();
     if rewritten.is_none() {
         // A late rollback unpublishes results, not effort. In particular,
-        // prepare() and later probes must see the spent visit/alias budgets.
+        // prepare() and later probes must see the spent visit, alias and ITE budgets.
         pass.forward.rewritten = telemetry.solve_forward.rewritten;
-        pass.forward.nodes = telemetry.solve_forward.nodes;
         pass.forward.new_terms = telemetry.solve_forward.new_terms;
     }
     telemetry.solve_forward = pass.forward;

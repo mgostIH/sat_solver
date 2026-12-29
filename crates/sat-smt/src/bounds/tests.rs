@@ -279,12 +279,20 @@ fn rollback_preserves_forwarding_effort_and_the_shared_alias_cap() {
     assert_eq!((spent.selects, spent.alias.different, spent.alias.may_alias), (67, 4095, 1));
     assert_eq!(spent.cap_exits, 1);
     assert!(spent.visits > prior.visits);
-    assert_eq!((spent.rewritten, spent.nodes, spent.new_terms), (prior.rewritten, prior.nodes, prior.new_terms));
+    assert_eq!(spent.nodes, prior.nodes + 1);
+    assert_eq!((spent.rewritten, spent.new_terms), (prior.rewritten, prior.new_terms));
     assert_eq!(t.len(), start);
     assert_eq!(array::forward_roots(&mut t, &[read], None, &mut stats.solve_forward), None);
     assert_eq!(stats.solve_forward.cap_exits, 2);
     assert_eq!(stats.solve_forward.alias, spent.alias);
     assert_eq!(t.len(), start);
+
+    // Isolate the last ITE slot with ample alias checks left.
+    let mut ites = CheckTelemetry::default();
+    ites.solve_forward.nodes = 511;
+    assert_eq!(simplify(&mut t, &[], &[exceeded], u64::MAX, None, &mut ites), Ok(None));
+    assert_eq!(array::forward_roots(&mut t, &[read], None, &mut ites.solve_forward), None);
+    assert_eq!((ites.solve_forward.nodes, ites.solve_forward.fallbacks), (512, 2));
 
     // One fewer disjunct fits exactly when counting the root. A new
     // check has a new allowance and must be able to publish those ITEs.
