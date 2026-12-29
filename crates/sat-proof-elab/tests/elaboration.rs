@@ -1,6 +1,6 @@
 use sat_proof_elab::{
     DratArtifact, DratFormat, ElaborationError as Error, ElaborationLimit as Limit, ElaborationLimits as Limits,
-    LratArtifact, LratStep, RatBlock, elaborate,
+    LratArtifact, LratStep, OriginalClauseIdentity, RatBlock, elaborate,
 };
 use sat_types::{Cnf, Lit};
 
@@ -22,6 +22,7 @@ fn rat() -> (Cnf, DratArtifact) {
     for clause in [[-3, -4], [-3, 5], [-3, 6], [4, 5], [4, 6]] {
         cnf.add_dimacs_clause(&clause);
     }
+    cnf.add_dimacs_clause(&[-3, -4, -4]); // distinct active ID, same literal set as clause 5
     (cnf, text(b"3 4 0\n1 0\n0\n"))
 }
 
@@ -60,7 +61,7 @@ fn rat_covers_each_opposite_and_only_tautologies_have_empty_hints() {
     let (cnf, proof) = rat();
     let mut a = round_trip(&cnf, &proof);
     let LratStep::Rat { id, clause, blocks } = &mut a.steps[0] else { panic!("expected RAT") };
-    assert_eq!(*id, 10);
+    assert_eq!(*id, 11);
     assert_eq!(clause[0].to_dimacs(), 3);
     assert_eq!(
         *blocks,
@@ -69,6 +70,7 @@ fn rat_covers_each_opposite_and_only_tautologies_have_empty_hints() {
             RatBlock { opposite: 6, hints: vec![8] },
             // Under !4 and !6, clause 8 propagates 5 before 9 conflicts.
             RatBlock { opposite: 7, hints: vec![8, 9] },
+            RatBlock { opposite: 10, hints: vec![] },
         ]
     );
     blocks.remove(0);
@@ -130,6 +132,41 @@ fn incomplete_invalid_and_satisfiable_inputs_have_no_refutation() {
     sat.add_dimacs_clause(&[-1, 2]);
     assert_eq!(elaborate(&sat, &text(b"1 0\n0\n"), limits), Err(Error::InvalidRat));
     assert_eq!(elaborate(&sat, &text(b"0\n"), limits), Err(Error::InvalidHints));
+}
+
+#[test]
+fn literal_visit_limit_includes_hashing_singleton_keys() {
+    let mut cnf = Cnf::new();
+    cnf.add_dimacs_clause(&[1]);
+    cnf.add_dimacs_clause(&[-1]);
+    let limits = Limits { max_literal_visits: 8, ..Limits::default() };
+    assert_eq!(elaborate(&cnf, &text(b"0\n"), limits), Err(Error::Budget(Limit::LiteralVisits)));
+}
+
+#[test]
+fn valid_wire_reports_operational_limits_not_malformed_counts() {
+    for (cnf, drat) in [(square(), text(b"1 0\n0\n")), rat()] {
+        let bytes = round_trip(&cnf, &drat).to_bytes(Limits::default()).unwrap();
+        let limits = Limits { max_emitted_hints: 1, ..Limits::default() };
+        assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, limits), Err(Error::Budget(Limit::EmittedHints)));
+        // At most four visits per original literal, before the first addition.
+        let limits = Limits { max_literal_visits: 4 * cnf.num_lits(), ..Limits::default() };
+        assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, limits), Err(Error::Budget(Limit::LiteralVisits)));
+    }
+}
+
+#[test]
+fn public_encoders_reject_out_of_range_raw_literals() {
+    for code in [u32::MAX, u32::MAX - 1] {
+        let lit = Lit::from_code(code);
+        let mut cnf = Cnf::new();
+        cnf.add_clause(&[lit]);
+        assert_eq!(OriginalClauseIdentity::for_cnf(&cnf), Err(Error::InvalidLiteral));
+        let mut proof = round_trip(&square(), &text(b"1 0\n0\n"));
+        let LratStep::Rup { clause, .. } = &mut proof.steps[0] else { panic!("expected RUP") };
+        clause[0] = lit;
+        assert_eq!(proof.to_bytes(Limits::default()), Err(Error::InvalidLiteral));
+    }
 }
 
 #[test]

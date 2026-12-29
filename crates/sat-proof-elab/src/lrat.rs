@@ -1,7 +1,7 @@
 use crate::budget::Budget;
 use crate::database::ClauseDb;
 use crate::propagation::{Propagation, resolve};
-use crate::{ElaborationError, ElaborationLimits, OriginalClauseIdentity, Result};
+use crate::{ElaborationError, ElaborationLimit, ElaborationLimits, OriginalClauseIdentity, Result};
 use sat_types::{Cnf, Lit};
 
 pub type ClauseId = u64;
@@ -82,6 +82,9 @@ impl LratArtifact {
             out.extend(id.to_le_bytes());
             out.extend((clause.len() as u64).to_le_bytes());
             for lit in clause {
+                if lit.var().index() >= i32::MAX as usize {
+                    return Err(ElaborationError::InvalidLiteral);
+                }
                 out.extend(lit.to_dimacs().to_le_bytes());
             }
             match step {
@@ -158,16 +161,19 @@ impl Reader<'_> {
         Ok(u64::from_le_bytes(self.take()?))
     }
 
-    fn count(&mut self, size: usize, max: usize) -> Result<usize> {
+    fn count(&mut self, size: usize, max: usize, limit: ElaborationLimit) -> Result<usize> {
         let n = usize::try_from(self.id()?).map_err(|_| ElaborationError::InvalidWire)?;
-        if n > self.0.len() / size || n > max {
+        if n > self.0.len() / size {
             return Err(ElaborationError::InvalidWire);
+        }
+        if n > max {
+            return Err(ElaborationError::Budget(limit));
         }
         Ok(n)
     }
 
     fn hints(&mut self, left: &mut usize) -> Result<Vec<ClauseId>> {
-        let n = self.count(8, *left)?;
+        let n = self.count(8, *left, ElaborationLimit::EmittedHints)?;
         *left -= n;
         (0..n).map(|_| self.id()).collect()
     }
@@ -181,7 +187,8 @@ impl Reader<'_> {
         if !matches!(tag, 1 | 2) {
             return Err(ElaborationError::InvalidWire);
         }
-        let len = self.count(4, budget.limits.max_literal_visits - budget.stats.literal_visits)?;
+        let visits = budget.limits.max_literal_visits - budget.stats.literal_visits;
+        let len = self.count(4, visits, ElaborationLimit::LiteralVisits)?;
         let mut clause = Vec::with_capacity(len);
         for _ in 0..len {
             let lit = Lit::from_dimacs(i32::from_le_bytes(self.take()?)).ok_or(ElaborationError::InvalidWire)?;
@@ -191,7 +198,7 @@ impl Reader<'_> {
         if tag == 1 {
             return Ok(LratStep::Rup { id, clause, hints: self.hints(&mut left)? });
         }
-        let len = self.count(16, left)?;
+        let len = self.count(16, left, ElaborationLimit::EmittedHints)?;
         left -= len;
         let mut blocks = Vec::with_capacity(len);
         for _ in 0..len {

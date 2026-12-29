@@ -62,8 +62,14 @@ pub enum BooleanProofOutcome {
     Incomplete(BooleanProofError),
 }
 
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    cap_exceeded: bool,
+}
+
 struct Output {
-    data: Arc<Mutex<Vec<u8>>>,
+    data: Arc<Mutex<Capture>>,
     limit: usize,
     mirror: Option<Box<dyn Write + Send>>,
 }
@@ -71,13 +77,14 @@ struct Output {
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut data = self.data.lock().map_err(|_| io::Error::other("proof buffer poisoned"))?;
-        if buf.len() > self.limit - data.len() {
+        if buf.len() > self.limit - data.bytes.len() {
+            data.cap_exceeded = true;
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         if let Some(writer) = &mut self.mirror {
             writer.write_all(buf)?;
         }
-        data.extend_from_slice(buf);
+        data.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -125,7 +132,7 @@ impl ProofQuery {
         if ticks == 0 {
             return Outcome::Incomplete(Error::Budget(ProofLimit::ProofTicks));
         }
-        let data = Arc::new(Mutex::new(Vec::new()));
+        let data = Arc::new(Mutex::new(Capture::default()));
         let limit = canonical.remaining_bytes.min(limits.max_input_bytes);
         let output = Output { data: data.clone(), limit, mirror };
         let mut solver = Solver::new(mode.config());
@@ -142,7 +149,7 @@ impl ProofQuery {
             if status == Status::Unsat { Outcome::UnsatWithoutProof(error) } else { Outcome::Incomplete(error) }
         };
         if let Err(e) = finished {
-            let error = if e.kind() != io::ErrorKind::FileTooLarge {
+            let error = if !data.lock().is_ok_and(|capture| capture.cap_exceeded) {
                 Error::Writer(e)
             } else if limit == limits.max_input_bytes {
                 Error::Elaboration(ElaborationError::Budget(ElaborationLimit::InputBytes))
@@ -166,7 +173,7 @@ impl ProofQuery {
             };
         }
         drop(solver);
-        let Some(Ok(bytes)) = Arc::into_inner(data).map(Mutex::into_inner) else {
+        let Some(Ok(Capture { bytes, .. })) = Arc::into_inner(data).map(Mutex::into_inner) else {
             return fail(Error::Writer(io::Error::other("unavailable proof buffer")));
         };
         let drat = DratArtifact { format: DratFormat::Binary, bytes };

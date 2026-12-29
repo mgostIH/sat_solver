@@ -14,6 +14,11 @@ pub struct OriginalClauseIdentity {
 
 impl OriginalClauseIdentity {
     pub fn for_cnf(cnf: &Cnf) -> Result<Self> {
+        // Cnf::add_clause grows this bound to cover every literal, including
+        // raw Lit::from_code values outside the signed DIMACS range.
+        if cnf.num_vars() > i32::MAX as u32 {
+            return Err(ElaborationError::InvalidLiteral);
+        }
         let mut hash = Sha256::new();
         write_dimacs(&mut hash, cnf).map_err(|_| ElaborationError::IdentityEncoding)?;
         Ok(Self { sha256: hash.finish(), variables: cnf.num_vars(), clauses: cnf.num_clauses() as u64 })

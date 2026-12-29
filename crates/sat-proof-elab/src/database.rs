@@ -2,7 +2,7 @@ use crate::budget::Budget;
 use crate::occurrence::Occurrences;
 use crate::{ClauseId, ElaborationError, Result};
 use sat_types::{Cnf, Lit};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 /// The wire image retains literal order, but clause lookup and propagation
@@ -20,6 +20,9 @@ fn key(clause: &[Lit], budget: &mut Budget) -> Result<Vec<Lit>> {
     let mut sorted = clause.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
+    // Hashing the canonical key for insertion or deletion lookup is a
+    // separate scan from copying the original and indexing occurrences.
+    budget.visit(sorted.len())?;
     Ok(sorted)
 }
 
@@ -65,10 +68,11 @@ impl ClauseDb {
             .ok_or(ElaborationError::InactiveClause(id))?;
         budget.remove(data.len())?;
         self.occurrences.remove(id, &data);
-        if let Some(ids) = self.by_content.get_mut(&data) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.by_content.remove(&data);
+        budget.visit(data.len())?;
+        if let Entry::Occupied(mut entry) = self.by_content.entry(data) {
+            entry.get_mut().remove(&id);
+            if entry.get().is_empty() {
+                entry.remove();
             }
         }
         Ok(())

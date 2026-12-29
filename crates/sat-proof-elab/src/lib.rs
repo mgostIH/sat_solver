@@ -28,6 +28,7 @@ pub enum ElaborationError {
     IdentityEncoding,
     OriginalMismatch,
     InvalidDrat,
+    InvalidLiteral,
     InvalidWire,
     UnknownDeletion,
     InactiveClause(ClauseId),

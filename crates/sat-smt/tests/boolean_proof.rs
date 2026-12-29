@@ -321,15 +321,18 @@ fn overlapping_copy_wraparound_and_finite_support_fallback() {
     abstract_sat(&s, &[wraps, unequal_bytes, miss]);
 }
 
-struct Interrupted;
+struct MirrorFailure {
+    on_write: bool,
+    kind: io::ErrorKind,
+}
 
-impl Write for Interrupted {
+impl Write for MirrorFailure {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        Ok(data.len())
+        if self.on_write { Err(self.kind.into()) } else { Ok(data.len()) }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Err(io::ErrorKind::Interrupted.into())
+        if self.on_write { Ok(()) } else { Err(self.kind.into()) }
     }
 }
 
@@ -339,10 +342,13 @@ fn interrupted_writer_and_elaboration_limits_cannot_publish_drat() {
     let x = s.declare_bool("x");
     let nx = s.not(x);
     let q = capture(&s, &[x, nx]);
-    let interrupted = q.prove_boolean_with_writer(Mode::General, Limits::default(), Box::new(Interrupted));
-    assert!(
-        matches!(interrupted, Outcome::UnsatWithoutProof(Error::Writer(e)) if e.kind() == io::ErrorKind::Interrupted)
-    );
+    for (on_write, kind) in
+        [(false, io::ErrorKind::Interrupted), (false, io::ErrorKind::FileTooLarge), (true, io::ErrorKind::FileTooLarge)]
+    {
+        let writer = Box::new(MirrorFailure { on_write, kind });
+        let outcome = q.prove_boolean_with_writer(Mode::General, Limits::default(), writer);
+        assert!(matches!(outcome, Outcome::UnsatWithoutProof(Error::Writer(e)) if e.kind() == kind));
+    }
     for (limits, expected) in [
         (Limits { max_input_bytes: 0, ..Limits::default() }, ElaborationLimit::InputBytes),
         (Limits { max_emitted_hints: 0, ..Limits::default() }, ElaborationLimit::EmittedHints),
