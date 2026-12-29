@@ -146,7 +146,7 @@ pub(crate) enum BitOp {
     Ite { cond: Term, then_key: Key, else_key: Key },
 }
 
-pub(crate) fn bit_op(terms: &Terms, Key(t, bit): Key) -> BitOp {
+pub(crate) fn bit_op(terms: &Terms, Key(t, bit): Key, portable: bool) -> BitOp {
     use BitOp::*;
     let sort = terms.sort(t);
     if !sort.is_bool() && !sort.is_bv() {
@@ -191,10 +191,13 @@ pub(crate) fn bit_op(terms: &Terms, Key(t, bit): Key) -> BitOp {
         }
         // Bit zero has no carry-in. For x in {0, 1}, -x replicates bit zero.
         Kind::BvAdd | Kind::BvSub if bit == 0 => Xor(Key(args[0], 0), Key(args[1], 0), false),
-        Kind::BvNeg if bit == 0 || is_bool_valued_bv(terms, args[0]) => Unary(Key(args[0], 0), false),
+        // Replay cannot appeal to the optimizer's private interval/known-bit
+        // state. Higher bits of negation and multi-bit selectors stay opaque.
+        Kind::BvNeg if bit == 0 || (!portable && is_bool_valued_bv(terms, args[0])) => Unary(Key(args[0], 0), false),
         Kind::BvSlt if terms.bv_value(args[1]).is_some_and(BvVal::is_zero) => {
             Unary(Key(args[0], terms.width(args[0]) - 1), false)
         }
+        Kind::Eq if portable && !matches!(terms.sort(args[0]), Sort::Bool | Sort::BitVec(1)) => Atom,
         Kind::Eq => match single_varying_bit(terms, args[0], args[1]) {
             Some(k) => Xor(Key(args[0], k), Key(args[1], k), true),
             None => Atom,
@@ -622,7 +625,7 @@ impl<'a> Normalizer<'a> {
     }
 
     fn enter(&mut self, key: Key) {
-        match bit_op(self.terms, key) {
+        match bit_op(self.terms, key, self.meter.is_some_and(|m| m.proof.is_some())) {
             BitOp::Constant(b) => self.insert_const(key, b),
             BitOp::Atom => self.insert_opaque(key),
             BitOp::Unary(child, flip) => self.push_unary(key, child, flip),

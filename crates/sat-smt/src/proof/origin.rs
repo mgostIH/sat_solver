@@ -206,7 +206,7 @@ impl<'a> Origins<'a> {
                 OriginOp::Apply(id)
             }
             Kind::Const(_) => {
-                let value = self.terms.bv_value(term).unwrap();
+                let value = self.terms.bv_value(term).expect("constant payload");
                 self.work.reserve_origin::<u64>(value.limbs().len(), self.profile)?;
                 OriginOp::Constant(value.clone())
             }

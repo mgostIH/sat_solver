@@ -1,5 +1,7 @@
-use super::{OriginExpr, OriginExprId, ProofLimit, ProofQuery};
-use crate::SolveResult;
+use super::{
+    AffineEqualityEvidence, Gf2ContradictionEvidence, MixedExchangeRefutation, ModContradictionEvidence, OriginExpr,
+    OriginExprId, ProofLimit, ProofQuery,
+};
 use sat_types::Cnf;
 use std::io;
 use std::sync::Arc;
@@ -8,6 +10,8 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryId(pub u64);
 
+/// Local to its containing proof DAG. The sink's root and the subproofs
+/// inside a mixed certificate have distinct namespaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofNodeId(pub u64);
 
@@ -22,8 +26,7 @@ pub struct ExpressionEvent<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct DerivationEvent<'a> {
     pub query: QueryId,
-    pub cnf: &'a Cnf,
-    pub drat: &'a [u8],
+    pub refutation: &'a Refutation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub enum Unsupported {
     MissingOriginBridge,
     /// No checked translation for this theory in the Boolean proof path.
     NonBoolean,
+    /// The original constraints did not yield a complete algebraic proof.
+    NoAlgebraicRefutation,
 }
 
 /// Final record of a transaction. No variant asserts independent acceptance.
@@ -66,9 +71,10 @@ impl From<io::Error> for ProofError {
     }
 }
 
-/// Interruption points in the independent, one-shot CDCL run.
+/// Interruption points during proof production, separate from ordinary solving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofPhase {
+    Algebraic,
     Loading,
     Solving,
 }
@@ -117,21 +123,36 @@ impl BooleanRefutation {
     }
 }
 
+/// An independent consumer must check extraction as well as the final
+/// combination. Only Boolean refutations have a CNF and a DRAT stream.
+#[derive(Debug)]
+pub enum Refutation {
+    Boolean(BooleanRefutation),
+    AffineEquality(AffineEqualityEvidence),
+    Gf2(Gf2ContradictionEvidence),
+    Modular(ModContradictionEvidence),
+    Mixed(MixedExchangeRefutation),
+}
+
+impl Refutation {
+    pub fn query(&self) -> &ProofQuery {
+        match self {
+            Self::Boolean(proof) => proof.query(),
+            Self::AffineEquality(proof) => &proof.query,
+            Self::Gf2(proof) => &proof.query,
+            Self::Modular(proof) => &proof.query,
+            Self::Mixed(proof) => proof.contradiction.query(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum EvidenceResult {
     NotRequested,
     NoProof,
     /// The solver validated the model in `solve` against all solver-term roots.
     ValidatedModel,
-    Complete(BooleanRefutation),
+    Complete(Refutation),
     Unsupported(Unsupported),
     Failed(ProofError),
-}
-
-/// A trusted `solve` verdict alone never confers independent proof authority.
-#[derive(Debug)]
-pub struct CertifiedQueryResult {
-    pub solve: SolveResult,
-    pub evidence: EvidenceResult,
-    pub work: super::QueryWork,
 }

@@ -11,6 +11,7 @@ use crate::gf2_linear::{
     self, BitAtom, Gf2Block, Gf2Limit, Gf2Options, Gf2Recovery, Gf2Status, Gf2Vector, Gf2WorkStats, assignable,
 };
 use crate::mod_linear::{self, ModBlock, ModLimit, ModOptions, ModStatus, ModWorkStats};
+use crate::proof::{Links, Trace};
 use crate::{BvVal, Model, Term, Terms, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct Meter<'a> {
     pub limit: Option<u64>,
     pub stop: Option<&'a AtomicBool>,
+    /// Only a separate replay on the captured input uses portable rules.
+    pub proof: Option<crate::proof::ProofPoll<'a>>,
     pub spent: Cell<u64>,
     pub exhausted: Cell<bool>,
     pub cancelled: Cell<bool>,
@@ -30,7 +33,9 @@ pub(crate) struct Meter<'a> {
 impl Meter<'_> {
     pub(crate) fn charge(&self, n: usize) -> bool {
         let Some(limit) = self.limit else { return true };
-        if self.stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if self.stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.proof.as_ref().and_then(|p| p.interrupt).is_some_and(|f| f(crate::proof::ProofPhase::Algebraic))
+        {
             self.cancelled.set(true);
             return false;
         }
@@ -280,7 +285,13 @@ impl Queries<'_> {
     // this expression. Verify that XOR on the unreduced matrix: every input
     // coefficient must cancel, including any opaque/free bit. Unknown atoms
     // cannot be set to their value in one particular solution.
-    fn bit(&mut self, a: Term, b: Option<Term>, bit: u32, work: &mut Work) -> Result<Option<bool>, BridgeLimit> {
+    fn bit(
+        &mut self,
+        a: Term,
+        b: Option<Term>,
+        bit: u32,
+        work: &mut Work,
+    ) -> Result<Option<(bool, Gf2Vector)>, BridgeLimit> {
         work.charge(1)?;
         let remaining = work.options.max_work - work.stats.work;
         let (form, spent) = self.norm.query_bit(a, b, bit, remaining);
@@ -312,10 +323,16 @@ impl Queries<'_> {
             sum.xor_assign(&system.matrix()[i]);
             value ^= system.rhs()[i];
         }
-        Ok((sum.weight() == 0).then_some(value))
+        Ok((sum.weight() == 0).then_some((value, lambda)))
     }
 
-    fn publish(&mut self, terms: &Terms, modular: &ModBlock, work: &mut Work) -> Result<(), BridgeLimit> {
+    fn publish(
+        &mut self,
+        terms: &Terms,
+        modular: &ModBlock,
+        work: &mut Work,
+        mut trace: Option<&mut Trace>,
+    ) -> Result<(), BridgeLimit> {
         for (&w, group) in modular.groups() {
             work.charge(group.columns().len())?;
             for (i, &term) in group.columns().iter().enumerate() {
@@ -326,13 +343,20 @@ impl Queries<'_> {
                 let mut value = BvVal::zero(w);
                 let mut bits = 0;
                 while bits < w
-                    && let Some(v) = self.bit(term, None, bits, work)?
+                    && let Some((v, lambda)) = self.bit(term, None, bits, work)?
                 {
+                    if let Some(proof) = trace.as_deref_mut() {
+                        proof.gf2_bit(lambda).ok_or(BridgeLimit::Verification)?;
+                    }
                     value.set_bit(bits, v);
                     bits += 1;
                 }
                 if bits != 0 {
-                    work.publish(Direction::Gf2ToMod, WordFact::Constant { term, value: value.resize(bits) })?;
+                    let fact = WordFact::Constant { term, value: value.resize(bits) };
+                    if let Some(proof) = trace.as_deref_mut() {
+                        proof.gf2_prefix(self.block, &fact).ok_or(BridgeLimit::Verification)?;
+                    }
+                    work.publish(Direction::Gf2ToMod, fact)?;
                 }
                 work.charge(group.columns().len() - i - 1)?;
                 for &right in &group.columns()[i + 1..] {
@@ -340,11 +364,20 @@ impl Queries<'_> {
                         continue;
                     }
                     let mut bits = 0;
-                    while bits < w && self.bit(term, Some(right), bits, work)? == Some(false) {
+                    while bits < w
+                        && let Some((false, lambda)) = self.bit(term, Some(right), bits, work)?
+                    {
+                        if let Some(proof) = trace.as_deref_mut() {
+                            proof.gf2_bit(lambda).ok_or(BridgeLimit::Verification)?;
+                        }
                         bits += 1;
                     }
                     if bits != 0 {
-                        work.publish(Direction::Gf2ToMod, WordFact::Equal { left: term, right, bits })?;
+                        let fact = WordFact::Equal { left: term, right, bits };
+                        if let Some(proof) = trace.as_deref_mut() {
+                            proof.gf2_prefix(self.block, &fact).ok_or(BridgeLimit::Verification)?;
+                        }
+                        work.publish(Direction::Gf2ToMod, fact)?;
                     }
                 }
             }
@@ -359,6 +392,7 @@ fn gf2_consequences(
     proofs: &[Gf2Vector],
     modular: &ModBlock,
     work: &mut Work,
+    trace: Option<&mut Trace>,
 ) -> Result<(), BridgeLimit> {
     let nodes = work.options.gf2.max_nodes - gf2.factorization().work.normalized_nodes;
     work.charge(gf2.columns().len())?;
@@ -368,7 +402,7 @@ fn gf2_consequences(
         indices: gf2.columns().iter().copied().enumerate().map(|(i, a)| (a, i)).collect(),
         proofs,
     };
-    let result = queries.publish(terms, modular, work);
+    let result = queries.publish(terms, modular, work, trace);
     let (nodes, entries, xor) = queries.norm.system_work();
     let stats = work.stats.gf2.last_mut().unwrap();
     stats.normalized_nodes += nodes;
@@ -475,6 +509,7 @@ fn run(
     roots: &[Term],
     scope: Scope<'_>,
     work: &mut Work,
+    mut trace: Option<&mut Trace>,
 ) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
     let base = match &scope {
         Scope::Probe(basis) => *basis,
@@ -482,11 +517,14 @@ fn run(
     };
     for round in 1..=work.options.max_rounds {
         work.stats.rounds = round;
+        if let Some(proof) = trace.as_deref_mut() {
+            proof.begin_round(round);
+        }
         let mut modular = mod_linear::solve_linked(
             terms,
             roots,
             work.options.modular,
-            &work.to_mod,
+            Links { facts: &work.to_mod, trace: trace.as_deref_mut() },
             base.map(|b| &b.modular),
             work.meter,
         )
@@ -509,7 +547,7 @@ fn run(
         let from_mod = if matches!(scope, Scope::Base(_)) {
             Ok(Vec::new())
         } else {
-            modular.consequences(terms, work.options.modular, remaining, work.meter)
+            modular.consequences(terms, work.options.modular, remaining, work.meter, trace.as_deref_mut())
         };
         work.stats.modular.push(modular.work);
         // The shared meter already charged these limbs in the modular pass.
@@ -520,7 +558,7 @@ fn run(
             terms,
             roots,
             work.options.gf2,
-            &work.to_gf2,
+            Links { facts: &work.to_gf2, trace: trace.as_deref_mut() },
             Some(&mut proofs),
             base.map(|b| &b.gf2),
             work.meter,
@@ -545,8 +583,12 @@ fn run(
         for fact in from_mod {
             work.publish(Direction::ModToGf2, fact)?;
         }
-        gf2_consequences(terms, &gf2, &proofs, &modular, work)?;
+        gf2_consequences(terms, &gf2, &proofs, &modular, work, trace.as_deref_mut())?;
         if previous == work.exchanges.len() || round == work.options.max_rounds {
+            if trace.is_some() {
+                // A proof-only replay never proposes a model or projection.
+                return Ok((BridgeOutcome::Simplified, None));
+            }
             let covered = closed(terms, roots, &modular, &gf2, work)?;
             let model = if covered { modular.closed_model(terms).or_else(|| gf2.closed_model(terms)) } else { None };
             let plan = recovery(terms, roots, &modular, gf2.into_recovery(), work)?;
@@ -572,6 +614,28 @@ pub(crate) fn solve_metered(
     scope: Scope<'_>,
     meter: &Meter,
 ) -> BridgeResult {
+    solve(terms, roots, options, scope, meter, None)
+}
+
+/// Proof mode cannot consume a cached basis or a preprocessed probe delta.
+pub(crate) fn solve_proof(
+    terms: &Terms,
+    roots: &[Term],
+    options: BridgeOptions,
+    meter: &Meter,
+    trace: &mut Trace,
+) -> BridgeResult {
+    solve(terms, roots, options, Scope::Single, meter, Some(trace))
+}
+
+fn solve(
+    terms: &Terms,
+    roots: &[Term],
+    options: BridgeOptions,
+    scope: Scope<'_>,
+    meter: &Meter,
+    trace: Option<&mut Trace>,
+) -> BridgeResult {
     let mut work = Work {
         meter,
         options,
@@ -581,7 +645,7 @@ pub(crate) fn solve_metered(
         to_gf2: Vec::new(),
         seen: BTreeSet::new(),
     };
-    let (outcome, recovery) = run(terms, roots, scope, &mut work).unwrap_or_else(|limit| {
+    let (outcome, recovery) = run(terms, roots, scope, &mut work, trace).unwrap_or_else(|limit| {
         work.exchanges.clear();
         (BridgeOutcome::Fallback(limit), None)
     });

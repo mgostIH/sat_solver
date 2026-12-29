@@ -208,8 +208,8 @@ impl<'q> Pass<'q> {
         }
         self.attempts += 1;
         let meter = Meter { limit: Some(limit), stop: self.stop.as_deref(), ..Meter::default() };
-        let mut answer =
-            compare(terms, pair, self.options, &meter, &mut self.oversized).unwrap_or_else(PackedOutcome::Declined);
+        let mut answer = compare(terms, pair, self.options, &meter, &mut self.oversized, |_, _| {})
+            .unwrap_or_else(PackedOutcome::Declined);
         // Keep a single eligible witness even after the bounded memo fills.
         // Eligibility never participates in an equality proof.
         if self.hint.is_none()
@@ -385,7 +385,7 @@ fn operation(terms: &Terms, key: Key, meter: &Meter) -> Result<BitOp, Decline> {
             charge(meter, (terms.width(operand) as usize).div_ceil(64))?;
         }
     }
-    let op = bit_op(terms, key);
+    let op = bit_op(terms, key, meter.proof.is_some());
     if let BitOp::Ite { cond, then_key, else_key } = op
         && let (Some(t), Some(e)) = (terms.bv_value(then_key.0), terms.bv_value(else_key.0))
     {
@@ -609,12 +609,13 @@ impl Rows {
     }
 }
 
-fn compare(
+pub(crate) fn compare(
     terms: &Terms,
     pair: (Term, Term),
     limits: Gf2PackedOptions,
     meter: &Meter,
     oversized: &mut FxMap<Term, LocalDecline>,
+    record: impl FnOnce((Term, Term), Vec<BitAtom>),
 ) -> Result<PackedOutcome, LocalDecline> {
     let (a, b) = pair;
     let width = terms.width(a);
@@ -654,9 +655,11 @@ fn compare(
         }
     }
     if let Some(bit) = unconditional_diff {
+        record((first, second), rows.columns);
         return Ok(PackedOutcome::Different { bit });
     }
     let Some((atom, flip)) = first_mismatch else {
+        record((first, second), rows.columns);
         return Ok(PackedOutcome::Equal);
     };
     if rows.opaque {

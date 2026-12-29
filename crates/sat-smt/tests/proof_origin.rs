@@ -3,7 +3,7 @@
 use sat_smt::proof::{
     BooleanRefutation, CertifiedQueryResult, Declaration, DerivationEvent, EvidenceResult, ExpressionEvent,
     OriginExprId, OriginOp, ProofError, ProofInterrupt, ProofLimit, ProofNodeId, ProofOrigin, ProofPhase, ProofProfile,
-    ProofQuery, ProofResult, ProofSink, QueryId, Unsupported,
+    ProofQuery, ProofResult, ProofSink, QueryId, Refutation, Unsupported,
 };
 use sat_smt::{BvVal, Config, Endian, Format, Kind, Reason, RomTable, SolveResult, Solver, Sort, Term, UnsatCert};
 use sat_types::Status;
@@ -77,7 +77,10 @@ impl ProofSink for Recorder {
         self.attempt(Fail::Derive)?;
         assert_eq!(self.pending, Some(event.query));
         assert_eq!(self.expressions, self.query.as_ref().unwrap().expressions().len());
-        sat_testkit::rup::check_drat(event.cnf, std::str::from_utf8(event.drat).unwrap()).unwrap();
+        assert_eq!(self.query.as_ref(), Some(event.refutation.query()));
+        if let Refutation::Boolean(proof) = event.refutation {
+            sat_testkit::rup::check_drat(proof.cnf(), std::str::from_utf8(proof.drat()).unwrap()).unwrap();
+        }
         self.derivations += 1;
         if let Some(flag) = &self.cancel_on_derive {
             flag.store(true, Ordering::Relaxed);
@@ -114,8 +117,10 @@ fn contradiction() -> (Solver, Term, Term) {
 }
 
 fn replay(result: &CertifiedQueryResult) -> &BooleanRefutation {
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    let EvidenceResult::Complete(proof) = &result.evidence else { panic!("{:?}", result.evidence) };
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    let EvidenceResult::Complete(Refutation::Boolean(proof)) = result.evidence() else {
+        panic!("{:?}", result.evidence())
+    };
     sat_testkit::rup::check_drat(proof.cnf(), std::str::from_utf8(proof.drat()).unwrap()).unwrap();
     proof
 }
@@ -157,9 +162,9 @@ fn family_probe_refutation_is_not_a_proof_of_the_base() {
     assert_eq!(proof.query().assertions().len(), 1);
     assert_eq!(proof.query().assumptions().len(), 1);
     let good = probe(&mut s, &[], &mut sink);
-    assert!(matches!(good.evidence, EvidenceResult::ValidatedModel));
-    assert_eq!(good.solve.model().unwrap().eval_bool(&s, x), Some(true));
-    assert_eq!(good.solve.model().unwrap().eval_bool(&s, nx), Some(false));
+    assert!(matches!(good.evidence(), EvidenceResult::ValidatedModel));
+    assert_eq!(good.solve().model().unwrap().eval_bool(&s, x), Some(true));
+    assert_eq!(good.solve().model().unwrap().eval_bool(&s, nx), Some(false));
     let base = sink.query.as_ref().unwrap();
     assert_ne!(base.identity(), proof.query().identity());
     assert!(base.assumptions().is_empty());
@@ -286,7 +291,7 @@ fn pop_and_reset_drop_old_roots_and_preserve_scope_boundaries() {
     assert_eq!(saved.assertions().len(), 2);
     s.pop(1);
     let good = probe(&mut s, &[], &mut sink);
-    assert_eq!(good.solve.model().unwrap().eval_bool(&s, x), Some(true));
+    assert_eq!(good.solve().model().unwrap().eval_bool(&s, x), Some(true));
     assert_eq!(sink.query.as_ref().unwrap().identity(), pushed.identity());
     s.assert(nx);
     s.push();
@@ -297,7 +302,7 @@ fn pop_and_reset_drop_old_roots_and_preserve_scope_boundaries() {
     assert_eq!(s.proof_query(&[], &[], profile).unwrap().identity(), initial.identity());
     s.reset_assertions();
     let empty = probe(&mut s, &[], &mut sink);
-    assert!(matches!(empty.evidence, EvidenceResult::ValidatedModel));
+    assert!(matches!(empty.evidence(), EvidenceResult::ValidatedModel));
     assert!(sink.query.as_ref().unwrap().expressions().is_empty());
     assert_eq!(sink.derivations, 1);
 }
@@ -309,13 +314,13 @@ fn cancellation_before_capture_and_after_derivation_cannot_publish() {
     s.set_terminate_flag(stop.clone());
     let mut sink = Recorder { cancel_on_derive: Some(stop.clone()), ..Recorder::default() };
     let early = probe(&mut s, &[nx], &mut sink);
-    assert!(matches!(early.solve, SolveResult::Unknown(Reason::Incomplete(_))));
-    assert!(matches!(early.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!(matches!(early.solve(), SolveResult::Unknown(Reason::Incomplete(_))));
+    assert!(matches!(early.evidence(), EvidenceResult::Failed(ProofError::Cancelled)));
     assert!(sink.query.is_none());
     stop.store(false, Ordering::Relaxed);
     let late = probe(&mut s, &[nx], &mut sink);
-    assert!(matches!(late.solve, SolveResult::Unsat(_)));
-    assert!(matches!(late.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!(matches!(late.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(late.evidence(), EvidenceResult::Failed(ProofError::Cancelled)));
     assert_eq!((sink.derivations, sink.aborted), (1, 1));
     assert!(sink.committed.is_empty());
     sink.cancel_on_derive = None;
@@ -330,11 +335,11 @@ fn failed_writes_including_the_final_commit_are_not_complete_proofs() {
     for fail in [Fail::Begin, Fail::Expression, Fail::Derive, Fail::Finish, Fail::WrongId] {
         let mut sink = Recorder { fail: Some(fail), ..Recorder::default() };
         let result = probe(&mut s, &[nx], &mut sink);
-        assert!(matches!(result.solve, SolveResult::Unsat(_)));
+        assert!(matches!(result.solve(), SolveResult::Unsat(_)));
         if fail == Fail::WrongId {
-            assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::WrongExpressionId)));
+            assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::WrongExpressionId)));
         } else {
-            let EvidenceResult::Failed(ProofError::Writer(error)) = result.evidence else {
+            let EvidenceResult::Failed(ProofError::Writer(error)) = result.evidence() else {
                 panic!("lost writer error")
             };
             assert_eq!(error.to_string(), "short proof write");
@@ -352,12 +357,12 @@ fn abort_failure_keeps_the_primary_derivation_error() {
     let (mut s, _, nx) = contradiction();
     let mut sink = Recorder { fail: Some(Fail::Derive), fail_abort: true, ..Recorder::default() };
     let result = probe(&mut s, &[nx], &mut sink);
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    let EvidenceResult::Failed(ProofError::AbortFailed { primary, cleanup }) = result.evidence else {
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    let EvidenceResult::Failed(ProofError::AbortFailed { primary, cleanup }) = result.evidence() else {
         panic!("lost one of the two failures")
     };
-    assert!(matches!(*primary, ProofError::Writer(e) if e.to_string() == "short proof write"));
-    assert!(matches!(*cleanup, ProofError::Writer(e) if e.to_string() == "rollback failed"));
+    assert!(matches!(primary.as_ref(), ProofError::Writer(e) if e.to_string() == "short proof write"));
+    assert!(matches!(cleanup.as_ref(), ProofError::Writer(e) if e.to_string() == "rollback failed"));
     assert!(sink.pending.is_none() && sink.committed.is_empty());
     assert_eq!(sink.aborted, 1);
 }
@@ -380,8 +385,11 @@ fn proof_loading_stops_at_the_tick_limit_before_the_last_clause() {
         let profile = ProofProfile { max_proof_ticks: ticks, ..ProofProfile::default() };
         let mut sink = Recorder::default();
         let result = s.check_sat_with_proof(&[impossible], &[], profile, Some(&mut sink));
-        assert!(matches!(result.solve, SolveResult::Unsat(_)));
-        assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::ProofTicks))));
+        assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+        assert!(matches!(
+            result.evidence(),
+            EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::ProofTicks))
+        ));
         if ticks == 1 {
             assert_eq!(result.work.proof_cdcl_ticks, 0);
         } else {
@@ -408,8 +416,8 @@ fn mid_load_termination_flag_aborts_without_search_or_publication() {
     });
     let mut sink = Recorder { interrupt: Some(interrupt), ..Recorder::default() };
     let result = probe(&mut s, &[impossible], &mut sink);
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::Cancelled)));
     assert_eq!(polls.load(Ordering::Relaxed), 8);
     let variables = s.assertions().len() as u64 + 1;
     assert!((variables + 1..variables + 100).contains(&result.work.proof_cdcl_ticks));
@@ -438,8 +446,8 @@ fn one_wide_root_unit_is_interruptible_inside_its_watch_list() {
     let profile = ProofProfile { max_proof_ticks: limit, ..ProofProfile::default() };
     let mut sink = Recorder::default();
     let result = s.check_sat_with_proof(&[impossible], &[], profile, Some(&mut sink));
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::ProofTicks))));
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::ProofTicks))));
     assert_eq!(result.work.proof_cdcl_ticks, limit);
     assert_eq!((sink.derivations, sink.aborted), (0, 1));
     assert!(sink.committed.is_empty());
@@ -458,8 +466,8 @@ fn one_wide_root_unit_is_interruptible_inside_its_watch_list() {
         false
     }));
     let result = probe(&mut s, &[impossible], &mut sink);
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::Cancelled)));
     assert!((before_fanout + 1..before_fanout + WIDTH as u64).contains(&result.work.proof_cdcl_ticks));
     assert_eq!((sink.derivations, sink.aborted), (0, 2));
     assert!(sink.committed.is_empty());
@@ -523,8 +531,8 @@ fn interrupted_subsumption_cannot_publish_its_cleanup_conflict() {
     let mut sink = Recorder { interrupt: Some(interrupt), ..Recorder::default() };
     let result = probe(&mut s, &[], &mut sink);
     assert_eq!(polls.load(Ordering::Relaxed), 4);
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::Cancelled)));
     assert_eq!((sink.derivations, sink.aborted), (0, 1));
     assert!(sink.pending.is_none() && sink.committed.is_empty());
 }
@@ -554,8 +562,8 @@ fn one_shot_interruption_inside_proof_solve_is_not_tick_exhaustion() {
     let mut sink = Recorder { interrupt: Some(interrupt), ..Recorder::default() };
     let result = probe(&mut s, &[], &mut sink);
     assert!(result.work.proof_cdcl_decisions > 0);
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::Cancelled)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::Cancelled)));
     assert_eq!((sink.derivations, sink.aborted), (0, 1));
     assert!(sink.committed.is_empty());
     sink.interrupt = None;
@@ -578,11 +586,11 @@ fn disabled_collection_does_no_proof_work_and_preserves_ordinary_checks() {
         let ordinary = plain.check_sat_assuming(if bad { std::slice::from_ref(&not_plain) } else { &[] });
         let assumptions = if bad { std::slice::from_ref(&not_off) } else { &[] };
         let result = off.check_sat_with_proof(assumptions, &[not_off], profile, None);
-        assert_eq!(result.solve.status(), ordinary.status());
+        assert_eq!(result.solve().status(), ordinary.status());
         if !bad {
-            assert_eq!(result.solve.model().unwrap().eval_bool(&off, x), Some(true));
+            assert_eq!(result.solve().model().unwrap().eval_bool(&off, x), Some(true));
         }
-        assert!(matches!(result.evidence, EvidenceResult::NotRequested));
+        assert!(matches!(result.evidence(), EvidenceResult::NotRequested));
         assert_eq!((result.work.origin_nodes, result.work.origin_bytes, result.work.evidence_bytes), (0, 0, 0));
         assert_eq!(result.work.proof_cdcl_ticks, 0);
         assert_eq!(result.work.declaration_scans, 0);
@@ -597,8 +605,8 @@ fn unknown_does_not_trigger_a_proof_solve() {
     s.set_term_limit(Some(0));
     let mut sink = Recorder::default();
     let result = probe(&mut s, &[nx], &mut sink);
-    assert!(matches!(result.solve, SolveResult::Unknown(Reason::TermLimit)));
-    assert!(matches!(result.evidence, EvidenceResult::NoProof));
+    assert!(matches!(result.solve(), SolveResult::Unknown(Reason::TermLimit)));
+    assert!(matches!(result.evidence(), EvidenceResult::NoProof));
     assert_eq!(sink.committed, [ProofResult::NoProof(QueryId(0))]);
     assert_eq!((sink.derivations, result.work.proof_cdcl_ticks), (0, 0));
 }
@@ -634,8 +642,8 @@ fn exact_limits_succeed_and_short_limits_preserve_the_logical_verdict() {
     ] {
         let mut sink = Recorder::default();
         let result = s.check_sat_with_proof(&[nx], &[], profile, Some(&mut sink));
-        assert!(matches!(result.solve, SolveResult::Unsat(_)));
-        assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::BudgetExceeded(why)) if why == limit));
+        assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+        assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::BudgetExceeded(why)) if *why == limit));
         assert!(result.work.origin_nodes <= profile.max_origin_nodes);
         assert!(result.work.origin_bytes <= profile.max_origin_bytes);
         assert!(result.work.evidence_bytes <= profile.max_evidence_bytes);
@@ -653,9 +661,9 @@ fn exact_cnf_budget_cannot_stage_even_the_empty_drat_clause() {
         let profile = ProofProfile { max_evidence_bytes: cnf_bytes + remaining, ..ProofProfile::default() };
         let mut sink = Recorder::default();
         let result = s.check_sat_with_proof(&[nx], &[], profile, Some(&mut sink));
-        assert!(matches!(result.solve, SolveResult::Unsat(_)));
+        assert!(matches!(result.solve(), SolveResult::Unsat(_)));
         assert!(matches!(
-            result.evidence,
+            result.evidence(),
             EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))
         ));
         assert_eq!(result.work.evidence_bytes, cnf_bytes);
@@ -695,7 +703,7 @@ fn a_longer_than_minimum_drat_stream_cannot_overrun_the_remaining_bytes() {
     let profile = ProofProfile { max_evidence_bytes: cnf_bytes + 2, ..ProofProfile::default() };
     let mut sink = Recorder::default();
     let result = s.check_sat_with_proof(&[], &[], profile, Some(&mut sink));
-    assert!(matches!(result.evidence, EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))));
+    assert!(matches!(result.evidence(), EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))));
     assert!(result.work.evidence_bytes <= cnf_bytes + 2);
     assert!(result.work.proof_cdcl_ticks > 0);
     assert_eq!((sink.derivations, sink.aborted), (0, 1));
@@ -827,9 +835,9 @@ fn unindexed_declaration_scans_are_bounded_shared_and_query_local() {
     let mut sink = Recorder::default();
     let short = ProofProfile { max_declaration_scans: 3, ..no_scan };
     let result = s.check_sat_with_proof(&[], &[gy, fx], short, Some(&mut sink));
-    assert!(matches!(result.solve, SolveResult::Sat(_)));
+    assert!(matches!(result.solve(), SolveResult::Sat(_)));
     assert!(matches!(
-        result.evidence,
+        result.evidence(),
         EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::DeclarationScans))
     ));
     assert_eq!(result.work.declaration_scans, 3);
@@ -837,7 +845,7 @@ fn unindexed_declaration_scans_are_bounded_shared_and_query_local() {
 
     let exact = ProofProfile { max_declaration_scans: 4, ..no_scan };
     let result = s.check_sat_with_proof(&[], &[gy, fx], exact, Some(&mut sink));
-    assert!(matches!(result.evidence, EvidenceResult::ValidatedModel));
+    assert!(matches!(result.evidence(), EvidenceResult::ValidatedModel));
     assert_eq!(result.work.declaration_scans, 4);
     let snapshot = sink.query.unwrap();
     assert!(matches!(snapshot.declarations()[0], Declaration::Variable { occurrence: 1, .. }));
@@ -907,8 +915,8 @@ fn folded_input_has_no_pre_rewrite_authority() {
     let mut sink = Recorder::default();
     let profile = ProofProfile { require_original: true, ..ProofProfile::default() };
     let result = s.check_sat_with_proof(&[], &[], profile, Some(&mut sink));
-    assert!(matches!(result.solve, SolveResult::Unsat(UnsatCert::SmtUnsat)));
-    assert!(matches!(result.evidence, EvidenceResult::Unsupported(Unsupported::MissingOriginBridge)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert!(matches!(result.evidence(), EvidenceResult::Unsupported(Unsupported::MissingOriginBridge)));
     assert_eq!(sink.derivations, 0);
     let q = sink.query.as_ref().unwrap().clone();
     assert_eq!(q.origin(), ProofOrigin::OptimizedTerms);
@@ -919,7 +927,7 @@ fn folded_input_has_no_pre_rewrite_authority() {
 }
 
 #[test]
-fn unsupported_linear_contradiction_never_exports_an_smt_flag_as_a_proof() {
+fn linear_contradiction_exports_a_modular_witness_not_an_smt_flag() {
     let mut s = Solver::new();
     let x = s.declare_bv("x", 5);
     let three = s.bv_u64(3, 5);
@@ -931,11 +939,13 @@ fn unsupported_linear_contradiction_never_exports_an_smt_flag_as_a_proof() {
     s.assert(a);
     let mut sink = Recorder::default();
     let result = probe(&mut s, &[b], &mut sink);
-    assert!(matches!(result.solve, SolveResult::Unsat(UnsatCert::SmtUnsat)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
     assert_eq!(s.stats().linear_unsat, 1);
-    assert!(matches!(result.evidence, EvidenceResult::Unsupported(Unsupported::NonBoolean)));
-    assert_eq!(sink.committed, [ProofResult::Unsupported { query: QueryId(0), reason: Unsupported::NonBoolean }]);
-    assert_eq!((sink.derivations, result.work.evidence_bytes), (0, 0));
+    assert!(matches!(result.evidence(), EvidenceResult::Complete(Refutation::Modular(_))));
+    assert_eq!(sink.committed, [ProofResult::Refutation { query: QueryId(0), node: ProofNodeId(1) }]);
+    assert_eq!(sink.derivations, 1);
+    assert!(result.work.evidence_bytes > 0 && result.work.proof_algebraic_ticks > 0);
+    assert_eq!(result.work.proof_cdcl_ticks, 0);
     assert!(result.work.linear_work > 0);
     assert_eq!(result.work.linear_work, s.last_check_telemetry().linear_work);
     assert_eq!(result.work.gf2_packed_work, 0);
@@ -951,15 +961,17 @@ fn packed_work_is_not_charged_twice_or_carried_to_the_next_query() {
     let ne = s.not(eq);
     let mut sink = Recorder::default();
     let result = probe(&mut s, &[ne], &mut sink);
-    assert!(matches!(result.solve, SolveResult::Unsat(_)));
-    assert!(matches!(result.evidence, EvidenceResult::Unsupported(Unsupported::NonBoolean)));
+    assert!(matches!(result.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(result.evidence(), EvidenceResult::Complete(Refutation::AffineEquality(_))));
+    assert!(result.work.proof_algebraic_ticks > 0);
+    assert_eq!(result.work.proof_cdcl_ticks, 0);
     let last = s.last_check_telemetry();
     assert!(last.gf2_packed_proofs > 0 && result.work.gf2_packed_work > 0);
     assert_eq!(result.work.gf2_packed_work, last.gf2_packed_work);
     assert_eq!(result.work.linear_work + result.work.gf2_packed_work, last.linear_work);
     assert_eq!(result.work.linear_work, 0);
     let next = probe(&mut s, &[], &mut sink);
-    assert!(matches!(next.evidence, EvidenceResult::ValidatedModel));
+    assert!(matches!(next.evidence(), EvidenceResult::ValidatedModel));
     assert_eq!((next.work.linear_work, next.work.gf2_packed_work), (0, 0));
     assert_eq!(s.stats().linear_work, result.work.gf2_packed_work);
     assert_eq!(s.telemetry().gf2_packed_work, s.stats().linear_work);
@@ -978,7 +990,7 @@ fn mixed_linear_work_is_disjoint_and_shares_one_tick_limit() {
     s.assert(a);
     let mut sink = Recorder::default();
     let baseline = probe(&mut s, &[b], &mut sink);
-    assert!(matches!(baseline.solve, SolveResult::Unsat(_)));
+    assert!(matches!(baseline.solve(), SolveResult::Unsat(_)));
     assert!(baseline.work.linear_work > 0);
     assert_eq!(baseline.work.gf2_packed_work, 0);
 
@@ -987,7 +999,7 @@ fn mixed_linear_work_is_disjoint_and_shares_one_tick_limit() {
     let right = xs.iter().rev().copied().reduce(|a, b| s.bvxor(a, b)).unwrap();
     let same = s.eq(left, right);
     let mixed = probe(&mut s, &[b, same], &mut sink);
-    assert!(matches!(mixed.solve, SolveResult::Unsat(_)));
+    assert!(matches!(mixed.solve(), SolveResult::Unsat(_)));
     assert_eq!(mixed.work.linear_work, baseline.work.linear_work);
     assert!(mixed.work.gf2_packed_work > 0);
     let cost = mixed.work.linear_work + mixed.work.gf2_packed_work;
@@ -995,7 +1007,7 @@ fn mixed_linear_work_is_disjoint_and_shares_one_tick_limit() {
     assert_eq!(s.stats().linear_work, baseline.work.linear_work + cost);
     s.set_tick_limit(Some(cost - 1));
     let short = probe(&mut s, &[b, same], &mut sink);
-    assert!(matches!(short.solve, SolveResult::Unknown(Reason::TickLimit)));
+    assert!(matches!(short.solve(), SolveResult::Unknown(Reason::TickLimit)));
     assert_eq!(short.work.gf2_packed_work, mixed.work.gf2_packed_work);
     assert_eq!(short.work.linear_work + 1, mixed.work.linear_work);
     assert_eq!(s.telemetry().linear_work, s.stats().linear_work);

@@ -64,11 +64,16 @@ pub(super) struct CapturedQuery {
 }
 
 /// Only this module can attest to the producer-independent origin policy.
+#[derive(Clone, Copy)]
 pub(super) struct EligibleSubject<'a>(&'a CapturedQuery);
 
 impl EligibleSubject<'_> {
     pub(super) fn query(&self) -> &ProofQuery {
         self.0.query()
+    }
+
+    pub(super) fn id(&self, terms: &Terms, term: Term) -> Option<OriginExprId> {
+        self.0.constraint_id(terms, term)
     }
 }
 

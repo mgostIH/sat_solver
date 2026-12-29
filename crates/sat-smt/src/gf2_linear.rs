@@ -11,6 +11,7 @@
 pub use crate::gf2::BitAtom;
 use crate::gf2::Normalizer;
 use crate::linear_bridge::Meter;
+use crate::proof::Links;
 use crate::{BvVal, Kind, Model, Sort, Term, Terms, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -812,7 +813,7 @@ fn recovery(
 /// this scope only. Other conjuncts remain external constraints. In particular
 /// `not(eq(...))`, disjunctions and conditional branches are never split.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: Gf2Options) -> Result<Gf2Block, Gf2Fallback> {
-    solve_linked(terms, roots, options, &[], None, None, &Meter::default())
+    solve_linked(terms, roots, options, Links::default(), None, None, &Meter::default())
 }
 
 // Append checked prefix constraints through the same normalizer, not as fresh
@@ -822,7 +823,7 @@ pub(crate) fn solve_linked(
     terms: &Terms,
     roots: &[Term],
     options: Gf2Options,
-    facts: &[crate::linear_bridge::WordFact],
+    mut links: Links<'_, '_>,
     proofs: Option<&mut Vec<Gf2Vector>>,
     base: Option<&Basis>,
     meter: &Meter,
@@ -846,6 +847,10 @@ pub(crate) fn solve_linked(
     }
     let base_rows = sources.len();
     let mut norm = Normalizer::for_system(terms, options.max_nodes, meter);
+    enum Source<'a> {
+        Input(Term),
+        Exchange(&'a crate::linear_bridge::WordFact),
+    }
     let original = conjuncts(terms, delta, &mut work)?.into_iter().filter_map(|t| {
         assert!(terms.sort(t).is_bool(), "assertion must be Boolean");
         let (a, b) = match terms.kind(t) {
@@ -859,9 +864,9 @@ pub(crate) fn solve_linked(
                 return None;
             }
         };
-        Some((Some(t), (a, b, None, terms.width(a))))
+        Some((Source::Input(t), (a, b, None, terms.width(a))))
     });
-    let imports = facts.iter().map(|f| (None, f.parts()));
+    let imports = links.facts.iter().map(|f| (Source::Exchange(f), f.parts()));
     for (source, (a, b, value, bits)) in original.chain(imports) {
         work.dimensions(base_rows + forms.len() + bits as usize, indices.len())?;
         for bit in 0..bits {
@@ -880,8 +885,15 @@ pub(crate) fn solve_linked(
                     return Err(work.fail(Gf2Limit::Columns));
                 }
             }
+            if let Some(proof) = links.trace.as_deref_mut() {
+                match source {
+                    Source::Input(t) => proof.gf2_input(t, bit),
+                    Source::Exchange(fact) => proof.gf2_import(fact, bit),
+                }
+                .ok_or_else(|| work.fail(Gf2Limit::InvalidShape))?;
+            }
             forms.push(form);
-            if let Some(t) = source {
+            if let Source::Input(t) = source {
                 sources.push((t, bit));
             }
         }

@@ -144,7 +144,7 @@ struct Output {
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut bytes = self.bytes.lock().unwrap();
+        let mut bytes = self.bytes.lock().map_err(|_| io::Error::other("proof buffer poisoned"))?;
         if buf.len() > self.limit - bytes.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
@@ -234,7 +234,10 @@ pub(super) fn refute(
     sat.set_tick_limit(Some(profile.max_proof_ticks));
     sat.set_proof(Box::new(out), sat_cdcl::ProofFormat::UnbufferedText);
     let status = load_and_solve(sat, &cnf, interrupt, work);
-    let drat = Arc::into_inner(bytes).unwrap().into_inner().unwrap();
+    let drat = Arc::into_inner(bytes)
+        .expect("one-shot proof writer dropped")
+        .into_inner()
+        .map_err(|_| io::Error::other("proof buffer poisoned"))?;
     work.evidence_bytes += drat.len();
     poll(stop)?;
     let status = status?;

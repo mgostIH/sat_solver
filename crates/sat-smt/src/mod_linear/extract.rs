@@ -1,6 +1,7 @@
 use super::*;
 use crate::gf2_linear::assignable;
 use crate::linear_bridge::WordFact;
+use crate::proof::{Links, Trace};
 use crate::{Kind, Model, Term, Terms, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,7 +40,13 @@ impl ModGroup {
     /// A free top t bits in y_l can change that result only at or above bit
     /// w-t+v2((c*V)_l). For equality also require a zero particular difference.
     /// Prove the result independently by combining the *original* rows.
-    fn prefix(&self, i: usize, j: Option<usize>, work: &mut Work) -> Result<Option<WordFact>, ModFallback> {
+    fn prefix(
+        &self,
+        i: usize,
+        j: Option<usize>,
+        work: &mut Work,
+        trace: Option<&mut Trace>,
+    ) -> Result<Option<WordFact>, ModFallback> {
         let f = &self.factorization;
         let ModStatus::Consistent { particular } = &f.status else { return Ok(None) };
         let w = f.width;
@@ -96,22 +103,31 @@ impl ModGroup {
             WordFact::Constant { term, value: particular[i].resize(bits) }
         };
         work.store(w, 1)?;
+        if let Some(proof) = trace {
+            proof.mod_prefix(self, &fact, lambda).ok_or_else(|| work.fail(ModLimit::Verification))?;
+        }
         Ok(Some(fact))
     }
 
-    fn consequences(&self, terms: &Terms, work: &mut Work, out: &mut Vec<WordFact>) -> Result<(), ModFallback> {
+    fn consequences(
+        &self,
+        terms: &Terms,
+        work: &mut Work,
+        out: &mut Vec<WordFact>,
+        mut trace: Option<&mut Trace>,
+    ) -> Result<(), ModFallback> {
         work.charge(self.columns.len())?;
         for (i, &left) in self.columns.iter().enumerate() {
             if terms.width(left) != self.system.width {
                 continue;
             }
-            if let Some(fact) = self.prefix(i, None, work)? {
+            if let Some(fact) = self.prefix(i, None, work, trace.as_deref_mut())? {
                 out.push(fact);
             }
             work.charge(self.columns.len() - i - 1)?;
             for (j, &right) in self.columns.iter().enumerate().skip(i + 1) {
                 if terms.width(right) == self.system.width
-                    && let Some(fact) = self.prefix(i, Some(j), work)?
+                    && let Some(fact) = self.prefix(i, Some(j), work, trace.as_deref_mut())?
                 {
                     out.push(fact);
                 }
@@ -143,11 +159,15 @@ impl ModBlock {
         mut options: ModOptions,
         remaining: usize,
         meter: &Meter,
+        mut trace: Option<&mut Trace>,
     ) -> Result<Vec<WordFact>, ModLimit> {
         options.max_limb_work = options.max_limb_work.min(self.work.limb_work.saturating_add(remaining));
         let mut work = Work { meter, options, stats: self.work };
         let mut out = Vec::new();
-        let result = self.groups.values().try_for_each(|group| group.consequences(terms, &mut work, &mut out));
+        let result = self
+            .groups
+            .values()
+            .try_for_each(|group| group.consequences(terms, &mut work, &mut out, trace.as_deref_mut()));
         self.work = work.stats;
         result.map_err(|e| e.reason)?;
         Ok(out)
@@ -235,7 +255,13 @@ fn mba_sum(terms: &Terms, a: Term, b: Term) -> Option<(Term, Term)> {
     None
 }
 
-fn equation(terms: &Terms, root: Term, w: u32, work: &mut Work) -> Result<SparseRow, ModFallback> {
+fn equation(
+    terms: &Terms,
+    root: Term,
+    w: u32,
+    work: &mut Work,
+    mut trace: Option<&mut Trace>,
+) -> Result<SparseRow, ModFallback> {
     work.store(w, 3)?;
     let mut row = SparseRow { coefficients: BTreeMap::new(), rhs: BvVal::zero(w), opaque: false };
     let mut pending = BTreeMap::new();
@@ -249,6 +275,11 @@ fn equation(terms: &Terms, root: Term, w: u32, work: &mut Work) -> Result<Sparse
         // Traverse even a cancelled subexpression: a hidden private witness
         // still disqualifies this scope from direct model construction.
         let args = terms.args(t);
+        let fits = terms.width(t) + trailing_zeros(&scale) >= w;
+        let carry = if fits && terms.kind(t) == Kind::BvAdd { mba_sum(terms, args[0], args[1]) } else { None };
+        if let Some(proof) = trace.as_deref_mut() {
+            proof.mod_step(t, &scale, carry).ok_or_else(|| work.fail(ModLimit::Verification))?;
+        }
         let mut add = |term: Term, value: BvVal| -> Result<(), ModFallback> {
             work.store(w, 1)?;
             pending.entry(term).and_modify(|v| *v = v.add(&value)).or_insert(value);
@@ -256,16 +287,11 @@ fn equation(terms: &Terms, root: Term, w: u32, work: &mut Work) -> Result<Sparse
         };
         // Only descend into narrower operations when their wraparound vanishes
         // at the current scale. In particular never cross a zero extension.
-        let fits = terms.width(t) + trailing_zeros(&scale) >= w;
         match terms.kind(t) {
             Kind::Const(_) => row.rhs = row.rhs.sub(&scale.mul(&terms.bv_value(t).unwrap().resize(w))),
             Kind::BvAdd | Kind::BvSub if fits => {
                 let sub = terms.kind(t) == Kind::BvSub;
-                let (x, y) = if sub {
-                    (args[0], args[1])
-                } else {
-                    mba_sum(terms, args[0], args[1]).unwrap_or((args[0], args[1]))
-                };
+                let (x, y) = carry.unwrap_or((args[0], args[1]));
                 add(x, scale.clone())?;
                 add(y, if sub { scale.neg() } else { scale })?;
             }
@@ -345,14 +371,14 @@ impl GroupBuilder {
 /// Only positive conjunctions are split. A term with a non-ring interpretation
 /// is one shared opaque column, never an independently assignable model input.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: ModOptions) -> Result<ModBlock, ModFallback> {
-    solve_linked(terms, roots, options, &[], None, &Meter::default())
+    solve_linked(terms, roots, options, Links::default(), None, &Meter::default())
 }
 
 pub(crate) fn solve_linked(
     terms: &Terms,
     roots: &[Term],
     options: ModOptions,
-    facts: &[WordFact],
+    mut links: Links<'_, '_>,
     base: Option<&ModBlock>,
     meter: &Meter,
 ) -> Result<ModBlock, ModFallback> {
@@ -390,7 +416,7 @@ pub(crate) fn solve_linked(
             Kind::Eq if terms.sort(terms.arg(t, 0)).is_bv() => {
                 let w = terms.width(terms.arg(t, 0));
                 work.dimensions(w, 1, 0)?;
-                let row = equation(terms, t, w, &mut work)?;
+                let row = equation(terms, t, w, &mut work, links.trace.as_deref_mut())?;
                 let group = builders.entry(w).or_default();
                 if row.opaque {
                     opaque_sources.insert(t);
@@ -400,6 +426,9 @@ pub(crate) fn solve_linked(
                         work.dimensions(w, 0, 1)?;
                     }
                 }
+                if let Some(proof) = links.trace.as_deref_mut() {
+                    proof.mod_input(t, w).ok_or_else(|| work.fail(ModLimit::Verification))?;
+                }
                 group.sources.push(t);
                 group.rows.push(row);
             }
@@ -408,7 +437,7 @@ pub(crate) fn solve_linked(
     }
     // Imports are consequences on existing same-width columns. A low-k
     // congruence is a single equation after multiplying by 2^(w-k).
-    for fact in facts {
+    for fact in links.facts {
         let (a, b, value, bits) = fact.parts();
         let w = terms.width(a);
         let group = builders.get_mut(&w).unwrap();
@@ -423,6 +452,9 @@ pub(crate) fn solve_linked(
         }
         coefficients.insert(a, scale);
         let rhs = value.map_or_else(|| BvVal::zero(w), |v| v.resize(w).shl_const(w - bits));
+        if let Some(proof) = links.trace.as_deref_mut() {
+            proof.mod_import(fact, w).ok_or_else(|| work.fail(ModLimit::Verification))?;
+        }
         group.rows.push(SparseRow { coefficients, rhs, opaque: false });
     }
     let mut groups = BTreeMap::new();
