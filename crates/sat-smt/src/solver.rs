@@ -191,6 +191,11 @@ pub struct Stats {
     pub rewriter_unsat: u64,
     /// Cumulative solve preparation, not explicit visible-RAM difference calls.
     pub solve_forward: SolveForwardStats,
+    /// Guarded unsigned bounds during solve preparation; work is included in `linear_work`.
+    pub bounds_work: u64,
+    pub bounds_discharged: u64,
+    pub bounds_alias_collapsed: u64,
+    pub bounds_cap_exits: u64,
     /// Packed equality attempts, including declines.
     pub gf2_packed_attempts: u64,
     /// Exact identities or words with at least one provably different bit.
@@ -262,6 +267,14 @@ pub struct CheckTelemetry {
     pub prepared_roots: u64,
     /// Store forwarding during preparation, including family probes.
     pub solve_forward: SolveForwardStats,
+    /// B1 traversal, path and affine ticks, included in `linear_work`.
+    pub bounds_work: u64,
+    /// Contradictory conjunctions and decided non-premise comparisons.
+    pub bounds_discharged: u64,
+    /// May-alias store reads skipped in committed contextual rewrites.
+    pub bounds_alias_collapsed: u64,
+    /// Optional bounds transactions declined at a local cap.
+    pub bounds_cap_exits: u64,
     pub obligation_rewrites: u64,
     pub obligation_budget_exits: u64,
     pub affine_attempts: u64,
@@ -301,6 +314,7 @@ pub struct CheckTelemetry {
 #[derive(Default)]
 struct CheckWork {
     tick_limit: Option<u64>,
+    proof_mode: bool,
     gf2_packed_work: u64,
     other_linear_work: u64,
     packed_attempts: u64,
@@ -760,6 +774,14 @@ impl Solver {
         total.prepared_roots = total.prepared_roots.saturating_add(last.prepared_roots);
         total.solve_forward.accumulate(last.solve_forward);
         self.stats.solve_forward = total.solve_forward;
+        total.bounds_work = total.bounds_work.saturating_add(last.bounds_work);
+        total.bounds_discharged = total.bounds_discharged.saturating_add(last.bounds_discharged);
+        total.bounds_alias_collapsed = total.bounds_alias_collapsed.saturating_add(last.bounds_alias_collapsed);
+        total.bounds_cap_exits = total.bounds_cap_exits.saturating_add(last.bounds_cap_exits);
+        self.stats.bounds_work = total.bounds_work;
+        self.stats.bounds_discharged = total.bounds_discharged;
+        self.stats.bounds_alias_collapsed = total.bounds_alias_collapsed;
+        self.stats.bounds_cap_exits = total.bounds_cap_exits;
         total.obligation_rewrites = total.obligation_rewrites.saturating_add(last.obligation_rewrites);
         total.obligation_budget_exits = total.obligation_budget_exits.saturating_add(last.obligation_budget_exits);
         total.affine_attempts = total.affine_attempts.saturating_add(last.affine_attempts);
@@ -918,10 +940,20 @@ impl Solver {
     /// Checks the assertions together with `assumptions`, which hold for this call only.
     /// A store over [`Config::term_limit`] at any point of the check makes it `Unknown`.
     pub fn check_sat_assuming(&mut self, assumptions: &[Term]) -> SolveResult {
+        self.check_sat_assuming_mode(assumptions, false)
+    }
+
+    pub(crate) fn check_sat_assuming_mode(&mut self, assumptions: &[Term], proof_mode: bool) -> SolveResult {
         self.stats.checks += 1;
         let before = self.telemetry_snapshot();
         let family_active = self.family.is_some();
-        self.work = CheckWork { tick_limit: self.config.tick_limit, ..CheckWork::default() };
+        // Never reuse unlogged preparation (including its assumption literals)
+        // across a switch to or from a proof-producing check.
+        if self.work.proof_mode != proof_mode && let Some(family) = &mut self.family {
+            family.base = None;
+            family.lits.clear();
+        }
+        self.work = CheckWork { tick_limit: self.config.tick_limit, proof_mode, ..CheckWork::default() };
         self.last_telemetry = CheckTelemetry::default();
         // Restore solver policy if the low-level Terms::set_limit was used directly.
         self.terms.set_limit(self.config.builder_term_limit());
@@ -945,6 +977,28 @@ impl Solver {
         };
         self.finalize_telemetry(before, assumptions, family_active, preflight_over_limit);
         result
+    }
+
+    // B1 runs before creating the packed pass, so its tick snapshot includes
+    // all bounds work. No relational rule is supported by proof replay yet.
+    fn bounds(&mut self, base: &[Term], targets: &[Term]) -> Result<Option<Vec<Term>>, SolveResult> {
+        if self.work.proof_mode || self.config.tick_limit == Some(0) {
+            return Ok(None);
+        }
+        let before = self.last_telemetry.bounds_work;
+        let result = crate::bounds::simplify(
+            &mut self.terms,
+            base,
+            targets,
+            self.work.remaining_ticks(),
+            self.terminate.as_ref(),
+            &mut self.last_telemetry,
+        );
+        self.work.other_linear_work += self.last_telemetry.bounds_work - before;
+        result.map_err(|stop| match stop {
+            HardStop::Cancelled => Self::interrupted(),
+            HardStop::TickLimit => SolveResult::Unknown(Reason::TickLimit),
+        })
     }
 
     fn obligation_budget<'q>(&self, original: &'q [Term]) -> ObligationBudget<'q> {
@@ -972,8 +1026,12 @@ impl Solver {
         let mut original = Vec::with_capacity(self.assertions.len() + assumptions.len());
         original.extend_from_slice(&self.assertions);
         original.extend_from_slice(assumptions);
+        let bounded = match self.bounds(&[], &original) {
+            Ok(roots) => roots,
+            Err(stop) => return stop,
+        };
         let mut ob_budget = self.obligation_budget(&original);
-        let prepared = match self.prepare(&original, None, &mut ob_budget) {
+        let prepared = match self.prepare(&original, bounded.as_deref(), None, &mut ob_budget) {
             Ok(p) => p,
             Err(result) => return result,
         };
@@ -982,16 +1040,30 @@ impl Solver {
 
     fn check_family(&mut self, f: &mut Family) -> SolveResult {
         let (assertions, assumptions) = f.original.split_at(self.assertions.len());
-        let ob_budget = &mut self.obligation_budget(&f.original);
         if assumptions.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
             self.stats.rewriter_unsat += 1;
             return SolveResult::Unsat(UnsatCert::SmtUnsat);
         }
+        // B1: a probe may depend on the retained base, never vice versa.
+        let bounded_base = if f.base.is_none() {
+            match self.bounds(&[], assertions) {
+                Ok(roots) => roots,
+                Err(stop) => return stop,
+            }
+        } else {
+            None
+        };
+        let bounded_probe = match self.bounds(assertions, assumptions) {
+            Ok(roots) => roots,
+            Err(stop) => return stop,
+        };
+        let assumptions = bounded_probe.as_deref().unwrap_or(assumptions);
+        let ob_budget = &mut self.obligation_budget(&f.original);
         let (base, context) = match &mut f.base {
             Some(pair) => pair,
             None => {
                 let mut context = Context::default();
-                match self.prepare(assertions, Some(&mut context), ob_budget) {
+                match self.prepare(assertions, bounded_base.as_deref(), Some(&mut context), ob_budget) {
                     Ok(p) => f.base.insert((p, context)),
                     Err(result) => return result,
                 }
@@ -1277,10 +1349,11 @@ impl Solver {
     fn prepare(
         &mut self,
         original: &[Term],
+        bounded: Option<&[Term]>,
         mut context: Option<&mut Context>,
         ob_budget: &mut ObligationBudget,
     ) -> Result<Prepared, SolveResult> {
-        let mut rest = self.conjuncts(original);
+        let mut rest = self.conjuncts(bounded.unwrap_or(original));
         if rest.iter().any(|&c| self.terms.bool_value(c) == Some(false)) {
             self.stats.rewriter_unsat += 1;
             return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
