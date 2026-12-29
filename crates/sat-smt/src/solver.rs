@@ -439,6 +439,37 @@ struct Family {
     cone: Option<BaseCone>,
 }
 
+/// The solver must recover its immutable assertion prefix even when a caller
+/// callback unwinds through search. No probe terms may enter the next check.
+struct FamilyScope<'a> {
+    solver: &'a mut Solver,
+    family: Option<Box<Family>>,
+}
+
+impl Drop for FamilyScope<'_> {
+    fn drop(&mut self) {
+        if let Some(mut family) = self.family.take() {
+            family.original.truncate(self.solver.assertions.len());
+            self.solver.family = Some(family);
+        }
+    }
+}
+
+struct ProbeScope<'a> {
+    base: &'a mut Prepared,
+    lits: &'a mut Vec<Lit>,
+    roots: usize,
+    evaluate: usize,
+}
+
+impl Drop for ProbeScope<'_> {
+    fn drop(&mut self) {
+        self.base.roots.truncate(self.roots);
+        self.base.evaluate.truncate(self.evaluate);
+        self.lits.truncate(self.roots);
+    }
+}
+
 pub struct Solver {
     terms: Terms,
     config: Config,
@@ -876,14 +907,11 @@ impl Solver {
         for &a in assumptions {
             assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
         }
-        if let Some(mut family) = self.family.take() {
-            // Keep the entire original query immutable during classification
-            // and validation. Every family exit retires the probe here.
+        if let Some(family) = self.family.take() {
+            let mut scope = FamilyScope { solver: self, family: Some(family) };
+            let family = scope.family.as_deref_mut().expect("active family");
             family.original.extend_from_slice(assumptions);
-            let result = self.check_family(&mut family);
-            family.original.truncate(self.assertions.len());
-            self.family = Some(family);
-            return result;
+            return scope.solver.check_family(family);
         }
         let mut original = Vec::with_capacity(self.assertions.len() + assumptions.len());
         original.extend_from_slice(&self.assertions);
@@ -967,24 +995,17 @@ impl Solver {
             context.linear = basis;
         }
         let try_delta = base.roots.is_empty() || context.linear.is_some();
-        let (roots, evaluate) = (base.roots.len(), base.evaluate.len());
-        base.roots.extend_from_slice(&probes);
-        base.evaluate.extend_from_slice(&probes);
-        // Every exit, including a direct algebraic verdict, rejoins the same
-        // truncation below. Only immutable basis data goes into the delta solve.
-        let result = if let Some(result) = self.packed_candidate(&mut ob_budget.packed) {
-            result
-        } else if try_delta && let Err(result) = self.linear(base, &f.original, Scope::Probe(context.linear.as_deref()))
+        let scope = ProbeScope { roots: base.roots.len(), evaluate: base.evaluate.len(), base, lits: &mut f.lits };
+        scope.base.roots.extend_from_slice(&probes);
+        scope.base.evaluate.extend_from_slice(&probes);
+        if let Some(result) = self.packed_candidate(&mut ob_budget.packed) {
+            return result;
+        }
+        if try_delta && let Err(result) = self.linear(scope.base, &f.original, Scope::Probe(context.linear.as_deref()))
         {
-            result
-        } else {
-            self.search(&f.original, base, Some(&mut f.lits))
-        };
-        // Even a limit or incomplete theory check must retire every probe.
-        base.roots.truncate(roots);
-        base.evaluate.truncate(evaluate);
-        f.lits.truncate(roots);
-        result
+            return result;
+        }
+        self.search(&f.original, scope.base, Some(&mut *scope.lits))
     }
 
     fn search(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
