@@ -255,42 +255,42 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Reserve every input row before admitting optional imports. Changed
-    /// components get first choice; inactive facts are useful only if a
-    /// checked, import-free model of the closed scope could not be found.
-    fn import_base(&mut self, closure: &[Exchange], recover: bool) -> Result<(), BridgeLimit> {
-        let mut gf_rows = self.options.gf2.max_rows - self.stats.gf2.last().expect("direct GF reduction").rows;
+    /// Admit just one class of cached facts, reserving every row of the
+    /// preceding reduction. Optional imports never displace existing facts.
+    fn import_base(&mut self, closure: &[Exchange], touched: bool) -> Result<bool, BridgeLimit> {
+        let before = self.seen.len();
+        let mut gf_rows = self.options.gf2.max_rows - self.stats.gf2.last().expect("preceding GF reduction").rows;
         let mut mod_rows =
-            self.options.modular.max_rows - self.stats.modular.last().expect("direct modular reduction").rows;
-        for touched in [true, false] {
-            if (!touched && !recover) || self.seen.len() == closure.len() || (gf_rows == 0 && mod_rows == 0) {
+            self.options.modular.max_rows - self.stats.modular.last().expect("preceding ring reduction").rows;
+        if before == self.options.max_facts || (gf_rows == 0 && mod_rows == 0) {
+            return Ok(false);
+        }
+        self.charge(closure.len())?;
+        for exchange in closure {
+            if self.seen.len() == self.options.max_facts || (gf_rows == 0 && mod_rows == 0) {
                 break;
             }
-            if touched && self.active.as_ref().is_some_and(BTreeSet::is_empty) {
+            let (left, right, _, bits) = exchange.fact.parts();
+            let active = self.active.as_ref().expect("probe columns");
+            if touched != (active.contains(&left) || right.is_some_and(|t| active.contains(&t))) {
                 continue;
             }
-            self.charge(closure.len())?;
-            for exchange in closure {
-                let (left, right, _, bits) = exchange.fact.parts();
-                let active = self.active.as_ref().expect("probe columns");
-                if touched != (active.contains(&left) || right.is_some_and(|t| active.contains(&t))) {
-                    continue;
-                }
-                let (space, needed) = match exchange.direction {
-                    Direction::ModToGf2 => (&mut gf_rows, bits as usize),
-                    Direction::Gf2ToMod => (&mut mod_rows, 1),
-                };
-                let Some(left) = space.checked_sub(needed) else { continue };
-                *space = left;
-                self.charge((bits as usize).div_ceil(64))?;
-                self.seen.insert(exchange.fact.clone());
-                match exchange.direction {
-                    Direction::ModToGf2 => self.to_gf2.push(exchange.fact.clone()),
-                    Direction::Gf2ToMod => self.to_mod.push(exchange.fact.clone()),
-                }
+            let (space, needed) = match exchange.direction {
+                Direction::ModToGf2 => (&mut gf_rows, bits as usize),
+                Direction::Gf2ToMod => (&mut mod_rows, 1),
+            };
+            let Some(left) = space.checked_sub(needed) else { continue };
+            self.charge((bits as usize).div_ceil(64))?;
+            if !self.seen.insert(exchange.fact.clone()) {
+                continue;
+            }
+            *space = left;
+            match exchange.direction {
+                Direction::ModToGf2 => self.to_gf2.push(exchange.fact.clone()),
+                Direction::Gf2ToMod => self.to_mod.push(exchange.fact.clone()),
             }
         }
-        Ok(())
+        Ok(self.seen.len() != before)
     }
 
     fn charge(&mut self, n: usize) -> Result<(), BridgeLimit> {
@@ -332,15 +332,20 @@ impl<'a> Work<'a> {
         if self.seen.len() > self.options.max_facts {
             return Err(BridgeLimit::Facts);
         }
-        match direction {
+        let queue = match direction {
             Direction::ModToGf2 => {
                 self.stats.mod_to_gf2 += 1;
-                self.to_gf2.push(fact.clone());
+                &mut self.to_gf2
             }
             Direction::Gf2ToMod => {
                 self.stats.gf2_to_mod += 1;
-                self.to_mod.push(fact.clone());
+                &mut self.to_mod
             }
+        };
+        // At the horizon the fact can still guide recovery, but cannot
+        // supply an extra reduction round during an inactive-model retry.
+        if self.stats.rounds < self.options.max_rounds {
+            queue.push(fact.clone());
         }
         self.exchanges.push(Exchange { round: self.stats.rounds, direction, fact });
         Ok(())
@@ -770,43 +775,47 @@ fn run(
     let active = base.components.connected(terms, &rows, work)?;
     let query = !active.is_empty();
     work.active = Some(active);
-    if !base.closure.is_empty() {
-        // Probe the raw matrices before applying even a touched cached fact.
-        // This performs no exchange: the one-round horizon still permits
-        // using the verified base closure. Both reductions debit the meter.
-        let direct = rounds(terms, roots, Scope::Probe(Some(base)), work, None, false)?;
-        if !matches!(direct.0, BridgeOutcome::Simplified) {
-            return Ok(direct);
-        }
-        // A free boundary word need not consume any rows. Try its proved
-        // full value as a model input before changing the pivots. Never add
-        // it to the plan or accept a candidate without checking every root.
-        if let Some(plan) = &direct.1 {
-            let mut seed = Model::default();
-            work.charge(base.closure.len())?;
-            for exchange in &base.closure {
-                if let WordFact::Constant { term, value } = &exchange.fact
-                    && assignable(terms, *term)
-                    && terms.width(*term) == value.width()
-                {
-                    work.charge((value.width() as usize).div_ceil(64))?;
-                    seed.vars.insert(*term, Value::Bv(value.clone()));
-                }
-            }
-            if !seed.vars.is_empty()
-                && let Some(model) = plan.checked_model(terms, seed)
-            {
-                return Ok((BridgeOutcome::ClosedSat(model), direct.1));
-            }
-        }
-        // Only a covered probe returns a recovery plan. Do not retry an
-        // empty delta when none of the cached facts fits beside its rows.
-        work.import_base(&base.closure, direct.1.is_some())?;
-        if !query && work.seen.is_empty() {
-            return Ok(direct);
+    if base.closure.is_empty() {
+        return rounds(terms, roots, scope, work, None, query);
+    }
+
+    // Give the original rows first claim on both matrices. No cached fact
+    // competes with a direct refutation or an already valid model.
+    let mut result = rounds(terms, roots, Scope::Probe(Some(base)), work, None, false)?;
+    if query && matches!(result.0, BridgeOutcome::Simplified) {
+        work.import_base(&base.closure, true)?;
+        result = rounds(terms, roots, scope, work, None, true)?;
+    }
+    // Only a covered scope with a failed model reaches this point. Let the
+    // changed components finish publishing before spending any fact slots
+    // on unrelated components. A final recovery never queries consequences.
+    if !matches!(result, (BridgeOutcome::Simplified, Some(_))) {
+        return Ok(result);
+    }
+    let mut seed = Model::default();
+    work.charge(base.closure.len())?;
+    for exchange in &base.closure {
+        if let WordFact::Constant { term, value } = &exchange.fact
+            && assignable(terms, *term)
+            && terms.width(*term) == value.width()
+        {
+            work.charge((value.width() as usize).div_ceil(64))?;
+            seed.vars.insert(*term, Value::Bv(value.clone()));
         }
     }
-    rounds(terms, roots, scope, work, None, query)
+    if !work.import_base(&base.closure, false)? && seed.vars.is_empty() {
+        return Ok(result);
+    }
+    // Reorient only the failed recovery, not the immutable prefix. A known
+    // free input can seed the checked model even with no room for its rows.
+    let mut recovered = rounds(terms, roots, Scope::Probe(None), work, None, false)?;
+    if let (BridgeOutcome::Simplified, Some(plan)) = &recovered
+        && !seed.vars.is_empty()
+        && let Some(model) = plan.checked_model(terms, seed)
+    {
+        recovered.0 = BridgeOutcome::ClosedSat(model);
+    }
+    Ok(recovered)
 }
 
 fn rounds(
@@ -825,7 +834,7 @@ fn rounds(
     let mut building: Option<Box<Basis>> = None;
     for round in 1..=work.options.max_rounds {
         let base = cached.or(building.as_deref());
-        work.stats.rounds = round;
+        work.stats.rounds = work.stats.rounds.max(round);
         if let Some(proof) = trace.as_deref_mut() {
             proof.begin_round(round);
         }
@@ -858,7 +867,6 @@ fn rounds(
         }
         let mut proofs = Vec::new();
         let output = match scope {
-            Scope::Base(_) if round == 1 => gf2_linear::Output::Basis,
             Scope::Base(_) => gf2_linear::Output::Queries,
             Scope::Probe(_) => gf2_linear::Output::ClosedModel,
             Scope::Single => gf2_linear::Output::Projection,

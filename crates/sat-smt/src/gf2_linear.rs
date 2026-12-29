@@ -194,6 +194,26 @@ impl<'a> Work<'a> {
         self.charge(n)
     }
 
+    /// Projection is all-or-nothing. For a probe only, a local visit cap
+    /// can discard the candidate without discarding the checked matrix.
+    /// A rejected check-wide tick or cancellation charge still propagates.
+    fn for_recovery<T>(
+        &mut self,
+        output: &Output,
+        build: impl FnOnce(&mut Self) -> Result<T, Gf2Fallback>,
+    ) -> Result<Option<T>, Gf2Fallback> {
+        match build(self) {
+            Err(e)
+                if matches!(output, Output::ClosedModel)
+                    && e.reason == Gf2Limit::Visits
+                    && e.work.visits > self.limits.max_visits =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
     fn dimensions(&mut self, rows: usize, cols: usize) -> Result<(), Gf2Fallback> {
         self.stats.rows = rows;
         self.stats.cols = cols;
@@ -827,8 +847,6 @@ pub(crate) fn equation(terms: &Terms, t: Term) -> Option<(Term, Option<Term>)> {
 pub(crate) enum Output {
     Projection,
     ClosedModel,
-    /// Order pivots for later recovery, without constructing a base plan.
-    Basis,
     Queries,
 }
 
@@ -948,18 +966,21 @@ pub(crate) fn solve_linked(
     for form in forms {
         system.add_equation(form.atoms().iter().map(|a| indices[a]), form.constant);
     }
-    let order_boundary = match output {
-        Output::Projection => true,
-        Output::Basis | Output::ClosedModel => unextracted.is_empty(),
-        Output::Queries => false,
+    let cone = match output {
+        Output::Queries => None,
+        Output::ClosedModel if !unextracted.is_empty() => None,
+        _ => work.for_recovery(&output, |w| mark_boundary(terms, &unextracted, &indices, &mut system, w))?,
     };
-    let cone =
-        order_boundary.then(|| mark_boundary(terms, &unextracted, &indices, &mut system, &mut work)).transpose()?;
+    if cone.is_none() {
+        // Do not let a partial boundary traversal change pivot order.
+        system.boundary.clear();
+    }
     let mut factorization = reduce(&system.matrix, Some(&system.rhs), &system.boundary, &mut work, proofs, base)?;
     let recovery = match cone {
-        Some(cone) if !matches!(output, Output::Basis) => recovery(terms, &columns, &cone, &factorization, &mut work)?,
-        _ => Gf2Recovery { arena_id: terms.arena_id(), substitutions: Vec::new() },
-    };
+        Some(cone) => work.for_recovery(&output, |w| recovery(terms, &columns, &cone, &factorization, w))?,
+        None => None,
+    }
+    .unwrap_or_else(|| Gf2Recovery { arena_id: terms.arena_id(), substitutions: Vec::new() });
     factorization.work = work.stats;
     Ok(Gf2Block { original: roots.to_vec(), unextracted, sources, columns, system, factorization, recovery, closed })
 }

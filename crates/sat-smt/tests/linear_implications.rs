@@ -323,6 +323,134 @@ fn unrelated_cached_imports_do_not_crowd_out_a_full_gf2_matrix() {
 }
 
 #[test]
+fn base_refutes_at_the_extraction_visit_limit_without_visiting_opaque_dependencies() {
+    for contradictory in [true, false] {
+        let mut s = solver();
+        s.update_config(|cfg| {
+            cfg.linear.as_mut().unwrap().gf2.max_visits = 60;
+            if contradictory {
+                cfg.gate_limit = 0;
+            }
+        });
+        let ([xy, yz], xz) = chain(&mut s);
+        let w = s.declare_bv("w", 8);
+        let three = s.bv_u64(3, 8);
+        let product = s.bvmul(three, w);
+        // Four roots, 48 XOR entries and eight opaque product bits. A base
+        // refutation must not pay to order those bits for model recovery.
+        for row in [xy, yz, pin(&mut s, xz, EXPECTED ^ u64::from(contradictory)), pin(&mut s, product, 9)] {
+            s.assert(row);
+        }
+        s.begin_family();
+        if contradictory {
+            assert!(matches!(s.check_sat_assuming(&[]), SolveResult::Unsat(_)));
+            assert_eq!((s.stats().linear_unsat, s.stats().sat_calls), (1, 0));
+        } else {
+            let model = checked(&mut s, &[]);
+            assert_eq!(model.eval_bv(&s, w), Some(BvVal::from_u64(3, 8)));
+        }
+    }
+}
+
+#[test]
+fn cached_pivots_keep_the_first_mixed_model_candidate() {
+    let mut s = solver();
+    s.update_config(|cfg| cfg.gate_limit = 0);
+    let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 8));
+    let [three, five] = [3, 5].map(|n| s.bv_u64(n, 8));
+    let tx = s.bvmul(three, x);
+    let ty = s.bvmul(five, y);
+    let sum = s.bvadd(tx, ty);
+    let parity = s.bvxor(x, z);
+    for row in [pin(&mut s, sum, 3), pin(&mut s, parity, 1)] {
+        s.assert(row);
+    }
+    let impossible = [pin(&mut s, x, 2), pin(&mut s, y, 0)];
+    s.begin_family();
+    let model = checked(&mut s, &[]);
+    for (t, value) in [(x, 1), (y, 0), (z, 0)] {
+        assert_eq!(model.eval_bv(&s, t), Some(BvVal::from_u64(value, 8)));
+    }
+    s.reset_engine();
+    assert!(matches!(s.check_sat_assuming(&impossible), SolveResult::Unsat(_)));
+    checked(&mut s, &[]);
+    assert_eq!((s.stats().linear_basis_builds, s.stats().linear_sat, s.stats().sat_calls), (1, 2, 0));
+}
+
+#[test]
+fn local_recovery_visit_decline_still_allows_the_cached_refutation() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.gate_limit = 0;
+        let linear = cfg.linear.as_mut().unwrap();
+        linear.max_rounds = 1;
+        linear.gf2.max_visits = 132;
+    });
+    let [x, y] = ["x", "y"].map(|name| s.declare_bv(name, 8));
+    let three = s.bv_u64(3, 8);
+    let triple = s.bvmul(three, x);
+    let xy = s.bvxor(x, y);
+    let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|name| s.declare_bv(name, 8));
+    let independent = [b, c, d, e].into_iter().fold(a, |lhs, rhs| s.bvxor(lhs, rhs));
+    for row in [pin(&mut s, triple, 9), pin(&mut s, xy, 5), pin(&mut s, independent, 0x20)] {
+        s.assert(row);
+    }
+    let bad = pin(&mut s, y, 0);
+    let good = pin(&mut s, y, 6);
+    s.begin_family();
+    // Recovering the independent pivot costs 32 visits after the raw 107.
+    // The refutation with the touched imports needs exactly 132, no plan.
+    assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unsat(_)));
+    s.reset_engine();
+    assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unsat(_)));
+    let warm = s.last_check_telemetry().linear_work;
+    assert_eq!((s.stats().linear_basis_builds, s.stats().linear_unsat, s.stats().sat_calls), (1, 2, 0));
+
+    // The optional local cap must not swallow a check-wide interruption.
+    s.set_tick_limit(Some(warm - 1));
+    assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unknown(Reason::TickLimit)));
+    s.set_tick_limit(None);
+    let stop = Arc::new(AtomicBool::new(true));
+    s.set_terminate_flag(stop.clone());
+    assert!(
+        matches!(s.check_sat_assuming(&[bad]), SolveResult::Unknown(Reason::Incomplete(why)) if why == "cancelled")
+    );
+    stop.store(false, Ordering::Relaxed);
+    s.update_config(|cfg| cfg.gate_limit = Config::default().gate_limit);
+    let model = checked(&mut s, &[good]);
+    assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 8)));
+}
+
+#[test]
+fn touched_exchange_gets_the_last_fact_before_inactive_recovery() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.gate_limit = 0;
+        cfg.linear.as_mut().unwrap().max_facts = 4;
+    });
+    let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 8));
+    let d = s.declare_bv("d", 7);
+    let six = s.bv_u64(6, 8);
+    let product = s.bvmul(six, x);
+    let xy = s.bvxor(x, y);
+    let xz = s.bvxor(x, z);
+    for row in [pin(&mut s, product, 18), pin(&mut s, xy, 5), pin(&mut s, d, 7)] {
+        s.assert(row);
+    }
+    let probe = pin(&mut s, xz, 2);
+    let wrong = pin(&mut s, d, 8);
+    s.begin_family();
+    let model = checked(&mut s, &[probe]);
+    for (term, value) in [(x, 3), (y, 6), (z, 1), (d, 7)] {
+        assert_eq!(model.eval_bv(&s, term), Some(BvVal::from_u64(value, s.width(term))));
+    }
+    s.reset_engine();
+    assert!(matches!(s.check_sat_assuming(&[probe, wrong]), SolveResult::Unsat(_)));
+    checked(&mut s, &[probe]);
+    assert_eq!((s.stats().linear_basis_builds, s.stats().linear_sat, s.stats().sat_calls), (1, 2, 0));
+}
+
+#[test]
 fn direct_family_refutations_need_no_optional_exchange_work() {
     for joint in [false, true] {
         let mut s = solver();
