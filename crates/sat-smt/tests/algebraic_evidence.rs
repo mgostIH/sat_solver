@@ -160,6 +160,7 @@ fn decode(q: &ProofQuery, key: AtomOrigin) -> Op {
         Kind::Xor | Kind::BvXor => Op::Xor(arg(0, bit), arg(1, bit), false),
         Kind::BvAdd | Kind::BvSub if bit == 0 => Op::Xor(arg(0, 0), arg(1, 0), false),
         Kind::BvNeg if bit == 0 => Op::Copy(arg(0, 0), false),
+        Kind::BvSlt if val(1).is_some_and(BvVal::is_zero) => Op::Copy(arg(0, width(0) - 1), false),
         Kind::Eq if width(0) == 1 => Op::Xor(arg(0, 0), arg(1, 0), true),
         Kind::Extract { lo, .. } => Op::Copy(arg(0, lo + bit), false),
         Kind::Concat if bit < width(1) => Op::Copy(arg(1, bit), false),
@@ -359,9 +360,9 @@ fn ite_query(nonlinear: bool) -> (Solver, Term, Term, Term) {
     let mut s = Solver::new();
     let x = s.declare_bv("x", 5);
     let y = s.declare_bv("y", 5);
-    let guard = s.declare_bool("g");
     let mask = s.bv_u64(0b10101, 5);
     let zero = s.bv_zero(5);
+    let guard = s.bvslt(x, zero);
     let changed = s.bvxor(if nonlinear { y } else { x }, mask);
     let left = s.ite(guard, changed, x);
     let selector = s.ite(guard, mask, zero);
@@ -381,6 +382,8 @@ fn ite_proof() -> AffineEqualityEvidence {
 #[test]
 fn coincident_ite_coefficients_allow_the_guard_to_flip_only_selected_bits() {
     let p = ite_proof();
+    assert!(p.query.expressions().iter().any(|e| e.op == OriginOp::Builtin(Kind::BvSlt)));
+    assert_eq!(p.shared_atoms.len(), 5);
     assert!(p.query.expressions().iter().any(
         |e| e.op == OriginOp::Builtin(Kind::Ite) && e.args[1..].iter().all(|&id| constant(&p.query, id).is_none())
     ));
@@ -619,12 +622,51 @@ fn scaled_fact(q: &ProofQuery, s: &ModExtractionEvidence, fact: &WordFact) -> Op
             value.to_u64()? << shift
         }
         WordFact::Equal { left, right, .. } => {
+            (left != right).then_some(())?;
             row[col(left)?] = 1 << shift;
             row[col(right)?] = (1 << w) - (1 << shift);
             0
         }
     };
     Some((row, rhs))
+}
+
+// Check the proposed sum against the frozen syntax, not the term builder's
+// private cache. Doubling can be an addition or a one-bit left shift.
+fn matches_carry(q: &ProofQuery, sum: &OriginExpr, pair: [Id; 2]) -> bool {
+    if sum.op != OriginOp::Builtin(Kind::BvAdd) {
+        return false;
+    }
+    let same = |args: &[Id]| args == pair || args == [pair[1], pair[0]];
+    let low = |id| {
+        let n = node(q, id);
+        matches!(n.op, OriginOp::Builtin(Kind::Extract { lo: 0, .. })).then(|| n.args[0])
+    };
+    let both = |id| {
+        let n = node(q, id);
+        n.op == OriginOp::Builtin(Kind::BvAnd) && same(&n.args)
+    };
+    for i in [0, 1] {
+        let xor = node(q, sum.args[i]);
+        if xor.op != OriginOp::Builtin(Kind::BvXor) || !same(&xor.args) {
+            continue;
+        }
+        let carry = node(q, sum.args[1 - i]);
+        match carry.op {
+            OriginOp::Builtin(Kind::BvAdd) if carry.args[0] == carry.args[1] => return both(carry.args[0]),
+            OriginOp::Builtin(Kind::Concat)
+                if constant(q, carry.args[1]).is_some_and(|v| v.width() == 1 && v.is_zero()) =>
+            {
+                let hi = node(q, carry.args[0]);
+                if hi.op == OriginOp::Builtin(Kind::BvAnd) {
+                    return matches!((low(hi.args[0]), low(hi.args[1])), (Some(x), Some(y)) if same(&[x, y]));
+                }
+                return low(carry.args[0]).is_some_and(both);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn mod_row(
@@ -660,8 +702,12 @@ fn mod_row(
             *old = old.wrapping_add(k) & mask;
         };
         let args = &n.args;
-        // These fixtures use the primitive arithmetic profile, not an MBA rewrite.
-        step.carry_sum.is_none().then_some(())?;
+        if let Some(pair) = step.carry_sum {
+            (fits && matches_carry(q, n, pair)).then_some(())?;
+            add(pair[0], scale);
+            add(pair[1], scale);
+            continue;
+        }
         match &n.op {
             OriginOp::Constant(c) => rhs = rhs.wrapping_sub(scale.wrapping_mul(c.to_u64()?)),
             OriginOp::Builtin(Kind::BvAdd | Kind::BvSub) if fits => {
@@ -777,6 +823,75 @@ fn modular_contradiction_replays_from_the_original_weighted_equations() {
 }
 
 #[test]
+fn modular_carry_requires_the_matching_and_operands_in_the_frozen_query() {
+    for doubled_by_add in [false, true] {
+        let mut s = Solver::new();
+        let [x, y] = ["x", "y"].map(|name| s.declare_bv(name, 5));
+        let parity = s.bvxor(x, y);
+        let both = s.bvand(x, y);
+        let two = s.bv_u64(2, 5);
+        let carry = if doubled_by_add { s.bvadd(both, both) } else { s.bvmul(both, two) };
+        let mba = s.bvadd(parity, carry);
+        let sum = s.bvadd(x, y);
+        let roots = [pin(&mut s, mba, 5), pin(&mut s, sum, 9)];
+        let result = check(&mut s, &roots);
+        let EvidenceResult::Complete(Refutation::Modular(p)) = result.evidence() else { panic!() };
+        assert!(mod_refuted(p, &[]));
+        let mut forged = p.clone();
+        let step =
+            Arc::make_mut(&mut forged.extraction).rows[0].steps.iter_mut().find(|s| s.carry_sum.is_some()).unwrap();
+        let [x, _] = step.carry_sum.unwrap();
+        step.carry_sum = Some([x, x]);
+        assert!(!mod_refuted(&forged, &[]));
+    }
+}
+
+#[test]
+fn distributed_low_product_is_not_portable_carry_evidence() {
+    let mut s = Solver::new();
+    let [u, y] = ["u", "y"].map(|name| s.declare_bv(name, 5));
+    let three = s.bv_u64(3, 5);
+    let x = s.bvmul(u, three);
+    let parity = s.bvxor(x, y);
+    let both = s.bvand(x, y);
+    let two = s.bv_u64(2, 5);
+    let carry = s.bvmul(both, two);
+    let mba = s.bvadd(parity, carry);
+    let roots = [pin(&mut s, mba, 5), pin(&mut s, mba, 9)];
+    // The ordinary extractor still knows low(3*u) = 3*low(u).
+    let ordinary = sat_smt::mod_linear::solve_assertions(&s, &roots, Default::default()).unwrap();
+    assert_eq!(ordinary.groups()[&5].columns(), &[u, y]);
+    let result = check(&mut s, &roots);
+    let EvidenceResult::Complete(Refutation::Modular(p)) = result.evidence() else { panic!() };
+    assert!(mod_refuted(p, &[]));
+    assert!(p.query.expressions().iter().any(|e| e.sort.width() == 4 && e.op == OriginOp::Builtin(Kind::BvMul)));
+    assert!(p.extraction.rows.iter().flat_map(|r| &r.steps).all(|s| s.carry_sum.is_none()));
+    let sum = node(&p.query, node(&p.query, p.query.assumptions()[0]).args[0]);
+    let xor = sum.args.iter().map(|&id| node(&p.query, id)).find(|n| n.op == OriginOp::Builtin(Kind::BvXor)).unwrap();
+    assert!(!matches_carry(&p.query, sum, [xor.args[0], xor.args[1]]));
+}
+
+#[test]
+fn modular_sign_extension_is_an_opaque_exact_width_term() {
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", 3);
+    let y = s.declare_bv("y", 5);
+    let sx = s.sext(x, 2);
+    let sum = s.bvadd(sx, y);
+    let roots = [pin(&mut s, sum, 1), pin(&mut s, sum, 3)];
+    let result = check(&mut s, &roots);
+    let EvidenceResult::Complete(Refutation::Modular(p)) = result.evidence() else { panic!() };
+    assert!(mod_refuted(p, &[]));
+    let col = p
+        .extraction
+        .columns
+        .iter()
+        .find(|col| node(&p.query, col.expr).op == OriginOp::Builtin(Kind::SignExt(2)))
+        .unwrap();
+    assert_eq!((col.source_width, col.matrix_width, col.resize), (5, 5, ResizeRule::Exact));
+}
+
+#[test]
 fn unscaled_zero_extended_sum_is_one_opaque_narrow_column() {
     let mut s = Solver::new();
     let [a, b] = ["a", "b"].map(|name| s.declare_bv(name, 3));
@@ -870,6 +985,66 @@ fn mixed(p: &MixedExchangeRefutation) -> Option<()> {
         LinearContradiction::Modular(proof) => previous < proof.extraction.round && mod_refuted(proof, &p.exchanges),
     };
     valid.then_some(())
+}
+
+#[test]
+fn reflexive_exchange_cannot_turn_a_satisfiable_pin_into_minus_x_equals_zero() {
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", 5);
+    let pin = pin(&mut s, x, 1);
+    assert!(matches!(check(&mut s, &[pin]).evidence(), EvidenceResult::ValidatedModel));
+    let query = s.proof_query(&[pin], &[], ProofProfile::default()).unwrap();
+    let expr = query.assumptions()[0];
+    let [x, one] = *node(&query, expr).args else { panic!() };
+    let bv = |v| BvVal::from_u64(v, 5);
+    let id = ExchangeId(0);
+    // Each bit of x XOR x = 0 follows from the empty combination. But the
+    // modular import has no right to replace x - x by just its second term.
+    let exchange = ProvenExchange {
+        id,
+        proof: ProofNodeId(1),
+        fact: WordFact::Equal { left: x, right: x, bits: 5 },
+        derivation: ExchangeDerivation::Gf2 {
+            source: Arc::new(Gf2ExtractionEvidence {
+                round: 1,
+                normalization_profile: AffineProfile::BitwiseV1,
+                columns: Box::default(),
+                rows: Box::default(),
+            }),
+            width: 5,
+            lambdas: vec![Gf2Vector::zero(0); 5].into_boxed_slice(),
+        },
+        dependencies: Box::default(),
+    };
+    let input = ModRow {
+        origin: RowOrigin::Input { expr, bit: 0 },
+        steps: Box::new([
+            ModStep { expr: x, scale: bv(1), carry_sum: None },
+            ModStep { expr: one, scale: bv(31), carry_sum: None },
+        ]),
+        coefficients: Box::new([bv(1)]),
+        rhs: bv(1),
+    };
+    let forged = ModRow {
+        origin: RowOrigin::Exchange { id, bit: 0 },
+        steps: Box::default(),
+        coefficients: Box::new([bv(31)]),
+        rhs: bv(0),
+    };
+    let extraction = ModExtractionEvidence {
+        round: 2,
+        width: 5,
+        columns: Box::new([ModAtom { expr: x, source_width: 5, matrix_width: 5, resize: ResizeRule::Exact }]),
+        rows: Box::new([input, forged]),
+    };
+    assert!(scaled_fact(&query, &extraction, &exchange.fact).is_none());
+    let contradiction = LinearContradiction::Modular(ModContradictionEvidence {
+        query,
+        extraction: Arc::new(extraction),
+        lambda: Box::new([bv(1), bv(1)]),
+        valuation: 5,
+    });
+    assert!(mixed(&MixedExchangeRefutation { exchanges: Box::new([exchange]), contradiction }).is_none());
 }
 
 fn chain() -> (Solver, Term) {
@@ -1046,6 +1221,116 @@ fn gf_witness_verification_must_be_funded_before_publication() {
     assert_eq!(short.work.proof_algebraic_ticks, profile.max_proof_ticks);
     assert_eq!(short.work.evidence_bytes, stopped.work.evidence_bytes);
     assert_eq!((sink.derives, sink.finish), (0, Some(ProofResult::Aborted(QueryId(8)))));
+}
+
+fn two_round_query(width: u32) -> (Solver, [Term; 3]) {
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", width);
+    let z = s.declare_bv("z", width);
+    let three = s.bv_u64(3, width);
+    let triple = s.bvmul(x, three);
+    let xor = s.bvxor(x, z);
+    let roots = [pin(&mut s, triple, 12), pin(&mut s, z, 0), pin(&mut s, xor, 5)];
+    (s, roots)
+}
+
+fn word_array_bytes(values: &[BvVal]) -> usize {
+    size_of_val(values) + values.iter().map(|v| size_of_val(v.limbs())).sum::<usize>()
+}
+
+fn mod_payload(s: &ModExtractionEvidence) -> usize {
+    let mut bytes = size_of_val(s) + size_of_val(&*s.columns) + size_of_val(&*s.rows);
+    for row in &s.rows {
+        bytes += word_array_bytes(&row.coefficients) + size_of_val(row.rhs.limbs()) + size_of_val(&*row.steps);
+        for step in &row.steps {
+            bytes += size_of_val(step.scale.limbs());
+        }
+    }
+    bytes
+}
+
+// Walk this query's retained payload independently of QueryWork. All first-
+// round systems contribute exchanges; round two ends at modular elimination.
+// Return both the total and the payload preceding the first GF combination.
+fn two_round_bytes(p: &MixedExchangeRefutation) -> (usize, usize) {
+    let mut modular = HashSet::new();
+    let mut gf = HashSet::new();
+    let mut before_gf = None;
+    let mut bytes = 0;
+    for e in &p.exchanges {
+        assert_eq!(e.round(), 1);
+        match &e.derivation {
+            ExchangeDerivation::Modular { source, lambda } => {
+                if modular.insert(Arc::as_ptr(source)) {
+                    bytes += mod_payload(source);
+                }
+                bytes += word_array_bytes(lambda);
+            }
+            ExchangeDerivation::Gf2 { source, lambdas, .. } => {
+                if gf.insert(Arc::as_ptr(source)) {
+                    // Input row descriptors are staged at extraction, before
+                    // discovering the combination and copying its matrix.
+                    bytes += size_of_val(&*source.rows);
+                    before_gf.get_or_insert(bytes);
+                    bytes += size_of_val(source.as_ref()) + size_of_val(&*source.columns);
+                    for row in &source.rows {
+                        bytes += size_of_val(row.coefficients.words());
+                    }
+                }
+                bytes += size_of_val(&**lambdas);
+                for l in lambdas {
+                    bytes += size_of_val(l.words());
+                }
+            }
+        }
+        bytes += size_of_val(e) + size_of_val(&*e.dependencies);
+        if let WordFact::Constant { value, .. } = &e.fact {
+            bytes += size_of_val(value.limbs());
+        }
+    }
+    let LinearContradiction::Modular(last) = &p.contradiction else { panic!() };
+    assert_eq!(last.extraction.round, 2);
+    bytes += size_of_val(p) + mod_payload(&last.extraction) + word_array_bytes(&last.lambda);
+    (bytes, before_gf.unwrap())
+}
+
+#[test]
+fn mixed_payload_includes_the_terminal_wrapper_and_shared_snapshots_once() {
+    let (mut s, roots) = two_round_query(5);
+    let result = check(&mut s, &roots);
+    let EvidenceResult::Complete(Refutation::Mixed(p)) = result.evidence() else { panic!() };
+    assert!(mixed(p).is_some());
+    let (expected, _) = two_round_bytes(p);
+    assert_eq!(result.work.evidence_bytes, expected);
+    let mut sink = Sink::default();
+    let profile = ProofProfile { max_evidence_bytes: expected - 1, ..ProofProfile::default() };
+    let short = s.check_sat_with_proof(&roots, &[], profile, Some(&mut sink));
+    assert!(matches!(short.evidence(), EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))));
+    assert_eq!((sink.derives, sink.finish), (0, Some(ProofResult::Aborted(QueryId(8)))));
+}
+
+#[test]
+fn wide_gf_prefix_cannot_stage_a_partial_vector_array_on_a_short_budget() {
+    let (mut s, roots) = two_round_query(1024);
+    let result = check(&mut s, &roots);
+    let EvidenceResult::Complete(Refutation::Mixed(p)) = result.evidence() else { panic!() };
+    let (_, staged) = two_round_bytes(p);
+    let first = p.exchanges.iter().find(|e| e.direction() == Direction::Gf2ToMod).unwrap();
+    let ExchangeDerivation::Gf2 { source, lambdas, .. } = &first.derivation else { panic!() };
+    assert_eq!((source.rows.len(), lambdas.len()), (3072, 1024));
+    // One byte, then exactly the headers without their packed words. Neither
+    // allowance can commit even the headers for this prefix.
+    for remaining in [1, size_of_val(&**lambdas)] {
+        let mut sink = Sink::default();
+        let profile = ProofProfile { max_evidence_bytes: staged + remaining, ..ProofProfile::default() };
+        let short = s.check_sat_with_proof(&roots, &[], profile, Some(&mut sink));
+        assert!(matches!(
+            short.evidence(),
+            EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::EvidenceBytes))
+        ));
+        assert_eq!(short.work.evidence_bytes, staged);
+        assert_eq!((sink.derives, sink.finish), (0, Some(ProofResult::Aborted(QueryId(8)))));
+    }
 }
 
 #[test]

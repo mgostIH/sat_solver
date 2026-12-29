@@ -214,7 +214,7 @@ struct SparseRow {
 
 // Recognize the carry term only together with its matching XOR. The builder
 // represents 2*(x&y) as (low(x)&low(y)) ++ 0 and may order the pair either way.
-fn mba_sum(terms: &Terms, a: Term, b: Term) -> Option<(Term, Term)> {
+fn mba_sum(terms: &Terms, a: Term, b: Term, allow_cached: bool) -> Option<(Term, Term)> {
     let (xor, carry) = if terms.kind(a) == Kind::BvXor { (a, b) } else { (b, a) };
     if terms.kind(xor) != Kind::BvXor {
         return None;
@@ -233,12 +233,13 @@ fn mba_sum(terms: &Terms, a: Term, b: Term) -> Option<(Term, Term)> {
             let high = terms.arg(carry, 0);
             let low_input = |t| matches!(terms.kind(t), Kind::Extract { lo: 0, .. }).then(|| terms.arg(t, 0));
             if terms.kind(high) == Kind::BvAnd {
-                // A low slice of a ring operation can be distributed into
-                // its operands (e.g. low(3*y) becomes 3*low(y)). Require
-                // the constructor's exact slice, not just matching widths.
+                // The builder may distribute low(3*y) into 3*low(y). Only
+                // ordinary solving can rely on that private cache identity;
+                // a portable carry needs the actual Extract in the query.
                 let hi = terms.width(high) - 1;
-                let is_low =
-                    |slice, full| low_input(slice) == Some(full) || terms.cached_extract(full, hi, 0) == Some(slice);
+                let is_low = |slice, full| {
+                    low_input(slice) == Some(full) || (allow_cached && terms.cached_extract(full, hi, 0) == Some(slice))
+                };
                 let (u, v) = (terms.arg(high, 0), terms.arg(high, 1));
                 if (is_low(u, x) && is_low(v, y)) || (is_low(u, y) && is_low(v, x)) {
                     return Some((x, y));
@@ -276,7 +277,8 @@ fn equation(
         // still disqualifies this scope from direct model construction.
         let args = terms.args(t);
         let fits = terms.width(t) + trailing_zeros(&scale) >= w;
-        let carry = if fits && terms.kind(t) == Kind::BvAdd { mba_sum(terms, args[0], args[1]) } else { None };
+        let carry =
+            if fits && terms.kind(t) == Kind::BvAdd { mba_sum(terms, args[0], args[1], trace.is_none()) } else { None };
         if let Some(proof) = trace.as_deref_mut() {
             proof.mod_step(t, &scale, carry).ok_or_else(|| work.fail(ModLimit::Verification))?;
         }

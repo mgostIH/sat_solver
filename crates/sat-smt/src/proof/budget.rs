@@ -171,12 +171,15 @@ impl<'a> Algebraic<'a> {
         count
     }
 
+    pub fn remaining_bytes(&self) -> usize {
+        self.subject.query().profile().max_evidence_bytes - self.bytes.get()
+    }
+
     /// Charge staging before retaining each payload. The domain meters
     /// already charge their own scratch and arithmetic independently.
     pub fn reserve<T>(&self, count: usize) -> Option<()> {
         let used = self.bytes.get();
-        let limit = self.subject.query().profile().max_evidence_bytes;
-        if count > (limit - used) / size_of::<T>() {
+        if count > self.remaining_bytes() / size_of::<T>() {
             self.over_bytes.set(true);
             return None;
         }

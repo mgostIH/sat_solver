@@ -145,6 +145,10 @@ pub(crate) struct Trace<'a> {
     bits: Vec<Gf2Vector>,
 }
 
+fn gf2_lambda_bytes(rows: usize) -> usize {
+    size_of::<Gf2Vector>() + rows.div_ceil(64) * size_of::<u64>()
+}
+
 impl Trace<'_> {
     pub(crate) fn begin_round(&mut self, round: usize) {
         self.round = round;
@@ -219,9 +223,14 @@ impl Trace<'_> {
         self.publish(fact, ExchangeDerivation::Modular { source, lambda: lambda.into_boxed_slice() })
     }
 
-    // Scratch until the complete prefix identifies a new fact.
+    // No other payload is staged between bits of one prefix. Its length
+    // therefore tracks a provisional reservation against the remaining cap.
+    // Once full, keep discovering the fact but discard further combinations:
+    // a duplicate needs none, and a new fact must pay for *all* its bits.
     pub(crate) fn gf2_bit(&mut self, lambda: Gf2Vector) {
-        self.bits.push(lambda);
+        if self.bits.len() < self.budget.remaining_bytes() / gf2_lambda_bytes(lambda.width()) {
+            self.bits.push(lambda);
+        }
     }
 
     pub(crate) fn gf2_prefix(&mut self, block: &Gf2Block, fact: &LiveFact) -> Option<()> {
@@ -230,13 +239,12 @@ impl Trace<'_> {
             return Some(());
         }
         let (a, _, _, bits) = fact.parts();
+        let stride = gf2_lambda_bytes(block.system().rhs().len());
+        self.budget.reserve::<u8>(self.budget.product(bits as usize, stride)?)?;
         let lambdas = std::mem::take(&mut self.bits);
         if lambdas.len() != bits as usize {
             return None;
         }
-        self.budget.reserve::<Gf2Vector>(lambdas.len())?;
-        let words = block.system().rhs().len().div_ceil(64);
-        self.budget.reserve::<u64>(self.budget.product(lambdas.len(), words)?)?;
         let width = self.budget.terms.width(a);
         let source = self.gf2_system(block)?;
         self.publish(fact, ExchangeDerivation::Gf2 { source, width, lambdas: lambdas.into_boxed_slice() })
@@ -288,5 +296,12 @@ pub(super) fn refute(budget: &Algebraic, roots: &[Term], options: BridgeOptions)
             LinearContradiction::Modular(proof)
         }
     };
+    // The terminal domain already reserved its own header. Include the
+    // exchange slice and any additional enum tag or padding exactly once.
+    let charged = match &contradiction {
+        LinearContradiction::Gf2(proof) => size_of_val(proof),
+        LinearContradiction::Modular(proof) => size_of_val(proof),
+    };
+    budget.reserve::<u8>(size_of::<MixedExchangeRefutation>() - charged)?;
     Some(Refutation::Mixed(MixedExchangeRefutation { exchanges: trace.exchanges.into_boxed_slice(), contradiction }))
 }
