@@ -1096,13 +1096,13 @@ impl Solver {
             true
         } else {
             // Match linear()'s choice of pre-narrowing roots.
-            let (delta, scanned) =
-                if matches!(probes, std::borrow::Cow::Owned(_)) && base.domains.values().any(|d| d.value().is_none()) {
-                    (assumptions, None)
-                } else {
-                    (probes.as_ref(), probe_rows)
-                };
-            match self.uncached_delta(delta, scanned) {
+            let (prefix, delta, scanned) = if base.domains.values().any(|d| d.value().is_none()) {
+                let same = matches!(probes, std::borrow::Cow::Borrowed(_));
+                (assertions.len(), assumptions, if same { probe_rows } else { None })
+            } else {
+                (base.roots.len(), probes.as_ref(), probe_rows)
+            };
+            match self.uncached_delta(prefix, delta, scanned) {
                 Ok(found) => found,
                 Err(stop) => return stop,
             }

@@ -827,6 +827,8 @@ pub(crate) fn equation(terms: &Terms, t: Term) -> Option<(Term, Option<Term>)> {
 pub(crate) enum Output {
     Projection,
     ClosedModel,
+    /// Order pivots for later recovery, without constructing a base plan.
+    Basis,
     Queries,
 }
 
@@ -946,16 +948,17 @@ pub(crate) fn solve_linked(
     for form in forms {
         system.add_equation(form.atoms().iter().map(|a| indices[a]), form.constant);
     }
-    let reconstruct = match output {
+    let order_boundary = match output {
         Output::Projection => true,
-        Output::ClosedModel => unextracted.is_empty(),
+        Output::Basis | Output::ClosedModel => unextracted.is_empty(),
         Output::Queries => false,
     };
-    let cone = reconstruct.then(|| mark_boundary(terms, &unextracted, &indices, &mut system, &mut work)).transpose()?;
+    let cone =
+        order_boundary.then(|| mark_boundary(terms, &unextracted, &indices, &mut system, &mut work)).transpose()?;
     let mut factorization = reduce(&system.matrix, Some(&system.rhs), &system.boundary, &mut work, proofs, base)?;
     let recovery = match cone {
-        Some(cone) => recovery(terms, &columns, &cone, &factorization, &mut work)?,
-        None => Gf2Recovery { arena_id: terms.arena_id(), substitutions: Vec::new() },
+        Some(cone) if !matches!(output, Output::Basis) => recovery(terms, &columns, &cone, &factorization, &mut work)?,
+        _ => Gf2Recovery { arena_id: terms.arena_id(), substitutions: Vec::new() },
     };
     factorization.work = work.stats;
     Ok(Gf2Block { original: roots.to_vec(), unextracted, sources, columns, system, factorization, recovery, closed })

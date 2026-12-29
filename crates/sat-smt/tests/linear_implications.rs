@@ -135,10 +135,126 @@ fn closed_mixed_base_recovers_untouched_words_without_search() {
         s.reset_engine();
     }
     assert_eq!(s.stats().linear_basis_builds, 1);
-    // An empty delta needs no preliminary touched-only round.
+    // Using the base closure does not require a second exchange round.
     s.update_config(|cfg| cfg.linear.as_mut().unwrap().max_rounds = 1);
     checked(&mut s, &[]);
     assert_eq!((s.stats().linear_sat, s.stats().sat_calls, s.stats().gates), (4, 0, 0));
+}
+
+#[test]
+fn mixed_recovery_gives_original_rows_priority_even_at_a_one_round_horizon() {
+    for (rhs, cap) in [(3, 16), (5, 32)] {
+        let mut s = solver();
+        s.update_config(|cfg| {
+            cfg.gate_limit = 0;
+            let linear = cfg.linear.as_mut().unwrap();
+            linear.max_rounds = 1;
+            linear.gf2.max_rows = cap;
+        });
+        let [x, y] = ["x", "y"].map(|name| s.declare_bv(name, 8));
+        let three = s.bv_u64(3, 8);
+        let triple = s.bvmul(three, x);
+        let parity = s.bvxor(x, y);
+        for row in [pin(&mut s, triple, 9), pin(&mut s, parity, rhs)] {
+            s.assert(row);
+        }
+        let good = pin(&mut s, y, rhs ^ 3);
+        let bad = pin(&mut s, y, if rhs == 3 { 1 } else { 0 });
+        let wrong_x = pin(&mut s, x, 4);
+        s.begin_family();
+        // The checked model may use the known boundary value of x, but
+        // the original sixteen rows must fit before any optional import.
+        let model = checked(&mut s, &[]);
+        assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 8)));
+        assert_eq!(model.eval_bv(&s, y), Some(BvVal::from_u64(rhs ^ 3, 8)));
+        assert_eq!(s.stats().linear_sat, 1);
+
+        // A touching pin adds eight input rows. Check both direct outcomes
+        // at exact capacity, then a contradiction needing the x=3 import.
+        s.update_config(|cfg| cfg.linear.as_mut().unwrap().gf2.max_rows = 24);
+        assert!(matches!(s.check_sat_assuming(&[wrong_x]), SolveResult::Unsat(_)));
+        s.reset_engine();
+        checked(&mut s, &[good]);
+        s.update_config(|cfg| cfg.linear.as_mut().unwrap().gf2.max_rows = 32);
+        assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unsat(_)));
+        s.update_config(|cfg| cfg.linear.as_mut().unwrap().gf2.max_rows = 16);
+        let model = checked(&mut s, &[]);
+        assert_eq!(model.eval_bv(&s, y), Some(BvVal::from_u64(rhs ^ 3, 8)));
+        assert_eq!((s.stats().linear_unsat, s.stats().sat_calls, s.stats().gates), (2, 0, 0));
+
+        // Without room for the import, a failed candidate is not a verdict.
+        // Check the opposite outcome through the residual solver as well.
+        s.update_config(|cfg| {
+            cfg.linear.as_mut().unwrap().gf2.max_rows = 24;
+            cfg.gate_limit = Config::default().gate_limit;
+        });
+        assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unsat(_)));
+        assert!(s.last_check_telemetry().cdcl_calls > 0);
+        s.update_config(|cfg| cfg.linear.as_mut().unwrap().gf2.max_rows = 15);
+        checked(&mut s, &[]);
+        assert!(s.last_check_telemetry().cdcl_calls > 0);
+    }
+}
+
+#[test]
+fn uncached_visit_cap_declines_before_debiting_the_exhaustive_budget() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        let linear = cfg.linear.as_mut().unwrap();
+        linear.max_work = 0;
+        linear.modular.max_visits = 16;
+        cfg.exhaustive_limit = 512;
+        cfg.gate_limit = 0;
+    });
+    let [x, u, v] = ["x", "u", "v"].map(|name| s.declare_bv(name, 3));
+    let three = s.bv_u64(3, 3);
+    let triple = s.bvmul(three, x);
+    let root = pin(&mut s, triple, 1);
+    let residual = s.bvult(u, v);
+    let reverse = s.bvult(v, u);
+    let impossible = s.and2(residual, reverse);
+    let wrong = pin(&mut s, x, 2);
+    s.assert(root);
+    s.begin_family();
+    checked(&mut s, &[]);
+    let cost = s.last_check_telemetry().linear_work;
+    assert!(cost > 0);
+
+    // One prefix root plus sixteen probe roots cannot even enter the
+    // extractor. Decline locally, leaving the last check tick untouched.
+    s.set_tick_limit(Some(cost + 1));
+    let mut probes = [residual; 16];
+    let model = checked(&mut s, &probes);
+    assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 3)));
+    assert_eq!(s.last_check_telemetry().linear_work, cost);
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+    probes[0] = reverse;
+    assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unsat(_)));
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+
+    // Equality with the limit is allowed. A nested conjunction that would
+    // exceed it is declined before charging its children.
+    s.set_tick_limit(Some(cost + 15));
+    let mut exact = [residual; 15];
+    checked(&mut s, &exact);
+    assert_eq!(s.last_check_telemetry().linear_work, cost + 15);
+    exact[0] = impossible;
+    assert!(matches!(s.check_sat_assuming(&exact), SolveResult::Unsat(_)));
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+
+    let cancel = Arc::new(AtomicBool::new(true));
+    s.set_terminate_flag(cancel.clone());
+    assert!(
+        matches!(s.check_sat_assuming(&probes), SolveResult::Unknown(Reason::Incomplete(why)) if why == "cancelled")
+    );
+    cancel.store(false, Ordering::Relaxed);
+    s.set_tick_limit(None);
+    s.set_exhaustive_limit(0);
+    assert!(matches!(s.check_sat_assuming(&[wrong]), SolveResult::Unsat(_)));
+    assert_eq!((s.stats().linear_unsat, s.stats().sat_calls), (1, 0));
+    s.update_config(|cfg| cfg.gate_limit = Config::default().gate_limit);
+    checked(&mut s, &[residual; 16]);
+    assert!(s.last_check_telemetry().cdcl_calls > 0);
 }
 
 #[test]

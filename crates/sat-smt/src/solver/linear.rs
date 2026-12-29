@@ -129,18 +129,27 @@ impl Solver {
         Ok(check)
     }
 
-    pub(super) fn uncached_delta(&mut self, roots: &[Term], scanned: Option<bool>) -> Result<bool, SolveResult> {
+    pub(super) fn uncached_delta(
+        &mut self,
+        prefix: usize,
+        roots: &[Term],
+        scanned: Option<bool>,
+    ) -> Result<bool, SolveResult> {
         if let Some(has_rows) = scanned {
             return Ok(has_rows);
         }
-        if self.config.tick_limit == Some(0) || self.config.linear.is_none_or(|opts| opts.max_rounds == 0) {
+        let Some(options) = self.config.linear else { return Ok(false) };
+        if self.config.tick_limit == Some(0) || options.max_rounds == 0 {
             return Ok(false);
         }
+        // The uncached modular extractor first visits *all* joint roots.
+        // Reserve the prefix, but only debit the suffix actually inspected.
+        let visits = options.modular.max_visits.saturating_sub(prefix);
         let meter =
             Meter { limit: Some(self.work.remaining_ticks()), stop: self.terminate.as_deref(), ..Meter::default() };
-        let found = linear_bridge::has_row(&self.terms, roots, &meter);
+        let found = linear_bridge::has_row(&self.terms, roots, visits, &meter);
         self.work.other_linear_work += meter.spent.get();
-        if meter.cancelled.get() {
+        if meter.cancelled.get() || self.cancelled() {
             self.stats.linear_declined(LinearFallback::Cancelled);
             return Err(Self::interrupted());
         }
