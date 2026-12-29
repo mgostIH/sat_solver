@@ -2,7 +2,7 @@
 //! abstract domain of [`crate::fp::domain`], and the hidden symbols SMT-LIB2's
 //! unspecified results range over.
 
-use super::{FunId, Kind, Sort, Term, Terms};
+use super::{CacheWrite, FunId, Kind, Sort, Term, Terms};
 use crate::bv::BvVal;
 use crate::fp::domain::FpDomain;
 use crate::fp::{Format, FpOp, Rounded, RoundingMode, soft};
@@ -188,7 +188,7 @@ impl Terms {
             Some(&v) => v,
             None => {
                 let v = self.auxiliary(Sort::BitVec(f.width()));
-                self.fp_nans.insert(f, v);
+                self.log.insert(&mut self.fp_nans, f, v, CacheWrite::FpNan);
                 v
             }
         };
@@ -337,7 +337,7 @@ impl Terms {
             ),
         };
         let f = self.declare_fun(&name, &domain, range);
-        self.fp_hidden.insert(key, f);
+        self.log.insert(&mut self.fp_hidden, key, f, CacheWrite::FpHidden);
         f
     }
 

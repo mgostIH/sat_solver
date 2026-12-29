@@ -191,6 +191,15 @@ impl<D: Eq + Hash> Ordinals<D> {
         *ordinal += 1;
     }
 
+    fn undo_record(&mut self, signature: D) {
+        let previous = self.occurrences.pop().expect("recorded declaration");
+        if previous == 0 {
+            self.counts.remove(&signature);
+        } else {
+            *self.counts.get_mut(&signature).expect("recorded signature") = previous;
+        }
+    }
+
     fn scan<E>(
         &mut self,
         id: usize,
@@ -293,6 +302,98 @@ const REWRITE_DEPTH: u32 = 32;
 /// own; longer ones stay single operands.
 const FLATTEN_ARGS: usize = 64;
 
+/// Unlike the interning tables, these caches can change even when no new
+/// node is interned, and a deeper rewrite can overwrite an old slice.
+enum CacheWrite {
+    IteRead((Term, Term), Option<Term>),
+    Extract((Term, u32, u32), Option<(Term, u32)>),
+    BitEq((Term, bool), Option<Term>),
+    FpNan(Format, Option<Term>),
+    FpHidden(fp::Hidden, Option<FunId>),
+}
+
+#[derive(Default)]
+struct RewriteLog {
+    active: bool,
+    writes: Vec<CacheWrite>,
+}
+
+impl RewriteLog {
+    fn insert<K: Copy + Eq + Hash, V>(
+        &mut self,
+        map: &mut FxMap<K, V>,
+        key: K,
+        value: V,
+        entry: impl FnOnce(K, Option<V>) -> CacheWrite,
+    ) {
+        let old = map.insert(key, value);
+        if self.active {
+            self.writes.push(entry(key, old));
+        }
+    }
+}
+
+fn restore<K: Eq + Hash, V>(map: &mut FxMap<K, V>, key: K, old: Option<V>) {
+    if let Some(value) = old {
+        map.insert(key, value);
+    } else {
+        map.remove(&key);
+    }
+}
+
+/// A nested commit leaves its writes in the enclosing transaction. Early
+/// returns and unwinding restore only this guard's suffix, in reverse order.
+struct RewriteGuard<'a> {
+    terms: &'a mut Terms,
+    nested: bool,
+    committed: bool,
+    writes: usize,
+    nodes: usize,
+    args: usize,
+    consts: usize,
+    funs: usize,
+    roms: usize,
+    has_stores: bool,
+    descent: u32,
+    cut: bool,
+}
+
+impl Drop for RewriteGuard<'_> {
+    fn drop(&mut self) {
+        let t = &mut *self.terms;
+        t.log.active = self.nested;
+        if self.committed {
+            if !self.nested {
+                t.log.writes.clear();
+            }
+            return;
+        }
+        for change in t.log.writes.drain(self.writes..).rev() {
+            match change {
+                CacheWrite::IteRead(k, v) => restore(&mut t.ite_reads, k, v),
+                CacheWrite::Extract(k, v) => restore(&mut t.extracts, k, v),
+                CacheWrite::BitEq(k, v) => restore(&mut t.bit_eqs, k, v),
+                CacheWrite::FpNan(k, v) => restore(&mut t.fp_nans, k, v),
+                CacheWrite::FpHidden(k, v) => restore(&mut t.fp_hidden, k, v),
+            }
+        }
+        t.rollback_nodes(self.nodes, self.args);
+        for value in &t.consts[self.consts..] {
+            t.const_ids.remove(value);
+        }
+        t.consts.truncate(self.consts);
+        for fun in t.funs.drain(self.funs..).rev() {
+            if let Some(index) = &mut t.proof_ordinals {
+                index.funs.undo_record(Cow::Owned(fun));
+            }
+        }
+        t.roms.truncate(self.roms);
+        t.has_stores = self.has_stores;
+        t.descent = self.descent;
+        t.cut = self.cut;
+    }
+}
+
 /// The term store and builder.
 pub struct Terms {
     /// Unique identifier for this store; term IDs are valid only within one arena.
@@ -330,6 +431,7 @@ pub struct Terms {
     fp_nans: FxMap<Format, Term>,
     /// Hidden functions of unspecified floating-point results.
     fp_hidden: FxMap<fp::Hidden, FunId>,
+    log: RewriteLog,
     /// Nesting of operand-rebuilding rewrites in progress (see `REWRITE_DEPTH`).
     descent: u32,
     /// Set when such a rewrite stopped at the bound: a result built meanwhile may not be
@@ -361,6 +463,7 @@ impl Default for Terms {
             fp_domains: FxMap::default(),
             fp_nans: FxMap::default(),
             fp_hidden: FxMap::default(),
+            log: RewriteLog::default(),
             descent: 0,
             cut: false,
             limit: None,
@@ -461,12 +564,29 @@ impl Terms {
         if self.at_limit() {
             return None;
         }
-        let start = self.len();
-        let result = build(self);
-        if self.len() == start || (result.is_some() && !self.over_limit()) {
-            return result;
+        let mut guard = RewriteGuard {
+            nested: std::mem::replace(&mut self.log.active, true),
+            committed: false,
+            writes: self.log.writes.len(),
+            nodes: self.len(),
+            args: self.args.len(),
+            consts: self.consts.len(),
+            funs: self.funs.len(),
+            roms: self.roms.len(),
+            has_stores: self.has_stores,
+            descent: self.descent,
+            cut: self.cut,
+            terms: self,
+        };
+        let result = build(guard.terms)?;
+        if guard.terms.over_limit() {
+            return None;
         }
+        guard.committed = true;
+        Some(result)
+    }
 
+    fn rollback_nodes(&mut self, start: usize, args_start: usize) {
         // Hash collisions are appended in insertion order. Remove in reverse
         // so no entry (including an interned constant) refers to a recycled ID.
         for i in (start..self.len()).rev() {
@@ -486,17 +606,22 @@ impl Terms {
                     }
                 }
             }
-            self.fp_domains.remove(&t);
+            if self.sort(t).is_fp() {
+                self.fp_domains.remove(&t);
+            }
+            // A new FP NaN witness is also a variable declaration.
+            if let Kind::Var(id) = self.kind(t) {
+                let name = self.vars.pop().expect("interned variable");
+                debug_assert_eq!(self.vars.len(), id as usize);
+                let sort = self.sort(t);
+                if let Some(index) = &mut self.proof_ordinals {
+                    index.vars.undo_record((name.map(Cow::Owned), sort));
+                }
+            }
         }
-        self.args.truncate(self.nodes[start].start as usize);
+        self.args.truncate(args_start);
         self.nodes.truncate(start);
         self.domains.truncate(start);
-        let kept = |t: Term| t.index() < start;
-        self.ite_reads.retain(|&(a, i), v| kept(a) && kept(i) && kept(*v));
-        self.extracts.retain(|&(t, ..), (v, _)| kept(t) && kept(*v));
-        self.bit_eqs.retain(|&(t, _), v| kept(t) && kept(*v));
-        self.fp_nans.retain(|_, v| kept(*v));
-        None
     }
 
     /// Nested operand-rebuilding rewrites still allowed: none past the term limit.
@@ -1241,7 +1366,7 @@ impl Terms {
             }
             let constant = self.bv(BvVal::from_bool(bit));
             if !expanded && let Some(t) = self.bv_eq_decided(a, constant, 1) {
-                self.bit_eqs.insert((a, bit), t);
+                self.log.insert(&mut self.bit_eqs, (a, bit), t, CacheWrite::BitEq);
                 continue;
             }
             let t = match self.bit_eq_parts(a, bit) {
@@ -1261,7 +1386,7 @@ impl Terms {
                     self.or2(ex, ey)
                 }
             };
-            self.bit_eqs.insert((a, bit), t);
+            self.log.insert(&mut self.bit_eqs, (a, bit), t, CacheWrite::BitEq);
         }
         self.bit_eqs[&(root, root_bit)]
     }
@@ -2542,7 +2667,7 @@ impl Terms {
         } else {
             u32::MAX
         };
-        self.extracts.insert((a, hi, lo), (t, built));
+        self.log.insert(&mut self.extracts, (a, hi, lo), (t, built), CacheWrite::Extract);
         self.cut |= outer;
         t
     }
@@ -2879,7 +3004,7 @@ impl Terms {
                     let t = self.select(t, index);
                     let e = self.select(e, index);
                     let read = self.ite(c, t, e);
-                    self.ite_reads.insert((a, index), read);
+                    self.log.insert(&mut self.ite_reads, (a, index), read, CacheWrite::IteRead);
                     return read;
                 }
                 _ => break,
@@ -2891,6 +3016,17 @@ impl Terms {
     /// Reads `array[index]` without expanding `Store` or `Ite` nodes, while preserving
     /// normal lowering for `ConstArray` and `RomArray` (iteratively over nested overlays).
     pub(crate) fn select_unexpanded(&mut self, array: Term, index: Term) -> Term {
+        self.select_unexpanded_with(array, index, |_| Some(())).expect("unmetered read")
+    }
+
+    /// Charge each overlay on both descent and reconstruction. A metered
+    /// caller can discard a partial lowering before visiting the next layer.
+    pub(crate) fn select_unexpanded_with(
+        &mut self,
+        array: Term,
+        index: Term,
+        mut step: impl FnMut(&Self) -> Option<()>,
+    ) -> Option<Term> {
         let (iw, vw) = self.expect_array(array);
         assert_eq!(self.expect_bv(index), iw, "select index width");
         let mut overlays: Vec<(RomId, RomId)> = Vec::new();
@@ -2900,8 +3036,9 @@ impl Terms {
                 Kind::ConstArray => break self.arg(cur, 0),
                 Kind::RomArray { values, free: None } => break self.rom_read(values, index, 1, Endian::Little),
                 Kind::RomArray { values, free: Some(free) } => {
+                    step(self)?;
                     if self.over_limit() {
-                        return self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]);
+                        return Some(self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]));
                     }
                     overlays.push((values, free));
                     cur = self.arg(cur, 0);
@@ -2910,15 +3047,16 @@ impl Terms {
             }
         };
         for (values, free) in overlays.into_iter().rev() {
+            step(self)?;
             if self.over_limit() {
-                return self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]);
+                return Some(self.intern(Kind::Select, Sort::BitVec(vw), &[array, index]));
             }
             let fixed = self.rom_read(values, index, 1, Endian::Little);
             let mask = self.rom_read(free, index, 1, Endian::Little);
             let overlay = self.bvand(acc, mask);
             acc = self.bvor(fixed, overlay);
         }
-        acc
+        Some(acc)
     }
 
     pub fn store(&mut self, array: Term, index: Term, value: Term) -> Term {
@@ -3297,6 +3435,105 @@ mod tests {
         assert!(s.encoding_fork(None).proof_ordinals.is_none());
         s.set_proof_origin_index(false);
         assert!(s.proof_ordinals.is_none());
+    }
+
+    #[test]
+    fn aborted_probes_do_not_accumulate_constant_payloads() {
+        let mut t = Terms::new();
+        let kept = t.bv_u64(0, 64);
+        for value in 1..=128 {
+            let aborted = t.try_rewrite(|t| {
+                t.bv_u64(value, 64);
+                None::<()>
+            });
+            assert_eq!(aborted, None);
+            assert_eq!((t.consts.len(), t.const_ids.len()), (1, 1));
+            assert_eq!(t.bv_u64(0, 64), kept);
+        }
+        let next = t.bv_u64(1, 64);
+        assert_eq!(t.bv_value(next).map(BvVal::low_u64), Some(1));
+    }
+
+    #[test]
+    fn rollback_restores_overwritten_slices_and_discards_speculative_cache_entries() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 8);
+        let y = t.declare_bv("y", 8);
+        let xy = t.bvxor(x, y);
+        t.descent = REWRITE_DEPTH;
+        let shallow = t.extract(xy, 3, 0);
+        t.descent = 0;
+        t.cut = false;
+        let bit = t.declare_bv("bit", 1);
+        let cond = t.declare_bool("cond");
+        let a = t.declare_array("a", 8, 8);
+        let b = t.declare_array("b", 8, 8);
+        let array = t.ite(cond, a, b);
+        let fp = t.declare("fp", Sort::Fp(Format::F32));
+        t.set_proof_origin_index(true);
+        let start = (t.len(), t.vars.len(), t.funs.len(), t.fp_domains.len());
+        let extracts = t.extracts.clone();
+        let payloads = (t.consts.clone(), t.const_ids.clone());
+        let aborted = t.try_rewrite(|t| {
+            let deep = t.try_rewrite(|t| Some(t.extract(xy, 3, 0)))?;
+            assert_ne!(deep, shallow);
+            assert_eq!(t.cached_extract(xy, 3, 0), Some(deep));
+            t.select(array, x);
+            t.bit_eq(bit, true);
+            t.fp_to_ieee(fp);
+            t.fp_min(fp, fp);
+            assert!(!t.ite_reads.is_empty() && !t.bit_eqs.is_empty());
+            assert!(!t.fp_nans.is_empty() && !t.fp_hidden.is_empty());
+            None::<()>
+        });
+        assert_eq!(aborted, None);
+        assert_eq!(t.extracts, extracts);
+        assert!(t.ite_reads.is_empty() && t.bit_eqs.is_empty());
+        assert!(t.fp_nans.is_empty() && t.fp_hidden.is_empty());
+        assert_eq!((t.len(), t.vars.len(), t.funs.len(), t.fp_domains.len()), start);
+        assert_eq!((&t.consts, &t.const_ids), (&payloads.0, &payloads.1));
+        let recycled = t.declare_bool("recycled");
+        assert_eq!(recycled.index(), start.0);
+        let rebuilt = t.extract(xy, 3, 0);
+        assert_ne!(rebuilt, shallow);
+        assert_eq!(t.width(rebuilt), 4);
+        t.fp_to_ieee(fp);
+        t.fp_min(fp, fp);
+        let ordinals = t.proof_ordinals.as_ref().expect("indexed declarations");
+        assert_eq!(ordinals.vars.occurrences.len(), t.vars.len());
+        assert_eq!(ordinals.vars.occurrences.last(), Some(&0));
+        assert_eq!(ordinals.funs.occurrences, [0]);
+    }
+
+    #[test]
+    fn unwinding_and_inner_abort_undo_even_cache_only_writes() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 8);
+        let y = t.declare_bv("y", 8);
+        let xy = t.concat(x, y);
+        let start = t.len();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.try_rewrite::<()>(|t| {
+                t.extract(xy, 7, 0);
+                panic!("interrupted rewrite")
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(t.len(), start);
+        assert_eq!(t.cached_extract(xy, 7, 0), None);
+        let committed = t.try_rewrite(|t| {
+            let low = t.extract(xy, 7, 0);
+            let aborted = t.try_rewrite(|t| {
+                t.extract(xy, 15, 8);
+                None::<()>
+            });
+            assert_eq!(aborted, None);
+            Some(low)
+        });
+        assert_eq!(committed, Some(y));
+        assert_eq!(t.cached_extract(xy, 7, 0), Some(y));
+        assert_eq!(t.cached_extract(xy, 15, 8), None);
+        assert!(!t.log.active && t.log.writes.is_empty());
     }
 
     #[test]

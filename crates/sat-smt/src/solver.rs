@@ -3043,9 +3043,9 @@ mod tests {
             let [raw, x, y] = ["raw", "x", "y"].map(|n| s.declare_bv(n, 32));
             let low = s.extract(word, 31, 0);
             let xor = s.bvxor(x, y);
-            let slice = s.eq(raw, low);
-            let algebraic = s.eq(raw, xor);
-            let defs = if slice_first { [slice, algebraic] } else { [algebraic, slice] };
+            let defs = if slice_first { [s.eq(raw, low), s.eq(raw, xor)] } else { [s.eq(raw, xor), s.eq(raw, low)] };
+            let [slice, algebraic] = if slice_first { defs } else { [defs[1], defs[0]] };
+            assert_eq!(slice.index() < algebraic.index(), slice_first);
             let use_raw = s.bvult(raw, x);
             let (out, resolved) = s.substitute_definitions(vec![defs[0], defs[1], use_raw]);
             assert_eq!(resolved.get(&raw), Some(&xor));

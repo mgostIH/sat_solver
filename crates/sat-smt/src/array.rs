@@ -166,6 +166,15 @@ impl SolveMeter<'_> {
     }
 }
 
+/// A forwarding leaf can still expand an entire masked-ROM chain. Rebuilt
+/// selects with a changed index must use the same meter as store-tail reads.
+fn read_leaf(terms: &mut Terms, array: Term, index: Term, meter: Option<&mut SolveMeter<'_>>) -> Option<Term> {
+    match meter {
+        Some(meter) => terms.select_unexpanded_with(array, index, |t| meter.charge(t, 1)),
+        None => Some(terms.select_unexpanded(array, index)),
+    }
+}
+
 /// Result of attempting an exact finite-support visible-memory difference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RamDiffOutcome {
@@ -318,13 +327,13 @@ impl ForwardContext {
                         continue;
                     }
                     if stop == Some(arr) {
-                        let leaf = terms.select_unexpanded(arr, index);
+                        let leaf = read_leaf(terms, arr, index, meter.as_deref_mut())?;
                         self.memo.insert((arr, index, stop), leaf);
                         continue;
                     }
                     if terms.over_limit() || depth >= self.config.max_chain_depth {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                        let leaf = terms.select_unexpanded(arr, index);
+                        let leaf = read_leaf(terms, arr, index, meter.as_deref_mut())?;
                         self.memo.insert((arr, index, stop), leaf);
                         continue;
                     }
@@ -366,7 +375,7 @@ impl ForwardContext {
                                     {
                                         self.stats.alias.record(rel);
                                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                                        let leaf = terms.select_unexpanded(arr, index);
+                                        let leaf = read_leaf(terms, arr, index, meter.as_deref_mut())?;
                                         self.memo.insert((arr, index, stop), leaf);
                                         continue;
                                     }
@@ -390,7 +399,7 @@ impl ForwardContext {
                         Kind::Ite if self.config.allow_guarded_stores => {
                             if self.forward_nodes_used.saturating_add(self.pending_nodes) >= self.config.max_dag_nodes {
                                 self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                                let leaf = terms.select_unexpanded(arr, index);
+                                let leaf = read_leaf(terms, arr, index, meter.as_deref_mut())?;
                                 self.memo.insert((arr, index, stop), leaf);
                                 continue;
                             }
@@ -401,7 +410,7 @@ impl ForwardContext {
                             stack.push(ForwardFrame::Enter { arr: then_arr, depth: depth + 1 });
                         }
                         _ => {
-                            let leaf = terms.select_unexpanded(arr, index);
+                            let leaf = read_leaf(terms, arr, index, meter.as_deref_mut())?;
                             self.memo.insert((arr, index, stop), leaf);
                         }
                     }
@@ -415,7 +424,7 @@ impl ForwardContext {
                         base_val
                     } else if terms.over_limit() {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                        terms.select_unexpanded(arr, index)
+                        read_leaf(terms, arr, index, meter.as_deref_mut())?
                     } else {
                         let before = terms.len();
                         let out = terms.ite_direct(cond, value, base_val);
@@ -437,7 +446,7 @@ impl ForwardContext {
                         tv
                     } else if terms.over_limit() {
                         self.stats.forward_fallbacks = self.stats.forward_fallbacks.saturating_add(1);
-                        terms.select_unexpanded(arr, index)
+                        read_leaf(terms, arr, index, meter.as_deref_mut())?
                     } else {
                         let before = terms.len();
                         let out = terms.ite_direct(cond, tv, ev);
@@ -491,6 +500,8 @@ impl ForwardContext {
                     read
                 } else if args == children {
                     t
+                } else if terms.kind(t) == Kind::Select {
+                    read_leaf(terms, args[0], args[1], Some(meter))?
                 } else {
                     terms.rebuild(t, &args)
                 };
@@ -908,6 +919,82 @@ pub fn visible_ram_diff_or_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overlay_chain(t: &mut Terms, depth: usize) -> Term {
+        let mut array = t.declare_array("base", 16, 8);
+        let free = t.add_rom(crate::RomTable::new(0, vec![0x0f, 0x33]));
+        for i in 0..depth {
+            let values = t.add_rom(crate::RomTable::new(i as u64, vec![0x80]));
+            array = t.rom_array(values, 16, Some((free, array)));
+        }
+        array
+    }
+
+    #[test]
+    fn overlay_descent_and_lowering_stop_inside_the_metered_walk() {
+        let mut t = Terms::new();
+        let array = overlay_chain(&mut t, 256);
+        let i = t.declare_bv("i", 16);
+        let start = t.len();
+        let stop = AtomicBool::new(false);
+        let mut meter = SolveMeter {
+            visits_left: 8,
+            aliases_left: SOLVE_ALIASES,
+            term_ceiling: start + 8,
+            stop: Some(&stop),
+            work: SolveForwardStats::default(),
+        };
+        let mut context = ForwardContext::new(ForwardConfig::default());
+        assert_eq!(context.select_metered(&mut t, array, i, None, Some(&mut meter)), None);
+        assert_eq!(meter.visits_left, 0);
+        assert_eq!(t.len(), start, "visit limit must stop descent before the base read");
+
+        // Cancel deterministically during the return walk, after the base read.
+        meter.visits_left = SOLVE_VISITS;
+        let result = t.select_unexpanded_with(array, i, |t| {
+            if t.len() > start {
+                stop.store(true, Ordering::Relaxed);
+            }
+            meter.charge(t, 1)
+        });
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(result, None);
+        assert_eq!(t.len(), start + 1);
+    }
+
+    #[test]
+    fn rewritten_rom_index_stops_lowering_at_the_solve_term_ceiling() {
+        let mut t = Terms::new();
+        let array = overlay_chain(&mut t, 256);
+        let indices = t.declare_array("indices", 16, 16);
+        let i = t.declare_bv("i", 16);
+        let j = t.declare_bv("j", 16);
+        let updated = t.store(indices, i, j);
+        let raw_index = t.select_unexpanded(updated, i);
+        t.set_limit(Some(0));
+        let raw_read = t.select_unexpanded(array, raw_index);
+        t.set_limit(None);
+        assert_eq!(t.kind(raw_read), Kind::Select);
+
+        let start = t.len();
+        let mut meter = SolveMeter {
+            visits_left: SOLVE_VISITS,
+            aliases_left: SOLVE_ALIASES,
+            term_ceiling: start + 8,
+            stop: None,
+            work: SolveForwardStats::default(),
+        };
+        let aborted = t.try_rewrite(|t| {
+            let mut context = ForwardContext::new(ForwardConfig::default());
+            let result = context.rewrite_roots(t, &[raw_read], &mut meter).map(|_| ());
+            assert_eq!(meter.work.rewritten, 1, "the index was forwarded");
+            // At most the in-flight layer (two reads, AND and OR) can overshoot.
+            assert!((start + 9..=start + 12).contains(&t.len()));
+            result
+        });
+        assert_eq!(aborted, None);
+        assert_eq!(t.len(), start);
+    }
 
     #[test]
     fn solve_forwarding_rolls_back_before_recycling_alias_and_read_handles() {
