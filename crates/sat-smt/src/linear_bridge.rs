@@ -50,17 +50,17 @@ impl Meter<'_> {
     }
 }
 
-/// Only the first, import-free factorizations are extended. The ordered
-/// closure records independently verified base consequences, not a model,
-/// projection, or anything derived with a probe on the stack.
+/// Prepared, import-free family base with explicit readiness fields.
+/// Only verified base consequences enter `closure`; probe rows and recoveries
+/// stay strictly on the stack of the active check.
 pub(crate) struct Basis {
     pub options: BridgeOptions,
     modular: ModBlock,
     gf2: gf2_linear::Basis,
     closure: Vec<Exchange>,
     components: Components,
-    roots: usize,
-    open: bool,
+    base_roots: usize,
+    base_open: bool,
 }
 
 pub(crate) enum Scope<'a> {
@@ -756,22 +756,18 @@ fn recovery(
     Ok(BridgeRecovery { arena_id: terms.arena_id(), roots: roots.to_vec(), words, bits })
 }
 
-fn run(
+fn run_probe(
     terms: &Terms,
     roots: &[Term],
-    scope: Scope<'_>,
+    base: &Basis,
     work: &mut Work,
-    trace: Option<&mut Trace>,
 ) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
-    let Scope::Probe(Some(base)) = scope else {
-        return rounds(terms, roots, scope, None, work, trace, true);
-    };
-    let mut visits = work.options.modular.max_visits.saturating_sub(base.roots);
-    let (rows, open) = linear_rows(terms, &roots[base.roots..], |n| {
+    let mut visits = work.options.modular.max_visits.saturating_sub(base.base_roots);
+    let (rows, open) = linear_rows(terms, &roots[base.base_roots..], |n| {
         visits = visits.checked_sub(n).ok_or(BridgeLimit::Modular(ModLimit::Visits))?;
         work.charge(n)
     })?;
-    if rows.is_empty() && (base.open || open) {
+    if rows.is_empty() && (base.base_open || open) {
         // Demanded leaves were queried separately. No additional linear
         // premise, and no closed model possible: nothing to exchange.
         return Ok((BridgeOutcome::Simplified, None));
@@ -789,16 +785,14 @@ fn run(
         return probe(work, gf_base, query);
     }
 
-    // Give the original rows first claim on both matrices. No cached fact
-    // competes with a direct refutation or an already valid model.
+    // Step 1: Give original rows first claim on both matrices (no optional imports).
     let mut result = probe(work, gf_base, false)?;
+    // Step 2: Import touched base facts only when the probe connects to a base component.
     if query && matches!(result.0, BridgeOutcome::Simplified) {
         work.import_base(&base.closure, true)?;
         result = probe(work, gf_base, true)?;
     }
-    // Only a covered scope with a failed model reaches this point. Let the
-    // changed components finish publishing before spending any fact slots
-    // on unrelated components. A final recovery never queries consequences.
+    // Step 3: Only a covered scope with a failed model reaches inactive-recovery.
     if !matches!(result, (BridgeOutcome::Simplified, Some(_))) {
         return Ok(result);
     }
@@ -826,6 +820,19 @@ fn run(
         recovered.0 = BridgeOutcome::ClosedSat(model);
     }
     Ok(recovered)
+}
+
+fn run(
+    terms: &Terms,
+    roots: &[Term],
+    scope: Scope<'_>,
+    work: &mut Work,
+    trace: Option<&mut Trace>,
+) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
+    match scope {
+        Scope::Probe(Some(base)) => run_probe(terms, roots, base, work),
+        _ => rounds(terms, roots, scope, None, work, trace, true),
+    }
 }
 
 fn rounds(
@@ -931,8 +938,8 @@ fn rounds(
                     gf2: gf2_linear::Basis::new(gf2, proofs),
                     closure: Vec::new(),
                     components,
-                    roots: roots.len(),
-                    open,
+                    base_roots: roots.len(),
+                    base_open: open,
                 }));
             }
             if done {

@@ -278,3 +278,70 @@ fn typed_extraction_groups_widths_shifts_and_respects_scope() {
     assert!(solve_assertions(&t, &[root, x2], options).unwrap().verified_contradiction());
     assert_eq!(solve_assertions(&t, &[root, a], options).unwrap(), block);
 }
+
+#[test]
+fn distributed_low_slice_recognizes_canonicalized_multiplier_one() {
+    let mut t = Terms::new();
+    let u = t.declare_bv("u", 8);
+    let v = t.declare_bv("v", 8);
+    let c129 = t.bv_u64(129, 8);
+    let x = t.bvmul(u, c129);
+    let xor = t.bvxor(x, v);
+    let lo_x = t.extract(x, 6, 0);
+    let lo_v = t.extract(v, 6, 0);
+    let lo_and = t.bvand(lo_x, lo_v);
+    let z1 = t.bv_zero(1);
+    let carry = t.concat(lo_and, z1);
+    let mba = t.bvadd(xor, carry);
+    let sum = t.bvadd(x, v);
+    let six = t.bv_u64(6, 8);
+    let seven = t.bv_u64(7, 8);
+    let a = t.eq(mba, six);
+    let b = t.eq(sum, seven);
+    let block = solve_assertions(&t, &[a, b], ModOptions::default()).expect("direct modular extraction");
+    assert!(block.verified_contradiction(), "x+v==6 and x+v==7 must refute directly");
+
+    // Power-of-two truncated multiplier: `low7(130 * u) == concat(low6(u), 0)`.
+    let mut t2 = Terms::new();
+    let u = t2.declare_bv("u", 8);
+    let v = t2.declare_bv("v", 8);
+    let c130 = t2.bv_u64(130, 8);
+    let x = t2.bvmul(u, c130);
+    let xor = t2.bvxor(x, v);
+    let lo_x = t2.extract(x, 6, 0);
+    let lo_v = t2.extract(v, 6, 0);
+    let lo_and = t2.bvand(lo_x, lo_v);
+    let z1 = t2.bv_zero(1);
+    let carry = t2.concat(lo_and, z1);
+    let mba = t2.bvadd(xor, carry);
+    let sum = t2.bvadd(x, v);
+    let six = t2.bv_u64(6, 8);
+    let seven = t2.bv_u64(7, 8);
+    let a = t2.eq(mba, six);
+    let b = t2.eq(sum, seven);
+    let block = solve_assertions(&t2, &[a, b], ModOptions::default()).expect("direct modular extraction");
+    assert!(block.verified_contradiction(), "130*u carry must refute directly");
+
+    // Commutative operand ordering: declare `a` before `b`, intern `low7(b)` before `low7(a)`.
+    let mut t3 = Terms::new();
+    let p = t3.declare_bv("a", 8);
+    let q = t3.declare_bv("b", 8);
+    let c = t3.declare_bv("c", 8);
+    let _lo_q_first = t3.extract(q, 6, 0);
+    let _lo_p_second = t3.extract(p, 6, 0);
+    let x = t3.bvadd(p, q);
+    let xor = t3.bvxor(x, c);
+    let lo_x = t3.extract(x, 6, 0);
+    let lo_c = t3.extract(c, 6, 0);
+    let lo_and = t3.bvand(lo_x, lo_c);
+    let z1 = t3.bv_zero(1);
+    let carry = t3.concat(lo_and, z1);
+    let mba = t3.bvadd(xor, carry);
+    let sum = t3.bvadd(x, c);
+    let six = t3.bv_u64(6, 8);
+    let seven = t3.bv_u64(7, 8);
+    let a3 = t3.eq(mba, six);
+    let b3 = t3.eq(sum, seven);
+    let block = solve_assertions(&t3, &[a3, b3], ModOptions::default()).expect("direct modular extraction");
+    assert!(block.verified_contradiction(), "commuted truncated sum must refute directly");
+}

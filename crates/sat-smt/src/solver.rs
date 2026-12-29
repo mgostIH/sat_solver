@@ -453,6 +453,8 @@ struct Context {
     /// Immutable, unprojected base. Probe rows/facts live only on the stack
     /// of the current solve; no probe recovery ever enters this context.
     linear: Option<Box<Basis>>,
+    /// Options under which base demands completed, independent of basis install.
+    base_demands_options: Option<crate::linear_bridge::BridgeOptions>,
 }
 
 /// Cached active-formula cone counts for a [`Family`]'s immutable assertions.
@@ -1123,14 +1125,17 @@ impl Solver {
         }
         if context.linear.as_ref().is_some_and(|b| Some(b.options) != self.config.linear) {
             context.linear = None;
+            context.base_demands_options = None;
         }
-        // Check the prefix with its own demand allowance before installing a
-        // basis. Even an oversized first probe cannot hide a base refutation.
-        if context.linear.is_none()
-            && !base.roots.is_empty()
-            && let Err(stop) = self.gf2_obligations(&base.roots, &[], true)
-        {
-            return stop;
+        // Check the prefix with its own demand allowance independently of basis
+        // installation. Even an oversized first probe, option bump, or declined
+        // base rewrite cannot hide a base refutation on this or a later check.
+        if context.base_demands_options != self.config.linear && !base.roots.is_empty() {
+            match self.gf2_obligations(&base.roots, &[], true) {
+                Ok(check) if check.completed => context.base_demands_options = self.config.linear,
+                Ok(_) => {}
+                Err(stop) => return stop,
+            }
         }
         // Only the suffix may change. New premises can still force base goals.
         let mut probe_rows = Some(false);

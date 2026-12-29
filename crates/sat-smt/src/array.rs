@@ -148,10 +148,81 @@ const SOLVE_ALIASES: u64 = 4_096;
 pub(crate) const SOLVE_TERMS: usize = 4_096;
 const SOLVE_ITES: usize = 512;
 
+/// Irreversible forwarding effort spent during a check; never rolled back on
+/// speculative abort. Committed results live separately in [`ForwardOutcome`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForwardEffort {
+    pub visits: u64,
+    pub selects: u64,
+    pub alias: AliasStats,
+    pub alias_pred_reused: u64,
+    pub memo_hits: u64,
+    pub nodes: u64,
+    pub fallbacks: u64,
+    pub cap_exits: u64,
+}
+
+impl ForwardEffort {
+    pub(crate) fn from_stats(stats: SolveForwardStats) -> Self {
+        Self {
+            visits: stats.visits,
+            selects: stats.selects,
+            alias: stats.alias,
+            alias_pred_reused: stats.alias_pred_reused,
+            memo_hits: stats.memo_hits,
+            nodes: stats.nodes,
+            fallbacks: stats.fallbacks,
+            cap_exits: stats.cap_exits,
+        }
+    }
+
+    pub(crate) fn apply_to(self, stats: &mut SolveForwardStats) {
+        stats.visits = self.visits;
+        stats.selects = self.selects;
+        stats.alias = self.alias;
+        stats.alias_pred_reused = self.alias_pred_reused;
+        stats.memo_hits = self.memo_hits;
+        stats.nodes = self.nodes;
+        stats.fallbacks = self.fallbacks;
+        stats.cap_exits = self.cap_exits;
+    }
+
+    fn accumulate(&mut self, other: Self) {
+        self.visits = self.visits.saturating_add(other.visits);
+        self.selects = self.selects.saturating_add(other.selects);
+        self.alias.accumulate(&other.alias);
+        self.alias_pred_reused = self.alias_pred_reused.saturating_add(other.alias_pred_reused);
+        self.memo_hits = self.memo_hits.saturating_add(other.memo_hits);
+        self.nodes = self.nodes.saturating_add(other.nodes);
+        self.fallbacks = self.fallbacks.saturating_add(other.fallbacks);
+        self.cap_exits = self.cap_exits.saturating_add(other.cap_exits);
+    }
+}
+
+/// Staged outcomes committed only when the enclosing rewrite transaction succeeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForwardOutcome {
+    pub rewritten: u64,
+    pub new_terms: u64,
+}
+
+impl ForwardOutcome {
+    pub(crate) fn accumulate(&mut self, other: Self) {
+        self.rewritten = self.rewritten.saturating_add(other.rewritten);
+        self.new_terms = self.new_terms.saturating_add(other.new_terms);
+    }
+
+    pub(crate) fn commit_to(self, stats: &mut SolveForwardStats) {
+        stats.rewritten = stats.rewritten.saturating_add(self.rewritten);
+        stats.new_terms = stats.new_terms.saturating_add(self.new_terms);
+    }
+}
+
 struct SolveMeter {
     visits_left: u64,
     aliases_left: u64,
-    work: SolveForwardStats,
+    effort: ForwardEffort,
+    rewritten: u64,
 }
 
 impl SolveMeter {
@@ -160,7 +231,7 @@ impl SolveMeter {
             return None;
         }
         self.visits_left = self.visits_left.checked_sub(n as u64)?;
-        self.work.visits += n as u64;
+        self.effort.visits += n as u64;
         Some(())
     }
 }
@@ -475,10 +546,17 @@ impl ForwardContext {
         roots: &'a [Term],
         meter: &mut SolveMeter,
         disequal: Option<&dyn Fn(Term, Term) -> bool>,
+        barriers: Option<&FxMap<Term, ()>>,
     ) -> Option<Cow<'a, [Term]>> {
         meter.charge(terms, roots.len())?;
         let mut out = Cow::Borrowed(roots);
         let mut memo = FxMap::default();
+        if let Some(barriers) = barriers {
+            meter.charge(terms, barriers.len())?;
+            for &p in barriers.keys() {
+                memo.insert(p, p);
+            }
+        }
         let mut stack = Vec::new();
         let mut args = Vec::new();
         for (i, &root) in roots.iter().enumerate() {
@@ -498,16 +576,14 @@ impl ForwardContext {
                 args.clear();
                 args.extend(children.iter().map(|a| memo[a]));
                 let rewritten = if terms.kind(t) == Kind::Select && terms.kind(args[0]) == Kind::Store {
-                    meter.work.selects += 1;
+                    meter.effort.selects += 1;
                     let read = self.select_metered(terms, args[0], args[1], None, Some(meter), disequal)?;
-                    meter.work.rewritten += u64::from(read != t);
+                    meter.rewritten += u64::from(read != t);
                     read
                 } else if args == children {
                     t
-                } else if terms.kind(t) == Kind::Select {
-                    read_leaf(terms, args[0], args[1], Some(meter))?
                 } else {
-                    terms.rebuild(t, &args)
+                    terms.rebuild_metered(t, &args, |ts, n| meter.charge(ts, n).is_some())?
                 };
                 memo.insert(t, rewritten);
             }
@@ -528,52 +604,65 @@ pub(crate) fn forward_roots(
     stop: Option<&Arc<AtomicBool>>,
     stats: &mut SolveForwardStats,
 ) -> Option<Vec<Term>> {
-    forward_roots_with(terms, roots, stop, stats, None)
+    let mut effort = ForwardEffort::from_stats(*stats);
+    let outcome = forward_roots_with(terms, roots, stop, &mut effort, stats.new_terms as usize, None, None);
+    effort.apply_to(stats);
+    let (changed, committed) = outcome?;
+    committed.commit_to(stats);
+    Some(changed)
 }
 
 /// One fresh forwarding memo per oracle scope. The caller must retain all
-/// premises used by `disequal` alongside the returned roots.
+/// premises used by `disequal` alongside the returned roots. Any term in
+/// `barriers` is treated as an opaque identity so premises never rewrite their
+/// own descendants. Irreversible effort updates `effort` even when the
+/// transaction aborts; committed node growth and rewrite counts are returned
+/// only inside `Some`.
 pub(crate) fn forward_roots_with(
     terms: &mut Terms,
     roots: &[Term],
     stop: Option<&Arc<AtomicBool>>,
-    stats: &mut SolveForwardStats,
+    effort: &mut ForwardEffort,
+    committed_new_terms: usize,
     disequal: Option<&dyn Fn(Term, Term) -> bool>,
-) -> Option<Vec<Term>> {
+    barriers: Option<&FxMap<Term, ()>>,
+) -> Option<(Vec<Term>, ForwardOutcome)> {
     if roots.is_empty() || !terms.has_stores {
         return None;
     }
     let start = terms.len();
-    let ceiling = start.saturating_add(SOLVE_TERMS - stats.new_terms as usize);
+    let ceiling = start.saturating_add(SOLVE_TERMS.saturating_sub(committed_new_terms));
     let mut meter = SolveMeter {
-        visits_left: SOLVE_VISITS - stats.visits,
-        aliases_left: SOLVE_ALIASES - stats.alias.same - stats.alias.different - stats.alias.may_alias,
-        work: SolveForwardStats::default(),
+        visits_left: SOLVE_VISITS - effort.visits,
+        aliases_left: SOLVE_ALIASES - effort.alias.same - effort.alias.different - effort.alias.may_alias,
+        effort: ForwardEffort::default(),
+        rewritten: 0,
     };
     let config = ForwardConfig {
-        max_dag_nodes: SOLVE_ITES - stats.nodes as usize,
+        max_dag_nodes: SOLVE_ITES - effort.nodes as usize,
         allow_guarded_stores: false,
         ..ForwardConfig::default()
     };
     let result = terms.try_rewrite_bounded(ceiling, stop, |terms| {
         let mut context = ForwardContext::for_terms(terms, config);
-        let result = context.rewrite_roots(terms, roots, &mut meter, disequal);
+        let result = context.rewrite_roots(terms, roots, &mut meter, disequal, barriers);
         let work = context.into_stats();
-        meter.work.alias = work.alias;
-        meter.work.alias_pred_reused = work.alias_pred_reused;
-        meter.work.memo_hits = work.forward_memo_hits;
-        meter.work.nodes = work.forward_nodes;
-        meter.work.fallbacks = work.forward_fallbacks;
+        meter.effort.alias = work.alias;
+        meter.effort.alias_pred_reused = work.alias_pred_reused;
+        meter.effort.memo_hits = work.forward_memo_hits;
+        meter.effort.nodes = work.forward_nodes;
+        meter.effort.fallbacks = work.forward_fallbacks;
         result
     });
     if result.is_none() {
-        meter.work.cap_exits = 1;
-        meter.work.rewritten = 0;
+        meter.effort.cap_exits = 1;
     }
-    meter.work.new_terms = (terms.len() - start) as u64;
-    stats.accumulate(meter.work);
+    effort.accumulate(meter.effort);
     match result {
-        Some(Cow::Owned(changed)) => Some(changed),
+        Some(Cow::Owned(changed)) => {
+            let outcome = ForwardOutcome { rewritten: meter.rewritten, new_terms: (terms.len() - start) as u64 };
+            Some((changed, outcome))
+        }
         _ => None,
     }
 }
@@ -953,7 +1042,7 @@ mod tests {
         let i = t.declare_bv("i", 16);
         let start = t.len();
         let stop = Arc::new(AtomicBool::new(false));
-        let mut meter = SolveMeter { visits_left: 8, aliases_left: SOLVE_ALIASES, work: SolveForwardStats::default() };
+        let mut meter = SolveMeter { visits_left: 8, aliases_left: SOLVE_ALIASES, effort: ForwardEffort::default(), rewritten: 0 };
         let mut context = ForwardContext::new(ForwardConfig::default());
         assert_eq!(context.select_metered(&mut t, array, i, None, Some(&mut meter), None), None);
         assert_eq!(meter.visits_left, 0);
@@ -992,12 +1081,16 @@ mod tests {
         assert_eq!(t.kind(raw_read), Kind::Select);
 
         let start = t.len();
-        let mut meter =
-            SolveMeter { visits_left: SOLVE_VISITS, aliases_left: SOLVE_ALIASES, work: SolveForwardStats::default() };
+        let mut meter = SolveMeter {
+            visits_left: SOLVE_VISITS,
+            aliases_left: SOLVE_ALIASES,
+            effort: ForwardEffort::default(),
+            rewritten: 0,
+        };
         let aborted = t.try_rewrite_bounded(start + 8, None, |t| {
             let mut context = ForwardContext::new(ForwardConfig::default());
-            let result = context.rewrite_roots(t, &[raw_read], &mut meter, None).map(|_| ());
-            assert_eq!(meter.work.rewritten, 1, "the index was forwarded");
+            let result = context.rewrite_roots(t, &[raw_read], &mut meter, None, None).map(|_| ());
+            assert_eq!(meter.rewritten, 1, "the index was forwarded");
             // At most the in-flight layer (two reads, AND and OR) can overshoot.
             assert!((start + 9..=start + 12).contains(&t.len()));
             result

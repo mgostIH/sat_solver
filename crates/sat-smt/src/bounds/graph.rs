@@ -6,15 +6,33 @@ use super::affine::Form;
 use crate::linear_bridge::Meter;
 use crate::term::FxMap;
 use crate::{Kind, Term, Terms};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
+use std::collections::VecDeque;
 
 type Id = usize;
 const ZERO: Id = 0;
-const VERTICES: usize = 128;
-const EDGES: usize = 512;
-const DISEQUALITIES: usize = 64;
+const VERTICES: usize = 256;
+const EDGES: usize = 2048;
+const DISEQUALITIES: usize = 128;
 const ROUNDS: usize = 3;
 const PATH_PASSES: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailKind {
+    Meter,
+    Vertices,
+    Edges,
+    Disequalities,
+    Overflow,
+    Width,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GraphStatus {
+    Ok,
+    Refuted,
+    Failed(FailKind),
+}
 
 fn modulus(width: u32) -> Option<i128> {
     (1..=72).contains(&width).then_some(())?;
@@ -74,11 +92,45 @@ impl Comparison {
         (arithmetic(fact.left) && arithmetic(fact.right)).then_some(fact)
     }
 
+    pub(super) fn left(self) -> Term {
+        self.left
+    }
+
+    pub(super) fn right(self) -> Term {
+        self.right
+    }
+
     pub(super) fn is_guard(self, terms: &Terms) -> bool {
         matches!(self.relation, Relation::Lt | Relation::Le)
             || matches!(self.relation, Relation::Ne)
                 && (terms.has_stores
                     || [self.left, self.right].iter().any(|&x| terms.bv_value(x).is_some_and(|c| c.is_zero())))
+    }
+
+    pub(super) fn negated(self) -> Self {
+        match self.relation {
+            Relation::Lt => Self { left: self.right, right: self.left, relation: Relation::Le },
+            Relation::Le => Self { left: self.right, right: self.left, relation: Relation::Lt },
+            Relation::Eq => Self { left: self.left, right: self.right, relation: Relation::Ne },
+            Relation::Ne => Self { left: self.left, right: self.right, relation: Relation::Eq },
+        }
+    }
+
+    pub(super) fn parse_le_from_parts(terms: &Terms, left: Term, right: Term) -> Option<Self> {
+        if !terms.sort(left).is_bv() || !terms.sort(right).is_bv() || terms.width(left) != terms.width(right) {
+            return None;
+        }
+        modulus(terms.width(left))?;
+        let arithmetic = |mut x| {
+            if terms.kind(x) == Kind::Concat && terms.bv_value(terms.arg(x, 0)).is_some_and(|c| c.is_zero()) {
+                x = terms.arg(x, 1);
+            }
+            matches!(
+                terms.kind(x),
+                Kind::Var(_) | Kind::Const(_) | Kind::BvAdd | Kind::BvSub | Kind::Concat | Kind::Extract { .. }
+            )
+        };
+        (arithmetic(left) && arithmetic(right)).then_some(Self { left, right, relation: Relation::Le })
     }
 
     /// A single standalone guard with no domains or other premises is
@@ -108,7 +160,6 @@ impl Comparison {
 
 #[derive(Clone, Copy)]
 struct Edge {
-    x: Id,
     y: Id,
     upper: i128,
 }
@@ -125,11 +176,11 @@ struct Modular {
 /// The exact integer equation `z = x + y + offset`. For a subtraction
 /// `d = a - b + borrow*M`, store `a = d + b - borrow*M` here.
 #[derive(Clone, Copy)]
-struct Sum {
-    z: Id,
-    x: Id,
-    y: Id,
-    offset: i128,
+pub(super) struct Sum {
+    pub(super) z: Id,
+    pub(super) x: Id,
+    pub(super) y: Id,
+    pub(super) offset: i128,
 }
 
 #[derive(Clone, Copy)]
@@ -152,15 +203,25 @@ pub(super) struct Graph<'m> {
     ids: FxMap<Term, Id>,
     pub(super) definitions: Vec<Definition>,
     edges: Vec<Edge>,
+    adj: Vec<Vec<usize>>,
+    rev_adj: Vec<Vec<(Id, usize)>>,
     slots: FxMap<(Id, Id), usize>,
-    // Only demanded sources acquire rows. During a propagation round, a
-    // cached row can be weaker than the latest edges, never stronger.
+    // Cached distances through ZERO are computed once per round (`from_zero`
+    // holds ZERO -> v = -lo(v), `to_zero` holds v -> ZERO = hi(v)). Per-vertex
+    // `rows` search only non-ZERO edges, staying within each local component.
+    from_zero: OnceCell<Vec<i128>>,
+    to_zero: OnceCell<Vec<i128>>,
     rows: Vec<OnceCell<Vec<i128>>>,
     operations: Vec<Modular>,
     resolved: Vec<Sum>,
+    extra_le: Vec<(Id, Id, Id)>,
+    eq_links: Vec<(Id, Id)>,
     prefixes: Vec<Prefix>,
     different: Vec<(Id, Id)>,
     changed: bool,
+    dirty: bool,
+    refuted_flag: Cell<bool>,
+    last_fail: Cell<Option<FailKind>>,
 }
 
 impl<'m> Graph<'m> {
@@ -170,64 +231,132 @@ impl<'m> Graph<'m> {
             ids: FxMap::default(),
             definitions: vec![Definition::Constant(0)],
             edges: Vec::new(),
+            adj: vec![Vec::new()],
+            rev_adj: vec![Vec::new()],
             slots: FxMap::default(),
+            from_zero: OnceCell::new(),
+            to_zero: OnceCell::new(),
             rows: vec![OnceCell::new()],
             operations: Vec::new(),
             resolved: Vec::new(),
+            extra_le: Vec::new(),
+            eq_links: Vec::new(),
             prefixes: Vec::new(),
             different: Vec::new(),
             changed: false,
+            dirty: false,
+            refuted_flag: Cell::new(false),
+            last_fail: Cell::new(None),
+        }
+    }
+
+    pub(super) fn last_fail(&self) -> FailKind {
+        self.last_fail.get().unwrap_or(FailKind::Meter)
+    }
+
+    pub(super) fn is_refuted(&self) -> bool {
+        self.refuted_flag.get()
+    }
+
+    fn fail<T>(&self, kind: FailKind) -> Option<T> {
+        if self.last_fail.get().is_none() {
+            self.last_fail.set(Some(kind));
+        }
+        None
+    }
+
+    fn invalidate_caches(&mut self) {
+        if self.dirty {
+            self.from_zero.take();
+            self.to_zero.take();
+            for row in &mut self.rows {
+                row.take();
+            }
+            self.dirty = false;
+        }
+    }
+
+    fn charge(&self, n: usize) -> Option<()> {
+        if self.meter.charge(n) {
+            Some(())
+        } else {
+            self.fail(FailKind::Meter)
         }
     }
 
     /// `x - y <= upper`. A duplicate edge only tightens.
     fn edge(&mut self, x: Id, y: Id, upper: i128) -> Option<()> {
-        self.meter.charge(1).then_some(())?;
+        self.charge(1)?;
+        if x == y {
+            if upper < 0 {
+                self.refuted_flag.set(true);
+            }
+            return Some(());
+        }
         if let Some(&slot) = self.slots.get(&(x, y)) {
             if upper < self.edges[slot].upper {
                 self.edges[slot].upper = upper;
                 self.changed = true;
+                self.dirty = true;
             }
         } else {
-            (self.edges.len() < EDGES).then_some(())?;
-            self.slots.insert((x, y), self.edges.len());
-            self.edges.push(Edge { x, y, upper });
+            if self.edges.len() >= EDGES {
+                return self.fail(FailKind::Edges);
+            }
+            let slot = self.edges.len();
+            self.slots.insert((x, y), slot);
+            self.edges.push(Edge { y, upper });
+            self.adj[x].push(slot);
+            self.rev_adj[y].push((x, slot));
             self.changed = true;
+            self.dirty = true;
         }
         Some(())
     }
 
     fn range(&mut self, x: Id, y: Id, lo: i128, hi: i128) -> Option<()> {
         self.edge(x, y, hi)?;
-        self.edge(y, x, lo.checked_neg()?)
+        let neg = lo.checked_neg().or_else(|| self.fail(FailKind::Overflow))?;
+        self.edge(y, x, neg)
     }
 
     /// Registration reserves the vertex before descending, bounding even a
     /// path through a deeply shared sum by the vertex cap.
     fn register(&mut self, terms: &Terms, term: Term) -> Option<Id> {
-        self.meter.charge(1).then_some(())?;
+        self.charge(1)?;
         if let Some(&id) = self.ids.get(&term) {
             return Some(id);
         }
-        let m = modulus(terms.width(term))?;
+        let m = modulus(terms.width(term)).or_else(|| self.fail(FailKind::Width))?;
         let z = self.definitions.len();
-        (z < VERTICES).then_some(())?;
+        if z >= VERTICES {
+            return self.fail(FailKind::Vertices);
+        }
         self.ids.insert(term, z);
         self.definitions.push(Definition::Atom);
+        self.adj.push(Vec::new());
+        self.rev_adj.push(Vec::new());
         self.rows.push(OnceCell::new());
+        self.from_zero.take();
+        self.to_zero.take();
+        for row in &mut self.rows {
+            row.take();
+        }
+        self.dirty = false;
         if let Some(c) = terms.bv_value(term) {
             let value = c
                 .limbs()
                 .iter()
                 .rev()
-                .try_fold(0i128, |v, &limb| v.checked_mul(1i128 << 64)?.checked_add(i128::from(limb)))?;
+                .try_fold(0i128, |v, &limb| v.checked_mul(1i128 << 64)?.checked_add(i128::from(limb)))
+                .or_else(|| self.fail(FailKind::Overflow))?;
             self.definitions[z] = Definition::Constant(value);
             self.range(z, ZERO, value, value)?;
             return Some(z);
         }
         let (lo, hi) = match terms.domain(term) {
             Some(domain) => (i128::from(domain.lo), i128::from(domain.hi)),
-            None => (0, m.checked_sub(1)?),
+            None => (0, m.checked_sub(1).or_else(|| self.fail(FailKind::Overflow))?),
         };
         self.range(z, ZERO, lo, hi)?;
         match terms.kind(term) {
@@ -260,6 +389,108 @@ impl<'m> Graph<'m> {
         Some(z)
     }
 
+    pub(super) fn clone_fresh(&self) -> Self {
+        Self {
+            meter: self.meter,
+            ids: self.ids.clone(),
+            definitions: self.definitions.clone(),
+            edges: self.edges.clone(),
+            adj: self.adj.clone(),
+            rev_adj: self.rev_adj.clone(),
+            slots: self.slots.clone(),
+            from_zero: OnceCell::new(),
+            to_zero: OnceCell::new(),
+            rows: vec![OnceCell::new(); self.rows.len()],
+            operations: self.operations.clone(),
+            resolved: self.resolved.clone(),
+            extra_le: self.extra_le.clone(),
+            eq_links: self.eq_links.clone(),
+            prefixes: self.prefixes.clone(),
+            different: self.different.clone(),
+            changed: true,
+            dirty: true,
+            refuted_flag: Cell::new(self.refuted_flag.get()),
+            last_fail: Cell::new(None),
+        }
+    }
+
+    pub(super) fn resolved_sums(&self) -> &[Sum] {
+        &self.resolved
+    }
+
+    pub(super) fn extra_le(&self) -> &[(Id, Id, Id)] {
+        &self.extra_le
+    }
+
+    /// Find an equality-equivalent vertex with a resolved `Constant` or
+    /// `Arithmetic` definition (excluding vertices already in `seen`).
+    pub(super) fn eq_arithmetic_rep(&self, id: Id, seen: &[u64; 4]) -> Option<Id> {
+        if self.eq_links.is_empty() || id >= VERTICES {
+            return None;
+        }
+        let mut visited = *seen;
+        visited[id / 64] |= 1u64 << (id % 64);
+        let mut stack = [0usize; 8];
+        let mut sp = 1usize;
+        stack[0] = id;
+        while sp > 0 {
+            sp -= 1;
+            let cur = stack[sp];
+            for &(a, b) in &self.eq_links {
+                self.charge(1)?;
+                let next = if a == cur {
+                    b
+                } else if b == cur {
+                    a
+                } else {
+                    continue;
+                };
+                if next >= VERTICES || (visited[next / 64] & (1u64 << (next % 64))) != 0 {
+                    continue;
+                }
+                if matches!(self.definitions[next], Definition::Constant(_) | Definition::Arithmetic { .. }) {
+                    return Some(next);
+                }
+                visited[next / 64] |= 1u64 << (next % 64);
+                if sp < stack.len() {
+                    stack[sp] = next;
+                    sp += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Assert the exact integer inequality `a + len <= b` (used only in
+    /// ephemeral disjoint-interval guard arms where `len >= 1`).
+    pub(super) fn assume_add_le(&mut self, terms: &Terms, a: Term, len: Term, b: Term) -> Option<()> {
+        self.invalidate_caches();
+        let a_id = self.register(terms, a)?;
+        let len_id = self.register(terms, len)?;
+        let b_id = self.register(terms, b)?;
+        let lo_len = self.lo(len_id)?;
+        if lo_len < 1 {
+            return None;
+        }
+        self.extra_le.push((a_id, len_id, b_id));
+        let neg = lo_len.checked_neg().or_else(|| self.fail(FailKind::Overflow))?;
+        self.edge(a_id, b_id, neg)?;
+        Some(())
+    }
+
+    pub(super) fn is_positive(&mut self, terms: &Terms, term: Term) -> bool {
+        self.invalidate_caches();
+        self.register(terms, term).and_then(|id| self.lo(id)).is_some_and(|lo| lo >= 1)
+    }
+
+    pub(super) fn contains(&self, term: Term) -> bool {
+        self.ids.contains_key(&term)
+    }
+
+    pub(super) fn supports_address(&self, terms: &Terms, term: Term) -> bool {
+        modulus(terms.width(term)).is_some()
+    }
+
     pub(super) fn demand_address(&mut self, terms: &Terms, term: Term) -> Option<()> {
         if modulus(terms.width(term)).is_some() {
             self.register(terms, term)?;
@@ -276,52 +507,150 @@ impl<'m> Graph<'m> {
         match fact.relation {
             Relation::Lt => self.edge(x, y, -1),
             Relation::Le => self.edge(x, y, 0),
-            Relation::Eq => self.range(x, y, 0, 0),
+            Relation::Eq => {
+                self.range(x, y, 0, 0)?;
+                if x != y && self.eq_links.len() < EDGES {
+                    self.eq_links.push((x, y));
+                }
+                Some(())
+            }
             Relation::Ne => {
-                (self.different.len() < DISEQUALITIES).then_some(())?;
+                if self.different.len() >= DISEQUALITIES {
+                    return self.fail(FailKind::Disequalities);
+                }
                 self.different.push((x, y));
                 Some(())
             }
         }
     }
 
-    /// Every finite distance is already a proof (a sum of retained edges).
-    /// Stopping Bellman-Ford early loses precision, never soundness.
-    pub(super) fn bound(&self, x: Id, y: Id) -> Option<i128> {
-        self.meter.charge(1).then_some(())?;
-        let row = &self.rows[x];
-        if row.get().is_none() {
-            self.meter.charge(self.rows.len()).then_some(())?;
-            let mut d = vec![i128::MAX; self.rows.len()];
-            d[x] = 0;
-            for pass in 0..PATH_PASSES.min(d.len()) {
-                self.meter.charge(self.edges.len()).then_some(())?;
-                let mut changed = false;
-                for &Edge { x: from, y: to, upper } in &self.edges {
-                    if d[from] == i128::MAX {
+    fn spfa(&self, start: Id, reverse: bool, skip_zero: bool) -> Option<Vec<i128>> {
+        let n = self.rows.len();
+        self.charge(n)?;
+        let mut d = vec![i128::MAX; n];
+        let mut in_queue = vec![false; n];
+        let mut pops = vec![0usize; n];
+        let mut queue = VecDeque::new();
+        d[start] = 0;
+        in_queue[start] = true;
+        queue.push_back(start);
+        let max_relax = PATH_PASSES.saturating_mul(self.edges.len()).max(1);
+        let mut relaxed = 0usize;
+        while let Some(u) = queue.pop_front() {
+            in_queue[u] = false;
+            if pops[u] >= PATH_PASSES {
+                continue;
+            }
+            pops[u] += 1;
+            let du = d[u];
+            if reverse {
+                for &(from, slot) in &self.rev_adj[u] {
+                    if skip_zero && from == ZERO {
                         continue;
                     }
-                    let next = d[from].checked_add(upper)?;
-                    if next < d[to] {
-                        d[to] = next;
-                        changed = true;
+                    if relaxed >= max_relax {
+                        break;
+                    }
+                    self.charge(1)?;
+                    relaxed += 1;
+                    let next = du.checked_add(self.edges[slot].upper).or_else(|| self.fail(FailKind::Overflow))?;
+                    if next < d[from] {
+                        if from == start && next < 0 {
+                            self.refuted_flag.set(true);
+                            return None;
+                        }
+                        d[from] = next;
+                        if !in_queue[from] {
+                            in_queue[from] = true;
+                            queue.push_back(from);
+                        }
                     }
                 }
-                // Even on a negative cycle, finish the two scans needed
-                // to reach every vertex via x -> zero -> y. An unreachable
-                // entry would decline the entire enclosing disjunction.
-                if !changed || (pass > 0 && d[x] < 0) {
-                    break;
+            } else {
+                for &slot in &self.adj[u] {
+                    let edge = self.edges[slot];
+                    if skip_zero && edge.y == ZERO {
+                        continue;
+                    }
+                    if relaxed >= max_relax {
+                        break;
+                    }
+                    self.charge(1)?;
+                    relaxed += 1;
+                    let next = du.checked_add(edge.upper).or_else(|| self.fail(FailKind::Overflow))?;
+                    if next < d[edge.y] {
+                        if edge.y == start && next < 0 {
+                            self.refuted_flag.set(true);
+                            return None;
+                        }
+                        d[edge.y] = next;
+                        if !in_queue[edge.y] {
+                            in_queue[edge.y] = true;
+                            queue.push_back(edge.y);
+                        }
+                    }
                 }
             }
-            row.set(d).ok()?;
+            if relaxed >= max_relax {
+                break;
+            }
         }
-        let value = row.get()?[y];
-        (value != i128::MAX).then_some(value)
+        Some(d)
+    }
+
+    fn zero_forward(&self) -> Option<&[i128]> {
+        if self.from_zero.get().is_none() {
+            self.from_zero.set(self.spfa(ZERO, false, false)?).ok()?;
+        }
+        self.from_zero.get().map(Vec::as_slice)
+    }
+
+    fn zero_backward(&self) -> Option<&[i128]> {
+        if self.to_zero.get().is_none() {
+            self.to_zero.set(self.spfa(ZERO, true, false)?).ok()?;
+        }
+        self.to_zero.get().map(Vec::as_slice)
+    }
+
+    /// Every finite distance is already a proof (a sum of retained edges).
+    /// Decompose every path into paths avoiding `ZERO` (local component SPFA)
+    /// and paths through `ZERO` (`to_zero[x] + from_zero[y]`). Stopping early
+    /// loses precision, never soundness.
+    pub(super) fn bound(&self, x: Id, y: Id) -> Option<i128> {
+        self.charge(1)?;
+        if x == y {
+            return Some(0);
+        }
+        if x == ZERO {
+            let v = self.zero_forward()?[y];
+            return (v != i128::MAX).then_some(v);
+        }
+        if y == ZERO {
+            let v = self.zero_backward()?[x];
+            return (v != i128::MAX).then_some(v);
+        }
+        let via_zero = match (self.zero_backward()?[x], self.zero_forward()?[y]) {
+            (a, b) if a != i128::MAX && b != i128::MAX => a.checked_add(b),
+            _ => None,
+        };
+        let local = if self.adj[x].iter().any(|&slot| self.edges[slot].y != ZERO) {
+            let row = &self.rows[x];
+            if row.get().is_none() {
+                row.set(self.spfa(x, false, true)?).ok()?;
+            }
+            let v = row.get()?[y];
+            (v != i128::MAX).then_some(v)
+        } else {
+            None
+        };
+        match (local, via_zero) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn lo(&self, x: Id) -> Option<i128> {
-        self.bound(ZERO, x)?.checked_neg()
+        self.bound(ZERO, x)?.checked_neg().or_else(|| self.fail(FailKind::Overflow))
     }
 
     fn hi(&self, x: Id) -> Option<i128> {
@@ -332,10 +661,13 @@ impl<'m> Graph<'m> {
     /// sums, e.g. `src + j` under `j < n` and a no-wrap `src + n`.
     fn covered_sum(&self, x: Id, y: Id, m: i128) -> Option<bool> {
         for &Sum { z, x: a, y: b, offset } in &self.resolved {
-            let upper = self.hi(z)?.checked_sub(offset)?;
+            let upper = self.hi(z)?.checked_sub(offset).or_else(|| self.fail(FailKind::Overflow))?;
             for (p, q) in [(a, b), (b, a)] {
-                let delta = self.bound(x, p)?.checked_add(self.bound(y, q)?)?;
-                if upper.checked_add(delta)? < m {
+                let delta = self
+                    .bound(x, p)?
+                    .checked_add(self.bound(y, q)?)
+                    .or_else(|| self.fail(FailKind::Overflow))?;
+                if upper.checked_add(delta).or_else(|| self.fail(FailKind::Overflow))? < m {
                     return Some(true);
                 }
             }
@@ -349,24 +681,37 @@ impl<'m> Graph<'m> {
             return Some(());
         }
         let offset = if subtract {
-            if self.bound(y, x)? <= 0 {
+            if self.bound(y, x)? <= 0
+                || self.hi(y)?.checked_add(self.hi(z)?).or_else(|| self.fail(FailKind::Overflow))? < m
+                || self.covered_sum(y, z, m)?
+            {
                 0
             } else if self.bound(x, y)? < 0 {
                 m
             } else {
                 return Some(());
             }
-        } else if self.hi(x)?.checked_add(self.hi(y)?)? < m || self.bound(x, z)? <= 0 || self.bound(y, z)? <= 0 {
+        } else if self.hi(x)?.checked_add(self.hi(y)?).or_else(|| self.fail(FailKind::Overflow))? < m
+            || self.bound(x, z)? <= 0
+            || self.bound(y, z)? <= 0
+        {
             0
-        } else if self.lo(x)?.checked_add(self.lo(y)?)? >= m || self.bound(z, x)? < 0 || self.bound(z, y)? < 0 {
-            m.checked_neg()?
+        } else if self.lo(x)?.checked_add(self.lo(y)?).or_else(|| self.fail(FailKind::Overflow))? >= m
+            || self.bound(z, x)? < 0
+            || self.bound(z, y)? < 0
+        {
+            m.checked_neg().or_else(|| self.fail(FailKind::Overflow))?
         } else if self.covered_sum(x, y, m)? {
             0
         } else {
             return Some(());
         };
         self.definitions[z] = Definition::Arithmetic { x, y, subtract, offset };
-        let sum = if subtract { Sum { z: x, x: z, y, offset: offset.checked_neg()? } } else { Sum { z, x, y, offset } };
+        let sum = if subtract {
+            Sum { z: x, x: z, y, offset: offset.checked_neg().or_else(|| self.fail(FailKind::Overflow))? }
+        } else {
+            Sum { z, x, y, offset }
+        };
         self.resolved.push(sum);
         self.changed = true;
         Some(())
@@ -376,14 +721,24 @@ impl<'m> Graph<'m> {
     /// edges. This includes `i - n <= -64` from a no-borrow `n - i >= 64`.
     fn project(&mut self, sum: Sum) -> Option<()> {
         let Sum { z, x, y, offset } = sum;
-        let lo = self.lo(x)?.checked_add(self.lo(y)?)?.checked_add(offset)?;
-        let hi = self.hi(x)?.checked_add(self.hi(y)?)?.checked_add(offset)?;
+        let lo = self
+            .lo(x)?
+            .checked_add(self.lo(y)?)
+            .and_then(|v| v.checked_add(offset))
+            .or_else(|| self.fail(FailKind::Overflow))?;
+        let hi = self
+            .hi(x)?
+            .checked_add(self.hi(y)?)
+            .and_then(|v| v.checked_add(offset))
+            .or_else(|| self.fail(FailKind::Overflow))?;
         self.range(z, ZERO, lo, hi)?;
         for (a, b) in [(x, y), (y, x)] {
-            let min = self.lo(b)?.checked_add(offset)?;
-            let max = self.hi(b)?.checked_add(offset)?;
+            let min = self.lo(b)?.checked_add(offset).or_else(|| self.fail(FailKind::Overflow))?;
+            let max = self.hi(b)?.checked_add(offset).or_else(|| self.fail(FailKind::Overflow))?;
             self.range(z, a, min, max)?;
-            self.range(a, ZERO, self.lo(z)?.checked_sub(max)?, self.hi(z)?.checked_sub(min)?)?;
+            let a_lo = self.lo(z)?.checked_sub(max).or_else(|| self.fail(FailKind::Overflow))?;
+            let a_hi = self.hi(z)?.checked_sub(min).or_else(|| self.fail(FailKind::Overflow))?;
+            self.range(a, ZERO, a_lo, a_hi)?;
         }
         Some(())
     }
@@ -394,7 +749,7 @@ impl<'m> Graph<'m> {
             let scale = a.scale;
             self.range(a.high, ZERO, self.lo(a.word)? / scale, self.hi(a.word)? / scale)?;
             for j in 0..self.prefixes.len() {
-                self.meter.charge(1).then_some(())?;
+                self.charge(1)?;
                 let b = self.prefixes[j];
                 if i == j || scale != b.scale {
                     continue;
@@ -402,26 +757,58 @@ impl<'m> Graph<'m> {
                 // A = scale*Ah + Al. Floor division matters for negative
                 // differences: A < concat(Bh,0) implies Ah < Bh.
                 let (low_min, low_max) = match (a.low, b.low) {
-                    (Some(x), Some(y)) => (self.bound(y, x)?.checked_neg()?, self.bound(x, y)?),
+                    (Some(x), Some(y)) => {
+                        let lo = self.bound(y, x)?.checked_neg().or_else(|| self.fail(FailKind::Overflow))?;
+                        (lo, self.bound(x, y)?)
+                    }
                     (x, y) => {
-                        let mask = scale.checked_sub(1)?;
-                        let lo =
-                            x.map_or(Some(0), |x| self.lo(x))?.checked_sub(y.map_or(Some(mask), |y| self.hi(y))?)?;
-                        let hi =
-                            x.map_or(Some(mask), |x| self.hi(x))?.checked_sub(y.map_or(Some(0), |y| self.lo(y))?)?;
+                        let mask = scale.checked_sub(1).or_else(|| self.fail(FailKind::Overflow))?;
+                        let lo = x
+                            .map_or(Some(0), |x| self.lo(x))?
+                            .checked_sub(y.map_or(Some(mask), |y| self.hi(y))?)
+                            .or_else(|| self.fail(FailKind::Overflow))?;
+                        let hi = x
+                            .map_or(Some(mask), |x| self.hi(x))?
+                            .checked_sub(y.map_or(Some(0), |y| self.lo(y))?)
+                            .or_else(|| self.fail(FailKind::Overflow))?;
                         (lo, hi)
                     }
                 };
-                let high = self.bound(a.word, b.word)?.checked_sub(low_min)?.div_euclid(scale);
+                let high = self
+                    .bound(a.word, b.word)?
+                    .checked_sub(low_min)
+                    .or_else(|| self.fail(FailKind::Overflow))?
+                    .div_euclid(scale);
                 self.edge(a.high, b.high, high)?;
-                let full = self.bound(a.high, b.high)?.checked_mul(scale)?.checked_add(low_max)?;
+                let full = self
+                    .bound(a.high, b.high)?
+                    .checked_mul(scale)
+                    .and_then(|v| v.checked_add(low_max))
+                    .or_else(|| self.fail(FailKind::Overflow))?;
                 self.edge(a.word, b.word, full)?;
             }
         }
         Some(())
     }
 
-    pub(super) fn propagate(&mut self) -> Option<()> {
+    pub(super) fn propagate(&mut self) -> GraphStatus {
+        self.last_fail.set(None);
+        if self.refuted_flag.get() {
+            return GraphStatus::Refuted;
+        }
+        self.invalidate_caches();
+        let outcome = self.propagate_inner();
+        if self.refuted_flag.get() {
+            return GraphStatus::Refuted;
+        }
+        if outcome.is_none() {
+            return GraphStatus::Failed(self.last_fail());
+        }
+        self.invalidate_caches();
+        GraphStatus::Ok
+    }
+
+    fn propagate_inner(&mut self) -> Option<()> {
         for _ in 0..ROUNDS {
             self.changed = false;
             for i in 0..self.different.len() {
@@ -432,20 +819,30 @@ impl<'m> Graph<'m> {
                 } else if self.bound(y, x)? <= 0 {
                     self.edge(y, x, -1)?;
                 }
+                if self.refuted_flag.get() {
+                    return None;
+                }
             }
             self.prefixes()?;
+            if self.refuted_flag.get() {
+                return None;
+            }
             for i in 0..self.operations.len() {
                 self.resolve(self.operations[i])?;
+                if self.refuted_flag.get() {
+                    return None;
+                }
             }
             for i in 0..self.resolved.len() {
                 self.project(self.resolved[i])?;
+                if self.refuted_flag.get() {
+                    return None;
+                }
             }
             if !self.changed {
                 break;
             }
-            for row in &mut self.rows {
-                row.take();
-            }
+            self.invalidate_caches();
         }
         Some(())
     }
@@ -455,7 +852,7 @@ impl<'m> Graph<'m> {
             return Some(true);
         }
         let Some(form) = Form::difference(self, x, y) else { return Some(false) };
-        Some(form.upper(self)? <= limit)
+        form.proves_at_most(self, limit)
     }
 
     fn distinct(&self, x: Id, y: Id) -> Option<bool> {
@@ -499,6 +896,59 @@ impl<'m> Graph<'m> {
         };
         holds.then_some(true)
     }
+
+    /// Cheap graph-only comparison check (no `Form::proves_at_most` expansion).
+    /// Used inside guard-arm pairs where running affine rewriting per arm per
+    /// child overlay multiplies work sharply with minimal extra gain.
+    pub(super) fn prove_comparison_fast(&self, terms: &Terms, atom: Term) -> Option<bool> {
+        let fact = Comparison::parse(terms, atom)?;
+        let x = *self.ids.get(&fact.left)?;
+        let y = *self.ids.get(&fact.right)?;
+        let le = |a, b, limit| self.bound(a, b).map(|v| v <= limit);
+        let ne = |a, b| {
+            self.different.iter().any(|&p| p == (a, b) || p == (b, a))
+                || le(a, b, -1) == Some(true)
+                || le(b, a, -1) == Some(true)
+        };
+        match fact.relation {
+            Relation::Lt => {
+                if le(y, x, 0)? {
+                    Some(false)
+                } else if le(x, y, -1)? {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Relation::Le => {
+                if le(y, x, -1)? {
+                    Some(false)
+                } else if le(x, y, 0)? {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Relation::Eq => {
+                if ne(x, y) {
+                    Some(false)
+                } else if le(x, y, 0)? && le(y, x, 0)? {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Relation::Ne => {
+                if le(x, y, 0)? && le(y, x, 0)? {
+                    Some(false)
+                } else if ne(x, y) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -514,7 +964,7 @@ mod tests {
         for &t in words {
             graph.register(terms, t).expect("supported word");
         }
-        graph.propagate().expect("funded propagation");
+        assert_eq!(graph.propagate(), GraphStatus::Ok);
         graph
     }
 

@@ -45,12 +45,22 @@ pub(super) struct DemandCheck {
     pub rewritten: Option<Vec<Term>>,
     /// None when the scan was capped or its roots have since changed.
     pub has_rows: Option<bool>,
+    /// True once collection, solving, and any rewrite completed without declining.
+    pub completed: bool,
+}
+
+enum ObligationOutcome {
+    Refuted,
+    Unchanged,
+    Rewritten(Vec<Term>),
+    Declined,
 }
 
 impl Solver {
     /// A demand proof is valid only while all its anchors are retained. The
-    /// prefix is immutable (possibly already blasted); only return new suffix
-    /// roots. Unresolved equalities are never assigned a model's truth value.
+    /// prefix is inspected in a rollback-only scope so discarded prefix nodes
+    /// never survive even when the suffix rewrites. Unresolved equalities are
+    /// never assigned a model's truth value.
     pub(super) fn gf2_obligations(
         &mut self,
         base: &[Term],
@@ -58,7 +68,10 @@ impl Solver {
         inspect_base: bool,
     ) -> Result<DemandCheck, SolveResult> {
         let mut check = DemandCheck::default();
-        let Some(options) = self.config.linear else { return Ok(check) };
+        let Some(options) = self.config.linear else {
+            check.completed = true;
+            return Ok(check);
+        };
         if self.work.proof_mode || self.config.tick_limit == Some(0) || options.max_rounds == 0 {
             return Ok(check);
         }
@@ -66,45 +79,85 @@ impl Solver {
         let limit = remaining.min(options.max_work as u64).min(1 << 23);
         let meter = Meter { limit: Some(limit), stop: self.terminate.as_deref(), ..Meter::default() };
         let mut stats = crate::gf2_linear::Gf2WorkStats::default();
-        let mut refuted = false;
-        check.rewritten = (|| {
-            let Demands { premises, goals, mut memo, inspect_base, has_rows } =
-                Demands::collect(&self.terms, base, roots, inspect_base, &meter)?;
+        let outcome = (|| {
+            let Some(Demands { premises, goals, mut memo, inspect_base, has_rows }) =
+                Demands::collect(&self.terms, base, roots, inspect_base, &meter)
+            else {
+                return ObligationOutcome::Declined;
+            };
             check.has_rows = Some(has_rows);
             if goals.is_empty() || premises.is_empty() {
-                return None;
+                return ObligationOutcome::Unchanged;
             }
-            let forced =
-                linear_bridge::implications(&self.terms, premises, &goals, options, &meter, &mut stats).ok()?;
+            let Ok(forced) =
+                linear_bridge::implications(&self.terms, premises, &goals, options, &meter, &mut stats)
+            else {
+                return ObligationOutcome::Declined;
+            };
             if forced.is_empty() {
-                return None;
+                return ObligationOutcome::Unchanged;
             }
             let ceiling = self.terms.len().saturating_add(512);
-            self.terms.try_rewrite_bounded(ceiling, self.terminate.as_ref(), |terms| {
+            // Rollback-only prefix inspection: even if the suffix later rewrites,
+            // no prefix-interned node may be published into the shared arena.
+            if inspect_base {
+                let mut prefix_refuted = false;
+                let mut prefix_ok = false;
+                self.terms.try_rewrite_bounded(ceiling, self.terminate.as_ref(), |terms| {
+                    let mut prefix_memo = memo.clone();
+                    for &(eq, value) in &forced {
+                        meter.charge(1).then_some(())?;
+                        prefix_memo.insert(eq, terms.bool_val(value));
+                    }
+                    for &t in base {
+                        let new =
+                            terms.substitute_one_metered::<true>(t, &mut prefix_memo, |_, n| meter.charge(n))?;
+                        if terms.bool_value(new) == Some(false) {
+                            prefix_refuted = true;
+                            return None;
+                        }
+                    }
+                    prefix_ok = true;
+                    None::<()>
+                });
+                if prefix_refuted {
+                    return ObligationOutcome::Refuted;
+                }
+                if !prefix_ok {
+                    return ObligationOutcome::Declined;
+                }
+            }
+            if roots.is_empty() {
+                return ObligationOutcome::Unchanged;
+            }
+            let mut suffix_refuted = false;
+            let mut suffix_ok = false;
+            let rewritten = self.terms.try_rewrite_bounded(ceiling, self.terminate.as_ref(), |terms| {
                 for (eq, value) in forced {
                     meter.charge(1).then_some(())?;
                     memo.insert(eq, terms.bool_val(value));
                 }
-                let mut rewritten = Vec::with_capacity(roots.len());
-                for (prefix, group) in [(true, base), (false, roots)] {
-                    if prefix && !inspect_base {
-                        continue;
+                let mut out = Vec::with_capacity(roots.len());
+                for &t in roots {
+                    let new = terms.substitute_one_metered::<true>(t, &mut memo, |_, n| meter.charge(n))?;
+                    if terms.bool_value(new) == Some(false) {
+                        suffix_refuted = true;
+                        return None;
                     }
-                    for &t in group {
-                        let new = terms.substitute_one_metered::<true>(t, &mut memo, |_, n| meter.charge(n))?;
-                        if terms.bool_value(new) == Some(false) {
-                            refuted = true;
-                            return None;
-                        }
-                        if !prefix {
-                            rewritten.push(new);
-                        }
-                    }
+                    out.push(new);
                 }
-                // Prefix-only simplifications have no retained root. Roll
-                // back their interned nodes just as for a refutation.
-                (rewritten != roots).then_some(rewritten)
-            })
+                suffix_ok = true;
+                (out != roots).then_some(out)
+            });
+            if suffix_refuted {
+                ObligationOutcome::Refuted
+            } else if let Some(new) = rewritten {
+                ObligationOutcome::Rewritten(new)
+            } else if suffix_ok {
+                ObligationOutcome::Unchanged
+            } else {
+                ObligationOutcome::Declined
+            }
         })();
         self.stats.linear_row_ops += stats.row_ops as u64;
         self.stats.linear_fill_in += stats.fill_in as u64;
@@ -117,14 +170,22 @@ impl Solver {
             self.stats.linear_declined(LinearFallback::TickLimit);
             return Err(SolveResult::Unknown(Reason::TickLimit));
         }
-        if refuted {
-            self.stats.linear_unsat += 1;
-            return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
-        }
-        if let Some(new) = &check.rewritten {
-            check.has_rows = None;
-            let changes = roots.iter().zip(new).filter(|(old, new)| old != new).count();
-            self.last_telemetry.obligation_rewrites += changes as u64;
+        match outcome {
+            ObligationOutcome::Refuted => {
+                self.stats.linear_unsat += 1;
+                return Err(SolveResult::Unsat(UnsatCert::SmtUnsat));
+            }
+            ObligationOutcome::Rewritten(new) => {
+                check.completed = true;
+                check.has_rows = None;
+                let changes = roots.iter().zip(&new).filter(|(old, new)| old != new).count();
+                self.last_telemetry.obligation_rewrites += changes as u64;
+                check.rewritten = Some(new);
+            }
+            ObligationOutcome::Unchanged => {
+                check.completed = true;
+            }
+            ObligationOutcome::Declined => {}
         }
         Ok(check)
     }
@@ -352,4 +413,39 @@ fn replace_bits(
         result = terms.eq(result, one);
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_inspection_rolls_back_even_when_suffix_rewrites() {
+        let run_case = |with_prefix_or: bool| {
+            let mut s = Solver::new();
+            let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 8));
+            let xy = s.bvxor(x, y);
+            let yz = s.bvxor(y, z);
+            let xz = s.bvxor(x, z);
+            let c1 = s.bv_u64(0x53, 8);
+            let c2 = s.bv_u64(0x89, 8);
+            let c3 = s.bv_u64(0x53 ^ 0x89, 8);
+            let p0 = s.eq(xy, c1);
+            let p1 = s.eq(yz, c2);
+            let eq = s.eq(xz, c3);
+            let neq = s.not(eq);
+            let [p, q, r, t] = ["p", "q", "r", "t"].map(|name| s.declare_bool(name));
+            let prefix = if with_prefix_or { s.or(&[neq, p, q]) } else { s.tt() };
+            let suffix_or = s.or(&[neq, r, t]);
+            let _ = (s.tt(), s.ff());
+            let before = s.len();
+            let check = s.gf2_obligations(&[p0, p1, prefix], &[suffix_or], true).expect("completed");
+            assert!(check.completed);
+            let expected_suffix = s.or2(r, t);
+            assert_eq!(check.rewritten, Some(vec![expected_suffix]));
+            s.len() - before
+        };
+        // Inspecting `prefix_or` must leave zero extra interned nodes compared to `tt()`.
+        assert_eq!(run_case(true), run_case(false));
+    }
 }

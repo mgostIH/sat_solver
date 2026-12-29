@@ -322,7 +322,7 @@ fn proof_sink_bypasses_even_a_cached_family_rewrite_and_capture_failure() {
 fn bounds_local_cap_vs_tick_limit_cancellation_and_wide_decline() {
     let mut s = solver();
     let mut independent = Vec::new();
-    for i in 0..70 {
+    for i in 0..130 {
         let x = s.declare_bv(&format!("x{i}"), 4);
         let y = s.declare_bv(&format!("y{i}"), 4);
         independent.push(s.bvult(x, y));

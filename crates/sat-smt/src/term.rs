@@ -3212,7 +3212,21 @@ impl Terms {
 
     /// Rebuilds `t` with new operands through the simplifying constructors.
     pub(crate) fn rebuild(&mut self, t: Term, a: &[Term]) -> Term {
-        match self.kind(t) {
+        self.rebuild_metered(t, a, |_, _| true).expect("unbounded rebuild always completes")
+    }
+
+    /// Metered rebuild entry point shared by forwarding and substitution.
+    /// `Select` charges every masked-ROM overlay step via the same callback.
+    pub(crate) fn rebuild_metered(
+        &mut self,
+        t: Term,
+        a: &[Term],
+        mut charge: impl FnMut(&Self, usize) -> bool,
+    ) -> Option<Term> {
+        if !charge(self, 1) {
+            return None;
+        }
+        let rebuilt = match self.kind(t) {
             Kind::Bool(_) | Kind::Const(_) | Kind::Var(_) => t,
             Kind::Not => self.not(a[0]),
             Kind::And => self.and(a),
@@ -3243,7 +3257,7 @@ impl Terms {
             Kind::Extract { hi, lo } => self.extract(a[0], hi, lo),
             Kind::Concat => self.concat(a[0], a[1]),
             Kind::SignExt(k) => self.sext(a[0], k),
-            Kind::Select => self.select_unexpanded(a[0], a[1]),
+            Kind::Select => self.select_unexpanded_with(a[0], a[1], |ts| charge(ts, 1).then_some(()))?,
             Kind::Store => self.store(a[0], a[1], a[2]),
             Kind::ConstArray => {
                 let index = self.expect_array(t).0;
@@ -3260,7 +3274,8 @@ impl Terms {
                 let sort = self.sort(t);
                 self.fp_make(op, sort, a)
             }
-        }
+        };
+        Some(rebuilt)
     }
 
     /// Replaces each `from` by its `to` below `roots`, rebuilding (and simplifying)
@@ -3328,16 +3343,7 @@ impl Terms {
             let new = if scratch.as_slice() == self.args(t) {
                 t
             } else {
-                if !charge(self, 1) {
-                    return None;
-                }
-                // A changed array or index can expose a whole masked-ROM
-                // chain. Charge both descent and lowering, not just this node.
-                let rewritten = if self.kind(t) == Kind::Select {
-                    self.select_unexpanded_with(scratch[0], scratch[1], |ts| charge(ts, 1).then_some(()))?
-                } else {
-                    self.rebuild(t, &scratch)
-                };
+                let rewritten = self.rebuild_metered(t, &scratch, &mut charge)?;
                 if BOUNDED && self.over_limit() {
                     return None;
                 }

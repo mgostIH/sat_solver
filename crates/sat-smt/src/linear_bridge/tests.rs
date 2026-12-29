@@ -276,10 +276,15 @@ fn recovery_keeps_modular_columns_when_a_deeper_slice_replaces_the_cached_carry(
     assert_eq!(model.eval_bv(&t, v), Some(BvVal::from_u64(5, 8)));
     assert!(roots.iter().all(|&root| model.eval_bool(&t, root) == Some(true)));
 
-    // A caller lacking the matching prefix must decline the entire pass,
-    // whether the width group, left column or right column is absent.
-    let equal = WordFact::Equal { left: ab, right: v, bits: 8 };
-    for (input, fact) in [(&[][..], &fixed), (&roots[..], &fixed), (&roots[..], &equal)] {
+    // Even after a deeper slice replaces the cached extract entry, structural
+    // carry matching keeps column `v` exposed in ordinary solving, while a
+    // caller lacking the width group or a referenced column still declines cleanly.
+    let links = Links { facts: std::slice::from_ref(&fixed), trace: None };
+    let block = mod_linear::solve_linked(&t, &roots[..], opts.modular, links, None, &meter).expect("column v retained");
+    assert!(block.groups()[&8].columns().contains(&v));
+    let missing = t.declare_bv("missing", 8);
+    let equal = WordFact::Equal { left: ab, right: missing, bits: 8 };
+    for (input, fact) in [(&[][..], &fixed), (&roots[..], &equal)] {
         let links = Links { facts: std::slice::from_ref(fact), trace: None };
         let err = mod_linear::solve_linked(&t, input, opts.modular, links, None, &meter).unwrap_err();
         assert_eq!(err.reason, ModLimit::Verification);

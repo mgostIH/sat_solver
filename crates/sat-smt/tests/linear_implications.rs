@@ -347,12 +347,12 @@ fn declined_closure_does_not_refactor_an_unchanged_matrix_before_exhaustion() {
     assert!(cost > 0 && rounds > 0);
     assert_eq!(s.stats().linear_basis_builds, 0);
 
-    // Fund exactly one visit to the residual in addition to the base pass.
-    // The independently budgeted evaluator can still check all 8^3 points.
+    // Fund one extra visit; the already-completed base demand scan is skipped
+    // (spending `cost`, not `cost + 1`), and exhaustion evaluates all 8^3 points.
     s.set_tick_limit(Some(cost + 1));
     let model = checked(&mut s, &[residual]);
     assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 3)));
-    assert_eq!(s.last_check_telemetry().linear_work, cost + 1);
+    assert_eq!(s.last_check_telemetry().linear_work, cost);
     assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
     assert_eq!(s.stats().linear_rounds, 2 * rounds);
     assert_eq!(s.stats().sat_calls, 0);
@@ -871,4 +871,57 @@ fn cached_probe_visit_cap_fires_before_charging_check_ticks() {
     assert_eq!(s.last_check_telemetry().linear_work, 0);
     assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
     assert_eq!(s.stats().sat_calls, 0);
+}
+
+#[test]
+fn active_cached_imports_do_not_crowd_out_a_full_gf2_matrix() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.gate_limit = 0;
+        cfg.linear.as_mut().unwrap().gf2.max_rows = 32;
+    });
+    let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 8));
+    let three = s.bv_u64(3, 8);
+    let product = s.bvmul(three, x);
+    let xy = s.bvxor(x, y);
+    let yz = s.bvxor(y, z);
+    let xz = s.bvxor(x, z);
+    // Base proves x = 3 (8 GF(2) rows in base.gf2 AND an active ModToGf2 fact
+    // in base.closure). Three 8-bit probe equations touching `x` add 24 rows
+    // (8 + 24 = 32 exact). Step 1 must solve before re-importing `x = 3`.
+    let p_prod = pin(&mut s, product, 9);
+    s.assert(p_prod);
+    s.begin_family();
+    let model = checked(&mut s, &[]);
+    assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 8)));
+    assert!(s.stats().linear_exchanges > 0);
+    let p_xy = pin(&mut s, xy, 5);
+    let p_yz = pin(&mut s, yz, 0x0f);
+    let p_xz_bad = pin(&mut s, xz, 0x0a ^ 1);
+    assert!(matches!(s.check_sat_assuming(&[p_xy, p_yz, p_xz_bad]), SolveResult::Unsat(_)));
+    assert_eq!((s.stats().linear_basis_builds, s.stats().linear_unsat, s.stats().sat_calls), (1, 1, 0));
+    checked(&mut s, &[]);
+}
+
+#[test]
+fn declined_base_demand_rechecks_after_option_change() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.gate_limit = 0;
+        cfg.linear.as_mut().unwrap().max_rounds = 0;
+    });
+    let (premises, xz) = chain(&mut s);
+    let goal = pin(&mut s, xz, EXPECTED);
+    let bad = s.not(goal);
+    for root in [premises[0], premises[1], bad] {
+        s.assert(root);
+    }
+    s.begin_family();
+    assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
+    assert_eq!(s.stats().linear_unsat, 0);
+
+    // Raising max_rounds while basis is still absent must re-check base demands.
+    s.update_config(|cfg| cfg.linear.as_mut().unwrap().max_rounds = 3);
+    assert!(matches!(s.check_sat(), SolveResult::Unsat(_)));
+    assert_eq!((s.stats().linear_unsat, s.stats().sat_calls), (1, 0));
 }

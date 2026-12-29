@@ -73,7 +73,7 @@ fn every_proved_order_and_alias_excludes_all_small_counterexamples() {
             for &word in &all {
                 graph.demand_address(&t, word).expect("small word");
             }
-            graph.propagate().expect("affordable propagation");
+            assert_eq!(graph.propagate(), GraphStatus::Ok, "affordable propagation");
             let mut counterexamples = Vec::new();
             for &a in &all {
                 for &b in &all {
@@ -177,10 +177,13 @@ fn a_late_overlay_cap_rolls_back_the_earlier_rebuilt_or() {
     let q = terms.declare_bool("q");
     let first = terms.or(&[impossible, p, q]);
     let many: Vec<_> = (0..=MAX_OVERLAYS).map(|i| terms.declare_bool(&format!("choice{i}"))).collect();
-    let second = terms.or(&many);
+    let mut roots = vec![first];
+    for chunk in many.chunks(MAX_ROOTS / 2) {
+        roots.push(terms.or(chunk));
+    }
     let start = terms.len();
     let mut stats = CheckTelemetry::default();
-    let capped = simplify(&mut terms, &[], &[first, second], MAX_WORK, None, &mut stats).expect("optional stop");
+    let capped = simplify(&mut terms, &[], &roots, MAX_WORK, None, &mut stats).expect("optional stop");
     assert_eq!(capped, None);
     assert_eq!((stats.bounds_cap_exits, stats.bounds_discharged), (1, 0));
     assert_eq!(terms.len(), start);
@@ -219,17 +222,19 @@ fn contextual_select_charges_every_masked_rom_layer_in_both_directions() {
     let eq = t.eq(acc, zero);
     let start = t.len();
     let roots = [order, beyond, eq];
-    for ticks in [u64::MAX, MAX_WORK / 2] {
-        let mut stats = CheckTelemetry::default();
+    let local_budget = 1u64 << 20;
+    let prior_work = MAX_WORK - local_budget;
+    for ticks in [u64::MAX, local_budget / 2] {
+        let mut stats = CheckTelemetry { bounds_work: prior_work, ..CheckTelemetry::default() };
         let result = simplify(&mut t, &[], &roots, ticks, None, &mut stats);
-        if ticks < MAX_WORK {
+        if ticks < local_budget {
             assert_eq!(result, Err(HardStop::TickLimit));
             assert_eq!(stats.bounds_cap_exits, 0);
         } else {
             assert_eq!(result, Ok(None));
             assert_eq!(stats.bounds_cap_exits, 1);
         }
-        assert_eq!(stats.bounds_work, ticks.min(MAX_WORK));
+        assert_eq!(stats.bounds_work, prior_work + ticks.min(local_budget));
         assert_eq!(stats.solve_forward.alias.different, 100, "forwarding got as far as the shared ITE");
         assert_eq!(stats.solve_forward.cap_exits, 0, "the bounds meter, not forwarding, must stop lowering");
         assert_eq!(stats.solve_forward.rewritten, 0);
@@ -268,12 +273,15 @@ fn rollback_preserves_forwarding_effort_and_the_shared_alias_cap() {
     let gt = t.bvult(y, x);
     let mut choices = vec![t.and2(lt, hit), t.and2(gt, hit)];
     choices.extend((2..MAX_OVERLAYS).map(|i| t.declare_bool(&format!("choice{i}"))));
-    let full = t.or(&choices[..MAX_OVERLAYS - 1]);
-    let exceeded = t.or(&choices);
+    let group = |terms: &mut Terms, items: &[Term]| -> Vec<Term> {
+        items.chunks(MAX_ROOTS / 2).map(|chunk| terms.or(chunk)).collect()
+    };
+    let full = group(&mut t, &choices[..MAX_OVERLAYS - 1]);
+    let exceeded = group(&mut t, &choices);
     let start = t.len();
     // First branch consumes the last alias and emits an ITE; the second
     // hits the alias cap. The final branch overflows the outer scope cap.
-    assert_eq!(simplify(&mut t, &[], &[exceeded], u64::MAX, None, &mut stats), Ok(None));
+    assert_eq!(simplify(&mut t, &[], &exceeded, u64::MAX, None, &mut stats), Ok(None));
     let spent = stats.solve_forward;
     assert_eq!(stats.bounds_cap_exits, 1);
     assert_eq!((spent.selects, spent.alias.different, spent.alias.may_alias), (67, 4095, 1));
@@ -290,14 +298,14 @@ fn rollback_preserves_forwarding_effort_and_the_shared_alias_cap() {
     // Isolate the last ITE slot with ample alias checks left.
     let mut ites = CheckTelemetry::default();
     ites.solve_forward.nodes = 511;
-    assert_eq!(simplify(&mut t, &[], &[exceeded], u64::MAX, None, &mut ites), Ok(None));
+    assert_eq!(simplify(&mut t, &[], &exceeded, u64::MAX, None, &mut ites), Ok(None));
     assert_eq!(array::forward_roots(&mut t, &[read], None, &mut ites.solve_forward), None);
     assert_eq!((ites.solve_forward.nodes, ites.solve_forward.fallbacks), (512, 2));
 
     // One fewer disjunct fits exactly when counting the root. A new
     // check has a new allowance and must be able to publish those ITEs.
     let mut fresh = CheckTelemetry::default();
-    let rewritten = simplify(&mut t, &[], &[full], u64::MAX, None, &mut fresh).expect("funded");
+    let rewritten = simplify(&mut t, &[], &full, u64::MAX, None, &mut fresh).expect("funded");
     assert!(rewritten.is_some());
     assert_eq!((fresh.bounds_cap_exits, fresh.solve_forward.rewritten, fresh.solve_forward.nodes), (0, 2, 1));
 }
@@ -350,4 +358,358 @@ fn bounds_respects_both_configured_and_nested_term_ceilings() {
     let rewritten = simplify(&mut s, &[], &roots, u64::MAX, None, &mut stats).expect("funded");
     assert_eq!(rewritten, Some(vec![s.or2(p, q), s.or2(p, r)]));
     assert_eq!(s.len(), start + 2);
+}
+
+#[test]
+fn bounds_tick_boundary_conserves_forward_effort_and_outcomes() {
+    let build = || {
+        let mut t = Terms::new();
+        let [x, y, j, v] = ["x", "y", "j", "v"].map(|n| t.declare_bv(n, 8));
+        let order = t.bvult(x, y);
+        let count = t.bv_u64(4, 8);
+        let beyond = t.bvuge(j, count);
+        let ram = t.declare_array("ram", 8, 8);
+        let store = t.store(ram, j, v);
+        let zero = t.bv_zero(8);
+        let read = t.select(store, zero);
+        let base_read = t.select(ram, zero);
+        let eq = t.eq(read, base_read);
+        let start = t.len();
+        (t, [order, beyond, eq], start)
+    };
+    let (mut t, roots, _) = build();
+    let mut exact_stats = CheckTelemetry::default();
+    let ok = simplify(&mut t, &[], &roots, MAX_WORK, None, &mut exact_stats).expect("funded");
+    assert!(ok.is_some());
+    let cost = exact_stats.bounds_work;
+    assert!(cost > 1);
+    for (ticks, expects_err) in [(cost - 1, true), (cost, false), (cost + 1, false)] {
+        let (mut s_t, roots, start) = build();
+        let mut st = CheckTelemetry::default();
+        let res = simplify(&mut s_t, &[], &roots, ticks, None, &mut st);
+        if expects_err {
+            assert_eq!(res, Err(HardStop::TickLimit), "ticks={ticks} cost={cost}");
+        } else {
+            assert!(res.is_ok(), "ticks={ticks} cost={cost}: {res:?}");
+        }
+        assert_eq!(st.bounds_work, ticks.min(cost));
+        if expects_err {
+            assert_eq!(s_t.len(), start);
+            assert!(st.solve_forward.visits > 0, "forwarding effort must be retained on TickLimit");
+            assert_eq!(st.solve_forward.selects, 1);
+            assert_eq!(st.solve_forward.alias.different, 1);
+            assert_eq!(st.solve_forward.rewritten, 0);
+            assert_eq!(st.solve_forward.new_terms, 0);
+        } else {
+            assert_eq!(st.solve_forward.rewritten, 1);
+        }
+    }
+}
+
+#[test]
+fn collect_facts_protects_extracted_premises_from_self_discharge() {
+    let assert_equiv = |s: &mut Solver, roots: &[Term], label: &str| {
+        let before = s.and(roots);
+        let mut stats = CheckTelemetry::default();
+        let rewritten = simplify(s, &[], roots, MAX_WORK, None, &mut stats).expect("funded");
+        assert!(rewritten.is_some(), "{label}: expected observable rewrite so protection is exercised");
+        let after = s.and(&rewritten.expect("checked Some"));
+        let mismatch = s.xor(before, after);
+        let cnf = s.certified_cnf_assuming(&[mismatch], 0).expect("eager encoding");
+        let mut cdcl = sat_cdcl::Solver::default();
+        cdcl.add_cnf(cnf.cnf());
+        assert_eq!(cdcl.solve(), Status::Unsat, "{label}: protection failed equivalence");
+    };
+
+    // Scalar-only: `C = (y < x)`, `T = ite(C, v, w) + 1`, roots
+    // `[y < T, !(x < T || p), C xor q, (x & y) == x]`.
+    // Substitution must rewrite `C` in `C xor q` without rewriting `C` inside protected `x < T`.
+    {
+        let mut s = Solver::new();
+        let [x, y, v, w] = ["x", "y", "v", "w"].map(|n| s.declare_bv(n, 8));
+        let [p, q] = ["p", "q"].map(|n| s.declare_bool(n));
+        let c = s.bvult(y, x);
+        let one = s.bv_u64(1, 8);
+        let ite = s.ite(c, v, w);
+        let t = s.bvadd(ite, one);
+        let r0 = s.bvult(y, t);
+        let x_lt_t = s.bvult(x, t);
+        let x_lt_t_or_p = s.or2(x_lt_t, p);
+        let r1 = s.not(x_lt_t_or_p);
+        let r2 = s.xor(c, q);
+        let mask = s.bvand(x, y);
+        let r3 = s.eq(mask, x);
+        assert_equiv(&mut s, &[r0, r1, r2, r3], "scalar-ite-barrier");
+    }
+
+    // Forwarding-only: `T = select(store(const_array(0), x, 1), y) + 1`,
+    // roots `[y < T, !(x < T || p), (x & y) == x, y < x xor q]`.
+    {
+        let mut s = Solver::new();
+        let [x, y] = ["x", "y"].map(|n| s.declare_bv(n, 8));
+        let [p, q] = ["p", "q"].map(|n| s.declare_bool(n));
+        let zero = s.bv_zero(8);
+        let one = s.bv_u64(1, 8);
+        let empty = s.const_array(8, zero);
+        let arr = s.store(empty, x, one);
+        let rd = s.select(arr, y);
+        let t = s.bvadd(rd, one);
+        let r0 = s.bvult(y, t);
+        let x_lt_t = s.bvult(x, t);
+        let x_lt_t_or_p = s.or2(x_lt_t, p);
+        let r1 = s.not(x_lt_t_or_p);
+        let mask = s.bvand(x, y);
+        let r2 = s.eq(mask, x);
+        let y_lt_x = s.bvult(y, x);
+        let r3 = s.xor(y_lt_x, q);
+        assert_equiv(&mut s, &[r0, r1, r2, r3], "forwarding-store-barrier");
+    }
+
+    // Forwarding-only without XOR: `y < x` is derived from `y < T && T <= x`,
+    // and forwarding must not skip the store inside the protected premise `x < T`.
+    // Include an independent non-aliasing read so forwarding must actually run.
+    {
+        let mut s = Solver::new();
+        let [x, y, z] = ["x", "y", "z"].map(|n| s.declare_bv(n, 8));
+        let p = s.declare_bool("p");
+        let zero = s.bv_zero(8);
+        let one = s.bv_u64(1, 8);
+        let empty = s.const_array(8, zero);
+        let arr = s.store(empty, x, one);
+        let rd = s.select(arr, y);
+        let t = s.bvadd(rd, one);
+        let r0 = s.bvult(y, t);
+        let x_lt_t = s.bvult(x, t);
+        let x_lt_t_or_p = s.or2(x_lt_t, p);
+        let r1 = s.not(x_lt_t_or_p);
+        let mask = s.bvand(x, y);
+        let r2 = s.eq(mask, x);
+        let z_eq_x = s.eq(z, x);
+        let z_ne_x = s.not(z_eq_x);
+        let z_rd = s.select(arr, z);
+        let r3 = s.eq(z_rd, zero);
+        let roots = [r0, r1, r2, z_ne_x, r3];
+        let before = s.and(&roots);
+        let mut stats = CheckTelemetry::default();
+        let rewritten = simplify(&mut s, &[], &roots, MAX_WORK, None, &mut stats).expect("funded");
+        assert!(rewritten.is_some(), "expected forced forwarding rewrite");
+        assert!(stats.solve_forward.rewritten >= 1, "expected forwarding to run");
+        let after = s.and(&rewritten.expect("checked Some"));
+        let mismatch = s.xor(before, after);
+        let cnf = s.certified_cnf_assuming(&[mismatch], 0).expect("eager encoding");
+        let mut cdcl = sat_cdcl::Solver::default();
+        cdcl.add_cnf(cnf.cnf());
+        assert_eq!(cdcl.solve(), Status::Unsat, "forwarding-no-xor: protection failed equivalence");
+    }
+}
+
+#[test]
+fn protected_descendant_is_not_counted_as_discharged() {
+    // Both `reads == false` and `reads == true` with no-op forwarding must
+    // exclude protected descendants from discharge counting.
+    for with_nested_read in [false, true] {
+        let mut s = Solver::new();
+        let [x, y, v0, w] = ["x", "y", "v", "w"].map(|n| s.declare_bv(n, 8));
+        let p = s.declare_bool("p");
+        let one = s.bv_u64(1, 8);
+        let v = if with_nested_read {
+            let ram = s.declare_array("ram", 8, 8);
+            let st = s.store(ram, x, one);
+            s.select(st, y)
+        } else {
+            v0
+        };
+        let c = s.bvult(y, x);
+        let ite = s.ite(c, v, w);
+        let t = s.bvadd(ite, one);
+        let r0 = s.bvult(y, t);
+        let x_lt_t = s.bvult(x, t);
+        let x_lt_t_or_p = s.or2(x_lt_t, p);
+        let r1 = s.not(x_lt_t_or_p);
+        let mut stats = CheckTelemetry::default();
+        let out = simplify(&mut s, &[], &[r0, r1], MAX_WORK, None, &mut stats).expect("funded");
+        assert_eq!(out, None, "with_nested_read={with_nested_read}");
+        assert_eq!(stats.bounds_discharged, 0, "with_nested_read={with_nested_read}");
+        if with_nested_read {
+            assert!(stats.solve_forward.visits > 0, "expected forwarding attempt on nested read");
+        }
+    }
+}
+
+#[test]
+fn ite_activation_vertex_cap_records_bounds_cap_exit() {
+    let mut s = Solver::new();
+    let mut roots = Vec::new();
+    for i in 0..126 {
+        let a = s.declare_bv(&format!("a{i}"), 8);
+        let b = s.declare_bv(&format!("b{i}"), 8);
+        roots.push(s.bvult(a, b));
+    }
+    let [r, u, a] = ["r", "u", "a"].map(|n| s.declare_bv(n, 8));
+    roots.push(s.bvult(r, u));
+    let cond = s.eq(u, r);
+    let zero = s.bv_zero(8);
+    let picked = s.ite(cond, a, zero);
+    let lt = s.bvult(picked, u);
+    roots.push(s.not(lt));
+    let mut stats = CheckTelemetry::default();
+    let _ = simplify(&mut s, &[], &roots, MAX_WORK, None, &mut stats).expect("optional stop");
+    assert!(stats.bounds_cap_exits >= 1, "expected vertex-cap exit during ITE activation");
+}
+
+#[test]
+fn pre_cancelled_stop_returns_cancelled_not_cap_exit() {
+    let mut s = Solver::new();
+    let [x, y, j, v] = ["x", "y", "j", "v"].map(|n| s.declare_bv(n, 8));
+    let order = s.bvult(x, y);
+    let ram = s.declare_array("ram", 8, 8);
+    let st = s.store(ram, j, v);
+    let rd = s.select(st, x);
+    let zero = s.bv_zero(8);
+    let eq = s.eq(rd, zero);
+    let stop = Arc::new(AtomicBool::new(true));
+    let mut stats = CheckTelemetry::default();
+    let res = simplify(&mut s, &[], &[order, eq], MAX_WORK, Some(&stop), &mut stats);
+    assert_eq!(res, Err(HardStop::Cancelled));
+    assert_eq!(stats.bounds_cap_exits, 0);
+}
+
+#[test]
+fn ite_implied_edge_invalidates_cached_spfa_rows() {
+    // Satisfiable transitive query: `x < z && x != z` caches row `x`;
+    // refuting `x == z` adds `x <= y` between existing vertices; with `y < w`,
+    // proving `x < w` requires invalidating cached row `x` (there is no contradiction).
+    let mut s = Solver::new();
+    let [x, y, z, w, a] = ["x", "y", "z", "w", "a"].map(|n| s.declare_bv(n, 8));
+    let q = s.declare_bool("q");
+    let r0 = s.bvult(x, z);
+    let x_eq_z = s.eq(x, z);
+    let r1 = s.not(x_eq_z);
+    let r2 = s.bvult(y, w);
+    let picked = s.ite(x_eq_z, a, y);
+    let picked_lt_x = s.bvult(picked, x);
+    let r3 = s.not(picked_lt_x);
+    let x_lt_w = s.bvult(x, w);
+    let r4 = s.xor(q, x_lt_w);
+    let mut stats = CheckTelemetry::default();
+    let out = simplify(&mut s, &[], &[r0, r1, r2, r3, r4], MAX_WORK, None, &mut stats).expect("funded");
+    let rewritten = out.expect("expected transitive rewrite via invalidated row x");
+    let not_q = s.not(q);
+    assert!(rewritten.contains(&not_q), "expected x < w discharged to true, got {rewritten:?}");
+}
+
+#[test]
+fn negative_diagonal_refutes_before_prefix_overflow() {
+    let mut s = Solver::new();
+    let [x, y] = ["x", "y"].map(|n| s.declare_bv(n, 64));
+    let zero = s.bv_zero(64);
+    let max = s.bv_ones(64);
+    let r0 = s.eq(x, zero);
+    let r1 = s.eq(x, max);
+    let r2 = s.bvult(x, y);
+    let x_hi = s.extract(x, 63, 63);
+    let y_hi = s.extract(y, 63, 63);
+    let r3 = s.eq(x_hi, y_hi);
+    let mut stats = CheckTelemetry::default();
+    let out = simplify(&mut s, &[], &[r0, r1, r2, r3], MAX_WORK, None, &mut stats).expect("funded");
+    assert_eq!(out, Some(vec![s.ff()]));
+}
+
+#[test]
+fn disjoint_interval_guard_collapses_stack_return_alias() {
+    // SysV stack separation: `n == 0 || (!(dst - sp < 8) && !(sp - dst < n))`
+    // with `dst_ok`, `rcx != 0`, `rcx <= n`, read `sp + 7`, write `dst + (n - rcx)`.
+    let mut s = Solver::new();
+    let [dst, n, rcx, sp] = ["dst", "n", "rcx", "sp"].map(|k| s.declare_bv(k, 64));
+    let v = s.declare_bv("v", 8);
+    let zero = s.bv_zero(64);
+    let neg1 = s.bv_ones(64);
+    let seven = s.bv_u64(7, 64);
+    let eight = s.bv_u64(8, 64);
+    let n_zero = s.eq(n, zero);
+    let nm1 = s.bvadd(n, neg1);
+    let dst_end = s.bvadd(dst, nm1);
+    let dst_last = s.ite(n_zero, dst, dst_end);
+    let dst_wrap = s.bvult(dst_last, dst);
+    let dst_ok = s.not(dst_wrap);
+    let d_sp = s.bvsub(dst, sp);
+    let sp_d = s.bvsub(sp, dst);
+    let sep_a_lt = s.bvult(d_sp, eight);
+    let sep_a = s.not(sep_a_lt);
+    let sep_b_lt = s.bvult(sp_d, n);
+    let sep_b = s.not(sep_b_lt);
+    let sep_and = s.and2(sep_a, sep_b);
+    let sep = s.or2(n_zero, sep_and);
+    let rcx_zero = s.eq(rcx, zero);
+    let rcx_nz = s.not(rcx_zero);
+    let n_lt_rcx = s.bvult(n, rcx);
+    let rcx_le_n = s.not(n_lt_rcx);
+    let sp7 = s.bvadd(sp, seven);
+    let sp_wrap = s.bvult(sp7, sp);
+    let sp_ok = s.not(sp_wrap);
+    let off = s.bvsub(n, rcx);
+    let w = s.bvadd(dst, off);
+    let ram = s.declare_array("ram", 64, 8);
+    let st = s.store(ram, w, v);
+    let rd_st = s.select(st, sp7);
+    let rd_ram = s.select(ram, sp7);
+    let same = s.eq(rd_st, rd_ram);
+    let bad = s.not(same);
+    let roots = [dst_ok, sep, rcx_nz, rcx_le_n, sp_ok, bad];
+    let mut stats = CheckTelemetry::default();
+    let out = simplify(&mut s, &[], &roots, MAX_WORK, None, &mut stats).expect("funded");
+    assert!(out.is_some(), "expected rewrite");
+    assert!(stats.bounds_alias_collapsed > 0, "expected stack return alias collapse, stats={stats:?}");
+}
+
+#[test]
+fn memmove_overlap_guard_collapses_unread_source_alias() {
+    // Forward memmove unread-source: `!(src < dst && zext(dst) < zext(n) + zext(src))`
+    // with `i < n`, `!(ite(n==0, src, src+n-1) < src)`, `!(ite(n==0, dst, dst+n-1) < dst)`,
+    // `!(eq(ram[j], store(ram, dst+i, v)[j]) || !(j-src < n && !(j-src < i+1)))`.
+    let mut s = Solver::new();
+    let [src, dst, n, i, j] = ["src", "dst", "n", "i", "j"].map(|k| s.declare_bv(k, 64));
+    let v = s.declare_bv("v", 8);
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let neg1 = s.bv_ones(64);
+    let n_zero = s.eq(n, zero);
+    let nm1 = s.bvadd(n, neg1);
+    let src_end = s.bvadd(src, nm1);
+    let src_last = s.ite(n_zero, src, src_end);
+    let src_wrap = s.bvult(src_last, src);
+    let src_ok = s.not(src_wrap);
+    let dst_end = s.bvadd(dst, nm1);
+    let dst_last = s.ite(n_zero, dst, dst_end);
+    let dst_wrap = s.bvult(dst_last, dst);
+    let dst_ok = s.not(dst_wrap);
+    let src_lt_dst = s.bvult(src, dst);
+    let z_src = s.zext(src, 1);
+    let z_dst = s.zext(dst, 1);
+    let z_n = s.zext(n, 1);
+    let z_sum = s.bvadd(z_n, z_src);
+    let z_lt = s.bvult(z_dst, z_sum);
+    let overlap = s.and2(src_lt_dst, z_lt);
+    let not_fwd_overlap = s.not(overlap);
+    let i_lt_n = s.bvult(i, n);
+    let jm_src = s.bvsub(j, src);
+    let j_in_n = s.bvult(jm_src, n);
+    let ip1 = s.bvadd(i, one);
+    let j_lt_ip1 = s.bvult(jm_src, ip1);
+    let j_after_i = s.not(j_lt_ip1);
+    let ram = s.declare_array("ram", 64, 8);
+    let dst_i = s.bvadd(dst, i);
+    let st = s.store(ram, dst_i, v);
+    let rd_ram = s.select(ram, j);
+    let rd_st = s.select(st, j);
+    let same = s.eq(rd_ram, rd_st);
+    let guard_j = s.and2(j_in_n, j_after_i);
+    let not_guard_j = s.not(guard_j);
+    let imp = s.or2(same, not_guard_j);
+    let bad = s.not(imp);
+    let roots = [src_ok, dst_ok, not_fwd_overlap, i_lt_n, bad];
+    let mut stats = CheckTelemetry::default();
+    let out = simplify(&mut s, &[], &roots, MAX_WORK, None, &mut stats).expect("funded");
+    assert!(out.is_some(), "expected rewrite");
+    assert!(stats.bounds_alias_collapsed > 0, "expected memmove OB[29] alias collapse, stats={stats:?}");
 }

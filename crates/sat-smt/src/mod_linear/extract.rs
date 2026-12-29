@@ -215,9 +215,152 @@ struct SparseRow {
     opaque: bool,
 }
 
+/// Structural, cache-independent check matching the distributive `lo == 0`
+/// rules of `Terms::slice`. Bounded so deeply shared DAGs cannot blow up.
+fn is_low_slice(terms: &Terms, slice: Term, full: Term, hi: u32, budget: &mut usize) -> bool {
+    *budget = match budget.checked_sub(1) {
+        Some(left) => left,
+        None => return false,
+    };
+    let width = hi + 1;
+    if terms.width(slice) != width {
+        return false;
+    }
+    if terms.width(full) == width && slice == full {
+        return true;
+    }
+    if matches!(terms.kind(slice), Kind::Extract { lo: 0, hi: sh } if sh == hi && terms.arg(slice, 0) == full) {
+        return true;
+    }
+    if let Some(c) = terms.bv_value(full) {
+        return terms.bv_value(slice).is_some_and(|sv| *sv == c.extract(hi, 0));
+    }
+    match terms.kind(full) {
+        Kind::Extract { lo: inner, .. } => {
+            inner == 0 && is_low_slice(terms, slice, terms.arg(full, 0), hi, budget)
+        }
+        Kind::Concat => {
+            let low = terms.arg(full, 1);
+            hi < terms.width(low) && is_low_slice(terms, slice, low, hi, budget)
+        }
+        Kind::SignExt(k) => {
+            let x = terms.arg(full, 0);
+            hi < terms.width(full) - k && is_low_slice(terms, slice, x, hi, budget)
+        }
+        Kind::BvNot | Kind::BvNeg => {
+            terms.kind(slice) == terms.kind(full)
+                && is_low_slice(terms, terms.arg(slice, 0), terms.arg(full, 0), hi, budget)
+        }
+        Kind::BvAdd | Kind::BvSub => {
+            let (f0, f1) = (terms.arg(full, 0), terms.arg(full, 1));
+            if let Some(c) = terms.bv_value(f1)
+                && c.extract(hi, 0).is_zero()
+            {
+                return is_low_slice(terms, slice, f0, hi, budget);
+            }
+            if let Some(c) = terms.bv_value(f0)
+                && c.extract(hi, 0).is_zero()
+            {
+                if terms.kind(full) == Kind::BvAdd {
+                    return is_low_slice(terms, slice, f1, hi, budget);
+                }
+                return terms.kind(slice) == Kind::BvNeg
+                    && is_low_slice(terms, terms.arg(slice, 0), f1, hi, budget);
+            }
+            if terms.kind(slice) != terms.kind(full) {
+                return false;
+            }
+            let (s0, s1) = (terms.arg(slice, 0), terms.arg(slice, 1));
+            let mut sub = *budget;
+            if is_low_slice(terms, s0, f0, hi, &mut sub) && is_low_slice(terms, s1, f1, hi, &mut sub) {
+                *budget = sub;
+                return true;
+            }
+            *budget = sub;
+            if terms.kind(full) == Kind::BvAdd {
+                let mut alt = *budget;
+                if is_low_slice(terms, s0, f1, hi, &mut alt) && is_low_slice(terms, s1, f0, hi, &mut alt) {
+                    *budget = alt;
+                    return true;
+                }
+                *budget = alt;
+            }
+            false
+        }
+        Kind::BvMul => {
+            let (f0, f1) = (terms.arg(full, 0), terms.arg(full, 1));
+            // Match `Terms::bvmul_rewrite` when truncating a multiplier constant
+            // collapses `c.extract(hi, 0)` to 0, 1, -1, or a power of two
+            // (e.g. `low7(129 * u) == low7(u)` and `low7(130 * u) == concat(low6(u), 0)`).
+            for (other, maybe_c) in [(f0, f1), (f1, f0)] {
+                if let Some(c) = terms.bv_value(maybe_c) {
+                    let k = c.extract(hi, 0);
+                    if k.is_zero() {
+                        return terms.bv_value(slice).is_some_and(|sv| sv.is_zero());
+                    }
+                    if k.is_one() {
+                        return is_low_slice(terms, slice, other, hi, budget);
+                    }
+                    if k.is_ones() {
+                        return terms.kind(slice) == Kind::BvNeg
+                            && is_low_slice(terms, terms.arg(slice, 0), other, hi, budget);
+                    }
+                    if let Some(shift) = k.power_of_two()
+                        && shift > 0
+                        && shift <= hi
+                    {
+                        return terms.kind(slice) == Kind::Concat
+                            && terms.width(terms.arg(slice, 1)) == shift
+                            && terms.bv_value(terms.arg(slice, 1)).is_some_and(|sv| sv.is_zero())
+                            && is_low_slice(terms, terms.arg(slice, 0), other, hi - shift, budget);
+                    }
+                }
+            }
+            if terms.kind(slice) != Kind::BvMul {
+                return false;
+            }
+            let (s0, s1) = (terms.arg(slice, 0), terms.arg(slice, 1));
+            let mut sub = *budget;
+            if is_low_slice(terms, s0, f0, hi, &mut sub) && is_low_slice(terms, s1, f1, hi, &mut sub) {
+                *budget = sub;
+                return true;
+            }
+            *budget = sub;
+            let mut alt = *budget;
+            if is_low_slice(terms, s0, f1, hi, &mut alt) && is_low_slice(terms, s1, f0, hi, &mut alt) {
+                *budget = alt;
+                return true;
+            }
+            *budget = alt;
+            false
+        }
+        Kind::BvAnd | Kind::BvOr | Kind::BvXor => {
+            if terms.kind(slice) != terms.kind(full) {
+                return false;
+            }
+            let (s0, s1) = (terms.arg(slice, 0), terms.arg(slice, 1));
+            let (f0, f1) = (terms.arg(full, 0), terms.arg(full, 1));
+            let mut sub = *budget;
+            if is_low_slice(terms, s0, f0, hi, &mut sub) && is_low_slice(terms, s1, f1, hi, &mut sub) {
+                *budget = sub;
+                return true;
+            }
+            *budget = sub;
+            let mut alt = *budget;
+            if is_low_slice(terms, s0, f1, hi, &mut alt) && is_low_slice(terms, s1, f0, hi, &mut alt) {
+                *budget = alt;
+                return true;
+            }
+            *budget = alt;
+            false
+        }
+        _ => false,
+    }
+}
+
 // Recognize the carry term only together with its matching XOR. The builder
 // represents 2*(x&y) as (low(x)&low(y)) ++ 0 and may order the pair either way.
-fn mba_sum(terms: &Terms, a: Term, b: Term, allow_cached: bool) -> Option<(Term, Term)> {
+fn mba_sum(terms: &Terms, a: Term, b: Term, allow_distributed: bool) -> Option<(Term, Term)> {
     let (xor, carry) = if terms.kind(a) == Kind::BvXor { (a, b) } else { (b, a) };
     if terms.kind(xor) != Kind::BvXor {
         return None;
@@ -236,12 +379,13 @@ fn mba_sum(terms: &Terms, a: Term, b: Term, allow_cached: bool) -> Option<(Term,
             let high = terms.arg(carry, 0);
             let low_input = |t| matches!(terms.kind(t), Kind::Extract { lo: 0, .. }).then(|| terms.arg(t, 0));
             if terms.kind(high) == Kind::BvAnd {
-                // The builder may distribute low(3*y) into 3*low(y). Only
-                // ordinary solving can rely on that private cache identity;
-                // a portable carry needs the actual Extract in the query.
+                // The builder may distribute low(3*y) into 3*low(y). Match
+                // purely on the immutable DAG (never mutable extract caches);
+                // portable proofs still require the literal Extract node.
                 let hi = terms.width(high) - 1;
                 let is_low = |slice, full| {
-                    low_input(slice) == Some(full) || (allow_cached && terms.cached_extract(full, hi, 0) == Some(slice))
+                    low_input(slice) == Some(full)
+                        || (allow_distributed && is_low_slice(terms, slice, full, hi, &mut 32))
                 };
                 let (u, v) = (terms.arg(high, 0), terms.arg(high, 1));
                 if (is_low(u, x) && is_low(v, y)) || (is_low(u, y) && is_low(v, x)) {
@@ -293,7 +437,9 @@ fn equation(
         // Only distribute narrower arithmetic when its wraparound vanishes
         // at the current scale, including below an explicit zero extension.
         match terms.kind(t) {
-            Kind::Const(_) => row.rhs = row.rhs.sub(&scale.mul(&terms.bv_value(t).unwrap().resize(w))),
+            Kind::Const(_) if let Some(c) = terms.bv_value(t) => {
+                row.rhs = row.rhs.sub(&scale.mul(&c.resize(w)));
+            }
             Kind::BvAdd | Kind::BvSub if fits => {
                 let sub = terms.kind(t) == Kind::BvSub;
                 let (x, y) = carry.unwrap_or((args[0], args[1]));
@@ -306,14 +452,14 @@ fn equation(
                 }
                 add(args[0], scale.neg())?;
             }
-            Kind::BvMul if fits && terms.bv_value(args[1]).is_some() => {
-                add(args[0], scale.mul(&terms.bv_value(args[1]).unwrap().resize(w)))?;
+            Kind::BvMul if fits && let Some(c) = terms.bv_value(args[1]) => {
+                add(args[0], scale.mul(&c.resize(w)))?;
             }
-            Kind::BvMul if fits && terms.bv_value(args[0]).is_some() => {
-                add(args[1], scale.mul(&terms.bv_value(args[0]).unwrap().resize(w)))?;
+            Kind::BvMul if fits && let Some(c) = terms.bv_value(args[0]) => {
+                add(args[1], scale.mul(&c.resize(w)))?;
             }
-            Kind::BvShl if fits && terms.bv_value(args[1]).is_some() => {
-                add(args[0], scale.shl(terms.bv_value(args[1]).unwrap()))?;
+            Kind::BvShl if fits && let Some(c) = terms.bv_value(args[1]) => {
+                add(args[0], scale.shl(c))?;
             }
             Kind::Concat if fits && terms.bv_value(args[1]).is_some_and(BvVal::is_zero) => {
                 add(args[0], scale.shl_const(terms.width(args[1])))?;
