@@ -593,8 +593,11 @@ impl Terms {
         stop: Option<&Arc<AtomicBool>>,
         build: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Option<T> {
+        // Clamp against the caller's limit before entering the transaction,
+        // whether it came from Config or an enclosing speculative rewrite.
+        let ceiling = ceiling.min(self.limit.unwrap_or(usize::MAX));
         self.try_rewrite(|terms| {
-            terms.set_limit(Some(ceiling));
+            terms.limit = Some(ceiling);
             if let Some(flag) = stop {
                 terms.log.stops.push(Arc::clone(flag));
             }
@@ -3328,7 +3331,13 @@ impl Terms {
                 if !charge(self, 1) {
                     return None;
                 }
-                let rewritten = self.rebuild(t, &scratch);
+                // A changed array or index can expose a whole masked-ROM
+                // chain. Charge both descent and lowering, not just this node.
+                let rewritten = if self.kind(t) == Kind::Select {
+                    self.select_unexpanded_with(scratch[0], scratch[1], |ts| charge(ts, 1).then_some(()))?
+                } else {
+                    self.rebuild(t, &scratch)
+                };
                 if BOUNDED && self.over_limit() {
                     return None;
                 }

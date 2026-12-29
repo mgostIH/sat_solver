@@ -35,6 +35,7 @@ impl Form {
                     stack.push((y, negative ^ subtract));
                 }
                 Definition::Atom => {
+                    // Check before insertion: the eighth occurrence fits.
                     (form.pos + form.neg < ATOMS).then_some(())?;
                     if negative {
                         form.negative[form.neg] = id;

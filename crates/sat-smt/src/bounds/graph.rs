@@ -481,6 +481,108 @@ impl<'m> Graph<'m> {
 mod tests {
     use super::*;
 
+    fn propagated<'a>(meter: &'a Meter<'a>, terms: &Terms, premises: &[Term], words: &[Term]) -> Graph<'a> {
+        let mut graph = Graph::new(meter);
+        for &fact in premises {
+            let comparison = Comparison::parse(terms, fact).expect("comparison");
+            graph.assume(terms, comparison).expect("small graph");
+        }
+        for &t in words {
+            graph.register(terms, t).expect("supported word");
+        }
+        graph.propagate().expect("funded propagation");
+        graph
+    }
+
+    #[test]
+    fn affine_matching_accepts_eight_occurrences_and_declines_nine() {
+        let mut t = Terms::new();
+        let narrow = t.declare_bv("narrow", 4);
+        let x = t.zext(narrow, 4);
+        let eight = (1..8).fold(x, |sum, _| t.bvadd(sum, x));
+        let nine = t.bvadd(eight, x);
+        let meter = Meter { limit: Some(65536), ..Meter::default() };
+        let graph = propagated(&meter, &t, &[], &[nine]);
+        let form = Form::difference(&graph, graph.ids[&eight], ZERO).expect("eight terms fit");
+        assert_eq!(form.upper(&graph), Some(8 * 15));
+        assert!(Form::difference(&graph, graph.ids[&nine], ZERO).is_none());
+        assert!(!meter.exhausted.get());
+    }
+
+    #[test]
+    fn nonzero_heads_order_full_concats_and_extracted_prefixes() {
+        let mut t = Terms::new();
+        let meter = Meter { limit: Some(65536), ..Meter::default() };
+        let [lo, hi] = [0x80, 0x81].map(|n| t.bv_u64(n, 8));
+        let [x, y] = ["x", "y"].map(|name| t.declare_bv(name, 64));
+        let a = t.concat(lo, x);
+        let b = t.concat(hi, y);
+        let ordered = t.bvult(a, b);
+        let graph = propagated(&meter, &t, &[], &[a, b]);
+        assert_eq!(graph.prove_comparison(&t, ordered), Some(true));
+
+        let packed = t.declare_bv("packed", 72);
+        let prefix = t.extract(packed, 71, 8);
+        let head = t.bv_u64(0x8000_0000_0000_0001, 64);
+        let earlier = t.bvult(prefix, head);
+        let weak = t.bvule(prefix, head);
+        for tail in [0, 1] {
+            let low = t.bv_u64(tail, 8);
+            let end = t.concat(head, low);
+            let before = t.bvult(packed, end);
+            let graph = propagated(&meter, &t, &[before], &[prefix, head]);
+            assert_eq!(graph.prove_comparison(&t, weak), Some(true));
+            // A nonzero end suffix admits the same prefix at offset zero.
+            assert_eq!(graph.prove_comparison(&t, earlier), (tail == 0).then_some(true));
+        }
+    }
+
+    #[test]
+    fn modular_constant_decrement_changes_direction_at_k() {
+        for w in [4, 8, 64, 72] {
+            let mut t = Terms::new();
+            let x = t.declare_bv("x", w);
+            let k = t.bv_u64(5, w);
+            let neg_k = t.bv(crate::BvVal::from_u128((1u128 << w) - 5, w));
+            let dec = t.bvadd(x, neg_k);
+            let smaller = t.bvult(dec, x);
+            let borrow = t.bvult(x, k);
+            let enough = t.not(borrow);
+            let meter = Meter { limit: Some(65536), ..Meter::default() };
+            for (guard, expected) in [(enough, true), (borrow, false)] {
+                let graph = propagated(&meter, &t, &[guard], &[dec]);
+                assert_eq!(graph.prove_comparison(&t, smaller), Some(expected), "w={w}");
+            }
+            let graph = propagated(&meter, &t, &[], &[dec]);
+            assert_eq!(graph.prove_comparison(&t, smaller), None);
+        }
+    }
+
+    #[test]
+    fn unsigned_72_bit_max_plus_one_wraps_to_zero() {
+        let mut t = Terms::new();
+        let [x, y] = ["x", "y"].map(|name| t.declare_bv(name, 72));
+        let max = t.bv_ones(72);
+        let zero = t.bv_zero(72);
+        let one = t.bv_u64(1, 72);
+        // Keep both operands symbolic so the builder cannot peel a constant
+        // offset off the tested equality before it reaches the graph.
+        let sum = t.bvadd(x, y);
+        let pin_max = t.eq(x, max);
+        let rolled = t.eq(sum, zero);
+        let unchanged = t.eq(sum, max);
+        let carry = t.bvult(sum, x);
+        let meter = Meter { limit: Some(65536), ..Meter::default() };
+        for (increment, wraps) in [(one, true), (zero, false)] {
+            let pin_y = t.eq(y, increment);
+            let graph = propagated(&meter, &t, &[pin_max, pin_y], &[sum, zero, max]);
+            assert_eq!(graph.hi(graph.ids[&x]), Some((1i128 << 72) - 1));
+            assert_eq!(graph.prove_comparison(&t, rolled), Some(wraps));
+            assert_eq!(graph.prove_comparison(&t, carry), Some(wraps));
+            assert_eq!(graph.prove_comparison(&t, unchanged), Some(!wraps));
+        }
+    }
+
     #[test]
     fn unsupported_widths_and_overflowing_paths_do_not_produce_bounds() {
         let mut terms = Terms::new();

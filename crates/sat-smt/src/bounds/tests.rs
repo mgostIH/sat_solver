@@ -189,3 +189,157 @@ fn a_late_overlay_cap_rolls_back_the_earlier_rebuilt_or() {
     let retry = simplify(&mut terms, &[], &[first], MAX_WORK, None, &mut stats).expect("funded");
     assert_eq!(retry, Some(vec![terms.or2(p, q)]));
 }
+
+#[test]
+fn contextual_select_charges_every_masked_rom_layer_in_both_directions() {
+    // All reads share the same 7000-node array DAG. Traversing the DAG
+    // once is cheap; lowering 100 distinct indices is 1.4M overlay steps.
+    let mut t = Terms::new();
+    let [x, y, j, v] = ["x", "y", "j", "v"].map(|name| t.declare_bv(name, 8));
+    let order = t.bvult(x, y);
+    let count = t.bv_u64(100, 8);
+    let beyond = t.bvuge(j, count);
+    let b = t.declare_array("b", 8, 8);
+    let mut a = t.declare_array("a", 8, 8);
+    // Identity masks keep the allocated term count small throughout.
+    let fixed = t.add_rom(crate::RomTable::new(0, vec![0; 100]));
+    let free = t.add_rom(crate::RomTable::new(0, vec![255; 100]));
+    for _ in 0..7000 {
+        a = t.rom_array(fixed, 8, Some((free, a)));
+    }
+    let choice = t.ite(order, a, b);
+    let stored = t.store(choice, j, v);
+    let zero = t.bv_zero(8);
+    let mut acc = zero;
+    for i in 0..100 {
+        let index = t.bv_u64(i, 8);
+        let read = t.select(stored, index);
+        acc = t.bvxor(acc, read);
+    }
+    let eq = t.eq(acc, zero);
+    let start = t.len();
+    let roots = [order, beyond, eq];
+    for ticks in [u64::MAX, MAX_WORK / 2] {
+        let mut stats = CheckTelemetry::default();
+        let result = simplify(&mut t, &[], &roots, ticks, None, &mut stats);
+        if ticks < MAX_WORK {
+            assert_eq!(result, Err(HardStop::TickLimit));
+            assert_eq!(stats.bounds_cap_exits, 0);
+        } else {
+            assert_eq!(result, Ok(None));
+            assert_eq!(stats.bounds_cap_exits, 1);
+        }
+        assert_eq!(stats.bounds_work, ticks.min(MAX_WORK));
+        assert_eq!(stats.solve_forward.alias.different, 100, "forwarding got as far as the shared ITE");
+        assert_eq!(stats.solve_forward.cap_exits, 0, "the bounds meter, not forwarding, must stop lowering");
+        assert_eq!(stats.solve_forward.rewritten, 0);
+        assert_eq!(stats.bounds_alias_collapsed, 0);
+        assert_eq!(t.len(), start);
+    }
+}
+
+#[test]
+fn rollback_preserves_forwarding_effort_and_the_shared_alias_cap() {
+    let mut t = Terms::new();
+    let ram = t.declare_array("ram", 8, 8);
+    let [x, y, j, value] = ["x", "y", "j", "value"].map(|name| t.declare_bv(name, 8));
+    let mut stats = CheckTelemetry::default();
+    // Spend 63 * 65 = 4095 of the check's 4096 alias checks in a prior
+    // committed pass. These static misses need no forwarding ITEs.
+    let mut stores = ram;
+    for k in 0..63 {
+        let index = t.bv_u64(k, 8);
+        stores = t.store(stores, index, value);
+    }
+    let reads: Vec<_> = (64..129)
+        .map(|k| {
+            let index = t.bv_u64(k, 8);
+            t.select_unexpanded(stores, index)
+        })
+        .collect();
+    array::forward_roots(&mut t, &reads, None, &mut stats.solve_forward).expect("committed earlier reads");
+    let prior = stats.solve_forward;
+    assert_eq!((prior.alias.different, prior.rewritten), (4095, 65));
+
+    let stored = t.store(ram, j, value);
+    let read = t.select(stored, y);
+    let hit = t.eq(read, value);
+    let lt = t.bvult(x, y);
+    let gt = t.bvult(y, x);
+    let mut choices = vec![t.and2(lt, hit), t.and2(gt, hit)];
+    choices.extend((2..MAX_OVERLAYS).map(|i| t.declare_bool(&format!("choice{i}"))));
+    let full = t.or(&choices[..MAX_OVERLAYS - 1]);
+    let exceeded = t.or(&choices);
+    let start = t.len();
+    // First branch consumes the last alias and emits an ITE; the second
+    // hits the alias cap. The final branch overflows the outer scope cap.
+    assert_eq!(simplify(&mut t, &[], &[exceeded], u64::MAX, None, &mut stats), Ok(None));
+    let spent = stats.solve_forward;
+    assert_eq!(stats.bounds_cap_exits, 1);
+    assert_eq!((spent.selects, spent.alias.different, spent.alias.may_alias), (67, 4095, 1));
+    assert_eq!(spent.cap_exits, 1);
+    assert!(spent.visits > prior.visits);
+    assert_eq!((spent.rewritten, spent.nodes, spent.new_terms), (prior.rewritten, prior.nodes, prior.new_terms));
+    assert_eq!(t.len(), start);
+    assert_eq!(array::forward_roots(&mut t, &[read], None, &mut stats.solve_forward), None);
+    assert_eq!(stats.solve_forward.cap_exits, 2);
+    assert_eq!(stats.solve_forward.alias, spent.alias);
+    assert_eq!(t.len(), start);
+
+    // One fewer disjunct fits exactly when counting the root. A new
+    // check has a new allowance and must be able to publish those ITEs.
+    let mut fresh = CheckTelemetry::default();
+    let rewritten = simplify(&mut t, &[], &[full], u64::MAX, None, &mut fresh).expect("funded");
+    assert!(rewritten.is_some());
+    assert_eq!((fresh.bounds_cap_exits, fresh.solve_forward.rewritten, fresh.solve_forward.nodes), (0, 2, 1));
+}
+
+#[test]
+fn skipped_store_values_do_not_contribute_stale_discharges() {
+    let mut t = Terms::new();
+    let [i, j, a, b] = ["i", "j", "a", "b"].map(|name| t.declare_bv(name, 8));
+    let order = t.bvult(i, j);
+    let implied = t.bvule(i, j);
+    let value = t.ite(implied, a, b);
+    let ram = t.declare_array("ram", 8, 8);
+    let store = t.store(ram, i, value);
+    let read = t.select(store, j);
+    let old = t.select(ram, j);
+    let preserved = t.eq(read, old);
+    let mut stats = CheckTelemetry::default();
+    let rewritten = simplify(&mut t, &[], &[order, preserved], u64::MAX, None, &mut stats).expect("funded");
+    assert_eq!(rewritten, Some(vec![order, t.tt()]));
+    assert_eq!((stats.bounds_alias_collapsed, stats.bounds_discharged), (1, 0));
+}
+
+#[test]
+fn bounds_respects_both_configured_and_nested_term_ceilings() {
+    let mut s = Solver::new();
+    let [i, j, k] = ["i", "j", "k"].map(|n| s.declare_bv(n, 8));
+    let [p, q, r] = ["p", "q", "r"].map(|n| s.declare_bool(n));
+    let cycle = [s.bvult(i, j), s.bvult(j, k), s.bvule(k, i)];
+    let bad = s.and(&cycle);
+    let roots = [s.or(&[bad, p, q]), s.or(&[bad, p, r])];
+    s.ff();
+    let start = s.len();
+    // Removing the impossible disjunct needs exactly two new OR nodes.
+    let attempt = |terms: &mut Terms| {
+        let mut stats = CheckTelemetry::default();
+        assert_eq!(simplify(terms, &[], &roots, u64::MAX, None, &mut stats), Ok(None));
+        assert_eq!((stats.bounds_cap_exits, stats.bounds_discharged), (1, 0));
+        assert_eq!(terms.len(), start);
+    };
+    s.set_term_limit(Some((start + 1) as u64));
+    attempt(&mut s);
+    s.set_term_limit(None);
+    s.try_rewrite_bounded(start + 1, None, |terms| {
+        attempt(terms);
+        Some(())
+    })
+    .expect("outer transaction is intact");
+    s.set_term_limit(Some((start + 2) as u64));
+    let mut stats = CheckTelemetry::default();
+    let rewritten = simplify(&mut s, &[], &roots, u64::MAX, None, &mut stats).expect("funded");
+    assert_eq!(rewritten, Some(vec![s.or2(p, q), s.or2(p, r)]));
+    assert_eq!(s.len(), start + 2);
+}
