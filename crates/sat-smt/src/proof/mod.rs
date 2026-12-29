@@ -3,7 +3,9 @@
 //! optimized input **only**; a raw-source theorem needs a separate bridge.
 //! [`EvidenceResult::Complete`] is replayable data, not checker acceptance.
 
+mod boolean_proof;
 mod budget;
+mod canonical;
 mod equality;
 mod event;
 mod exchange;
@@ -11,9 +13,12 @@ mod gf2;
 mod modular;
 mod origin;
 mod query;
+mod reduction;
 mod support;
 
+pub use boolean_proof::{BooleanProof, BooleanProofError, BooleanProofMode, BooleanProofOutcome};
 pub use budget::{ProofLimit, ProofProfile, QueryWork};
+pub use canonical::{CanonicalCircuitProfile, CanonicalCnf, CircuitError};
 pub use equality::{AffineConclusion, AffineEqualityEvidence, AffineProfile, AtomOrigin, BitRoot};
 pub use event::{
     BooleanRefutation, DerivationEvent, EvidenceResult, ExpressionEvent, ProofError, ProofInterrupt, ProofNodeId,
@@ -28,6 +33,13 @@ pub use gf2::{Gf2ContradictionEvidence, Gf2ExtractionEvidence, Gf2Row, Gf2Rule};
 pub use modular::{ModAtom, ModContradictionEvidence, ModExtractionEvidence, ModRow, ModStep, ResizeRule};
 pub use origin::{Declaration, DeclarationId, OriginExpr, OriginExprId, OriginOp};
 pub use query::{InputIdentity, ProofOrigin, ProofQuery};
+pub use reduction::{
+    ArrayRead, IndexPremise, ReadIndex, TheoryLemma, TheoryReductionEvidence, TheoryRule, TheorySymbol, TheoryVariable,
+};
+pub use sat_proof_elab::{
+    DratArtifact, DratFormat, ElaborationError, ElaborationLimit, ElaborationLimits, ElaborationStats, LratArtifact,
+    LratStep, OriginalClauseIdentity, RatBlock,
+};
 
 use crate::{SolveResult, Solver, Term};
 use budget::poll;

@@ -1,0 +1,76 @@
+use crate::budget::Budget;
+use crate::occurrence::Occurrences;
+use crate::{ClauseId, ElaborationError, Result};
+use sat_types::{Cnf, Lit};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+/// The wire image retains literal order, but clause lookup and propagation
+/// operate on sets. DRAT deletes the newest active copy (LIFO). LRAT deletes
+/// by ID, never by content. Slots are never reused.
+#[derive(Default)]
+pub(crate) struct ClauseDb {
+    slots: Vec<Option<Arc<[Lit]>>>,
+    by_content: HashMap<Arc<[Lit]>, BTreeSet<ClauseId>>,
+    pub occurrences: Occurrences,
+}
+
+fn key(clause: &[Lit], budget: &mut Budget) -> Result<Vec<Lit>> {
+    budget.visit(clause.len())?;
+    let mut sorted = clause.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    Ok(sorted)
+}
+
+impl ClauseDb {
+    pub fn load(cnf: &Cnf, budget: &mut Budget) -> Result<Self> {
+        budget.variables(cnf.num_vars() as usize)?;
+        let mut db = Self::default();
+        for clause in cnf.clauses() {
+            db.insert(clause, budget)?;
+        }
+        Ok(db)
+    }
+
+    pub fn get(&self, id: ClauseId) -> Result<&[Lit]> {
+        let slot = usize::try_from(id).ok().and_then(|i| i.checked_sub(1));
+        slot.and_then(|i| self.slots.get(i)).and_then(Option::as_deref).ok_or(ElaborationError::InactiveClause(id))
+    }
+
+    pub fn insert(&mut self, clause: &[Lit], budget: &mut Budget) -> Result<ClauseId> {
+        let id = budget.clauses(1)?;
+        let sorted = key(clause, budget)?;
+        budget.insert(sorted.len())?;
+        self.occurrences.insert(id, &sorted);
+        let data: Arc<[Lit]> = sorted.into();
+        self.by_content.entry(data.clone()).or_default().insert(id);
+        self.slots.push(Some(data));
+        Ok(id)
+    }
+
+    pub fn delete_content(&mut self, clause: &[Lit], budget: &mut Budget) -> Result<ClauseId> {
+        let sorted = key(clause, budget)?;
+        let &id =
+            self.by_content.get(sorted.as_slice()).and_then(BTreeSet::last).ok_or(ElaborationError::UnknownDeletion)?;
+        self.delete(id, budget)?;
+        Ok(id)
+    }
+
+    pub fn delete(&mut self, id: ClauseId, budget: &mut Budget) -> Result<()> {
+        let slot = usize::try_from(id).ok().and_then(|i| i.checked_sub(1));
+        let data = slot
+            .and_then(|i| self.slots.get_mut(i))
+            .and_then(Option::take)
+            .ok_or(ElaborationError::InactiveClause(id))?;
+        budget.remove(data.len())?;
+        self.occurrences.remove(id, &data);
+        if let Some(ids) = self.by_content.get_mut(&data) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.by_content.remove(&data);
+            }
+        }
+        Ok(())
+    }
+}

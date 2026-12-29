@@ -1,0 +1,10 @@
+[package]
+name = "sat-proof-elab"
+description = "Bounded, untrusted DRAT to LRAT elaboration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sat-types.workspace = true

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sat-types.workspace = true
 sat-cdcl.workspace = true
+sat-proof-elab.workspace = true
 
 [dev-dependencies]
 sat-testkit.workspace = true

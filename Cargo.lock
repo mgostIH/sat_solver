@@ -383,10 +383,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sat-proof-elab"
+version = "0.1.0"
+dependencies = [
+ "sat-types",
+]
+
+[[package]]
 name = "sat-smt"
 version = "0.1.0"
 dependencies = [
  "sat-cdcl",
+ "sat-proof-elab",
  "sat-testkit",
  "sat-types",
 ]

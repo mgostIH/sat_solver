@@ -1,0 +1,164 @@
+use sat_proof_elab::{
+    DratArtifact, DratFormat, ElaborationError as Error, ElaborationLimit as Limit, ElaborationLimits as Limits,
+    LratArtifact, LratStep, RatBlock, elaborate,
+};
+use sat_types::{Cnf, Lit};
+
+fn text(bytes: &[u8]) -> DratArtifact {
+    DratArtifact { format: DratFormat::Text, bytes: bytes.to_vec() }
+}
+
+// No unit conflict until one of the variables is assumed.
+fn square() -> Cnf {
+    let mut cnf = Cnf::new();
+    for clause in [[1, 2], [-1, 2], [1, -2], [-1, -2]] {
+        cnf.add_dimacs_clause(&clause);
+    }
+    cnf
+}
+
+fn rat() -> (Cnf, DratArtifact) {
+    let mut cnf = square();
+    for clause in [[-3, -4], [-3, 5], [-3, 6], [4, 5], [4, 6]] {
+        cnf.add_dimacs_clause(&clause);
+    }
+    (cnf, text(b"3 4 0\n1 0\n0\n"))
+}
+
+fn round_trip(cnf: &Cnf, proof: &DratArtifact) -> LratArtifact {
+    let limits = Limits::default();
+    let (artifact, stats) = elaborate(cnf, proof, limits).unwrap();
+    let bytes = artifact.to_bytes(limits).unwrap();
+    assert_eq!(bytes.len(), stats.output_bytes);
+    assert_eq!(LratArtifact::from_bytes(cnf, &bytes, limits).unwrap(), artifact);
+    artifact.validate(cnf, limits).unwrap();
+    artifact
+}
+
+#[test]
+fn explicit_rup_order_and_binary_multibyte_pivot() {
+    let cnf = square();
+    let a = round_trip(&cnf, &text(b"-129 0\nd -129 0\n1 0\n0\n"));
+    let binary = DratArtifact {
+        format: DratFormat::Binary,
+        bytes: vec![b'a', 0x83, 2, 0, b'd', 0x83, 2, 0, b'a', 2, 0, b'a', 0],
+    };
+    assert_eq!(a, round_trip(&cnf, &binary));
+    assert_eq!(
+        a.steps,
+        [
+            LratStep::Rat { id: 5, clause: vec![Lit::from_dimacs(-129).unwrap()], blocks: vec![] },
+            LratStep::Delete { id: 5 },
+            LratStep::Rup { id: 6, clause: vec![Lit::from_dimacs(1).unwrap()], hints: vec![1, 3] },
+            LratStep::Rup { id: 7, clause: vec![], hints: vec![6, 2, 4] },
+        ]
+    );
+}
+
+#[test]
+fn rat_covers_each_opposite_and_only_tautologies_have_empty_hints() {
+    let (cnf, proof) = rat();
+    let mut a = round_trip(&cnf, &proof);
+    let LratStep::Rat { id, clause, blocks } = &mut a.steps[0] else { panic!("expected RAT") };
+    assert_eq!(*id, 10);
+    assert_eq!(clause[0].to_dimacs(), 3);
+    assert_eq!(
+        *blocks,
+        [
+            RatBlock { opposite: 5, hints: vec![] },
+            RatBlock { opposite: 6, hints: vec![8] },
+            // Under !4 and !6, clause 8 propagates 5 before 9 conflicts.
+            RatBlock { opposite: 7, hints: vec![8, 9] },
+        ]
+    );
+    blocks.remove(0);
+    assert_eq!(a.validate(&cnf, Limits::default()), Err(Error::InvalidRat));
+    let mut b = round_trip(&cnf, &proof);
+    let LratStep::Rat { blocks, .. } = &mut b.steps[0] else { panic!("expected RAT") };
+    blocks[1].hints.clear();
+    assert_eq!(b.validate(&cnf, Limits::default()), Err(Error::InvalidHints));
+}
+
+#[test]
+fn deletion_is_lifo_by_literal_set_and_deleted_hints_are_rejected() {
+    let cnf = square();
+    let mut a = round_trip(&cnf, &text(b"2 1 1 0\n1 2 0\nd 2 1 0\nd 1 2 0\n1 0\n0\n"));
+    assert_eq!(a.steps[2..4], [LratStep::Delete { id: 6 }, LratStep::Delete { id: 5 }]);
+    let LratStep::Rup { hints, .. } = &mut a.steps[4] else { panic!("expected RUP") };
+    assert_eq!(hints, &[1, 3]);
+    hints[0] = 5;
+    assert_eq!(a.validate(&cnf, Limits::default()), Err(Error::InactiveClause(5)));
+    let bytes = a.to_bytes(Limits::default()).unwrap();
+    assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, Limits::default()), Err(Error::InactiveClause(5)));
+    assert_eq!(elaborate(&cnf, &text(b"d 3 0\n"), Limits::default()), Err(Error::UnknownDeletion));
+}
+
+#[test]
+fn wire_rejects_corruption_truncation_overflow_and_different_original() {
+    let cnf = square();
+    let a = round_trip(&cnf, &text(b"1 0\n0\n"));
+    let limits = Limits::default();
+    let bytes = a.to_bytes(limits).unwrap();
+    for end in 0..bytes.len() {
+        assert!(LratArtifact::from_bytes(&cnf, &bytes[..end], limits).is_err());
+    }
+    let mut corrupt = bytes.clone();
+    corrupt[65..69].copy_from_slice(&(-1i32).to_le_bytes());
+    assert_eq!(LratArtifact::from_bytes(&cnf, &corrupt, limits), Err(Error::InvalidHints));
+    corrupt[57..65].fill(255);
+    assert_eq!(LratArtifact::from_bytes(&cnf, &corrupt, limits), Err(Error::InvalidWire));
+    let mut permuted = Cnf::new();
+    for clause in cnf.clauses() {
+        permuted.add_clause(&[clause[1], clause[0]]);
+    }
+    assert_eq!(LratArtifact::from_bytes(&permuted, &bytes, limits), Err(Error::OriginalMismatch));
+}
+
+#[test]
+fn incomplete_invalid_and_satisfiable_inputs_have_no_refutation() {
+    let limits = Limits::default();
+    for bytes in [&b"a\x01\x00"[..], b"a\x80\x00", b"a\x80\x80\x80\x80\x10\x00", b"d\x82", b"z\0"] {
+        let bad = DratArtifact { format: DratFormat::Binary, bytes: bytes.to_vec() };
+        assert_eq!(elaborate(&square(), &bad, limits), Err(Error::InvalidDrat));
+    }
+    for bytes in [&b"-2147483648 0"[..], b"1", b"d", b"-0", b"1 x 0"] {
+        assert_eq!(elaborate(&square(), &text(bytes), limits), Err(Error::InvalidDrat));
+    }
+    assert_eq!(elaborate(&square(), &text(b"1 0\n"), limits), Err(Error::MissingEmptyClause));
+    assert_eq!(elaborate(&square(), &text(b"1 0\n0\n0\n"), limits), Err(Error::AfterEmptyClause));
+    let mut sat = Cnf::new();
+    sat.add_dimacs_clause(&[-1, 2]);
+    assert_eq!(elaborate(&sat, &text(b"1 0\n0\n"), limits), Err(Error::InvalidRat));
+    assert_eq!(elaborate(&sat, &text(b"0\n"), limits), Err(Error::InvalidHints));
+}
+
+#[test]
+fn all_nine_budgets_are_inclusive_and_fail_closed() {
+    let (cnf, proof) = rat();
+    let (artifact, s) = elaborate(&cnf, &proof, Limits::default()).unwrap();
+    let exact = Limits {
+        max_input_bytes: s.input_bytes,
+        max_clauses: s.clauses,
+        max_variables: s.variables,
+        max_active_occurrences: s.active_occurrences,
+        max_literal_visits: s.literal_visits,
+        max_resolvent_size: s.resolvent_size,
+        max_propagation_steps: s.propagation_steps,
+        max_emitted_hints: s.emitted_hints,
+        max_output_bytes: s.output_bytes,
+    };
+    assert_eq!(elaborate(&cnf, &proof, exact).unwrap(), (artifact, s));
+    for (limits, expected) in [
+        (Limits { max_input_bytes: s.input_bytes - 1, ..exact }, Limit::InputBytes),
+        (Limits { max_clauses: s.clauses - 1, ..exact }, Limit::Clauses),
+        (Limits { max_variables: s.variables - 1, ..exact }, Limit::Variables),
+        (Limits { max_active_occurrences: s.active_occurrences - 1, ..exact }, Limit::ActiveOccurrences),
+        (Limits { max_literal_visits: s.literal_visits - 1, ..exact }, Limit::LiteralVisits),
+        (Limits { max_resolvent_size: s.resolvent_size - 1, ..exact }, Limit::ResolventSize),
+        (Limits { max_propagation_steps: s.propagation_steps - 1, ..exact }, Limit::PropagationSteps),
+        (Limits { max_emitted_hints: s.emitted_hints - 1, ..exact }, Limit::EmittedHints),
+        (Limits { max_output_bytes: s.output_bytes - 1, ..exact }, Limit::OutputBytes),
+    ] {
+        assert_eq!(elaborate(&cnf, &proof, limits), Err(Error::Budget(expected)));
+    }
+}
