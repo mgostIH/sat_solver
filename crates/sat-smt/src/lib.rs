@@ -21,6 +21,7 @@ pub mod address;
 mod affine;
 pub mod array;
 mod blast;
+mod bounds;
 pub mod bv;
 pub mod domain;
 pub mod fp;

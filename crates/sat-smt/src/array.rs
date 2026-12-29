@@ -2,8 +2,9 @@
 //! visible-memory-difference construction.
 //!
 //! Soundness invariants:
-//! - Forwarding only simplifies a store read when [`address::classify_address_pair`]
-//!   proves `Same` or `Different`; every `MayAlias` emits a shared `ite(pred, v, rest)`
+//! - Forwarding simplifies a store read on `Same` or `Different` from
+//!   [`address::classify_address_pair`], or a check-local proof of disequality
+//!   during preparation. Every remaining `MayAlias` emits a shared `ite(pred, v, rest)`
 //!   using a canonicalized modular equality predicate, and hitting any depth, DAG, or
 //!   term limit falls back cleanly to `terms.select(cur, index)` (lazy array theory).
 //! - Finite-support difference fires only when `a` and `b` share a proven common
@@ -288,7 +289,7 @@ impl ForwardContext {
     /// Memo entries are keyed by `(array, index, stop)`, so mixed `stop` values on the
     /// same context remain isolated.
     pub fn select_with_stop(&mut self, terms: &mut Terms, array: Term, index: Term, stop: Option<Term>) -> Term {
-        self.select_metered(terms, array, index, stop, None).expect("no solve meter")
+        self.select_metered(terms, array, index, stop, None, None).expect("no solve meter")
     }
 
     /// A metered abort discards the entire local context, including reservations
@@ -300,6 +301,7 @@ impl ForwardContext {
         index: Term,
         stop: Option<Term>,
         mut meter: Option<&mut SolveMeter>,
+        disequal: Option<&dyn Fn(Term, Term) -> bool>,
     ) -> Option<Term> {
         self.bind_arena(terms);
         let Sort::Array { index: iw, .. } = terms.sort(array) else {
@@ -345,7 +347,10 @@ impl ForwardContext {
                                 meter.aliases_left = meter.aliases_left.checked_sub(1)?;
                             }
                             let (base, j, val) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
-                            let (rel, key) = address::classify_and_key(terms, index, j);
+                            let (mut rel, key) = address::classify_and_key(terms, index, j);
+                            if rel == AddressRelation::MayAlias && disequal.is_some_and(|prove| prove(index, j)) {
+                                rel = AddressRelation::Different;
+                            }
                             match rel {
                                 AddressRelation::Same => {
                                     self.stats.alias.record(rel);
@@ -469,6 +474,7 @@ impl ForwardContext {
         terms: &mut Terms,
         roots: &'a [Term],
         meter: &mut SolveMeter,
+        disequal: Option<&dyn Fn(Term, Term) -> bool>,
     ) -> Option<Cow<'a, [Term]>> {
         meter.charge(terms, roots.len())?;
         let mut out = Cow::Borrowed(roots);
@@ -493,7 +499,7 @@ impl ForwardContext {
                 args.extend(children.iter().map(|a| memo[a]));
                 let rewritten = if terms.kind(t) == Kind::Select && terms.kind(args[0]) == Kind::Store {
                     meter.work.selects += 1;
-                    let read = self.select_metered(terms, args[0], args[1], None, Some(meter))?;
+                    let read = self.select_metered(terms, args[0], args[1], None, Some(meter), disequal)?;
                     meter.work.rewritten += u64::from(read != t);
                     read
                 } else if args == children {
@@ -522,6 +528,18 @@ pub(crate) fn forward_roots(
     stop: Option<&Arc<AtomicBool>>,
     stats: &mut SolveForwardStats,
 ) -> Option<Vec<Term>> {
+    forward_roots_with(terms, roots, stop, stats, None)
+}
+
+/// One fresh forwarding memo per oracle scope. The caller must retain all
+/// premises used by `disequal` alongside the returned roots.
+pub(crate) fn forward_roots_with(
+    terms: &mut Terms,
+    roots: &[Term],
+    stop: Option<&Arc<AtomicBool>>,
+    stats: &mut SolveForwardStats,
+    disequal: Option<&dyn Fn(Term, Term) -> bool>,
+) -> Option<Vec<Term>> {
     if roots.is_empty() || !terms.has_stores {
         return None;
     }
@@ -539,7 +557,7 @@ pub(crate) fn forward_roots(
     };
     let result = terms.try_rewrite_bounded(ceiling, stop, |terms| {
         let mut context = ForwardContext::for_terms(terms, config);
-        let result = context.rewrite_roots(terms, roots, &mut meter);
+        let result = context.rewrite_roots(terms, roots, &mut meter, disequal);
         let work = context.into_stats();
         meter.work.alias = work.alias;
         meter.work.alias_pred_reused = work.alias_pred_reused;
@@ -937,7 +955,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let mut meter = SolveMeter { visits_left: 8, aliases_left: SOLVE_ALIASES, work: SolveForwardStats::default() };
         let mut context = ForwardContext::new(ForwardConfig::default());
-        assert_eq!(context.select_metered(&mut t, array, i, None, Some(&mut meter)), None);
+        assert_eq!(context.select_metered(&mut t, array, i, None, Some(&mut meter), None), None);
         assert_eq!(meter.visits_left, 0);
         assert_eq!(t.len(), start, "visit limit must stop descent before the base read");
 
@@ -978,7 +996,7 @@ mod tests {
             SolveMeter { visits_left: SOLVE_VISITS, aliases_left: SOLVE_ALIASES, work: SolveForwardStats::default() };
         let aborted = t.try_rewrite_bounded(start + 8, None, |t| {
             let mut context = ForwardContext::new(ForwardConfig::default());
-            let result = context.rewrite_roots(t, &[raw_read], &mut meter).map(|_| ());
+            let result = context.rewrite_roots(t, &[raw_read], &mut meter, None).map(|_| ());
             assert_eq!(meter.work.rewritten, 1, "the index was forwarded");
             // At most the in-flight layer (two reads, AND and OR) can overshoot.
             assert!((start + 9..=start + 12).contains(&t.len()));
