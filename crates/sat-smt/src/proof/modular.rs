@@ -100,9 +100,9 @@ impl Trace<'_> {
         }
         self.budget.reserve::<ModExtractionEvidence>(1)?;
         self.budget.reserve::<ModAtom>(group.columns().len())?;
-        self.budget.reserve::<BvVal>(sources.len().checked_mul(system.columns())?)?;
-        let cells = sources.len().checked_mul(system.columns() + 1)?;
-        self.budget.reserve::<u64>(cells.checked_mul((width as usize).div_ceil(64))?)?;
+        self.budget.reserve::<BvVal>(self.budget.product(sources.len(), system.columns())?)?;
+        let cells = self.budget.product(sources.len(), system.columns() + 1)?;
+        self.budget.reserve::<u64>(self.budget.product(cells, (width as usize).div_ceil(64))?)?;
         let columns = group
             .columns()
             .iter()
@@ -150,6 +150,6 @@ impl Trace<'_> {
     pub(super) fn reserve_mod_vector(&self, values: &[BvVal]) -> Option<()> {
         self.budget.reserve::<BvVal>(values.len())?;
         let words = values.first().map_or(0, |v| v.limbs().len());
-        self.budget.reserve::<u64>(values.len().checked_mul(words)?)
+        self.budget.reserve::<u64>(self.budget.product(values.len(), words)?)
     }
 }

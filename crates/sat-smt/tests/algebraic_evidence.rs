@@ -521,6 +521,8 @@ fn gf_combination(
     dependencies: &mut BTreeSet<ExchangeId>,
 ) -> Option<()> {
     (system.normalization_profile == AffineProfile::BitwiseV1 && lambda.width() == system.rows.len()).then_some(())?;
+    let mut seen = HashSet::new();
+    system.columns.iter().all(|atom| seen.insert(atom)).then_some(())?;
     let mut replay = Replay::default();
     let mut sum = Form::default();
     for (i, row) in system.rows.iter().enumerate() {
@@ -571,6 +573,16 @@ fn direct_gf_contradiction_replays_over_original_rows_and_distinct_shadow_names(
     let mut wrong = p.clone();
     wrong.lambda = Gf2Vector::zero(p.lambda.width());
     assert!(!gf_refuted(&wrong, &[]));
+    // Even an unused alias violates the one-column-per-atom contract.
+    let mut duplicate = p;
+    let system = Arc::make_mut(&mut duplicate.extraction);
+    let mut columns = system.columns.to_vec();
+    columns.push(columns[0]);
+    system.columns = columns.into_boxed_slice();
+    for row in &mut system.rows {
+        row.coefficients = Gf2Vector::from_indices(system.columns.len(), row.coefficients.ones());
+    }
+    assert!(!gf_refuted(&duplicate, &[]));
 }
 
 #[test]
@@ -929,6 +941,50 @@ fn opaque_nonlinear_columns_cannot_produce_a_sat_verdict() {
     let result = check(&mut s, &[zero, one]);
     let EvidenceResult::Complete(Refutation::Modular(p)) = result.evidence() else { panic!() };
     assert!(mod_refuted(p, &[]));
+}
+
+#[test]
+fn local_packed_exhaustion_preserves_bridge_headroom_and_spent_ticks() {
+    let (mut s, bad) = chain();
+    s.update_config(|cfg| cfg.gf2_packed.max_work = 0);
+    let bridge = check(&mut s, &[bad]);
+    s.update_config(|cfg| cfg.gf2_packed.max_work = 1);
+    let profile = ProofProfile { max_proof_ticks: bridge.work.proof_algebraic_ticks + 1, ..ProofProfile::default() };
+    let mut sink = Sink::default();
+    let result = s.check_sat_with_proof(&[bad], &[], profile, Some(&mut sink));
+    let EvidenceResult::Complete(Refutation::Mixed(p)) = result.evidence() else { panic!("{:?}", result.evidence()) };
+    assert!(mixed(p).is_some());
+    assert_eq!(sink.derives, 1);
+    assert_eq!(result.work.proof_algebraic_ticks, profile.max_proof_ticks);
+}
+
+#[test]
+fn repeated_gf_prefix_does_not_spend_evidence_bytes() {
+    // Modular elimination fixes x=1, y=3, z=5 and proves all their common
+    // low prefixes. GF rediscovers one bit of x=y or two bits of x=z from
+    // the XOR. Both contradictions have the same retained certificate size.
+    let run = |two_bits, profile| {
+        let mut s = Solver::new();
+        let [x, y, z] = ["x", "y", "z"].map(|name| s.declare_bv(name, 5));
+        let three = s.bv_u64(3, 5);
+        for (t, value) in [(x, 3), (y, 9), (z, 15)] {
+            let triple = s.bvmul(t, three);
+            let root = pin(&mut s, triple, value);
+            s.assert(root);
+        }
+        let xor = s.bvxor(x, if two_bits { z } else { y });
+        let bad = pin(&mut s, xor, if two_bits { 20 } else { 18 });
+        let mut sink = Sink::default();
+        let result = s.check_sat_with_proof(&[bad], &[], profile, Some(&mut sink));
+        let EvidenceResult::Complete(Refutation::Mixed(p)) = result.evidence() else {
+            panic!("{:?}", result.evidence())
+        };
+        assert!(mixed(p).is_some());
+        assert!(p.exchanges.iter().all(|e| e.direction() == Direction::ModToGf2));
+        result.work.evidence_bytes
+    };
+    let bytes = run(false, ProofProfile::default());
+    assert_eq!(run(true, ProofProfile { max_evidence_bytes: bytes, ..ProofProfile::default() }), bytes);
 }
 
 #[test]

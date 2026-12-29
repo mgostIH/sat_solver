@@ -150,6 +150,8 @@ impl Trace<'_> {
         self.round = round;
         self.gf2_rows.clear();
         self.mod_rows.clear();
+        self.steps.clear();
+        self.bits.clear();
         self.gf2 = None;
         self.modular.clear();
     }
@@ -217,22 +219,24 @@ impl Trace<'_> {
         self.publish(fact, ExchangeDerivation::Modular { source, lambda: lambda.into_boxed_slice() })
     }
 
-    pub(crate) fn gf2_bit(&mut self, lambda: Gf2Vector) -> Option<()> {
-        self.budget.reserve::<Gf2Vector>(1)?;
-        self.budget.reserve::<u64>(lambda.words().len())?;
+    // Scratch until the complete prefix identifies a new fact.
+    pub(crate) fn gf2_bit(&mut self, lambda: Gf2Vector) {
         self.bits.push(lambda);
-        Some(())
     }
 
     pub(crate) fn gf2_prefix(&mut self, block: &Gf2Block, fact: &LiveFact) -> Option<()> {
-        let lambdas = std::mem::take(&mut self.bits);
         if self.known.contains_key(fact) {
+            self.bits.clear();
             return Some(());
         }
         let (a, _, _, bits) = fact.parts();
+        let lambdas = std::mem::take(&mut self.bits);
         if lambdas.len() != bits as usize {
             return None;
         }
+        self.budget.reserve::<Gf2Vector>(lambdas.len())?;
+        let words = block.system().rhs().len().div_ceil(64);
+        self.budget.reserve::<u64>(self.budget.product(lambdas.len(), words)?)?;
         let width = self.budget.terms.width(a);
         let source = self.gf2_system(block)?;
         self.publish(fact, ExchangeDerivation::Gf2 { source, width, lambdas: lambdas.into_boxed_slice() })

@@ -346,7 +346,7 @@ impl Queries<'_> {
                     && let Some((v, lambda)) = self.bit(term, None, bits, work)?
                 {
                     if let Some(proof) = trace.as_deref_mut() {
-                        proof.gf2_bit(lambda).ok_or(BridgeLimit::Verification)?;
+                        proof.gf2_bit(lambda);
                     }
                     value.set_bit(bits, v);
                     bits += 1;
@@ -368,7 +368,7 @@ impl Queries<'_> {
                         && let Some((false, lambda)) = self.bit(term, Some(right), bits, work)?
                     {
                         if let Some(proof) = trace.as_deref_mut() {
-                            proof.gf2_bit(lambda).ok_or(BridgeLimit::Verification)?;
+                            proof.gf2_bit(lambda);
                         }
                         bits += 1;
                     }

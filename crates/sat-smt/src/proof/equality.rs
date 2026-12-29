@@ -67,12 +67,7 @@ pub(super) fn refute(
     if limits.max_work == 0 {
         return None;
     }
-    let global = budget.meter.limit;
-    let local = budget.meter.spent.get().saturating_add(limits.max_work);
-    budget.meter.limit = global.map(|limit| limit.min(local));
-    let result = scan(budget, roots, limits);
-    budget.meter.limit = global;
-    result
+    budget.with_local_ticks(limits.max_work, |budget| scan(budget, roots, limits))
 }
 
 fn scan(budget: &Algebraic, roots: &[Term], limits: Gf2PackedOptions) -> Option<AffineEqualityEvidence> {

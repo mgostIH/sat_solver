@@ -146,6 +146,31 @@ impl<'a> Algebraic<'a> {
         self.subject.id(self.terms, term)
     }
 
+    pub fn with_local_ticks<T>(&mut self, allowance: u64, run: impl FnOnce(&Self) -> T) -> T {
+        let global = self.meter.limit;
+        let local = self.meter.spent.get().saturating_add(allowance);
+        self.meter.limit = Some(global.map_or(local, |limit| limit.min(local)));
+        let result = run(self);
+        self.meter.limit = global;
+        // A failed local reservation consumes the allowance, not the next pass.
+        if self.meter.exhausted.get()
+            && !self.over_bytes.get()
+            && !self.meter.cancelled.get()
+            && global.is_none_or(|limit| self.meter.spent.get() < limit)
+        {
+            self.meter.exhausted.set(false);
+        }
+        result
+    }
+
+    pub fn product(&self, rows: usize, columns: usize) -> Option<usize> {
+        let count = rows.checked_mul(columns);
+        if count.is_none() {
+            self.over_bytes.set(true);
+        }
+        count
+    }
+
     /// Charge staging before retaining each payload. The domain meters
     /// already charge their own scratch and arithmetic independently.
     pub fn reserve<T>(&self, count: usize) -> Option<()> {

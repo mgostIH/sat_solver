@@ -67,7 +67,7 @@ impl Trace<'_> {
         }
         self.budget.reserve::<Gf2ExtractionEvidence>(1)?;
         self.budget.reserve::<AtomOrigin>(block.columns().len())?;
-        self.budget.reserve::<u64>(matrix.len().checked_mul(block.columns().len().div_ceil(64))?)?;
+        self.budget.reserve::<u64>(self.budget.product(matrix.len(), block.columns().len().div_ceil(64))?)?;
         let columns = block.columns().iter().map(|&a| AtomOrigin::capture(self.budget, a)).collect::<Option<_>>()?;
         let rows = self
             .gf2_rows
