@@ -12,7 +12,7 @@
 //!   Exhausting the propagation probe only falls through to bit-blasting.
 
 use crate::affine::Anchors;
-use crate::array::{self, ForwardConfig, RamDiffOutcome, RamDiffStats, VisibleDiffFormula};
+use crate::array::{self, ForwardConfig, RamDiffOutcome, RamDiffStats, SolveForwardStats, VisibleDiffFormula};
 use crate::blast::{Blaster, CdclSink, CnfSink, GateLimit, Sink};
 use crate::bv::{BvVal, mask64};
 use crate::domain::{self, Domain};
@@ -183,10 +183,14 @@ impl SolveResult {
     }
 }
 
+/// Solver-lifetime counters, including work on interrupted checks and retired
+/// engines. The two `last_*` decline fields retain the most recent decline.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub checks: u64,
     pub rewriter_unsat: u64,
+    /// Cumulative solve preparation, not explicit visible-RAM difference calls.
+    pub solve_forward: SolveForwardStats,
     /// Packed equality attempts, including declines.
     pub gf2_packed_attempts: u64,
     /// Exact identities or words with at least one provably different bit.
@@ -250,11 +254,14 @@ pub struct Stats {
 /// Deterministic per-check telemetry (and cumulative counters with latest gauges).
 ///
 /// Work counters are per-check deltas (summed across checks in
-/// [`Solver::telemetry`]); gauges snapshot the active query and lifetime
-/// store/engine sizes as of the check.
+/// [`Solver::telemetry`]). `historical_terms` counts the lifetime arena;
+/// `historical_selects` and `historical_uapps` count only the current engine.
+/// `active_*` describes the original assertions and assumptions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckTelemetry {
     pub prepared_roots: u64,
+    /// Store forwarding during preparation, including family probes.
+    pub solve_forward: SolveForwardStats,
     pub obligation_rewrites: u64,
     pub obligation_budget_exits: u64,
     pub affine_attempts: u64,
@@ -342,6 +349,18 @@ struct TelemetrySnapshot {
     theory: TheoryStats,
     extensionality_exclusions: u64,
     arith: u64,
+}
+
+/// Only counters owned by the engine need an offset at retirement. All other
+/// lifetime counters (including arithmetic refinements) are incremented in place.
+#[derive(Default)]
+struct Retired {
+    gates: u64,
+    cdcl_ticks: u64,
+    conflicts: u64,
+    decisions: u64,
+    sliced_shifts: u64,
+    theory: TheoryStats,
 }
 
 struct Engine {
@@ -476,6 +495,7 @@ pub struct Solver {
     assertions: Vec<Term>,
     scopes: Vec<usize>,
     engine: Option<Engine>,
+    retired: Retired,
     family: Option<Box<Family>>,
     evaluator: Box<dyn WordEvaluator>,
     terminate: Option<Arc<AtomicBool>>,
@@ -521,6 +541,7 @@ impl Solver {
             assertions: Vec::new(),
             scopes: Vec::new(),
             engine: None,
+            retired: Retired::default(),
             family: None,
             evaluator: Box::new(CpuWordEvaluator),
             terminate: None,
@@ -568,6 +589,7 @@ impl Solver {
         &self.stats
     }
 
+    /// Snapshot of the last check, unchanged by [`Self::reset_engine`].
     pub fn last_check_telemetry(&self) -> &CheckTelemetry {
         &self.last_telemetry
     }
@@ -576,6 +598,8 @@ impl Solver {
         (self.work.other_linear_work, self.work.gf2_packed_work)
     }
 
+    /// Lifetime work counters and most recent gauges. Retiring the engine
+    /// zeros its two historical gauges, not the last check's snapshot.
     pub fn telemetry(&self) -> &CheckTelemetry {
         &self.cumulative_telemetry
     }
@@ -639,16 +663,21 @@ impl Solver {
         formula
     }
 
+    /// Publish absolute totals, never add an active engine's counters twice.
+    /// This also covers partially blasted roots and unfinished lemma batches.
+    fn publish_engine_stats(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let cdcl = engine.blaster.sink.solver.stats();
+        let retired = &self.retired;
+        self.stats.gates = retired.gates.saturating_add(engine.blaster.gate_count);
+        self.stats.cdcl_ticks = retired.cdcl_ticks.saturating_add(cdcl.work_ticks());
+        self.stats.conflicts = retired.conflicts.saturating_add(cdcl.conflicts);
+        self.stats.decisions = retired.decisions.saturating_add(cdcl.decisions);
+        self.stats.sliced_shifts = retired.sliced_shifts.saturating_add(engine.blaster.sliced_shifts);
+        self.stats.theory = retired.theory.saturating_add(engine.theory.stats);
+    }
+
     fn telemetry_snapshot(&self) -> TelemetrySnapshot {
-        let (gates, cdcl_ticks, theory, extensionality_exclusions) = match &self.engine {
-            Some(engine) => (
-                engine.blaster.gate_count,
-                engine.blaster.sink.solver.stats().work_ticks(),
-                engine.theory.stats,
-                engine.theory.extensionality_exclusions,
-            ),
-            None => (0, 0, TheoryStats::default(), 0),
-        };
         let arith = self
             .stats
             .div_refinements
@@ -658,12 +687,13 @@ impl Solver {
             .saturating_add(self.stats.mul_congruence_lemmas)
             .saturating_add(self.stats.euclid_lemmas);
         TelemetrySnapshot {
-            gates,
+            gates: self.stats.gates,
             sat_calls: self.stats.sat_calls,
-            cdcl_ticks,
+            cdcl_ticks: self.stats.cdcl_ticks,
             exhaustive_points: self.stats.exhaustive_points,
-            theory,
-            extensionality_exclusions,
+            theory: self.stats.theory,
+            // Only the delta within this check matters; it cannot span engines.
+            extensionality_exclusions: self.engine.as_ref().map_or(0, |e| e.theory.extensionality_exclusions),
             arith,
         }
     }
@@ -675,6 +705,7 @@ impl Solver {
         family_active: bool,
         preflight_over_limit: bool,
     ) {
+        self.publish_engine_stats();
         let after = self.telemetry_snapshot();
         let (active_terms, active_selects, active_uapps) = if preflight_over_limit {
             (0, 0, 0)
@@ -727,6 +758,8 @@ impl Solver {
 
         let total = &mut self.cumulative_telemetry;
         total.prepared_roots = total.prepared_roots.saturating_add(last.prepared_roots);
+        total.solve_forward.accumulate(last.solve_forward);
+        self.stats.solve_forward = total.solve_forward;
         total.obligation_rewrites = total.obligation_rewrites.saturating_add(last.obligation_rewrites);
         total.obligation_budget_exits = total.obligation_budget_exits.saturating_add(last.obligation_budget_exits);
         total.affine_attempts = total.affine_attempts.saturating_add(last.affine_attempts);
@@ -835,6 +868,29 @@ impl Solver {
         self.end_family();
         self.assertions.clear();
         self.scopes.clear();
+    }
+
+    /// Retire the incremental SAT solver, its bit-blaster and all theory state.
+    /// The next check that needs SAT creates a fresh engine with the remaining
+    /// lifetime gate allowance. Terms, scopes, assertions, the word-level family
+    /// base, limits, cancellation flag and accumulated work are preserved.
+    pub fn reset_engine(&mut self) {
+        self.publish_engine_stats();
+        self.retired = Retired {
+            gates: self.stats.gates,
+            cdcl_ticks: self.stats.cdcl_ticks,
+            conflicts: self.stats.conflicts,
+            decisions: self.stats.decisions,
+            sliced_shifts: self.stats.sliced_shifts,
+            theory: self.stats.theory,
+        };
+        if let Some(family) = &mut self.family {
+            family.lits.clear();
+        }
+        // Pending lemmas and the registries that marked them seen die together.
+        self.engine = None;
+        self.cumulative_telemetry.historical_selects = 0;
+        self.cumulative_telemetry.historical_uapps = 0;
     }
 
     /// Prepare the current assertions once, lazily, for sibling calls to
@@ -955,14 +1011,14 @@ impl Solver {
             }
             let mut changed_after_raw = false;
             if !context.memo.is_empty() && !probes.is_empty() {
-                for probe in probes.to_mut() {
-                    let Some(t) = self.terms.substitute_one::<true>(*probe, &mut context.memo) else {
-                        return SolveResult::Unknown(Reason::TermLimit);
-                    };
-                    if t != *probe {
-                        changed_after_raw = true;
-                        *probe = t;
-                    }
+                // Even intermediate applications of base substitutions to probe
+                // terms belong to this check, not to the retained family.
+                let Some(substituted) = self.terms.substitute_bounded(&probes, &context.memo) else {
+                    return SolveResult::Unknown(Reason::TermLimit);
+                };
+                if substituted != probes.as_ref() {
+                    changed_after_raw = true;
+                    probes = std::borrow::Cow::Owned(substituted);
                 }
             }
             if !base.domains.is_empty() && !probes.is_empty() {
@@ -971,6 +1027,14 @@ impl Solver {
                     changed_after_raw = true;
                     probes = std::borrow::Cow::Owned(narrowed);
                 }
+            }
+            match self.forward_roots(&probes) {
+                Ok(Some(forwarded)) => {
+                    changed_after_raw = true;
+                    probes = std::borrow::Cow::Owned(forwarded);
+                }
+                Ok(None) => {}
+                Err(stop) => return stop,
             }
             if changed_after_raw {
                 if probes.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
@@ -1174,6 +1238,16 @@ impl Solver {
         }
     }
 
+    fn forward_roots(&mut self, roots: &[Term]) -> Result<Option<Vec<Term>>, SolveResult> {
+        let result = array::forward_roots(
+            &mut self.terms,
+            roots,
+            self.terminate.as_deref(),
+            &mut self.last_telemetry.solve_forward,
+        );
+        if self.cancelled() { Err(Self::interrupted()) } else { Ok(result) }
+    }
+
     fn simplify_roots(
         &mut self,
         roots: &[Term],
@@ -1280,6 +1354,7 @@ impl Solver {
             rest = self.simplify_in_context(&rest, &domains);
         }
         let (rest, definitions) = self.substitute_definitions(rest);
+        let rest = self.forward_roots(&rest)?.unwrap_or(rest);
         let empty_affine = Anchors::default();
         let empty_gf2 = gf2::Anchors::default();
         let ob_ctx = ObligationContext { affine: &empty_affine, gf2: &empty_gf2 };
@@ -1385,7 +1460,7 @@ impl Solver {
                     let Some(&(anchor_sum, _)) = sums.get(&n) else { continue };
                     let (x, y) = (terms.arg(anchor_sum, 0), terms.arg(anchor_sum, 1));
                     for (shared, other) in [(x, y), (y, x)] {
-                        if let Some(remainder) = Self::remove_summand(terms, sum, shared, &mut 16) {
+                        if let Some(remainder) = terms.remove_summand(sum, shared, &mut 16) {
                             subst.insert(t, terms.eq(other, remainder));
                             continue 'reachable;
                         }
@@ -1402,28 +1477,13 @@ impl Solver {
         }
     }
 
-    fn remove_summand(terms: &mut Terms, sum: Term, shared: Term, nodes: &mut usize) -> Option<Term> {
-        *nodes = nodes.checked_sub(1)?;
-        if terms.kind(sum) == Kind::BvAdd {
-            let (a, b) = (terms.arg(sum, 0), terms.arg(sum, 1));
-            for (x, y) in [(a, b), (b, a)] {
-                if x == shared {
-                    return Some(y);
-                }
-                if let Some(remainder) = Self::remove_summand(terms, x, shared, nodes) {
-                    return Some(terms.bvadd(remainder, y));
-                }
-            }
-        }
-        None
-    }
-
     /// Definitions `x = t` of declared bit-vector constants by non-constant terms: every
     /// other root uses `t` (with the other definitions applied) for `x`, so circuits built
     /// on `x` and on `t` share their gates. Each definition stays a root (it constrains
     /// `x`'s model value). Equisatisfiable: the definitions hold. (Constant values are the
-    /// domains' job.) The first definition of each constant is a candidate (at most
-    /// `MAX_DEFINITIONS`); candidates are taken in order unless their values would
+    /// domains' job.) Prefer a non-extract RHS to a bare slice so users see the
+    /// defining expression rather than an opaque transport word. Ties keep input
+    /// order. At most `MAX_DEFINITIONS` candidates are taken in order unless their values would
     /// mention their own constant through the taken ones, then resolved dependencies
     /// first, so each value is walked twice whatever the number of definitions.
     fn substitute_definitions(&mut self, rest: Vec<Term>) -> (Vec<Term>, FxMap<Term, Term>) {
@@ -1432,13 +1492,32 @@ impl Solver {
         let mut candidates: Vec<(Term, Term, Term)> = Vec::new();
         let mut index: FxMap<Term, usize> = FxMap::default();
         let mut others = Vec::with_capacity(rest.len());
+        let mut out = Vec::new();
         for c in rest {
-            match self.definition(c, &index) {
-                Some((x, t)) if candidates.len() < MAX_DEFINITIONS => {
-                    index.insert(x, candidates.len());
+            let Some((x, t)) = self.definition(c, &index) else {
+                others.push(c);
+                continue;
+            };
+            match index.entry(x) {
+                Entry::Vacant(slot) if candidates.len() < MAX_DEFINITIONS => {
+                    slot.insert(candidates.len());
                     candidates.push((x, t, c));
                 }
-                Some(_) | None => others.push(c),
+                Entry::Occupied(slot) => {
+                    // Choose before building dependencies; a replacement must
+                    // pass exactly the same self-reference and cycle checks.
+                    let candidate = &mut candidates[*slot.get()];
+                    let slice = |t| matches!(self.terms.kind(t), Kind::Extract { .. });
+                    match (slice(candidate.1), slice(t)) {
+                        (true, false) => {
+                            out.push(candidate.2);
+                            *candidate = (x, t, c);
+                        }
+                        (false, true) => out.push(c),
+                        _ => others.push(c),
+                    }
+                }
+                Entry::Vacant(_) => others.push(c),
             }
         }
         if candidates.is_empty() {
@@ -1506,7 +1585,9 @@ impl Solver {
                 stack.extend(deps[i].iter().filter(|&&j| taken[j] && !done[j]).map(|&j| (j, false)));
             }
         }
-        let mut out = Vec::with_capacity(candidates.len() + others.len());
+        // Displaced slices are already in `out`, unchanged. Retain the
+        // selected equations too, substituting only into the remaining roots.
+        out.reserve(candidates.len() + others.len());
         for (i, &(_, _, c)) in candidates.iter().enumerate() {
             if taken[i] { out.push(c) } else { others.push(c) }
         }
@@ -1514,8 +1595,8 @@ impl Solver {
         (out, resolved)
     }
 
-    /// `c` as a definition `(x, t)` of a bit-vector constant `x` without a candidate
-    /// definition in `index`, by a non-constant term `t`.
+    /// `c` as a definition `(x, t)` by a non-constant term. Orient aliases
+    /// toward an unclaimed variable before considering competing expressions.
     fn definition(&self, c: Term, index: &FxMap<Term, usize>) -> Option<(Term, Term)> {
         if self.terms.kind(c) != Kind::Eq {
             return None;
@@ -1524,13 +1605,12 @@ impl Solver {
         if !self.terms.sort(a).is_bv() {
             return None;
         }
-        let is_var = |t: Term| assignable(&self.terms, t) && !index.contains_key(&t);
-        let (x, t) = if is_var(a) {
-            (a, b)
-        } else if is_var(b) {
-            (b, a)
-        } else {
-            return None;
+        let (x, t) = match (assignable(&self.terms, a), assignable(&self.terms, b)) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            (true, true) if !index.contains_key(&a) => (a, b),
+            (true, true) if !index.contains_key(&b) => (b, a),
+            _ => return None,
         };
         (!matches!(self.terms.kind(t), Kind::Const(_))).then_some((x, t))
     }
@@ -1735,48 +1815,47 @@ impl Solver {
     // ------------------------------------------------------------------
     // Bit-blasting and refinement
 
-    fn engine(&mut self) -> &mut Engine {
+    fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
+        let budget = self.work.cdcl_budget();
         let config = &self.config;
-        self.engine.get_or_insert_with(|| {
+        let max_refinements = config.max_refinements;
+        // Count creation of the true literal, but never subtract retired work.
+        let (start_ticks, start_gates) =
+            self.engine.as_ref().map_or((0, 0), |e| (e.blaster.sink.solver.stats().work_ticks(), e.blaster.gate_count));
+        // Exactly at the cap, gate-free checks are still allowed. An overshoot
+        // while encoding a whole gate cone must survive retirement as well.
+        if self.engine.is_none() && self.retired.gates > config.gate_limit {
+            return SolveResult::Unknown(Reason::GateLimit);
+        }
+        let engine = self.engine.get_or_insert_with(|| {
+            let lifetime_gates = config.gate_limit - self.retired.gates;
             let mut cdcl = sat_cdcl::Solver::new(config.cdcl.clone());
             if let Some(flag) = &self.terminate {
                 cdcl.set_terminate_flag(flag.clone());
             }
-            let mut blaster = Blaster::new(CdclSink::new(cdcl), config.gate_limit, config.rom_inline_limit);
+            let mut blaster = Blaster::new(CdclSink::new(cdcl), lifetime_gates, config.rom_inline_limit);
             blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
             blaster.lazy_mul_width = usize::try_from(config.lazy_mul_width).unwrap_or(usize::MAX);
             blaster.slice_shifts = config.slice_shifts;
             Engine {
                 blaster,
                 theory: Theory::new(config.rom_group_after, config.rom_group_domain),
-                lifetime_gates: config.gate_limit,
+                lifetime_gates,
                 pending: Vec::new(),
                 congruent: FxMap::default(),
                 axioms: FxMap::default(),
             }
-        })
-    }
-
-    fn solve_engine(&mut self, original: &[Term], prepared: &Prepared, family: Option<&mut Vec<Lit>>) -> SolveResult {
-        let budget = self.work.cdcl_budget();
-        let max_refinements = self.config.max_refinements;
-        // The distinguished true literal costs CDCL work on the first check.
-        let start_ticks = self.stats.cdcl_ticks;
-        self.engine();
-        let Some(engine) = self.engine.as_mut() else {
-            return SolveResult::Unknown(Reason::Internal("no engine".into()));
-        };
+        });
         let terms = &mut self.terms;
         if engine.blaster.gate_count > engine.lifetime_gates {
             return SolveResult::Unknown(Reason::GateLimit);
         }
-        let start_gates = engine.blaster.gate_count;
         engine.blaster.gate_limit =
             budget.map_or(engine.lifetime_gates, |b| engine.lifetime_gates.min(start_gates.saturating_add(b / 4)));
         if !engine.pending.is_empty() {
             let pending = std::mem::take(&mut engine.pending);
             if let Err(reason) = add_lemmas(terms, engine, &pending) {
-                return finish_unknown(&mut self.stats, engine, reason);
+                return SolveResult::Unknown(reason);
             }
         }
         let spent = |e: &Engine| {
@@ -1793,7 +1872,7 @@ impl Solver {
                 if let Some(act) = activation {
                     engine.blaster.sink.add_clause(&[!act]);
                 }
-                return finish_unknown(&mut self.stats, engine, gate_stop(engine));
+                return SolveResult::Unknown(gate_stop(engine));
             }
             let l = engine.blaster.lit(r);
             if let Some(lits) = &mut family {
@@ -1888,12 +1967,6 @@ impl Solver {
         if let Some(act) = activation {
             engine.blaster.sink.add_clause(&[!act]);
         }
-        self.stats.gates = engine.blaster.gate_count;
-        self.stats.sliced_shifts = engine.blaster.sliced_shifts;
-        self.stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
-        self.stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
-        self.stats.decisions = engine.blaster.sink.solver.stats().decisions;
-        self.stats.theory = engine.theory.stats;
         // Retirement also adds a clause. Never publish an over-budget verdict.
         if budget.is_some_and(|b| spent(engine) > b) && !matches!(result, SolveResult::Unknown(_)) {
             return SolveResult::Unknown(Reason::TickLimit);
@@ -2170,17 +2243,6 @@ fn count_active(terms: &Terms, assertions: &[Term], assumptions: &[Term]) -> (us
         stack.extend_from_slice(terms.args(t));
     }
     (active_terms, active_selects, active_uapps)
-}
-
-/// An `Unknown` before the check's search: the gate and CDCL counters still include
-/// the clauses blasted so far (adding them may already have cost CDCL work).
-fn finish_unknown(stats: &mut Stats, engine: &Engine, reason: Reason) -> SolveResult {
-    stats.gates = engine.blaster.gate_count;
-    stats.sliced_shifts = engine.blaster.sliced_shifts;
-    stats.cdcl_ticks = engine.blaster.sink.solver.stats().work_ticks();
-    stats.conflicts = engine.blaster.sink.solver.stats().conflicts;
-    stats.decisions = engine.blaster.sink.solver.stats().decisions;
-    SolveResult::Unknown(reason)
 }
 
 fn gate_stop(engine: &Engine) -> Reason {
@@ -2962,6 +3024,280 @@ fn build_model<S: Sink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cdcl_only() -> Solver {
+        Solver::with_config(Config {
+            exhaustive_limit: 0,
+            prop_steps: 0,
+            linear: None,
+            eliminate_unconstrained: false,
+            ..Config::default()
+        })
+    }
+
+    #[test]
+    fn algebraic_definition_beats_a_slice_in_either_order_and_keeps_both_equations() {
+        for slice_first in [true, false] {
+            let mut s = cdcl_only();
+            let word = s.declare_bv("word", 64);
+            let [raw, x, y] = ["raw", "x", "y"].map(|n| s.declare_bv(n, 32));
+            let low = s.extract(word, 31, 0);
+            let xor = s.bvxor(x, y);
+            let slice = s.eq(raw, low);
+            let algebraic = s.eq(raw, xor);
+            let defs = if slice_first { [slice, algebraic] } else { [algebraic, slice] };
+            let use_raw = s.bvult(raw, x);
+            let (out, resolved) = s.substitute_definitions(vec![defs[0], defs[1], use_raw]);
+            assert_eq!(resolved.get(&raw), Some(&xor));
+            assert!(out.contains(&slice) && out.contains(&algebraic));
+            assert!(out.contains(&s.bvult(xor, x)));
+            for root in defs {
+                s.assert(root);
+            }
+            let sat = s.check_sat_assuming(&[use_raw]);
+            let model = sat.model().expect("compatible slice and expression");
+            for root in [slice, algebraic, use_raw] {
+                assert_eq!(model.eval_bool(&s, root), Some(true));
+            }
+            let equivalent = s.eq(low, xor);
+            let mismatch = s.not(equivalent);
+            assert!(matches!(s.check_sat_assuming(&[mismatch]), SolveResult::Unsat(_)));
+        }
+    }
+
+    #[test]
+    fn preferred_definition_still_rejects_direct_and_indirect_cycles() {
+        let mut s = cdcl_only();
+        let wide = s.declare_bv("wide", 16);
+        let [x, y, z] = ["x", "y", "z"].map(|n| s.declare_bv(n, 8));
+        let low = s.extract(wide, 7, 0);
+        let slice = s.eq(x, low);
+        let nx = s.bvnot(x);
+        let self_ref = s.eq(x, nx);
+        let (out, resolved) = s.substitute_definitions(vec![slice, self_ref]);
+        assert!(!resolved.contains_key(&x));
+        assert!(out.contains(&slice) && out.contains(&self_ref));
+        assert!(matches!(s.check_sat_assuming(&out), SolveResult::Unsat(_)));
+
+        let yz = s.bvxor(y, z);
+        let better = s.eq(x, yz);
+        let back = s.eq(y, nx);
+        let (out, resolved) = s.substitute_definitions(vec![slice, back, better]);
+        assert_eq!(resolved.get(&x), Some(&yz));
+        assert!(!resolved.contains_key(&y));
+        assert!(out.contains(&slice) && out.contains(&better));
+        let sat = s.check_sat_assuming(&[slice, back, better]);
+        let model = sat.model().expect("cycle forces z to all ones");
+        assert_eq!(model.eval_bv(&s, z), Some(BvVal::from_u64(255, 8)));
+    }
+
+    #[test]
+    fn solve_forwarding_rewrites_nested_store_values_and_indices_bottom_up() {
+        let mut s = cdcl_only();
+        let mem = s.declare_array("m", 8, 8);
+        let [i, j, x] = ["i", "j", "x"].map(|n| s.declare_bv(n, 8));
+        let stored = s.store(mem, i, x);
+        let inner = s.select(stored, j);
+        let old = s.select(mem, j);
+        let hit = s.eq(i, j);
+        let expected = s.ite(hit, x, old);
+        // Only after rewriting both the stored value and the outer index
+        // does this become a read at exactly the address just written.
+        let outer_store = s.store(mem, expected, inner);
+        let outer = s.select(outer_store, inner);
+        assert_eq!(s.kind(outer), Kind::Select);
+        let same = s.eq(outer, expected);
+        let bad = s.not(same);
+        let _ = s.visible_ram_diff(mem, stored, |t, _| t.tt());
+        let ram = s.last_ram_diff_stats().clone();
+        assert_eq!(ram.finite_diff_fired, 1);
+        assert!(matches!(s.check_sat_assuming(&[bad]), SolveResult::Unsat(_)));
+        let last = s.last_check_telemetry();
+        assert_eq!(last.solve_forward.rewritten, 2);
+        assert_eq!(last.solve_forward.alias.may_alias, 1);
+        assert_eq!(last.solve_forward.alias.same, 1);
+        assert_eq!(last.cdcl_calls, 0);
+        let sat = s.check_sat_assuming(&[same]);
+        assert_eq!(sat.model().expect("exact forwarding").eval_bool(&s, same), Some(true));
+        assert_eq!(s.last_check_telemetry().solve_forward.rewritten, 2);
+        assert_eq!(s.telemetry().solve_forward.rewritten, 4);
+        assert_eq!(s.stats().solve_forward, s.telemetry().solve_forward);
+        assert_eq!(s.last_ram_diff_stats(), &ram);
+        assert_eq!(s.ram_diff_stats(), &ram);
+    }
+
+    #[test]
+    fn family_probe_forwarding_never_populates_the_base_memo() {
+        let mut s = cdcl_only();
+        let [x, y, z, i, j] = ["x", "y", "z", "i", "j"].map(|n| s.declare_bv(n, 8));
+        let rhs = s.bvxor(y, z);
+        let def = s.eq(x, rhs);
+        s.assert(def);
+        s.begin_family();
+        assert!(s.check_sat().model().is_some());
+        let snapshot = |s: &Solver| {
+            let (base, context) = s.family.as_ref().expect("family").base.as_ref().expect("base");
+            (base.roots.clone(), base.evaluate.clone(), context.memo.clone())
+        };
+        let before = snapshot(&s);
+        assert_eq!(before.2.get(&x), Some(&rhs));
+        let m = s.declare_array("m", 8, 8);
+        let store = s.store(m, i, x);
+        let read = s.select(store, j);
+        let hit = s.eq(i, j);
+        let same = s.eq(read, x);
+        let differs = s.not(same);
+        assert!(matches!(s.check_sat_assuming(&[hit, differs]), SolveResult::Unsat(_)));
+        assert_eq!(s.last_check_telemetry().solve_forward.rewritten, 1);
+        assert_eq!(snapshot(&s), before);
+        let miss = s.not(hit);
+        let result = s.check_sat_assuming(&[miss, differs]);
+        let model = result.model().expect("miss may read a different value");
+        for goal in [def, miss, differs] {
+            assert_eq!(model.eval_bool(&s, goal), Some(true));
+        }
+        assert_eq!(s.last_check_telemetry().solve_forward.rewritten, 1);
+        assert_eq!(snapshot(&s), before);
+    }
+
+    fn shift_query() -> Solver {
+        let mut s = cdcl_only();
+        let x = s.declare_bv("x", 64);
+        let y = s.declare_bv("y", 64);
+        let shifted = s.bvlshr(x, y);
+        let byte = s.extract(shifted, 7, 0);
+        let value = s.bv_u64(42, 8);
+        let goal = s.eq(byte, value);
+        s.assert(goal);
+        s
+    }
+
+    #[test]
+    fn fresh_checks_charge_local_ticks_and_publish_lifetime_totals() {
+        let mut s = shift_query();
+        s.set_tick_limit(Some(u64::MAX));
+        assert!(s.check_sat().model().is_some());
+        let first = s.last_check_telemetry().clone();
+        let before = s.stats().clone();
+        assert_eq!(first.linear_work, 0);
+        assert!(first.cdcl_calls > 0 && first.cdcl_ticks > 0 && first.fresh_gates > 0);
+        assert_eq!(before.sliced_shifts, 1);
+        assert_eq!(first.cdcl_ticks, before.cdcl_ticks);
+        s.reset_engine();
+        s.reset_engine();
+        assert_eq!(s.last_check_telemetry(), &first);
+        assert_eq!(s.stats().cdcl_ticks, before.cdcl_ticks);
+        assert!(s.check_sat().model().is_some());
+        let active = &s.engine.as_ref().expect("fresh SAT engine").blaster;
+        let local = active.sink.solver.stats();
+        assert_eq!(local.work_ticks(), first.cdcl_ticks);
+        assert_eq!(s.last_check_telemetry().cdcl_ticks, local.work_ticks());
+        assert_eq!(s.last_check_telemetry().fresh_gates, active.gate_count);
+        assert_eq!(s.stats().cdcl_ticks, before.cdcl_ticks + local.work_ticks());
+        assert_eq!(s.stats().gates, before.gates + active.gate_count);
+        assert_eq!(s.stats().decisions, before.decisions + local.decisions);
+        assert_eq!(s.stats().conflicts, before.conflicts + local.conflicts);
+        assert_eq!(s.stats().sliced_shifts, 2);
+        assert_eq!(s.telemetry().fresh_gates, s.stats().gates);
+        assert_eq!(s.telemetry().cdcl_ticks, 2 * first.cdcl_ticks);
+        assert_eq!(s.telemetry().cdcl_calls, 2 * first.cdcl_calls);
+    }
+
+    #[test]
+    fn retired_ticks_cannot_subsidize_the_next_check() {
+        let mut s = shift_query();
+        s.set_tick_limit(Some(u64::MAX));
+        assert!(s.check_sat().model().is_some());
+        let first = s.last_check_telemetry();
+        let required = first.cdcl_ticks + 4 * first.fresh_gates;
+        s.reset_engine();
+        s.set_tick_limit(Some(required - 1));
+        assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
+        assert_eq!(s.telemetry().cdcl_ticks, s.stats().cdcl_ticks);
+    }
+
+    #[test]
+    fn lifetime_gate_limit_includes_partial_blasts_across_retirement() {
+        let mut s = cdcl_only();
+        s.update_config(|c| c.gate_limit = 1);
+        let a = s.declare_bool("a");
+        let b = s.declare_bool("b");
+        let xor = s.xor(a, b);
+        s.begin_family();
+        assert!(s.check_sat_assuming(&[xor]).model().is_some());
+        assert_eq!(s.stats().gates, 1);
+        s.reset_engine();
+        assert!(s.check_sat_assuming(&[a]).model().is_some(), "exactly at the cap");
+        let before = s.stats().cdcl_ticks;
+        assert!(matches!(s.check_sat_assuming(&[xor]), SolveResult::Unknown(Reason::GateLimit)));
+        assert_eq!(s.last_check_telemetry().cdcl_calls, 0);
+        assert_eq!(s.last_check_telemetry().fresh_gates, 1);
+        assert_eq!(s.stats().gates, 2);
+        assert_eq!(s.stats().cdcl_ticks, before + s.last_check_telemetry().cdcl_ticks);
+        s.reset_engine();
+        assert!(matches!(s.check_sat_assuming(&[a]), SolveResult::Unknown(Reason::GateLimit)));
+        assert_eq!(s.last_check_telemetry().fresh_gates, 0);
+        assert_eq!(s.stats().gates, 2);
+        assert!(s.engine.is_none());
+    }
+
+    #[test]
+    fn retirement_discards_pending_witness_and_its_seen_bit_together() {
+        let mut s = cdcl_only();
+        let a = s.declare_array("a", 16, 8);
+        let b = s.declare_array("b", 16, 8);
+        let eq = s.eq(a, b);
+        let different = s.not(eq);
+        s.begin_family();
+        s.set_tick_limit(Some(2));
+        for _ in 0..2 {
+            assert!(matches!(s.check_sat_assuming(&[different]), SolveResult::Unknown(Reason::TickLimit)));
+            let active = s.engine.as_ref().expect("partially encoded witness");
+            assert!(!active.pending.is_empty());
+            assert_eq!(s.stats().theory.extensionality_lemmas, 1);
+            assert_eq!(s.telemetry().refinements_array, 1);
+            assert_eq!(s.stats().gates, active.blaster.gate_count);
+            assert_eq!(s.stats().cdcl_ticks, active.blaster.sink.solver.stats().work_ticks());
+        }
+        let last = s.last_check_telemetry().clone();
+        assert!(last.historical_selects > 0);
+        s.reset_engine();
+        assert_eq!(s.telemetry().historical_selects, 0);
+        assert_eq!(s.last_check_telemetry(), &last);
+        s.set_tick_limit(None);
+        let result = s.check_sat_assuming(&[different]);
+        assert_eq!(result.model().expect("fresh witness").eval_bool(&s, eq), Some(false));
+        assert_eq!(s.stats().theory.extensionality_lemmas, 2);
+        assert_eq!(s.last_check_telemetry().refinements_array, 1);
+    }
+
+    #[test]
+    fn retirement_reblasts_the_family_prefix_and_preserves_scopes_and_cancellation() {
+        let mut s = cdcl_only();
+        let a = s.declare_bool("a");
+        let b = s.declare_bool("b");
+        let xor = s.xor(a, b);
+        s.push();
+        s.assert(xor);
+        s.begin_family();
+        let stop = Arc::new(AtomicBool::new(false));
+        s.set_terminate_flag(stop.clone());
+        assert!(s.check_sat_assuming(&[a]).model().is_some());
+        assert!(!s.family.as_ref().expect("family").lits.is_empty());
+        s.reset_engine();
+        let family = s.family.as_ref().expect("retained word base");
+        assert!(family.base.is_some() && family.lits.is_empty());
+        assert_eq!(s.assertions(), &[xor]);
+        assert_eq!(s.scope_depth(), 1);
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::Incomplete(_))));
+        assert!(s.engine.is_none());
+        stop.store(false, Ordering::Relaxed);
+        assert!(matches!(s.check_sat_assuming(&[a, b]), SolveResult::Unsat(_)));
+        assert_eq!(s.last_check_telemetry().fresh_gates, 1);
+        s.pop(1);
+        assert!(s.check_sat_assuming(&[a, b]).model().is_some());
+    }
 
     #[test]
     fn unlimited_linear_work_shares_headroom_without_capping_cdcl() {

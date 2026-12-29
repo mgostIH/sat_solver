@@ -13,11 +13,14 @@
 //! - Any violation of those preconditions returns [`RamDiffOutcome::Fallback`] with an
 //!   explicit [`RamDiffFallback`] reason so callers fall back without ever dropping an
 //!   index.
-//! - All iteration uses `BTreeMap` / `BTreeSet` / `Vec` for deterministic output.
+//! - Iteration order follows ordered collections or input order. The solve pass's
+//!   hash memo is used only for lookups, never to choose a rewrite order.
 
 use crate::address::{self, AddressRelation, AliasCache, AliasStats};
-use crate::term::{Kind, Sort, Term, Terms};
+use crate::term::{FxMap, Kind, Sort, Term, Terms};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Hard cap on nodes processed by the `Ite`-aware post-dominator pass.
 const MAX_POSTDOM_NODES: usize = 512;
@@ -95,6 +98,71 @@ impl RamDiffStats {
         self.forward_memo_hits = self.forward_memo_hits.saturating_add(other.forward_memo_hits);
         self.forward_nodes = self.forward_nodes.saturating_add(other.forward_nodes);
         self.forward_fallbacks = self.forward_fallbacks.saturating_add(other.forward_fallbacks);
+    }
+}
+
+/// Store forwarding during solve preparation only, independent of explicit
+/// visible-RAM differences. Work counts include attempts rolled back at a cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SolveForwardStats {
+    /// Traversal frames and operand slots, including the forwarding walk.
+    pub visits: u64,
+    /// Reachable reads of rewritten stores considered for forwarding.
+    pub selects: u64,
+    /// Selects changed in committed rewrites.
+    pub rewritten: u64,
+    pub alias: AliasStats,
+    pub alias_pred_reused: u64,
+    pub memo_hits: u64,
+    /// Newly interned forwarding ITEs, not cache hits or rebuilt ancestors.
+    pub nodes: u64,
+    /// Local depth or DAG stops retaining a lazy read.
+    pub fallbacks: u64,
+    /// Total arena growth committed by this pass, including rebuilt ancestors.
+    pub new_terms: u64,
+    /// Abandoned passes (visit, alias, term or cancellation limit).
+    pub cap_exits: u64,
+}
+
+impl SolveForwardStats {
+    pub(crate) fn accumulate(&mut self, other: Self) {
+        self.visits = self.visits.saturating_add(other.visits);
+        self.selects = self.selects.saturating_add(other.selects);
+        self.rewritten = self.rewritten.saturating_add(other.rewritten);
+        self.alias.accumulate(&other.alias);
+        self.alias_pred_reused = self.alias_pred_reused.saturating_add(other.alias_pred_reused);
+        self.memo_hits = self.memo_hits.saturating_add(other.memo_hits);
+        self.nodes = self.nodes.saturating_add(other.nodes);
+        self.fallbacks = self.fallbacks.saturating_add(other.fallbacks);
+        self.new_terms = self.new_terms.saturating_add(other.new_terms);
+        self.cap_exits = self.cap_exits.saturating_add(other.cap_exits);
+    }
+}
+
+// One allowance per check, shared by a first family preparation and its probe.
+// The ITE bound alone cannot limit cache hits, disjoint stores or rebuilt users.
+const SOLVE_VISITS: u64 = 131_072;
+const SOLVE_ALIASES: u64 = 4_096;
+const SOLVE_TERMS: usize = 4_096;
+const SOLVE_ITES: usize = 512;
+
+struct SolveMeter<'a> {
+    visits_left: u64,
+    aliases_left: u64,
+    term_ceiling: usize,
+    stop: Option<&'a AtomicBool>,
+    work: SolveForwardStats,
+}
+
+impl SolveMeter<'_> {
+    fn charge(&mut self, terms: &Terms, n: usize) -> Option<()> {
+        if terms.len() > self.term_ceiling || terms.over_limit() || self.stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        {
+            return None;
+        }
+        self.visits_left = self.visits_left.checked_sub(n as u64)?;
+        self.work.visits += n as u64;
+        Some(())
     }
 }
 
@@ -213,6 +281,19 @@ impl ForwardContext {
     /// Memo entries are keyed by `(array, index, stop)`, so mixed `stop` values on the
     /// same context remain isolated.
     pub fn select_with_stop(&mut self, terms: &mut Terms, array: Term, index: Term, stop: Option<Term>) -> Term {
+        self.select_metered(terms, array, index, stop, None).expect("no solve meter")
+    }
+
+    /// A metered abort discards the entire local context, including reservations
+    /// and memo entries from the unfinished traversal.
+    fn select_metered(
+        &mut self,
+        terms: &mut Terms,
+        array: Term,
+        index: Term,
+        stop: Option<Term>,
+        mut meter: Option<&mut SolveMeter<'_>>,
+    ) -> Option<Term> {
         self.bind_arena(terms);
         let Sort::Array { index: iw, .. } = terms.sort(array) else {
             panic!("expected an array term, got {:?}", terms.sort(array));
@@ -223,10 +304,13 @@ impl ForwardContext {
         assert_eq!(actual_iw, iw, "select index width");
         if let Some(&cached) = self.memo.get(&(array, index, stop)) {
             self.stats.forward_memo_hits = self.stats.forward_memo_hits.saturating_add(1);
-            return cached;
+            return Some(cached);
         }
         let mut stack = vec![ForwardFrame::Enter { arr: array, depth: 0 }];
         while let Some(frame) = stack.pop() {
+            if let Some(meter) = meter.as_deref_mut() {
+                meter.charge(terms, 1)?;
+            }
             match frame {
                 ForwardFrame::Enter { arr, depth } => {
                     if self.memo.contains_key(&(arr, index, stop)) {
@@ -250,6 +334,9 @@ impl ForwardContext {
                             self.memo.insert((arr, index, stop), val);
                         }
                         Kind::Store => {
+                            if let Some(meter) = meter.as_deref_mut() {
+                                meter.aliases_left = meter.aliases_left.checked_sub(1)?;
+                            }
                             let (base, j, val) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
                             let (rel, key) = address::classify_and_key(terms, index, j);
                             match rel {
@@ -364,7 +451,104 @@ impl ForwardContext {
                 }
             }
         }
-        self.memo[&(array, index, stop)]
+        Some(self.memo[&(array, index, stop)])
+    }
+
+    /// Walk only the reachable cone. Rebuild changed users (including stores)
+    /// before forwarding their reads; a substitution of original selects alone
+    /// would leave unforwarded reads inside the replacement values and indices.
+    fn rewrite_roots<'a>(
+        &mut self,
+        terms: &mut Terms,
+        roots: &'a [Term],
+        meter: &mut SolveMeter<'_>,
+    ) -> Option<Cow<'a, [Term]>> {
+        meter.charge(terms, roots.len())?;
+        let mut out = Cow::Borrowed(roots);
+        let mut memo = FxMap::default();
+        let mut stack = Vec::new();
+        let mut args = Vec::new();
+        for (i, &root) in roots.iter().enumerate() {
+            stack.push((root, false));
+            while let Some((t, ready)) = stack.pop() {
+                meter.charge(terms, 1)?;
+                if memo.contains_key(&t) {
+                    continue;
+                }
+                let children = terms.args(t);
+                if !ready {
+                    meter.charge(terms, children.len())?;
+                    stack.push((t, true));
+                    stack.extend(children.iter().rev().map(|&a| (a, false)));
+                    continue;
+                }
+                args.clear();
+                args.extend(children.iter().map(|a| memo[a]));
+                let rewritten = if terms.kind(t) == Kind::Select && terms.kind(args[0]) == Kind::Store {
+                    meter.work.selects += 1;
+                    let read = self.select_metered(terms, args[0], args[1], None, Some(meter))?;
+                    meter.work.rewritten += u64::from(read != t);
+                    read
+                } else if args == children {
+                    t
+                } else {
+                    terms.rebuild(t, &args)
+                };
+                memo.insert(t, rewritten);
+            }
+            if memo[&root] != root {
+                out.to_mut()[i] = memo[&root];
+            }
+        }
+        meter.charge(terms, 0)?;
+        Some(out)
+    }
+}
+
+/// Optional, exact rewrite. Only committed roots and numeric accounting escape
+/// the transaction: `try_rewrite` may immediately recycle every other handle.
+pub(crate) fn forward_roots(
+    terms: &mut Terms,
+    roots: &[Term],
+    stop: Option<&AtomicBool>,
+    stats: &mut SolveForwardStats,
+) -> Option<Vec<Term>> {
+    if roots.is_empty() || !terms.has_stores {
+        return None;
+    }
+    let start = terms.len();
+    let mut meter = SolveMeter {
+        visits_left: SOLVE_VISITS - stats.visits,
+        aliases_left: SOLVE_ALIASES - stats.alias.same - stats.alias.different - stats.alias.may_alias,
+        term_ceiling: start.saturating_add(SOLVE_TERMS - stats.new_terms as usize),
+        stop,
+        work: SolveForwardStats::default(),
+    };
+    let config = ForwardConfig {
+        max_dag_nodes: SOLVE_ITES - stats.nodes as usize,
+        allow_guarded_stores: false,
+        ..ForwardConfig::default()
+    };
+    let result = terms.try_rewrite(|terms| {
+        let mut context = ForwardContext::for_terms(terms, config);
+        let result = context.rewrite_roots(terms, roots, &mut meter);
+        let work = context.into_stats();
+        meter.work.alias = work.alias;
+        meter.work.alias_pred_reused = work.alias_pred_reused;
+        meter.work.memo_hits = work.forward_memo_hits;
+        meter.work.nodes = work.forward_nodes;
+        meter.work.fallbacks = work.forward_fallbacks;
+        result
+    });
+    if result.is_none() {
+        meter.work.cap_exits = 1;
+        meter.work.rewritten = 0;
+    }
+    meter.work.new_terms = (terms.len() - start) as u64;
+    stats.accumulate(meter.work);
+    match result {
+        Some(Cow::Owned(changed)) => Some(changed),
+        _ => None,
     }
 }
 
@@ -724,6 +908,69 @@ pub fn visible_ram_diff_or_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solve_forwarding_rolls_back_before_recycling_alias_and_read_handles() {
+        let mut t = Terms::new();
+        let m = t.declare_array("m", 8, 8);
+        let [i, j, x] = ["i", "j", "x"].map(|n| t.declare_bv(n, 8));
+        let stored = t.store(m, i, x);
+        let read = t.select(stored, j);
+        let start = t.len();
+        t.set_limit(Some(start + 1));
+        let mut stats = SolveForwardStats::default();
+        assert_eq!(forward_roots(&mut t, &[read], None, &mut stats), None);
+        assert_eq!(stats.alias.may_alias, 1);
+        assert_eq!(stats.cap_exits, 1);
+        assert_eq!(stats.new_terms, 0);
+        assert_eq!(t.len(), start);
+        t.set_limit(None);
+        let recycled = t.declare_bool("recycled");
+        assert_eq!(recycled.index(), start);
+        let out = forward_roots(&mut t, &[read], None, &mut stats).expect("retry");
+        let hit = t.eq(i, j);
+        let old = t.select(m, j);
+        assert_ne!(hit, recycled);
+        assert_eq!(out, [t.ite(hit, x, old)]);
+        assert_eq!(stats.nodes, 1);
+        assert_eq!(stats.rewritten, 1);
+    }
+
+    #[test]
+    fn solve_forwarding_shares_caps_but_static_hits_need_no_ites() {
+        let mut t = Terms::new();
+        let m = t.declare_array("m", 8, 8);
+        let [i, j, x] = ["i", "j", "x"].map(|n| t.declare_bv(n, 8));
+        let one = t.bv_u64(1, 8);
+        let next = t.bvadd(i, one);
+        let first = t.store(m, i, x);
+        let second = t.store(first, next, j);
+        let hit = t.select_unexpanded(second, i);
+        let maybe = t.select(first, j);
+        let mut stats = SolveForwardStats { nodes: SOLVE_ITES as u64, ..SolveForwardStats::default() };
+        let out = forward_roots(&mut t, &[hit, maybe], None, &mut stats).expect("static hit");
+        assert_eq!(out, [x, maybe]);
+        assert_eq!((stats.alias.different, stats.alias.same, stats.fallbacks), (1, 1, 1));
+
+        // Simulate the remaining budget after a first family preparation.
+        let start = t.len();
+        for mut prior in [
+            SolveForwardStats { visits: SOLVE_VISITS - 1, ..SolveForwardStats::default() },
+            SolveForwardStats {
+                alias: AliasStats { different: SOLVE_ALIASES, ..AliasStats::default() },
+                ..SolveForwardStats::default()
+            },
+            SolveForwardStats { new_terms: SOLVE_TERMS as u64, ..SolveForwardStats::default() },
+        ] {
+            assert_eq!(forward_roots(&mut t, &[maybe], None, &mut prior), None);
+            assert_eq!(prior.cap_exits, 1);
+            assert_eq!(t.len(), start);
+        }
+        let stop = AtomicBool::new(true);
+        let mut cancelled = SolveForwardStats::default();
+        assert_eq!(forward_roots(&mut t, &[maybe], Some(&stop), &mut cancelled), None);
+        assert_eq!((cancelled.visits, cancelled.cap_exits), (0, 1));
+    }
 
     #[test]
     fn common_tail_handles_linear_guarded_and_unrelated_arrays() {

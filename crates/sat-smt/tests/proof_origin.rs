@@ -236,6 +236,34 @@ fn certified_model_requires_exact_assignment_length() {
 }
 
 #[test]
+fn solve_forwarding_does_not_replace_the_proof_subject() {
+    let mut s = Solver::new();
+    let m = s.declare_array("m", 8, 8);
+    let [i, j, x] = ["i", "j", "x"].map(|n| s.declare_bv(n, 8));
+    let stored = s.store(m, i, x);
+    let read = s.select(stored, j);
+    let hit = s.eq(i, j);
+    let old = s.select(m, j);
+    let expected = s.ite(hit, x, old);
+    let same = s.eq(read, expected);
+    let bad = s.not(same);
+    let original = s.proof_query(&[bad], &[], ProofProfile::default()).expect("capture");
+    let mut sink = Recorder::default();
+    let unsat = probe(&mut s, &[bad], &mut sink);
+    assert!(matches!(unsat.solve(), SolveResult::Unsat(_)));
+    assert_eq!(s.last_check_telemetry().solve_forward.rewritten, 1);
+    assert_eq!(sink.query.as_ref(), Some(&original));
+    assert!(original.expressions().iter().any(|e| e.op == OriginOp::Builtin(Kind::Store)));
+    assert!(original.expressions().iter().any(|e| e.op == OriginOp::Builtin(Kind::Select)));
+    assert!(matches!(unsat.evidence(), EvidenceResult::Unsupported(_)));
+    assert_eq!(sink.derivations, 0, "a forwarded contradiction is not an origin proof");
+    s.reset_engine();
+    let sat = probe(&mut s, &[same], &mut sink);
+    assert!(matches!(sat.evidence(), EvidenceResult::ValidatedModel));
+    assert_eq!(sat.solve().model().expect("checked model").eval_bool(&s, same), Some(true));
+}
+
+#[test]
 fn eager_array_assumptions_cannot_poison_the_live_arena() {
     let mut s = Solver::new();
     let a = s.declare_array("a", 16, 8);

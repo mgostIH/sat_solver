@@ -41,7 +41,9 @@ mod theory;
 pub mod word_eval;
 
 pub use address::{AddressRelation, AliasCache, AliasStats, CanonicalEqKey, CanonicalEqResult};
-pub use array::{ForwardConfig, ForwardContext, RamDiffFallback, RamDiffOutcome, RamDiffStats, VisibleDiffFormula};
+pub use array::{
+    ForwardConfig, ForwardContext, RamDiffFallback, RamDiffOutcome, RamDiffStats, SolveForwardStats, VisibleDiffFormula,
+};
 pub use bv::{BvVal, MAX_WIDTH};
 pub use domain::Domain;
 pub use fp::{Format, FpOp, Rounded, RoundingMode};

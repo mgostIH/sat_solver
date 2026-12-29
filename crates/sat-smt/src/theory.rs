@@ -222,6 +222,19 @@ pub struct TheoryStats {
     pub rom_grouped: u64,
 }
 
+impl TheoryStats {
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        Self {
+            row_lemmas: self.row_lemmas.saturating_add(other.row_lemmas),
+            congruence_lemmas: self.congruence_lemmas.saturating_add(other.congruence_lemmas),
+            extensionality_lemmas: self.extensionality_lemmas.saturating_add(other.extensionality_lemmas),
+            ackermann_lemmas: self.ackermann_lemmas.saturating_add(other.ackermann_lemmas),
+            rom_lemmas: self.rom_lemmas.saturating_add(other.rom_lemmas),
+            rom_grouped: self.rom_grouped.saturating_add(other.rom_grouped),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Theory {
     asserted: FxMap<Term, ()>,

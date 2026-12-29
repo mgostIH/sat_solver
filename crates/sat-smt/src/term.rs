@@ -279,6 +279,10 @@ const LIFT_LEAVES: usize = 16;
 /// `Terms::bvmul`); longer products keep their two operands.
 const MUL_FACTORS: usize = 8;
 
+/// Visits across both operands of one symbolic difference, counting repeated
+/// paths separately. A depth bound alone permits exponential work on `x + x` DAGs.
+const ADD_VISITS: usize = 64;
+
 /// Most nested levels the rewrites that rebuild operands descend (products, slices,
 /// equalities split at concatenations, masks split at concatenations): they share one
 /// counter, since they call each other. Deeper terms keep their operands as built, so
@@ -305,6 +309,8 @@ pub struct Terms {
     funs: Vec<FunDecl>,
     proof_ordinals: Option<Box<DeclarationOrdinals<'static>>>,
     roms: Vec<RomTable>,
+    /// Conservative fast path: pure word queries need no store-forwarding walk.
+    pub(crate) has_stores: bool,
     /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
     /// one shared array, which would otherwise be read once per path.
     ite_reads: FxMap<(Term, Term), Term>,
@@ -348,6 +354,7 @@ impl Default for Terms {
             funs: Vec::new(),
             proof_ordinals: None,
             roms: Vec::new(),
+            has_stores: false,
             ite_reads: FxMap::default(),
             extracts: FxMap::default(),
             bit_eqs: FxMap::default(),
@@ -380,6 +387,7 @@ impl Terms {
             vars: self.vars.clone(),
             funs: self.funs.clone(),
             roms: self.roms.clone(),
+            has_stores: self.has_stores,
             fp_domains: self.fp_domains.clone(),
             fp_nans: self.fp_nans.clone(),
             fp_hidden: self.fp_hidden.clone(),
@@ -448,14 +456,14 @@ impl Terms {
 
     /// Build an optional rewrite without publishing intermediate term IDs.
     /// Even one simplifying constructor can intern multiple nodes. If it
-    /// overshoots, discard the unpublished suffix before residual search.
+    /// overshoots or the pass aborts, discard the entire unpublished suffix.
     pub(crate) fn try_rewrite<T>(&mut self, build: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         if self.at_limit() {
             return None;
         }
         let start = self.len();
         let result = build(self);
-        if !self.over_limit() {
+        if self.len() == start || (result.is_some() && !self.over_limit()) {
             return result;
         }
 
@@ -464,7 +472,7 @@ impl Terms {
         for i in (start..self.len()).rev() {
             let t = Term(i as u32);
             let key = Self::hash_key(&self.kind(t), self.eval_args(t));
-            let slot = self.table.get_mut(&key).unwrap();
+            let slot = self.table.get_mut(&key).expect("interned suffix");
             match slot {
                 Slot::One(id) => {
                     debug_assert_eq!(*id, t);
@@ -1666,6 +1674,11 @@ impl Terms {
     }
 
     pub fn bvsub(&mut self, a: Term, b: Term) -> Term {
+        let mut visits = ADD_VISITS;
+        self.bvsub_bounded(a, b, &mut visits)
+    }
+
+    fn bvsub_bounded(&mut self, a: Term, b: Term, visits: &mut usize) -> Term {
         let w = self.expect_same_bv(a, b);
         if let Some(t) = self.fold2(a, b, BvVal::sub) {
             return t;
@@ -1686,11 +1699,88 @@ impl Terms {
         // (x + c) - y = (x - y) + c, so differences of shifted values meet.
         let ((x, c1), (y, c2)) = (self.base_offset(a), self.base_offset(b));
         if !c1.is_zero() || !c2.is_zero() {
-            let inner = self.bvsub(x, y);
+            let inner = self.bvsub_bounded(x, y, visits);
             let offset = self.bv(c1.sub(&c2));
             return self.bvadd(inner, offset);
         }
+        if self.kind(a) == Kind::BvAdd || self.kind(b) == Kind::BvAdd {
+            let mut right = Some(b);
+            let left = self.cancel_summands(a, &mut right, visits);
+            match (left, right) {
+                (None, None) => return self.bv_zero(w),
+                (Some(l), None) => return l,
+                (None, Some(r)) => return self.bvneg(r),
+                // Both residuals lost at least one summand. Normalize any
+                // constants exposed by rebuilding without resetting the budget.
+                (Some(l), Some(r)) if r != b => return self.bvsub_bounded(l, r, visits),
+                _ => {}
+            }
+        }
         self.intern(Kind::BvSub, Sort::BitVec(w), &[a, b])
+    }
+
+    /// Remove one occurrence of `shared` from a proper sum, by syntactic
+    /// identity only. Also used for equalities under a solver-side anchor.
+    pub(crate) fn remove_summand(&mut self, sum: Term, shared: Term, visits: &mut usize) -> Option<Term> {
+        *visits = visits.checked_sub(1)?;
+        if self.kind(sum) != Kind::BvAdd {
+            return None;
+        }
+        if self.depth_left() == 0 || self.at_limit() {
+            self.cut = true;
+            return None;
+        }
+        let (a, b) = (self.arg(sum, 0), self.arg(sum, 1));
+        for (x, y) in [(a, b), (b, a)] {
+            if x == shared {
+                return Some(y);
+            }
+        }
+        self.descent += 1;
+        let result = self
+            .remove_summand(a, shared, visits)
+            .map(|r| self.bvadd(r, b))
+            .or_else(|| self.remove_summand(b, shared, visits).map(|r| self.bvadd(a, r)));
+        self.descent -= 1;
+        result
+    }
+
+    /// Cancel a multiset one occurrence at a time. `None` is an empty sum.
+    /// Only same-width additions are transparent; in particular a wrapped
+    /// sum inside an extension is a single atom, not a sum at the new width.
+    fn cancel_summands(&mut self, left: Term, right: &mut Option<Term>, visits: &mut usize) -> Option<Term> {
+        let Some(sum) = *right else { return Some(left) };
+        if *visits == 0 {
+            return Some(left);
+        }
+        *visits -= 1;
+        if self.depth_left() == 0 || self.at_limit() {
+            self.cut = true;
+            return Some(left);
+        }
+        if left == sum {
+            *right = None;
+            return None;
+        }
+        if self.kind(sum) == Kind::BvAdd
+            && let Some(rest) = self.remove_summand(sum, left, visits)
+        {
+            *right = Some(rest);
+            return None;
+        }
+        if self.kind(left) != Kind::BvAdd {
+            return Some(left);
+        }
+        let (a, b) = (self.arg(left, 0), self.arg(left, 1));
+        self.descent += 1;
+        let x = self.cancel_summands(a, right, visits);
+        let y = self.cancel_summands(b, right, visits);
+        self.descent -= 1;
+        match (x, y) {
+            (Some(x), Some(y)) if x == a && y == b => Some(left),
+            (Some(x), Some(y)) => Some(self.bvadd(x, y)),
+            (rest, None) | (None, rest) => rest,
+        }
     }
 
     /// `(x + c1) - (x + c2) = c1 - c2`, where a missing offset is zero; through ite
@@ -2842,6 +2932,7 @@ impl Terms {
         if self.kind(value) == Kind::Select && self.arg(value, 0) == base && self.arg(value, 1) == index {
             return base;
         }
+        self.has_stores = true;
         self.intern(Kind::Store, Sort::Array { index: iw, value: vw }, &[base, index, value])
     }
 
@@ -3088,6 +3179,105 @@ impl Terms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtraction_cancels_one_occurrence_at_a_time_in_either_order() {
+        let mut t = Terms::new();
+        for width in [1, 8, 64, 129] {
+            let [x, y, z] = ["x", "y", "z"].map(|name| t.declare_bv(name, width));
+            let xx = t.bvadd(x, x);
+            let xy = t.bvadd(x, y);
+            let xz = t.bvadd(x, z);
+            let yz = t.bvadd(y, z);
+            let xyz = t.bvadd(xy, z);
+            let neg_y = t.bvneg(y);
+            let diff = t.bvsub(y, z);
+            assert_eq!(t.bvsub(xx, x), x);
+            assert_eq!(t.bvsub(xy, x), y);
+            assert_eq!(t.bvsub(x, xy), neg_y);
+            assert_eq!(t.bvsub(xy, xz), diff);
+            assert_eq!(t.bvsub(xyz, x), yz);
+            assert_eq!(t.bvsub(xyz, xz), y);
+            let one = t.bv_u64(1, width);
+            let shifted = t.bvadd(xy, one);
+            let expected = t.bvadd(diff, one);
+            assert_eq!(t.bvsub(shifted, xz), expected);
+        }
+    }
+
+    #[test]
+    fn subtraction_visit_cap_counts_repeated_dag_paths_and_honors_rewrite_limits() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 32);
+        let y = t.declare_bv("y", 32);
+        let mut repeated = x;
+        for _ in 0..28 {
+            repeated = t.bvadd(repeated, repeated);
+        }
+        for (a, b) in [(repeated, y), (y, repeated)] {
+            let mut visits = ADD_VISITS;
+            let diff = t.bvsub_bounded(a, b, &mut visits);
+            assert_eq!(visits, 0);
+            assert_eq!(t.kind(diff), Kind::BvSub);
+            assert_eq!(t.args(diff), &[a, b]);
+        }
+        let xy = t.bvadd(x, y);
+        t.set_limit(Some(t.len()));
+        let raw = t.bvsub(xy, x);
+        assert!(t.cut && t.kind(raw) == Kind::BvSub);
+        t.set_limit(None);
+        assert_eq!(t.bvsub(xy, x), y);
+    }
+
+    #[test]
+    fn subtraction_does_not_distribute_over_wrapping_extensions() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 4);
+        let y = t.declare_bv("y", 4);
+        let xy = t.bvadd(x, y);
+        let wide = t.zext(xy, 4);
+        let wide_x = t.zext(x, 4);
+        let wide_y = t.zext(y, 4);
+        let diff = t.bvsub(wide, wide_x);
+        assert_eq!(t.kind(wide), Kind::Concat);
+        assert_eq!(t.kind(diff), Kind::BvSub);
+        let mut model = crate::Model::default();
+        for (v, value) in [(x, 15), (y, 1)] {
+            model.vars.insert(v, crate::Value::Bv(BvVal::from_u64(value, 4)));
+        }
+        assert_eq!(model.eval_bv(&t, diff), Some(BvVal::from_u64(241, 8)));
+        assert_ne!(model.eval_bv(&t, diff), model.eval_bv(&t, wide_y));
+        let with_atom = t.bvadd(wide, wide_x);
+        assert_eq!(t.bvsub(with_atom, wide), wide_x);
+    }
+
+    #[test]
+    fn symbolic_differences_match_modular_subtraction_exhaustively() {
+        for width in 1..=4 {
+            let mut t = Terms::new();
+            let [x, y, z] = ["x", "y", "z"].map(|name| t.declare_bv(name, width));
+            let xx = t.bvadd(x, x);
+            let xy = t.bvadd(x, y);
+            let xz = t.bvadd(x, z);
+            let xxy = t.bvadd(x, xy);
+            let xxz = t.bvadd(xx, z);
+            let k = t.bv_u64(3, width);
+            let shifted = t.bvadd(xxy, k);
+            let pairs = [(xx, x), (x, xy), (xy, xz), (xxy, xxz), (xxz, xy), (shifted, xz), (xxz, shifted)];
+            let diffs = pairs.map(|(a, b)| t.bvsub(a, b));
+            let mut model = crate::Model::default();
+            for bits in 0..(1u64 << (3 * width)) {
+                for (v, n) in [(x, 0), (y, width), (z, 2 * width)] {
+                    model.vars.insert(v, crate::Value::Bv(BvVal::from_u64(bits >> n, width)));
+                }
+                let mut eval = model.evaluator(&t);
+                for ((a, b), diff) in pairs.into_iter().zip(diffs) {
+                    let expected = eval.eval_bv(a).expect("word").sub(&eval.eval_bv(b).expect("word"));
+                    assert_eq!(eval.eval_bv(diff), Some(expected), "width={width}, bits={bits}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn ordinary_declarations_and_unindexed_snapshots_keep_no_proof_index() {
