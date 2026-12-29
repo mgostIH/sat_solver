@@ -1242,7 +1242,7 @@ impl Solver {
         let result = array::forward_roots(
             &mut self.terms,
             roots,
-            self.terminate.as_deref(),
+            self.terminate.as_ref(),
             &mut self.last_telemetry.solve_forward,
         );
         if self.cancelled() { Err(Self::interrupted()) } else { Ok(result) }

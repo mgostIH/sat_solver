@@ -20,7 +20,8 @@ use crate::address::{self, AddressRelation, AliasCache, AliasStats};
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Hard cap on nodes processed by the `Ite`-aware post-dominator pass.
 const MAX_POSTDOM_NODES: usize = 512;
@@ -143,21 +144,18 @@ impl SolveForwardStats {
 // The ITE bound alone cannot limit cache hits, disjoint stores or rebuilt users.
 const SOLVE_VISITS: u64 = 131_072;
 const SOLVE_ALIASES: u64 = 4_096;
-const SOLVE_TERMS: usize = 4_096;
+pub(crate) const SOLVE_TERMS: usize = 4_096;
 const SOLVE_ITES: usize = 512;
 
-struct SolveMeter<'a> {
+struct SolveMeter {
     visits_left: u64,
     aliases_left: u64,
-    term_ceiling: usize,
-    stop: Option<&'a AtomicBool>,
     work: SolveForwardStats,
 }
 
-impl SolveMeter<'_> {
+impl SolveMeter {
     fn charge(&mut self, terms: &Terms, n: usize) -> Option<()> {
-        if terms.len() > self.term_ceiling || terms.over_limit() || self.stop.is_some_and(|s| s.load(Ordering::Relaxed))
-        {
+        if terms.over_limit() {
             return None;
         }
         self.visits_left = self.visits_left.checked_sub(n as u64)?;
@@ -168,7 +166,7 @@ impl SolveMeter<'_> {
 
 /// A forwarding leaf can still expand an entire masked-ROM chain. Rebuilt
 /// selects with a changed index must use the same meter as store-tail reads.
-fn read_leaf(terms: &mut Terms, array: Term, index: Term, meter: Option<&mut SolveMeter<'_>>) -> Option<Term> {
+fn read_leaf(terms: &mut Terms, array: Term, index: Term, meter: Option<&mut SolveMeter>) -> Option<Term> {
     match meter {
         Some(meter) => terms.select_unexpanded_with(array, index, |t| meter.charge(t, 1)),
         None => Some(terms.select_unexpanded(array, index)),
@@ -301,7 +299,7 @@ impl ForwardContext {
         array: Term,
         index: Term,
         stop: Option<Term>,
-        mut meter: Option<&mut SolveMeter<'_>>,
+        mut meter: Option<&mut SolveMeter>,
     ) -> Option<Term> {
         self.bind_arena(terms);
         let Sort::Array { index: iw, .. } = terms.sort(array) else {
@@ -470,7 +468,7 @@ impl ForwardContext {
         &mut self,
         terms: &mut Terms,
         roots: &'a [Term],
-        meter: &mut SolveMeter<'_>,
+        meter: &mut SolveMeter,
     ) -> Option<Cow<'a, [Term]>> {
         meter.charge(terms, roots.len())?;
         let mut out = Cow::Borrowed(roots);
@@ -521,18 +519,17 @@ impl ForwardContext {
 pub(crate) fn forward_roots(
     terms: &mut Terms,
     roots: &[Term],
-    stop: Option<&AtomicBool>,
+    stop: Option<&Arc<AtomicBool>>,
     stats: &mut SolveForwardStats,
 ) -> Option<Vec<Term>> {
     if roots.is_empty() || !terms.has_stores {
         return None;
     }
     let start = terms.len();
+    let ceiling = start.saturating_add(SOLVE_TERMS - stats.new_terms as usize);
     let mut meter = SolveMeter {
         visits_left: SOLVE_VISITS - stats.visits,
         aliases_left: SOLVE_ALIASES - stats.alias.same - stats.alias.different - stats.alias.may_alias,
-        term_ceiling: start.saturating_add(SOLVE_TERMS - stats.new_terms as usize),
-        stop,
         work: SolveForwardStats::default(),
     };
     let config = ForwardConfig {
@@ -540,7 +537,7 @@ pub(crate) fn forward_roots(
         allow_guarded_stores: false,
         ..ForwardConfig::default()
     };
-    let result = terms.try_rewrite(|terms| {
+    let result = terms.try_rewrite_bounded(ceiling, stop, |terms| {
         let mut context = ForwardContext::for_terms(terms, config);
         let result = context.rewrite_roots(terms, roots, &mut meter);
         let work = context.into_stats();
@@ -919,6 +916,7 @@ pub fn visible_ram_diff_or_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn overlay_chain(t: &mut Terms, depth: usize) -> Term {
         let mut array = t.declare_array("base", 16, 8);
@@ -936,14 +934,8 @@ mod tests {
         let array = overlay_chain(&mut t, 256);
         let i = t.declare_bv("i", 16);
         let start = t.len();
-        let stop = AtomicBool::new(false);
-        let mut meter = SolveMeter {
-            visits_left: 8,
-            aliases_left: SOLVE_ALIASES,
-            term_ceiling: start + 8,
-            stop: Some(&stop),
-            work: SolveForwardStats::default(),
-        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut meter = SolveMeter { visits_left: 8, aliases_left: SOLVE_ALIASES, work: SolveForwardStats::default() };
         let mut context = ForwardContext::new(ForwardConfig::default());
         assert_eq!(context.select_metered(&mut t, array, i, None, Some(&mut meter)), None);
         assert_eq!(meter.visits_left, 0);
@@ -951,15 +943,20 @@ mod tests {
 
         // Cancel deterministically during the return walk, after the base read.
         meter.visits_left = SOLVE_VISITS;
-        let result = t.select_unexpanded_with(array, i, |t| {
-            if t.len() > start {
-                stop.store(true, Ordering::Relaxed);
-            }
-            meter.charge(t, 1)
+        let result = t.try_rewrite_bounded(start + 8, Some(&stop), |t| {
+            let read = t.select_unexpanded_with(array, i, |t| {
+                if t.len() > start {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                meter.charge(t, 1)
+            });
+            assert_eq!(t.len(), start + 1);
+            assert_eq!(read, None);
+            read
         });
         assert!(stop.load(Ordering::Relaxed));
         assert_eq!(result, None);
-        assert_eq!(t.len(), start + 1);
+        assert_eq!(t.len(), start);
     }
 
     #[test]
@@ -977,14 +974,9 @@ mod tests {
         assert_eq!(t.kind(raw_read), Kind::Select);
 
         let start = t.len();
-        let mut meter = SolveMeter {
-            visits_left: SOLVE_VISITS,
-            aliases_left: SOLVE_ALIASES,
-            term_ceiling: start + 8,
-            stop: None,
-            work: SolveForwardStats::default(),
-        };
-        let aborted = t.try_rewrite(|t| {
+        let mut meter =
+            SolveMeter { visits_left: SOLVE_VISITS, aliases_left: SOLVE_ALIASES, work: SolveForwardStats::default() };
+        let aborted = t.try_rewrite_bounded(start + 8, None, |t| {
             let mut context = ForwardContext::new(ForwardConfig::default());
             let result = context.rewrite_roots(t, &[raw_read], &mut meter).map(|_| ());
             assert_eq!(meter.work.rewritten, 1, "the index was forwarded");
@@ -1053,7 +1045,7 @@ mod tests {
             assert_eq!(prior.cap_exits, 1);
             assert_eq!(t.len(), start);
         }
-        let stop = AtomicBool::new(true);
+        let stop = Arc::new(AtomicBool::new(true));
         let mut cancelled = SolveForwardStats::default();
         assert_eq!(forward_roots(&mut t, &[maybe], Some(&stop), &mut cancelled), None);
         assert_eq!((cancelled.visits, cancelled.cap_exits), (0, 1));

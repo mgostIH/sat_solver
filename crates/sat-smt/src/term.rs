@@ -17,7 +17,8 @@ use crate::rom::{Endian, RomId, RomTable};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Monotonic unique ID generator so caches keyed by [`Term`] never alias across arenas.
 static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
@@ -316,9 +317,17 @@ enum CacheWrite {
 struct RewriteLog {
     active: bool,
     writes: Vec<CacheWrite>,
+    // Inner rewrites must still observe cancellation of their parents.
+    stops: Vec<Arc<AtomicBool>>,
+    #[cfg(test)]
+    aborted_nodes: usize,
 }
 
 impl RewriteLog {
+    fn cancelled(&self) -> bool {
+        self.stops.iter().any(|flag| flag.load(Ordering::Relaxed))
+    }
+
     fn insert<K: Copy + Eq + Hash, V>(
         &mut self,
         map: &mut FxMap<K, V>,
@@ -354,6 +363,8 @@ struct RewriteGuard<'a> {
     nested: bool,
     committed: bool,
     writes: usize,
+    stops: usize,
+    limit: Option<usize>,
     nodes: usize,
     args: usize,
     consts: usize,
@@ -368,6 +379,10 @@ impl Drop for RewriteGuard<'_> {
     fn drop(&mut self) {
         let t = &mut *self.terms;
         t.log.active = self.nested;
+        t.log.stops.truncate(self.stops);
+        t.limit = self.limit;
+        t.descent = self.descent;
+        t.cut = self.cut;
         if self.committed {
             if !self.nested {
                 t.log.writes.clear();
@@ -383,6 +398,11 @@ impl Drop for RewriteGuard<'_> {
                 CacheWrite::FpHidden(k, v) => restore(&mut t.fp_hidden, k, v),
             }
         }
+        #[cfg(test)]
+        {
+            // Committed growth alone cannot detect an oversized discarded rewrite.
+            t.log.aborted_nodes += t.len() - self.nodes;
+        }
         t.rollback_nodes(self.nodes, self.args);
         for value in &t.consts[self.consts..] {
             t.const_ids.remove(value);
@@ -395,8 +415,6 @@ impl Drop for RewriteGuard<'_> {
         }
         t.roms.truncate(self.roms);
         t.has_stores = self.has_stores;
-        t.descent = self.descent;
-        t.cut = self.cut;
     }
 }
 
@@ -551,16 +569,40 @@ impl Terms {
     /// Bounds the store: once it holds more than `limit` terms, rewrites that rebuild
     /// operands stop, so each further construction adds a bounded number of terms.
     pub fn set_limit(&mut self, limit: Option<usize>) {
-        self.limit = limit;
+        // A speculative scope can tighten, but never relax, an inherited limit.
+        self.limit = match (self.log.active, self.limit) {
+            (true, Some(outer)) => Some(outer.min(limit.unwrap_or(usize::MAX))),
+            _ => limit,
+        };
     }
 
-    /// Whether the store holds more terms than its limit.
+    /// Whether the store exceeds its limit or the active rewrite was cancelled.
     pub fn over_limit(&self) -> bool {
-        self.limit.is_some_and(|limit| self.nodes.len() > limit)
+        self.limit.is_some_and(|limit| self.nodes.len() > limit) || self.log.cancelled()
     }
 
     pub(crate) fn at_limit(&self) -> bool {
-        self.limit.is_some_and(|limit| self.nodes.len() >= limit)
+        self.limit.is_some_and(|limit| self.nodes.len() >= limit) || self.log.cancelled()
+    }
+
+    /// Apply the pass budget inside simplifying constructors as well as between
+    /// traversal frames. The enclosing guard restores both limits on every exit.
+    pub(crate) fn try_rewrite_bounded<T>(
+        &mut self,
+        ceiling: usize,
+        stop: Option<&Arc<AtomicBool>>,
+        build: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        self.try_rewrite(|terms| {
+            terms.set_limit(Some(ceiling));
+            if let Some(flag) = stop {
+                terms.log.stops.push(Arc::clone(flag));
+            }
+            if terms.over_limit() {
+                return None;
+            }
+            build(terms)
+        })
     }
 
     /// Build an optional rewrite without publishing intermediate term IDs.
@@ -574,6 +616,8 @@ impl Terms {
             nested: std::mem::replace(&mut self.log.active, true),
             committed: false,
             writes: self.log.writes.len(),
+            stops: self.log.stops.len(),
+            limit: self.limit,
             nodes: self.len(),
             args: self.args.len(),
             consts: self.consts.len(),
@@ -1362,13 +1406,13 @@ impl Terms {
     fn bit_eq(&mut self, root: Term, root_bit: bool) -> Term {
         let mut stack = vec![(root, root_bit, false)];
         while let Some((a, bit, expanded)) = stack.pop() {
-            if self.bit_eqs.contains_key(&(a, bit)) {
-                continue;
-            }
             if self.over_limit() {
                 // Past the term limit the tree stays one equality.
                 let constant = self.bv(BvVal::from_bool(root_bit));
                 return self.intern(Kind::Eq, Sort::Bool, &[root, constant]);
+            }
+            if self.bit_eqs.contains_key(&(a, bit)) {
+                continue;
             }
             let constant = self.bv(BvVal::from_bool(bit));
             if !expanded && let Some(t) = self.bv_eq_decided(a, constant, 1) {
@@ -3444,6 +3488,104 @@ mod tests {
     }
 
     #[test]
+    fn solve_forwarding_bounds_one_bit_alias_expansion_before_rollback() {
+        use crate::array::{SOLVE_TERMS, forward_roots};
+        use crate::{Config, Reason, SolveForwardStats, SolveResult, Solver};
+
+        // Stop at the engine boundary so theory refinement cannot add terms
+        // after preparation has declined the speculative rewrite.
+        let mut s = Solver::with_config(Config {
+            gate_limit: 0,
+            exhaustive_limit: 0,
+            prop_steps: 0,
+            linear: None,
+            eliminate_unconstrained: false,
+            ..Config::default()
+        });
+        let mut layer: Vec<_> = (0..8192).map(|_| s.declare_bv("bit", 1)).collect();
+        while layer.len() > 1 {
+            let n = layer.len() / 2;
+            for i in 0..n {
+                layer[i] = s.bvand(layer[2 * i], layer[2 * i + 1]);
+            }
+            layer.truncate(n);
+        }
+        let m = s.declare_array("m", 1, 8);
+        let v = s.declare_bv("v", 8);
+        let stored = s.store(m, layer[0], v);
+        let one = s.bv_u64(1, 1);
+        let read = s.select(stored, one);
+        let expected = s.bv_u64(42, 8);
+        let root = s.eq(read, expected);
+        s.assert(root);
+        let sizes = |t: &Terms| (t.len(), t.consts.len(), t.const_ids.len(), t.bit_eqs.len());
+        let before = sizes(s.terms());
+        let stop = Arc::new(AtomicBool::new(true));
+        s.set_terminate_flag(Arc::clone(&stop));
+        assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::Incomplete(msg)) if msg == "cancelled"));
+        // Also exercise forwarding itself, independently of check_sat's preflight.
+        let mut cancelled = SolveForwardStats::default();
+        assert_eq!(forward_roots(s.terms_mut(), &[root], Some(&stop), &mut cancelled), None);
+        assert_eq!((cancelled.visits, cancelled.cap_exits), (0, 1));
+        assert_eq!(s.terms().log.aborted_nodes, 0);
+        assert_eq!(sizes(s.terms()), before);
+
+        stop.store(false, Ordering::Relaxed);
+        assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::GateLimit)));
+        let work = &s.last_check_telemetry().solve_forward;
+        assert_eq!((work.alias.may_alias, work.cap_exits, work.new_terms), (1, 1, 0));
+        // One in-flight node can cross the ceiling, then bit_eq emits a raw equality.
+        assert!((SOLVE_TERMS..=SOLVE_TERMS + 2).contains(&s.terms().log.aborted_nodes));
+        assert_eq!(sizes(s.terms()), before);
+        assert!(!s.terms().over_limit());
+    }
+
+    #[test]
+    fn nested_rewrites_tighten_limits_and_interrupt_equality_peeling() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 16);
+        let mut chain = x;
+        for _ in 0..128 {
+            let inv = t.bvnot(chain);
+            chain = t.bvneg(inv);
+        }
+        let k = t.bv_u64(0x1234, 16);
+        let pair = t.concat(x, x);
+        let target = t.bv_u64(0, 32);
+        let start = t.len();
+        let constants = (t.consts.len(), t.const_ids.len());
+        t.set_limit(Some(start + 16));
+        let outer = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(AtomicBool::new(false));
+        let result = t.try_rewrite_bounded(start + 4, Some(&outer), |t| {
+            let peeled = t.try_rewrite_bounded(start + 64, None, |t| {
+                let eq = t.eq(chain, k);
+                assert!(t.len() <= start + 6, "peeling must obey the outer ceiling");
+                Some(eq)
+            });
+            assert_eq!(peeled, None);
+            assert_eq!(t.len(), start);
+            assert_eq!((t.consts.len(), t.const_ids.len()), constants);
+            t.try_rewrite_bounded(start + 1, Some(&inner), |_| Some(()))?;
+            inner.store(true, Ordering::Relaxed);
+            assert!(!t.over_limit());
+            assert_eq!(t.limit, Some(start + 4));
+
+            outer.store(true, Ordering::Relaxed);
+            t.eq(chain, k);
+            t.eq(pair, target);
+            assert_eq!(t.len(), start + 2, "cancelled equalities stay opaque");
+            assert!(t.over_limit());
+            Some(())
+        });
+        assert_eq!(result, None);
+        assert_eq!(t.len(), start);
+        assert_eq!((t.consts.len(), t.const_ids.len()), constants);
+        assert_eq!(t.limit, Some(start + 16));
+        assert!(!t.over_limit() && !t.cut);
+    }
+
+    #[test]
     fn aborted_probes_do_not_accumulate_constant_payloads() {
         let mut t = Terms::new();
         let kept = t.bv_u64(0, 64);
@@ -3541,13 +3683,16 @@ mod tests {
         let y = t.declare_bv("y", 8);
         let xy = t.concat(x, y);
         let start = t.len();
+        let stop = Arc::new(AtomicBool::new(false));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            t.try_rewrite::<()>(|t| {
+            t.try_rewrite_bounded::<()>(start + 1, Some(&stop), |t| {
                 t.extract(xy, 7, 0);
+                stop.store(true, Ordering::Relaxed);
                 panic!("interrupted rewrite")
             })
         }));
         assert!(result.is_err());
+        assert!(t.limit.is_none() && !t.over_limit());
         assert_eq!(t.len(), start);
         assert_eq!(t.cached_extract(xy, 7, 0), None);
         let committed = t.try_rewrite(|t| {
