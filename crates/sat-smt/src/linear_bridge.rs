@@ -535,7 +535,8 @@ fn run(
         if modular.groups().values().any(|g| matches!(g.factorization().status, ModStatus::Inconsistent { .. })) {
             work.stats.modular.push(modular.work);
             let witness = BridgeWitness::Modular(Box::new(modular));
-            if !witness.verify() {
+            // In proof mode reuse reduce's metered check on the unreduced rows.
+            if trace.is_none() && !witness.verify() {
                 return Err(BridgeLimit::Verification);
             }
             return Ok((BridgeOutcome::Unsat(witness), None));
@@ -568,7 +569,14 @@ fn run(
             BridgeLimit::Gf2(e.reason)
         })?;
         work.stats.gf2.push(gf2.factorization().work);
-        if matches!(gf2.factorization().status, Gf2Status::Inconsistent { .. }) {
+        if let Gf2Status::Inconsistent { lambda } = &gf2.factorization().status {
+            if trace.is_some() {
+                // Fund the shape scan, counting and iterating the multiplier,
+                // and initializing/testing the sum before reading any words.
+                let words = gf2.system().columns().div_ceil(64);
+                work.charge(gf2.system().matrix().len() + 2 * lambda.words().len() + 2 * words)?;
+                work.charge(lambda.weight().saturating_mul(words + 1))?;
+            }
             let witness = BridgeWitness::Gf2(Box::new(gf2));
             if !witness.verify() {
                 return Err(BridgeLimit::Verification);

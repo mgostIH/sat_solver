@@ -681,6 +681,9 @@ fn mod_row(
             OriginOp::Builtin(Kind::Concat) if fits && constant(q, args[1]).is_some_and(BvVal::is_zero) => {
                 add(args[0], scale << node(q, args[1]).sort.width());
             }
+            OriginOp::Builtin(Kind::Concat) if constant(q, args[0]).is_some_and(BvVal::is_zero) => {
+                add(args[1], scale);
+            }
             OriginOp::Builtin(Kind::Extract { lo: 0, .. }) if fits && node(q, args[0]).sort.width() == s.width => {
                 add(args[0], scale);
             }
@@ -771,6 +774,31 @@ fn modular_contradiction_replays_from_the_original_weighted_equations() {
     let mut forged = p.clone();
     Arc::make_mut(&mut forged.extraction).columns[0].resize = ResizeRule::ZeroExtend;
     assert!(!mod_refuted(&forged, &[]));
+}
+
+#[test]
+fn unscaled_zero_extended_sum_is_one_opaque_narrow_column() {
+    let mut s = Solver::new();
+    let [a, b] = ["a", "b"].map(|name| s.declare_bv(name, 3));
+    let sum = s.bvadd(a, b);
+    let wrapped = s.zext(sum, 2);
+    let z = s.declare_bv("z", 5);
+    let lhs = s.bvadd(wrapped, z);
+    let roots = [pin(&mut s, lhs, 1), pin(&mut s, lhs, 3)];
+    let result = check(&mut s, &roots);
+    let EvidenceResult::Complete(Refutation::Modular(p)) = result.evidence() else { panic!() };
+    assert!(mod_refuted(p, &[]));
+    let columns = &p.extraction.columns;
+    assert_eq!(columns.len(), 2);
+    let i = columns.iter().position(|c| c.resize == ResizeRule::ZeroExtend).unwrap();
+    let atom = columns[i];
+    assert_eq!((atom.source_width, atom.matrix_width), (3, 5));
+    assert_eq!(node(&p.query, atom.expr).op, OriginOp::Builtin(Kind::BvAdd));
+    for row in &p.extraction.rows {
+        let step = row.steps.iter().find(|step| step.expr == atom.expr).unwrap();
+        assert_eq!(step.scale.to_u64(), Some(1));
+        assert_eq!(row.coefficients[i], step.scale);
+    }
 }
 
 #[test]
@@ -906,6 +934,33 @@ fn missing_bit_missing_exchange_and_future_dependency_are_rejected() {
 }
 
 #[test]
+fn a_valid_modular_producer_cannot_support_a_same_round_gf_exchange() {
+    let p = mixed_proof();
+    let consumer =
+        p.exchanges.iter().find(|e| e.direction() == Direction::Gf2ToMod && !e.dependencies.is_empty()).unwrap();
+    let ExchangeDerivation::Gf2 { source, lambdas, .. } = &consumer.derivation else { panic!() };
+    let id = consumer.dependencies[0];
+    let mut prior = p.exchanges[..consumer.id.0].to_vec();
+    // Replay the actual combination in isolation so list order cannot reject
+    // the forgery before the strict import-round check sees it.
+    let (bit, lambda) = lambdas
+        .iter()
+        .enumerate()
+        .find(|(_, lambda)| {
+            lambda.ones().any(|i| matches!(source.rows[i].origin, RowOrigin::Exchange { id: used, .. } if used == id))
+        })
+        .unwrap();
+    let replay = |prior: &[ProvenExchange]| {
+        let goal = Some((&consumer.fact, bit as u32));
+        gf_combination(p.contradiction.query(), source, lambda, prior, goal, &mut BTreeSet::new())
+    };
+    assert!(replay(&prior).is_some());
+    let ExchangeDerivation::Modular { source: producer, .. } = &mut prior[id.0].derivation else { panic!() };
+    Arc::make_mut(producer).round = source.round;
+    assert!(replay(&prior).is_none());
+}
+
+#[test]
 fn a_nonunit_prefix_is_not_an_assignment_to_the_next_bit() {
     let mut s = Solver::new();
     let x = s.declare_bv("x", 5);
@@ -946,16 +1001,51 @@ fn opaque_nonlinear_columns_cannot_produce_a_sat_verdict() {
 #[test]
 fn local_packed_exhaustion_preserves_bridge_headroom_and_spent_ticks() {
     let (mut s, bad) = chain();
+    let assumptions = vec![bad; 4096];
     s.update_config(|cfg| cfg.gf2_packed.max_work = 0);
-    let bridge = check(&mut s, &[bad]);
+    let bridge = check(&mut s, &assumptions);
     s.update_config(|cfg| cfg.gf2_packed.max_work = 1);
     let profile = ProofProfile { max_proof_ticks: bridge.work.proof_algebraic_ticks + 1, ..ProofProfile::default() };
     let mut sink = Sink::default();
-    let result = s.check_sat_with_proof(&[bad], &[], profile, Some(&mut sink));
+    let result = s.check_sat_with_proof(&assumptions, &[], profile, Some(&mut sink));
     let EvidenceResult::Complete(Refutation::Mixed(p)) = result.evidence() else { panic!("{:?}", result.evidence()) };
     assert!(mixed(p).is_some());
     assert_eq!(sink.derives, 1);
     assert_eq!(result.work.proof_algebraic_ticks, profile.max_proof_ticks);
+}
+
+#[test]
+fn gf_witness_verification_must_be_funded_before_publication() {
+    let mut s = Solver::new();
+    let b = s.declare_bool("b");
+    let not_b = s.not(b);
+    // A non-Boolean subject with no modular rows: the first extra bridge
+    // work is checking the GF witness against the two original literals.
+    let [x, y] = ["x", "y"].map(|name| s.declare_bv(name, 5));
+    let eq = s.eq(x, y);
+    let roots = [b, not_b, s.not(eq)];
+    let complete = check(&mut s, &roots);
+    let EvidenceResult::Complete(Refutation::Gf2(p)) = complete.evidence() else { panic!() };
+    assert!(gf_refuted(p, &[]));
+    let linear = s.config().linear;
+    s.update_config(|cfg| cfg.linear.as_mut().unwrap().max_work = 0);
+    let mut sink = Sink::default();
+    let stopped = s.check_sat_with_proof(&roots, &[], ProofProfile::default(), Some(&mut sink));
+    assert!(matches!(stopped.solve(), SolveResult::Unsat(_)));
+    assert!(matches!(stopped.evidence(), EvidenceResult::Unsupported(Unsupported::NoAlgebraicRefutation)));
+    assert_eq!(sink.derives, 0);
+    assert!(stopped.work.proof_algebraic_ticks < complete.work.proof_algebraic_ticks);
+
+    // Fund the shape scan but not the selected-row XORs, now with the
+    // normal bridge allowance and only the global proof limit binding.
+    s.update_config(|cfg| cfg.linear = linear);
+    let profile = ProofProfile { max_proof_ticks: stopped.work.proof_algebraic_ticks, ..ProofProfile::default() };
+    let mut sink = Sink::default();
+    let short = s.check_sat_with_proof(&roots, &[], profile, Some(&mut sink));
+    assert!(matches!(short.evidence(), EvidenceResult::Failed(ProofError::BudgetExceeded(ProofLimit::ProofTicks))));
+    assert_eq!(short.work.proof_algebraic_ticks, profile.max_proof_ticks);
+    assert_eq!(short.work.evidence_bytes, stopped.work.evidence_bytes);
+    assert_eq!((sink.derives, sink.finish), (0, Some(ProofResult::Aborted(QueryId(8)))));
 }
 
 #[test]

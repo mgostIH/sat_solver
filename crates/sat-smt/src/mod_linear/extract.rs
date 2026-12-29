@@ -285,8 +285,8 @@ fn equation(
             pending.entry(term).and_modify(|v| *v = v.add(&value)).or_insert(value);
             Ok(())
         };
-        // Only descend into narrower operations when their wraparound vanishes
-        // at the current scale. In particular never cross a zero extension.
+        // Only distribute narrower arithmetic when its wraparound vanishes
+        // at the current scale, including below an explicit zero extension.
         match terms.kind(t) {
             Kind::Const(_) => row.rhs = row.rhs.sub(&scale.mul(&terms.bv_value(t).unwrap().resize(w))),
             Kind::BvAdd | Kind::BvSub if fits => {
@@ -312,6 +312,11 @@ fn equation(
             }
             Kind::Concat if fits && terms.bv_value(args[1]).is_some_and(BvVal::is_zero) => {
                 add(args[0], scale.shl_const(terms.width(args[1])))?;
+            }
+            // Portable rows name the actual narrow value and its resize.
+            // Removing a zero high part preserves the scale; recheck fits below.
+            Kind::Concat if trace.is_some() && terms.bv_value(args[0]).is_some_and(BvVal::is_zero) => {
+                add(args[1], scale)?;
             }
             Kind::Extract { lo: 0, .. } if fits && terms.width(args[0]) == w => add(args[0], scale)?,
             _ => {

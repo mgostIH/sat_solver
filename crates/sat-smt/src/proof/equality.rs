@@ -74,8 +74,9 @@ fn scan(budget: &Algebraic, roots: &[Term], limits: Gf2PackedOptions) -> Option<
     let terms = budget.terms;
     let mut oversized = FxMap::default();
     let mut seen = FxMap::default();
-    let mut stack: Vec<_> = roots.iter().rev().copied().collect();
-    while let Some(assertion) = stack.pop() {
+    let mut roots = roots.iter().copied();
+    let mut stack = Vec::new();
+    while let Some(assertion) = stack.pop().or_else(|| roots.next()) {
         budget.meter.charge(1).then_some(())?;
         if seen.insert(assertion, ()).is_some() {
             continue;
