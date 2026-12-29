@@ -81,8 +81,14 @@ fn only_the_goal_component_is_factored_and_all_bits_must_follow() {
         if family {
             s.begin_family();
         }
+        if family {
+            // Warm the family base so the tick boundary measures the same
+            // probe path as the subsequent check (base bounds run once).
+            assert!(matches!(s.check_sat_assuming(&[miter]), SolveResult::Unsat(_)));
+        }
+        let expected_unsat = if family { 2 } else { 1 };
         assert!(matches!(s.check_sat_assuming(&[miter]), SolveResult::Unsat(_)));
-        assert_eq!((s.stats().linear_unsat, s.stats().linear_rounds), (1, 0));
+        assert_eq!((s.stats().linear_unsat, s.stats().linear_rounds), (expected_unsat, 0));
         assert!(s.stats().linear_row_ops > 0);
         assert_eq!((s.stats().sat_calls, s.stats().conflicts, s.stats().gates), (0, 0, 0));
         let spent = s.last_check_telemetry().linear_work;
@@ -92,7 +98,7 @@ fn only_the_goal_component_is_factored_and_all_bits_must_follow() {
         s.set_tick_limit(None);
         s.update_config(|cfg| cfg.linear.as_mut().unwrap().gf2.max_rows = 15);
         assert!(matches!(s.check_sat_assuming(&[miter]), SolveResult::Unknown(Reason::GateLimit)));
-        assert_eq!(s.stats().linear_unsat, 1);
+        assert_eq!(s.stats().linear_unsat, expected_unsat);
     }
 }
 
@@ -230,7 +236,8 @@ fn uncached_visit_cap_declines_before_debiting_the_exhaustive_budget() {
     assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
     probes[0] = reverse;
     assert!(matches!(s.check_sat_assuming(&probes), SolveResult::Unsat(_)));
-    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+    assert!(s.last_check_telemetry().bounds_discharged > 0);
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 0);
 
     // Equality with the limit is allowed. A nested conjunction that would
     // exceed it is declined before charging its children.
@@ -240,7 +247,8 @@ fn uncached_visit_cap_declines_before_debiting_the_exhaustive_budget() {
     assert_eq!(s.last_check_telemetry().linear_work, cost + 15);
     exact[0] = impossible;
     assert!(matches!(s.check_sat_assuming(&exact), SolveResult::Unsat(_)));
-    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+    assert!(s.last_check_telemetry().bounds_discharged > 0);
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 0);
 
     let cancel = Arc::new(AtomicBool::new(true));
     s.set_terminate_flag(cancel.clone());
@@ -726,4 +734,80 @@ fn a_probe_merges_two_components_without_exporting_its_facts_to_siblings() {
     s.pop(1);
     s.begin_family();
     checked(&mut s, &[bad]);
+}
+
+#[test]
+fn partial_domain_uncached_delta_inspects_raw_assumptions_not_bounded_probe() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.linear.as_mut().unwrap().max_facts = 0;
+        cfg.exhaustive_limit = 0;
+    });
+    let x = s.declare_bv("x", 8);
+    let [a, b, c, z, w] = ["a", "b", "c", "z", "w"].map(|name| s.declare_bv(name, 8));
+    let [four, high] = [4, 128].map(|v| s.bv_u64(v, 8));
+    let quadruple = s.bvmul(four, x);
+    let ge = s.bvuge(x, high);
+    let ab = s.bvult(a, b);
+    let bc = s.bvult(b, c);
+    let ac = s.bvult(a, c);
+    for root in [pin(&mut s, quadruple, 4), ge, ab, bc] {
+        s.assert(root);
+    }
+    s.begin_family();
+    let base_model = checked(&mut s, &[]);
+    let xv = base_model.eval_bv(&s, x).unwrap().to_u64().unwrap();
+    assert!(xv >= 128 && xv.wrapping_mul(4) & 0xff == 4);
+    assert_eq!(s.stats().linear_basis_builds, 0);
+    let rounds = s.stats().linear_rounds;
+    assert!(rounds > 0);
+
+    // B1 simplifies `ite(a < c, z == w, a == b)` to a linear row `z == w`,
+    // whereas `raw_assumptions` is an ITE (not a linear row). Scope::Base
+    // retries once (context.linear is None), and Scope::Probe must NOT run.
+    let zw = s.eq(z, w);
+    let ab_eq = s.eq(a, b);
+    let hidden_row = s.ite(ac, zw, ab_eq);
+    checked(&mut s, &[hidden_row]);
+    assert!(s.last_check_telemetry().bounds_discharged > 0);
+    let after_hidden = s.stats().linear_rounds;
+    assert_eq!(after_hidden, 2 * rounds);
+
+    // Conversely, B1 simplifies `xor(a < c, z < w)` to `not(z < w)` (no row),
+    // while `raw_assumptions` itself is a linear Xor row. Both Base and Probe run.
+    let zw_lt = s.bvult(z, w);
+    let folded_away = s.xor(ac, zw_lt);
+    checked(&mut s, &[folded_away]);
+    assert!(s.last_check_telemetry().bounds_discharged > 0);
+    assert!(s.stats().linear_rounds >= after_hidden + 2 * rounds);
+}
+
+#[test]
+fn cached_probe_visit_cap_fires_before_charging_check_ticks() {
+    let mut s = solver();
+    s.update_config(|cfg| {
+        cfg.linear.as_mut().unwrap().modular.max_visits = 16;
+        cfg.exhaustive_limit = 512;
+        cfg.gate_limit = 0;
+    });
+    let [x, u, v] = ["x", "u", "v"].map(|name| s.declare_bv(name, 3));
+    let three = s.bv_u64(3, 3);
+    let triple = s.bvmul(three, x);
+    let root = pin(&mut s, triple, 1);
+    let residual = s.bvult(u, v);
+    s.assert(root);
+    s.begin_family();
+    let model = checked(&mut s, &[]);
+    assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 3)));
+    assert_eq!(s.stats().linear_basis_builds, 1);
+
+    // One base root leaves 15 visits for probes. Charging 4097 before the
+    // visit check would exhaust tick_limit=1 instead of declining locally.
+    s.set_tick_limit(Some(1));
+    let probes = vec![residual; 4097];
+    let model = checked(&mut s, &probes);
+    assert_eq!(model.eval_bv(&s, x), Some(BvVal::from_u64(3, 3)));
+    assert_eq!(s.last_check_telemetry().linear_work, 0);
+    assert_eq!(s.last_check_telemetry().exhaustive_points, 512);
+    assert_eq!(s.stats().sat_calls, 0);
 }

@@ -1041,8 +1041,8 @@ impl Solver {
     }
 
     fn check_family(&mut self, f: &mut Family) -> SolveResult {
-        let (assertions, assumptions) = f.original.split_at(self.assertions.len());
-        if assumptions.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
+        let (assertions, raw_assumptions) = f.original.split_at(self.assertions.len());
+        if raw_assumptions.iter().any(|&a| self.terms.bool_value(a) == Some(false)) {
             self.stats.rewriter_unsat += 1;
             return SolveResult::Unsat(UnsatCert::SmtUnsat);
         }
@@ -1055,11 +1055,11 @@ impl Solver {
         } else {
             None
         };
-        let bounded_probe = match self.bounds(assertions, assumptions) {
+        let bounded_probe = match self.bounds(assertions, raw_assumptions) {
             Ok(roots) => roots,
             Err(stop) => return stop,
         };
-        let assumptions = bounded_probe.as_deref().unwrap_or(assumptions);
+        let assumptions = bounded_probe.as_deref().unwrap_or(raw_assumptions);
         let ob_budget = &mut self.obligation_budget(&f.original);
         let (base, context) = match &mut f.base {
             Some(pair) => pair,
@@ -1160,8 +1160,8 @@ impl Solver {
         } else {
             // Match linear()'s choice of pre-narrowing roots.
             let (prefix, delta, scanned) = if base.domains.values().any(|d| d.value().is_none()) {
-                let same = matches!(probes, std::borrow::Cow::Borrowed(_));
-                (assertions.len(), assumptions, if same { probe_rows } else { None })
+                let same = bounded_probe.is_none() && matches!(probes, std::borrow::Cow::Borrowed(_));
+                (assertions.len(), raw_assumptions, if same { probe_rows } else { None })
             } else {
                 (base.roots.len(), probes.as_ref(), probe_rows)
             };

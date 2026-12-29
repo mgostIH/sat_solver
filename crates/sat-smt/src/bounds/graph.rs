@@ -80,6 +80,30 @@ impl Comparison {
                 && (terms.has_stores
                     || [self.left, self.right].iter().any(|&x| terms.bv_value(x).is_some_and(|c| c.is_zero())))
     }
+
+    /// A single standalone guard with no domains or other premises is
+    /// satisfiable when it compares an unconstrained variable to a distinct
+    /// unconstrained variable or a non-boundary constant.
+    pub(super) fn is_trivial_single(self, terms: &Terms) -> bool {
+        let plain = |x| {
+            matches!(terms.kind(x), Kind::Var(_))
+                && terms.domain(x).is_none_or(|d| *d == crate::domain::Domain::top(terms.width(x)))
+        };
+        match (plain(self.left), plain(self.right)) {
+            (true, true) => self.left != self.right,
+            (true, false) => terms.bv_value(self.right).is_some_and(|v| match self.relation {
+                Relation::Lt => !v.is_zero(),
+                Relation::Le | Relation::Ne => true,
+                Relation::Eq => false,
+            }),
+            (false, true) => terms.bv_value(self.left).is_some_and(|v| match self.relation {
+                Relation::Lt => !v.is_ones(),
+                Relation::Le | Relation::Ne => true,
+                Relation::Eq => false,
+            }),
+            (false, false) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

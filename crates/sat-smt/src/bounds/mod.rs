@@ -213,6 +213,36 @@ impl Pass<'_> {
     }
 }
 
+/// Cheap unmetered pre-filter (bounded by `MAX_ROOTS`). Skip starting the
+/// scratch graph when there is no conjunction/disjunction, no residual target,
+/// no other premise, and at most one distinct guard that cannot refute itself.
+fn may_apply(terms: &Terms, base: &[Term], targets: &[Term]) -> bool {
+    let mut guard: Option<(Term, Comparison)> = None;
+    let mut has_other_premise = false;
+    let mut has_residual = false;
+    for (in_target, t) in
+        base.iter().map(|&t| (false, t)).chain(targets.iter().map(|&t| (true, t)))
+    {
+        if matches!(terms.kind(t), Kind::And | Kind::Or) {
+            return true;
+        }
+        if let Some(fact) = Comparison::premise(terms, t) {
+            if fact.is_guard(terms) {
+                if guard.is_some_and(|(g, _)| g != t) {
+                    return true;
+                }
+                guard = Some((t, fact));
+            } else {
+                has_other_premise = true;
+            }
+        } else if in_target {
+            has_residual = true;
+        }
+    }
+    let Some((_, fact)) = guard else { return false };
+    has_other_premise || has_residual || !fact.is_trivial_single(terms)
+}
+
 /// A family probe can read its original assertion prefix, never replace it.
 /// The entire scratch graph, including lazy path rows, dies before returning.
 /// `None` is an optional decline or no change; hard stops are not declines.
@@ -227,11 +257,9 @@ pub(crate) fn simplify(
     if targets.is_empty() || base.len().saturating_add(targets.len()) > MAX_ROOTS {
         return Ok(None);
     }
-    // Avoid starting an arithmetic pass on ordinary algebraic equalities.
-    if !base.iter().chain(targets).any(|&t| {
-        matches!(terms.kind(t), Kind::And | Kind::Or)
-            || Comparison::premise(terms, t).is_some_and(|f| f.is_guard(terms))
-    }) {
+    // Avoid starting an arithmetic pass on ordinary algebraic equalities or a
+    // lone satisfiable guard with nothing else to simplify or contradict.
+    if !may_apply(terms, base, targets) {
         return Ok(None);
     }
     let local = MAX_WORK - telemetry.bounds_work;

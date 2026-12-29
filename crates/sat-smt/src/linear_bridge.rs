@@ -766,7 +766,11 @@ fn run(
     let Scope::Probe(Some(base)) = scope else {
         return rounds(terms, roots, scope, None, work, trace, true);
     };
-    let (rows, open) = linear_rows(terms, &roots[base.roots..], |n| work.charge(n))?;
+    let mut visits = work.options.modular.max_visits.saturating_sub(base.roots);
+    let (rows, open) = linear_rows(terms, &roots[base.roots..], |n| {
+        visits = visits.checked_sub(n).ok_or(BridgeLimit::Modular(ModLimit::Visits))?;
+        work.charge(n)
+    })?;
     if rows.is_empty() && (base.open || open) {
         // Demanded leaves were queried separately. No additional linear
         // premise, and no closed model possible: nothing to exchange.
