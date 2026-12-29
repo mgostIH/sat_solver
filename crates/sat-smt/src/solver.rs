@@ -301,6 +301,7 @@ pub struct CheckTelemetry {
 #[derive(Default)]
 struct CheckWork {
     tick_limit: Option<u64>,
+    proof_mode: bool,
     gf2_packed_work: u64,
     other_linear_work: u64,
     packed_attempts: u64,
@@ -918,10 +919,20 @@ impl Solver {
     /// Checks the assertions together with `assumptions`, which hold for this call only.
     /// A store over [`Config::term_limit`] at any point of the check makes it `Unknown`.
     pub fn check_sat_assuming(&mut self, assumptions: &[Term]) -> SolveResult {
+        self.check_sat_assuming_mode(assumptions, false)
+    }
+
+    pub(crate) fn check_sat_assuming_mode(&mut self, assumptions: &[Term], proof_mode: bool) -> SolveResult {
         self.stats.checks += 1;
         let before = self.telemetry_snapshot();
         let family_active = self.family.is_some();
-        self.work = CheckWork { tick_limit: self.config.tick_limit, ..CheckWork::default() };
+        if self.work.proof_mode != proof_mode
+            && let Some(family) = &mut self.family
+        {
+            family.base = None;
+            family.lits.clear();
+        }
+        self.work = CheckWork { tick_limit: self.config.tick_limit, proof_mode, ..CheckWork::default() };
         self.last_telemetry = CheckTelemetry::default();
         // Restore solver policy if the low-level Terms::set_limit was used directly.
         self.terms.set_limit(self.config.builder_term_limit());
@@ -1047,18 +1058,28 @@ impl Solver {
                 };
             }
         }
+        if context.linear.as_ref().is_some_and(|b| Some(b.options) != self.config.linear) {
+            context.linear = None;
+        }
+        // Contextual rewrites may change the probe, never the prefix already
+        // represented by family literals. A false base goal still refutes this check.
+        match self.gf2_obligations(&base.roots, &probes, context.linear.is_none()) {
+            Ok(Some(rewritten)) => probes = std::borrow::Cow::Owned(rewritten),
+            Ok(None) => {}
+            Err(stop) => return stop,
+        }
         // Build only on the first funded check. A zero-tick probe may have
         // prepared the word-level base without funding either factorization.
         // Never install a partially built basis or repeat a declined pass on
         // the larger joint system during the same check.
-        if !base.roots.is_empty() && context.linear.is_none() {
+        if !self.work.proof_mode && !base.roots.is_empty() && context.linear.is_none() {
             let mut basis = None;
             if let Err(result) = self.linear(base, assertions, Scope::Base(&mut basis)) {
                 return result;
             }
             context.linear = basis;
         }
-        let try_delta = base.roots.is_empty() || context.linear.is_some();
+        let try_delta = self.work.proof_mode || base.roots.is_empty() || context.linear.is_some();
         let scope = ProbeScope { roots: base.roots.len(), evaluate: base.evaluate.len(), base, lits: &mut f.lits };
         scope.base.roots.extend_from_slice(&probes);
         scope.base.evaluate.extend_from_slice(&probes);
@@ -1359,7 +1380,12 @@ impl Solver {
         let empty_gf2 = gf2::Anchors::default();
         let ob_ctx = ObligationContext { affine: &empty_affine, gf2: &empty_gf2 };
         let rest = self.simplify_roots(&rest, ob_ctx, ob_budget, context.is_none())?;
-        let rest = self.cancel_context_sums(rest)?;
+        let mut rest = self.cancel_context_sums(rest)?;
+        if context.is_none()
+            && let Some(rewritten) = self.gf2_obligations(&defining, &rest, false)?
+        {
+            rest = rewritten;
+        }
         let mut undecided = Vec::with_capacity(rest.len());
         for t in rest {
             match self.terms.bool_value(t) {

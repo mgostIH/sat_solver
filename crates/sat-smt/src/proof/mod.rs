@@ -86,7 +86,7 @@ impl Solver {
             let query = CapturedQuery::capture(self, assumptions, requested_outputs, profile, &mut work);
             (sink, query)
         });
-        let solve = self.check_sat_assuming(assumptions);
+        let solve = self.check_sat_assuming_mode(assumptions, pending.is_some());
         work.record_solve(self);
         let evidence = match pending {
             None => EvidenceResult::NotRequested,

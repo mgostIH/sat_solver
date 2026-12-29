@@ -32,7 +32,7 @@ impl Gf2Vector {
     pub fn from_words(width: usize, mut words: Vec<u64>) -> Self {
         assert_eq!(words.len(), width.div_ceil(64));
         if !width.is_multiple_of(64) {
-            *words.last_mut().unwrap() &= (1 << (width % 64)) - 1;
+            *words.last_mut().expect("nonempty partial word") &= (1 << (width % 64)) - 1;
         }
         Self { width, words }
     }
@@ -66,7 +66,7 @@ impl Gf2Vector {
         v
     }
 
-    fn toggle(&mut self, i: usize) {
+    pub(crate) fn toggle(&mut self, i: usize) {
         assert!(i < self.width);
         self.words[i / 64] ^= 1 << (i % 64);
     }
@@ -474,7 +474,7 @@ fn reduce(
             };
             rows.swap(rank, found);
             let (before, rest) = rows.split_at_mut(rank);
-            let (pivot, after) = rest.split_first_mut().unwrap();
+            let (pivot, after) = rest.split_first_mut().expect("pivot at rank");
             for row in before.iter_mut().chain(after) {
                 if row.coefficients.bit(col) {
                     row.add(pivot, work)?;
@@ -489,7 +489,7 @@ fn reduce(
     let mut rows = rows.into_iter();
     let mut pivots = Vec::with_capacity(order.len());
     for (column, boundary) in order {
-        let mut row = rows.next().unwrap();
+        let mut row = rows.next().expect("one row per pivot");
         row.coefficients.toggle(column);
         if let Some(proofs) = &mut proofs {
             proofs.push(row.combination);
@@ -809,11 +809,47 @@ fn recovery(
     Ok(plan)
 }
 
+/// Also used to classify probe deltas. Only positive conjuncts may be passed
+/// here. Modular extraction recognizes a subset of these same roots.
+pub(crate) fn equation(terms: &Terms, t: Term) -> Option<(Term, Option<Term>)> {
+    match terms.kind(t) {
+        Kind::Eq if terms.sort(terms.arg(t, 0)).is_bv() => Some((terms.arg(t, 0), Some(terms.arg(t, 1)))),
+        // Terms::eq on Bool constructs not(xor(a,b)); after simplification
+        // a parity constraint may also be a literal or a Boolean constant.
+        Kind::Xor | Kind::Var(_) | Kind::Bool(false) => Some((t, None)),
+        Kind::Not if matches!(terms.kind(terms.arg(t, 0)), Kind::Xor | Kind::Var(_)) => Some((t, None)),
+        _ => None,
+    }
+}
+
+/// A reusable basis and an implication check need pivots and provenance,
+/// never a projection. Probes can use recovery only for a closed model.
+pub(crate) enum Output {
+    Projection,
+    ClosedModel,
+    Queries,
+}
+
+pub(crate) struct Reduction<'a> {
+    pub output: Output,
+    pub proofs: Option<&'a mut Vec<Gf2Vector>>,
+    pub base: Option<&'a Basis>,
+}
+
 /// Extract top-level BV equalities and canonical Boolean parity assertions from
 /// this scope only. Other conjuncts remain external constraints. In particular
 /// `not(eq(...))`, disjunctions and conditional branches are never split.
 pub fn solve_assertions(terms: &Terms, roots: &[Term], options: Gf2Options) -> Result<Gf2Block, Gf2Fallback> {
-    solve_linked(terms, roots, options, Links::default(), None, None, &Meter::default())
+    let meter = Meter::default();
+    solve_linked(
+        terms,
+        roots,
+        options,
+        Links::default(),
+        Reduction { output: Output::Projection, proofs: None, base: None },
+        &meter,
+        &mut Normalizer::for_system(terms, options.max_nodes, &meter),
+    )
 }
 
 // Append checked prefix constraints through the same normalizer, not as fresh
@@ -824,9 +860,9 @@ pub(crate) fn solve_linked(
     roots: &[Term],
     options: Gf2Options,
     mut links: Links<'_, '_>,
-    proofs: Option<&mut Vec<Gf2Vector>>,
-    base: Option<&Basis>,
+    Reduction { output, proofs, base }: Reduction<'_>,
     meter: &Meter,
+    norm: &mut Normalizer<'_>,
 ) -> Result<Gf2Block, Gf2Fallback> {
     let mut work = Work::new(options, meter);
     let mut forms = Vec::new();
@@ -846,23 +882,15 @@ pub(crate) fn solve_linked(
         indices.extend(columns.iter().copied().enumerate().map(|(i, atom)| (atom, i)));
     }
     let base_rows = sources.len();
-    let mut norm = Normalizer::for_system(terms, options.max_nodes, meter);
     enum Source<'a> {
         Input(Term),
         Exchange(&'a crate::linear_bridge::WordFact),
     }
     let original = conjuncts(terms, delta, &mut work)?.into_iter().filter_map(|t| {
         assert!(terms.sort(t).is_bool(), "assertion must be Boolean");
-        let (a, b) = match terms.kind(t) {
-            Kind::Eq if terms.sort(terms.arg(t, 0)).is_bv() => (terms.arg(t, 0), Some(terms.arg(t, 1))),
-            // Terms::eq on Bool constructs not(xor(a,b)); after simplification
-            // a parity constraint may also be a literal or a Boolean constant.
-            Kind::Xor | Kind::Var(_) | Kind::Bool(false) => (t, None),
-            Kind::Not if matches!(terms.kind(terms.arg(t, 0)), Kind::Xor | Kind::Var(_)) => (t, None),
-            _ => {
-                unextracted.push(t);
-                return None;
-            }
+        let Some((a, b)) = equation(terms, t) else {
+            unextracted.push(t);
+            return None;
         };
         Some((Source::Input(t), (a, b, None, terms.width(a))))
     });
@@ -898,7 +926,6 @@ pub(crate) fn solve_linked(
             }
         }
     }
-    drop(norm);
     work.dimensions(base_rows + forms.len(), indices.len())?;
     // Prefer declared inputs to opaque values and private witnesses, which
     // can constrain a residual but must never become recovery targets.
@@ -919,9 +946,17 @@ pub(crate) fn solve_linked(
     for form in forms {
         system.add_equation(form.atoms().iter().map(|a| indices[a]), form.constant);
     }
-    let cone = mark_boundary(terms, &unextracted, &indices, &mut system, &mut work)?;
+    let reconstruct = match output {
+        Output::Projection => true,
+        Output::ClosedModel => unextracted.is_empty(),
+        Output::Queries => false,
+    };
+    let cone = reconstruct.then(|| mark_boundary(terms, &unextracted, &indices, &mut system, &mut work)).transpose()?;
     let mut factorization = reduce(&system.matrix, Some(&system.rhs), &system.boundary, &mut work, proofs, base)?;
-    let recovery = recovery(terms, &columns, &cone, &factorization, &mut work)?;
+    let recovery = match cone {
+        Some(cone) => recovery(terms, &columns, &cone, &factorization, &mut work)?,
+        None => Gf2Recovery { arena_id: terms.arena_id(), substitutions: Vec::new() },
+    };
     factorization.work = work.stats;
     Ok(Gf2Block { original: roots.to_vec(), unextracted, sources, columns, system, factorization, recovery, closed })
 }

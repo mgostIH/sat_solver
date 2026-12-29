@@ -114,11 +114,12 @@ impl ModGroup {
         terms: &Terms,
         work: &mut Work,
         out: &mut Vec<WordFact>,
+        active: Option<&BTreeSet<Term>>,
         mut trace: Option<&mut Trace>,
     ) -> Result<(), ModFallback> {
         work.charge(self.columns.len())?;
         for (i, &left) in self.columns.iter().enumerate() {
-            if terms.width(left) != self.system.width {
+            if terms.width(left) != self.system.width || active.is_some_and(|terms| !terms.contains(&left)) {
                 continue;
             }
             if let Some(fact) = self.prefix(i, None, work, trace.as_deref_mut())? {
@@ -127,6 +128,7 @@ impl ModGroup {
             work.charge(self.columns.len() - i - 1)?;
             for (j, &right) in self.columns.iter().enumerate().skip(i + 1) {
                 if terms.width(right) == self.system.width
+                    && active.is_none_or(|terms| terms.contains(&right))
                     && let Some(fact) = self.prefix(i, Some(j), work, trace.as_deref_mut())?
                 {
                     out.push(fact);
@@ -159,6 +161,7 @@ impl ModBlock {
         mut options: ModOptions,
         remaining: usize,
         meter: &Meter,
+        active: Option<&BTreeSet<Term>>,
         mut trace: Option<&mut Trace>,
     ) -> Result<Vec<WordFact>, ModLimit> {
         options.max_limb_work = options.max_limb_work.min(self.work.limb_work.saturating_add(remaining));
@@ -167,7 +170,7 @@ impl ModBlock {
         let result = self
             .groups
             .values()
-            .try_for_each(|group| group.consequences(terms, &mut work, &mut out, trace.as_deref_mut()));
+            .try_for_each(|group| group.consequences(terms, &mut work, &mut out, active, trace.as_deref_mut()));
         self.work = work.stats;
         result.map_err(|e| e.reason)?;
         Ok(out)

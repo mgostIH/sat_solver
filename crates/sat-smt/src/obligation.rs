@@ -127,6 +127,76 @@ pub(crate) struct ObligationTelemetry {
     pub gf2_cap_exits: u64,
 }
 
+/// A second pass over residual Boolean obligations only. Positive equations
+/// below top-level conjunctions are premises; an equation below any other
+/// connective is a query, never a premise (even in a sibling of the goal).
+/// `memo` blocks substitution at every leaf, including the premises themselves.
+pub(crate) struct Demands {
+    pub premises: Vec<Term>,
+    pub goals: Vec<Term>,
+    pub memo: FxMap<Term, Term>,
+    pub inspect_base: bool,
+}
+
+impl Demands {
+    pub(crate) fn collect(
+        terms: &Terms,
+        base: &[Term],
+        roots: &[Term],
+        inspect_base: bool,
+        meter: &crate::linear_bridge::Meter,
+    ) -> Option<Self> {
+        let mut result = Self { premises: Vec::new(), goals: Vec::new(), memo: FxMap::default(), inspect_base };
+        let mut seen = FxMap::default();
+        let mut left = DEFAULT_MAX_NODES;
+        let mut pending = Vec::new();
+        for (prefix, group) in [(false, roots), (true, base)] {
+            if prefix {
+                // A new premise can force a previously unresolved base goal.
+                // A pure residual delta need not even walk the base.
+                result.inspect_base |= !result.premises.is_empty();
+                if !result.inspect_base && result.goals.is_empty() {
+                    return None;
+                }
+            }
+            left = left.checked_sub(group.len())?;
+            meter.charge(group.len()).then_some(())?;
+            pending.extend(group.iter().map(|&t| (t, true)));
+            while let Some((t, asserted)) = pending.pop() {
+                if seen.insert((t, asserted), ()).is_some() {
+                    continue;
+                }
+                let kind = terms.kind(t);
+                if matches!(kind, Kind::And | Kind::Or | Kind::Not | Kind::Xor | Kind::Ite) {
+                    if prefix && !result.inspect_base && kind != Kind::And {
+                        continue;
+                    }
+                    let args = terms.args(t);
+                    left = left.checked_sub(args.len())?;
+                    meter.charge(args.len()).then_some(())?;
+                    pending.extend(args.iter().map(|&arg| (arg, asserted && kind == Kind::And)));
+                } else {
+                    result.memo.insert(t, t);
+                    if kind == Kind::Eq && terms.sort(terms.arg(t, 0)).is_bv() {
+                        if asserted {
+                            result.premises.push(t);
+                        } else {
+                            if result.goals.len() == DEFAULT_MAX_EQ_CALLS {
+                                return None;
+                            }
+                            result.goals.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        // The same hash-consed Eq may be both asserted and used below a
+        // negation. Never override an anchor's identity entry in the memo.
+        result.goals.retain(|&t| !seen.contains_key(&(t, true)));
+        (!result.goals.is_empty() && !result.premises.is_empty()).then_some(result)
+    }
+}
+
 enum Frame {
     Enter(Term),
     Not { orig: Term, child: Term },

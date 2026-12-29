@@ -4,6 +4,7 @@
 use super::{Prepared, Reason, Recover, SolveResult, Solver, Stats, UnsatCert};
 use crate::gf2_linear::{Gf2Substitution, assignable};
 use crate::linear_bridge::{self, BridgeLimit, BridgeOutcome, BridgeRecovery, BridgeStats, Meter, Scope};
+use crate::obligation::Demands;
 use crate::term::FxMap;
 use crate::{Term, Terms};
 use std::collections::BTreeMap;
@@ -40,6 +41,76 @@ impl Stats {
 }
 
 impl Solver {
+    /// A demand proof is valid only while all its anchors are retained. The
+    /// prefix is immutable (possibly already blasted); only return new suffix
+    /// roots. Unresolved equalities are never assigned a model's truth value.
+    pub(super) fn gf2_obligations(
+        &mut self,
+        base: &[Term],
+        roots: &[Term],
+        inspect_base: bool,
+    ) -> Result<Option<Vec<Term>>, SolveResult> {
+        let Some(options) = self.config.linear else { return Ok(None) };
+        if self.work.proof_mode || self.config.tick_limit == Some(0) || options.max_rounds == 0 {
+            return Ok(None);
+        }
+        let remaining = self.work.remaining_ticks();
+        let limit = remaining.min(options.max_work as u64).min(1 << 23);
+        let meter = Meter { limit: Some(limit), stop: self.terminate.as_deref(), ..Meter::default() };
+        let mut stats = crate::gf2_linear::Gf2WorkStats::default();
+        let rewritten = (|| {
+            let Demands { premises, goals, mut memo, inspect_base } =
+                Demands::collect(&self.terms, base, roots, inspect_base, &meter)?;
+            let forced =
+                linear_bridge::implications(&self.terms, premises, &goals, options, &meter, &mut stats).ok()?;
+            if forced.is_empty() {
+                return None;
+            }
+            let ceiling = self.terms.len().saturating_add(512);
+            self.terms.try_rewrite_bounded(ceiling, self.terminate.as_ref(), |terms| {
+                for (eq, value) in forced {
+                    meter.charge(1).then_some(())?;
+                    memo.insert(eq, terms.bool_val(value));
+                }
+                let mut rewritten = Vec::with_capacity(roots.len());
+                for (prefix, group) in [(true, base), (false, roots)] {
+                    if prefix && !inspect_base {
+                        continue;
+                    }
+                    for &t in group {
+                        let new = terms.substitute_one_metered::<true>(t, &mut memo, |_, n| meter.charge(n))?;
+                        if terms.bool_value(new) == Some(false) {
+                            return Some(Err(()));
+                        }
+                        if !prefix {
+                            rewritten.push(new);
+                        }
+                    }
+                }
+                Some(Ok(rewritten))
+            })
+        })();
+        self.stats.linear_row_ops += stats.row_ops as u64;
+        self.stats.linear_fill_in += stats.fill_in as u64;
+        self.work.other_linear_work += meter.spent.get();
+        if meter.cancelled.get() || self.cancelled() {
+            self.stats.linear_declined(LinearFallback::Cancelled);
+            return Err(Self::interrupted());
+        }
+        if meter.exhausted.get() && limit == remaining {
+            self.stats.linear_declined(LinearFallback::TickLimit);
+            return Err(SolveResult::Unknown(Reason::TickLimit));
+        }
+        let Some(rewritten) = rewritten else { return Ok(None) };
+        if let Ok(rewritten) = rewritten {
+            let changes = roots.iter().zip(&rewritten).filter(|(old, new)| old != new).count();
+            self.last_telemetry.obligation_rewrites += changes as u64;
+            return Ok((changes != 0).then_some(rewritten));
+        }
+        self.stats.linear_unsat += 1;
+        Err(SolveResult::Unsat(UnsatCert::SmtUnsat))
+    }
+
     pub(super) fn linear(
         &mut self,
         prepared: &mut Prepared,
@@ -52,12 +123,11 @@ impl Solver {
         if prepared.roots.is_empty() || self.config.tick_limit == Some(0) {
             return Ok(());
         }
-        let scope = match scope {
-            Scope::Probe(Some(base)) if base.options != options => Scope::Probe(None),
-            other => other,
-        };
         let building = matches!(scope, Scope::Base(_));
         let project = matches!(scope, Scope::Single) && self.config.eliminate_unconstrained;
+        // A sink requests the ordinary, unfiltered joint pass. The independent
+        // evidence replay also starts from scratch, on the captured input.
+        let scope = if self.work.proof_mode { Scope::Single } else { scope };
         if matches!(scope, Scope::Probe(Some(_))) {
             self.stats.linear_basis_reuses += 1;
         }
