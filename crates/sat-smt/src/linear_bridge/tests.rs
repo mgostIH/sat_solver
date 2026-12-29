@@ -236,6 +236,57 @@ fn opaque_and_nonconjunctive_boundaries() {
 }
 
 #[test]
+fn recovery_keeps_modular_columns_when_a_deeper_slice_replaces_the_cached_carry() {
+    let mut t = Terms::new();
+    let [u, w, v, a, b, pad] = ["u", "w", "v", "a", "b", "pad"].map(|name| t.declare_bv(name, 8));
+    let [one, three, four, six] = [1, 3, 4, 6].map(|n| t.bv_u64(n, 8));
+    let uw = t.bvadd(u, w);
+    let f = t.bvmul(three, uw);
+    // At depth 31, low(f) distributes through the product but not u+w.
+    let padded = (0..31).fold(f, |sum, _| t.bvadd(sum, pad));
+    t.extract(padded, 6, 0);
+    let cut = t.cached_extract(f, 6, 0).unwrap();
+    let low_v = t.extract(v, 6, 0);
+    let and = t.bvand(cut, low_v);
+    let zero = t.bv_zero(1);
+    let carry = t.concat(and, zero);
+    let xor = t.bvxor(f, v);
+    let sum = t.bvadd(xor, carry);
+    let ab = t.bvxor(a, b);
+    let abv = t.bvxor(ab, v);
+    let roots = [t.eq(sum, six), t.eq(ab, one), t.eq(abv, four)];
+    let opts = BridgeOptions::default();
+    let meter = Meter::default();
+    let mut basis = None;
+    solve_metered(&t, &roots, opts, Scope::Base(&mut basis), &meter);
+    let base = basis.as_deref().unwrap();
+    let fixed = WordFact::Constant { term: v, value: BvVal::from_u64(5, 8) };
+    let imports = base.closure.iter().filter(|e| e.direction == Direction::Gf2ToMod);
+    assert!(imports.clone().any(|e| e.fact == fixed));
+
+    // The full-depth slice now distributes through u+w. The original carry
+    // is still exact, but fresh modular extraction no longer exposes v.
+    assert_ne!(t.extract(f, 6, 0), cut);
+    let probe = solve_metered(&t, &roots, opts, Scope::Probe(Some(base)), &meter);
+    let rows: Vec<_> = probe.stats.modular.iter().map(|m| m.rows).collect();
+    assert_eq!(rows, [roots.len(), roots.len() + imports.count()]);
+    // 3*171 = 1 mod 256; the plan must supply v=5, not the raw candidate 6.
+    let seed = assigned(&[(u, 171), (a, 1)], 8);
+    let model = probe.recovery.unwrap().checked_model(&t, seed).unwrap();
+    assert_eq!(model.eval_bv(&t, v), Some(BvVal::from_u64(5, 8)));
+    assert!(roots.iter().all(|&root| model.eval_bool(&t, root) == Some(true)));
+
+    // A caller lacking the matching prefix must decline the entire pass,
+    // whether the width group, left column or right column is absent.
+    let equal = WordFact::Equal { left: ab, right: v, bits: 8 };
+    for (input, fact) in [(&[][..], &fixed), (&roots[..], &fixed), (&roots[..], &equal)] {
+        let links = Links { facts: std::slice::from_ref(fact), trace: None };
+        let err = mod_linear::solve_linked(&t, input, opts.modular, links, None, &meter).unwrap_err();
+        assert_eq!(err.reason, ModLimit::Verification);
+    }
+}
+
+#[test]
 fn inactive_cached_constants_do_not_enter_a_probe_recovery_plan() {
     let mut t = Terms::new();
     let [x, y] = ["x", "y"].map(|name| t.declare_bv(name, 8));

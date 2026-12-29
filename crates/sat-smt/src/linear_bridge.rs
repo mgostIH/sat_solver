@@ -764,7 +764,7 @@ fn run(
     trace: Option<&mut Trace>,
 ) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
     let Scope::Probe(Some(base)) = scope else {
-        return rounds(terms, roots, scope, work, trace, true);
+        return rounds(terms, roots, scope, None, work, trace, true);
     };
     let (rows, open) = linear_rows(terms, &roots[base.roots..], |n| work.charge(n))?;
     if rows.is_empty() && (base.open || open) {
@@ -775,16 +775,22 @@ fn run(
     let active = base.components.connected(terms, &rows, work)?;
     let query = !active.is_empty();
     work.active = Some(active);
+    // Imports name columns of this exact modular extraction. A later slice
+    // can change carry recognition in a fresh extraction of the same roots.
+    // Only the GF pivots may be recomputed for the final model candidate.
+    let probe =
+        |work: &mut Work, gf_base, query| rounds(terms, roots, Scope::Probe(Some(base)), gf_base, work, None, query);
+    let gf_base = Some(&base.gf2);
     if base.closure.is_empty() {
-        return rounds(terms, roots, scope, work, None, query);
+        return probe(work, gf_base, query);
     }
 
     // Give the original rows first claim on both matrices. No cached fact
     // competes with a direct refutation or an already valid model.
-    let mut result = rounds(terms, roots, Scope::Probe(Some(base)), work, None, false)?;
+    let mut result = probe(work, gf_base, false)?;
     if query && matches!(result.0, BridgeOutcome::Simplified) {
         work.import_base(&base.closure, true)?;
-        result = rounds(terms, roots, scope, work, None, true)?;
+        result = probe(work, gf_base, true)?;
     }
     // Only a covered scope with a failed model reaches this point. Let the
     // changed components finish publishing before spending any fact slots
@@ -808,7 +814,7 @@ fn run(
     }
     // Reorient only the failed recovery, not the immutable prefix. A known
     // free input can seed the checked model even with no room for its rows.
-    let mut recovered = rounds(terms, roots, Scope::Probe(None), work, None, false)?;
+    let mut recovered = probe(work, None, false)?;
     if let (BridgeOutcome::Simplified, Some(plan)) = &recovered
         && !seed.vars.is_empty()
         && let Some(model) = plan.checked_model(terms, seed)
@@ -822,18 +828,19 @@ fn rounds(
     terms: &Terms,
     roots: &[Term],
     mut scope: Scope<'_>,
+    gf_base: Option<&gf2_linear::Basis>,
     work: &mut Work,
     mut trace: Option<&mut Trace>,
     query: bool,
 ) -> Result<(BridgeOutcome, Option<BridgeRecovery>), BridgeLimit> {
-    let cached = match &scope {
-        Scope::Probe(basis) => *basis,
+    let mod_base = match &scope {
+        Scope::Probe(Some(base)) => Some(&base.modular),
         _ => None,
     };
     let family = !matches!(scope, Scope::Single);
     let mut building: Option<Box<Basis>> = None;
     for round in 1..=work.options.max_rounds {
-        let base = cached.or(building.as_deref());
+        let (mod_base, gf_base) = building.as_deref().map_or((mod_base, gf_base), |b| (Some(&b.modular), Some(&b.gf2)));
         work.stats.rounds = work.stats.rounds.max(round);
         if let Some(proof) = trace.as_deref_mut() {
             proof.begin_round(round);
@@ -843,7 +850,7 @@ fn rounds(
             roots,
             work.options.modular,
             Links { facts: &work.to_mod, trace: trace.as_deref_mut() },
-            base.map(|b| &b.modular),
+            mod_base,
             work.meter,
         )
         .map_err(|e| {
@@ -876,7 +883,7 @@ fn rounds(
             roots,
             work.options.gf2,
             Links { facts: &work.to_gf2, trace: trace.as_deref_mut() },
-            gf2_linear::Reduction { output, proofs: Some(&mut proofs), base: base.map(|b| &b.gf2) },
+            gf2_linear::Reduction { output, proofs: Some(&mut proofs), base: gf_base },
             work.meter,
             &mut Normalizer::for_system(terms, work.options.gf2.max_nodes, work.meter),
         )

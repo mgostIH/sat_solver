@@ -367,7 +367,8 @@ impl GroupBuilder {
             for (t, v) in row.coefficients {
                 let i = prefix
                     .binary_search(&t)
-                    .unwrap_or_else(|_| prefix.len() + columns[prefix.len()..].binary_search(&t).unwrap());
+                    .or_else(|_| columns[prefix.len()..].binary_search(&t).map(|i| prefix.len() + i))
+                    .map_err(|_| work.fail(ModLimit::Verification))?;
                 dense[i] = v;
             }
             system.add_row(dense, row.rhs);
@@ -450,8 +451,10 @@ pub(crate) fn solve_linked(
     for fact in links.facts {
         let (a, b, value, bits) = fact.parts();
         let w = terms.width(a);
-        let group = builders.get_mut(&w).unwrap();
-        debug_assert!(group.columns.contains(&a) && b.is_none_or(|t| group.columns.contains(&t)));
+        let group = builders
+            .get_mut(&w)
+            .filter(|g| g.columns.contains(&a) && b.is_none_or(|t| g.columns.contains(&t)))
+            .ok_or_else(|| work.fail(ModLimit::Verification))?;
         work.dimensions(w, 1, 0)?;
         work.store(w, 3)?;
         work.arithmetic(w, 2)?;
