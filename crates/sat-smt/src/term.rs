@@ -335,7 +335,13 @@ impl RewriteLog {
 
 fn restore<K: Eq + Hash, V>(map: &mut FxMap<K, V>, key: K, old: Option<V>) {
     if let Some(value) = old {
-        map.insert(key, value);
+        // Reverse undo leaves the overwritten key present. Inserting again
+        // could reserve and rehash a full historical cache during rollback.
+        let slot = map.get_mut(&key);
+        debug_assert!(slot.is_some() || std::thread::panicking(), "missing overwritten cache key");
+        if let Some(slot) = slot {
+            *slot = value;
+        }
     } else {
         map.remove(&key);
     }
@@ -3452,6 +3458,29 @@ mod tests {
         }
         let next = t.bv_u64(1, 64);
         assert_eq!(t.bv_value(next).map(BvVal::low_u64), Some(1));
+    }
+
+    #[test]
+    fn restoring_an_overwrite_at_the_growth_boundary_does_not_resize_the_cache() {
+        let mut map = FxMap::default();
+        map.reserve(32);
+        let full = map.capacity();
+        // Cluster the keys so undoing the final insert can leave a tombstone.
+        let key = |i: usize| (i as u64) << 16;
+        for i in 0..full - 1 {
+            map.insert(key(i), i);
+        }
+        let old = map.insert(key(0), full);
+        let last = key(full - 1);
+        let fresh = map.insert(last, full);
+        assert_eq!(map.len(), map.capacity());
+
+        restore(&mut map, last, fresh);
+        let capacity = map.capacity();
+        restore(&mut map, key(0), old);
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(map.get(&key(0)), Some(&0));
+        assert!(!map.contains_key(&last));
     }
 
     #[test]
