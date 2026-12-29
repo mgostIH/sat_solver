@@ -144,13 +144,32 @@ fn literal_visit_limit_includes_hashing_singleton_keys() {
 }
 
 #[test]
+fn duplicate_key_comparisons_count_on_insert_and_delete() {
+    let mut cnf = Cnf::new();
+    for unit in [1, 1, -1] {
+        cnf.add_dimacs_clause(&[unit]);
+    }
+    // Four visits per inserted unit, three propagation visits and three
+    // for the original identity. Deleting a copy costs seven but saves one
+    // propagation visit: both content lookup and ID removal compare keys.
+    for (proof, exact) in [(text(b"0\n"), 18), (text(b"d 1 0\n0\n"), 24)] {
+        for max_literal_visits in [15, exact - 1] {
+            let limits = Limits { max_literal_visits, ..Limits::default() };
+            assert_eq!(elaborate(&cnf, &proof, limits), Err(Error::Budget(Limit::LiteralVisits)));
+        }
+        let limits = Limits { max_literal_visits: exact, ..Limits::default() };
+        assert_eq!(elaborate(&cnf, &proof, limits).unwrap().1.literal_visits, exact);
+    }
+}
+
+#[test]
 fn valid_wire_reports_operational_limits_not_malformed_counts() {
     for (cnf, drat) in [(square(), text(b"1 0\n0\n")), rat()] {
         let bytes = round_trip(&cnf, &drat).to_bytes(Limits::default()).unwrap();
         let limits = Limits { max_emitted_hints: 1, ..Limits::default() };
         assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, limits), Err(Error::Budget(Limit::EmittedHints)));
-        // At most four visits per original literal, before the first addition.
-        let limits = Limits { max_literal_visits: 4 * cnf.num_lits(), ..Limits::default() };
+        // At most five visits per original literal, before the first addition.
+        let limits = Limits { max_literal_visits: 5 * cnf.num_lits(), ..Limits::default() };
         assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, limits), Err(Error::Budget(Limit::LiteralVisits)));
     }
 }

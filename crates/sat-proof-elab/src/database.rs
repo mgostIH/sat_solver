@@ -20,10 +20,15 @@ fn key(clause: &[Lit], budget: &mut Budget) -> Result<Vec<Lit>> {
     let mut sorted = clause.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    // Hashing the canonical key for insertion or deletion lookup is a
-    // separate scan from copying the original and indexing occurrences.
-    budget.visit(sorted.len())?;
+    charge_lookup(&sorted, budget)?;
     Ok(sorted)
+}
+
+// Charge one hash and one full equality scan per by_content operation,
+// even on a miss. Internal collision probes and rehashing are not logical
+// lookups; the charge does not depend on the table's random seed.
+fn charge_lookup(key: &[Lit], budget: &mut Budget) -> Result<()> {
+    budget.visit(2 * key.len())
 }
 
 impl ClauseDb {
@@ -68,7 +73,7 @@ impl ClauseDb {
             .ok_or(ElaborationError::InactiveClause(id))?;
         budget.remove(data.len())?;
         self.occurrences.remove(id, &data);
-        budget.visit(data.len())?;
+        charge_lookup(&data, budget)?;
         if let Entry::Occupied(mut entry) = self.by_content.entry(data) {
             entry.get_mut().remove(&id);
             if entry.get().is_empty() {
