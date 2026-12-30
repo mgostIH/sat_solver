@@ -37,6 +37,7 @@ mod probe;
 mod substitute;
 mod subsume;
 mod sweep;
+pub mod theory;
 
 const BINARY_FLAG: u32 = 1 << 31;
 
@@ -1955,11 +1956,37 @@ impl Solver {
     // Search
 
     fn search(&mut self, start_conflicts: u64) -> Episode {
-        loop {
+        self.search_core::<false>(start_conflicts, None)
+    }
+
+    /// The ordinary specialization has neither an observer field on Solver
+    /// nor a dynamic callback check in propagation, decisions or analysis.
+    fn search_core<const ONLINE: bool>(
+        &mut self,
+        start_conflicts: u64,
+        mut online: Option<&mut theory::Driver<'_>>,
+    ) -> Episode {
+        'search: loop {
             let mode = usize::from(self.stable);
             let propagations = self.stats.propagations;
-            let conflict = self.propagate();
+            let mut conflict = self.propagate();
             self.stats.mode_propagations[mode] += self.stats.propagations - propagations;
+            if ONLINE {
+                // A failed observation cannot undo a root-level Boolean
+                // conflict whose watch queue has already been consumed.
+                if conflict.is_some() && self.decision_level() == 0 {
+                    self.mark_unsat();
+                } else if self.limit_reached(start_conflicts, true) {
+                    return Episode::Done(Status::Unknown);
+                }
+                match online.as_deref_mut().unwrap().step(self, conflict) {
+                    Ok(theory::Step::Ready) => {}
+                    Ok(theory::Step::Changed) => continue,
+                    Ok(theory::Step::Conflict(c)) => conflict = Some(c),
+                    Ok(theory::Step::Refuted) => return Episode::Done(Status::Unsat),
+                    Err(()) => return Episode::Done(Status::Unknown),
+                }
+            }
             if let Some(confl) = conflict {
                 self.stats.conflicts += 1;
                 self.stats.conflict_trail_literals += self.trail.len() as u64;
@@ -1976,6 +2003,9 @@ impl Solver {
                 self.stats.backjump_levels[mode] += u64::from(self.decision_level() - backjump);
                 self.stats.backjump_literals[mode] += (self.trail.len() - self.trail_lim[backjump as usize]) as u64;
                 self.cancel_until(backjump);
+                if ONLINE {
+                    online.as_deref_mut().unwrap().rollback(self);
+                }
                 self.learn(lbd);
                 if !self.config.focused_vmtf || self.stable {
                     self.var_inc /= self.config.var_decay;
@@ -2024,6 +2054,9 @@ impl Solver {
                     self.update_kissat_restart_limit();
                 }
                 self.cancel_until(reuse);
+                if ONLINE {
+                    online.as_deref_mut().unwrap().rollback(self);
+                }
                 if reuse == 0 {
                     self.target_assigned = 0;
                     self.on_restart();
@@ -2057,7 +2090,13 @@ impl Solver {
             while (self.decision_level() as usize) < self.assumptions.len() {
                 let a = self.assumptions[self.decision_level() as usize];
                 match self.value(a) {
-                    1 => self.new_decision_level(),
+                    1 => {
+                        self.new_decision_level();
+                        if ONLINE {
+                            // Even an already-true assumption opens a level.
+                            continue 'search;
+                        }
+                    }
                     -1 => {
                         self.analyze_final(!a);
                         return Episode::Done(Status::Unsat);
@@ -2073,6 +2112,13 @@ impl Solver {
                 None => match self.pick_branch_lit() {
                     Some(lit) => lit,
                     None => {
+                        if ONLINE {
+                            match online.as_deref_mut().unwrap().finish(self) {
+                                Ok(Some(status)) => return Episode::Done(status),
+                                Ok(None) => continue,
+                                Err(()) => return Episode::Done(Status::Unknown),
+                            }
+                        }
                         self.save_model();
                         return Episode::Done(Status::Sat);
                     }
