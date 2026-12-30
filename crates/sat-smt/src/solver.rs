@@ -2171,6 +2171,9 @@ impl Solver {
             // The theory records lemmas as asserted when it generates them, so they are
             // added even when this check stops here; a later check relies on them.
             add_lemmas(terms, engine, &lemmas)?;
+            if engine.blaster.remaining_ticks()? == Some(0) {
+                return Err(GateLimit::Ticks);
+            }
             if let Some(why) = incomplete {
                 break SolveResult::Unknown(Reason::Incomplete(why));
             }
@@ -2193,13 +2196,13 @@ impl Solver {
                 }
             }
         };
-        // Retire this check's roots.
+        // Deactivation is mandatory even after a refinement stop. If it
+        // cannot finish within budget, retire the engine instead.
         if let Some(act) = activation {
-            engine.blaster.sink.add_clause(&[!act]);
-        }
-        // Retirement also adds a clause. Never publish an over-budget verdict.
-        if !matches!(result, SolveResult::Unknown(_)) && engine.blaster.remaining_ticks().is_err() {
-            return Ok(SolveResult::Unknown(Reason::TickLimit));
+            engine.blaster.add_batch_clause([!act], 1)?;
+            if engine.blaster.remaining_ticks()? == Some(0) {
+                return Err(GateLimit::Ticks);
+            }
         }
         Ok(result)
     }
@@ -3574,15 +3577,16 @@ mod tests {
         s.set_tick_limit(Some(u64::MAX));
         assert!(s.check_sat().model().is_some());
         let first = s.last_check_telemetry();
+        let first_cdcl = first.cdcl;
         let required = first.cdcl_ticks + 4 * first.fresh_gates;
         s.reset_engine();
         s.set_tick_limit(Some(required - 1));
         assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
         assert_eq!(s.telemetry().cdcl_ticks, s.stats().cdcl_ticks);
-        let partial = s.engine.as_ref().unwrap().blaster.sink.solver.stats().counters();
-        assert!(partial.work_ticks > 0);
-        assert_eq!(s.last_check_telemetry().cdcl, partial);
-        assert_eq!(s.telemetry().cdcl, s.retired.cdcl.saturating_add(&partial));
+        assert!(s.engine.is_none());
+        assert!(s.last_check_telemetry().cdcl_ticks > 0);
+        assert_eq!(s.telemetry().cdcl, s.retired.cdcl);
+        assert_eq!(s.retired.cdcl, first_cdcl.saturating_add(&s.last_check_telemetry().cdcl));
     }
 
     #[test]
@@ -3656,39 +3660,86 @@ mod tests {
         assert!(s.check_sat_assuming(&[opposite]).model().is_some());
     }
 
-    #[test]
-    fn lazy_link_tick_stop_precedes_refinement_limit_and_retires_the_family_engine() {
-        fn query(limit: Option<u64>) -> (Solver, SolveResult) {
-            let mut s = cdcl_only();
-            s.update_config(|c| {
-                c.tick_limit = limit;
-                c.max_refinements = 0;
-                c.cdcl = sat_cdcl::Config::baseline();
-            });
-            // A wide pin survives domain propagation. The lazy candidate can
-            // claim 0*y = 1, so its first refinement must link the multiplier.
-            let wide = s.declare_bv("wide", 65);
-            let x = s.extract(wide, 8, 0);
-            let y = s.declare_bv("y", 9);
-            let product = s.bvmul(x, y);
-            let zero = s.bv_zero(65);
-            let one = s.bv_u64(1, 9);
-            let pin = s.eq(wide, zero);
-            let wrong = s.eq(product, one);
-            s.assert(pin);
-            s.assert(wrong);
+    fn lazy_link_query(limit: Option<u64>, family: bool) -> (Solver, SolveResult) {
+        let mut s = cdcl_only();
+        s.update_config(|c| {
+            c.tick_limit = limit;
+            c.max_refinements = 0;
+            c.cdcl = sat_cdcl::Config::baseline();
+        });
+        // A wide pin survives domain propagation. The lazy candidate can
+        // claim 0*y = 1, so its first refinement must link the multiplier.
+        let wide = s.declare_bv("wide", 65);
+        let x = s.extract(wide, 8, 0);
+        let y = s.declare_bv("y", 9);
+        let product = s.bvmul(x, y);
+        let zero = s.bv_zero(65);
+        let one = s.bv_u64(1, 9);
+        let pin = s.eq(wide, zero);
+        let wrong = s.eq(product, one);
+        s.assert(pin);
+        s.assert(wrong);
+        if family {
             s.begin_family();
-            let result = s.check_sat();
+        }
+        let result = s.check_sat();
+        (s, result)
+    }
+
+    #[test]
+    fn deactivation_tick_stop_precedes_refinement_limit() {
+        let (reference, result) = lazy_link_query(Some(u64::MAX), false);
+        assert!(matches!(result, SolveResult::Unknown(Reason::RefinementLimit)));
+        let t = reference.last_check_telemetry();
+        // The fresh negative activation unit costs three insertion ticks and
+        // one propagation tick. No clause watches its positive literal.
+        let linked = t.linear_work + t.cdcl_ticks + 4 * t.fresh_gates - 4;
+        for left in 1..=4 {
+            let (mut s, result) = lazy_link_query(Some(linked + left), false);
+            assert!(matches!(result, SolveResult::Unknown(Reason::TickLimit)), "{left}: {result:?}");
+            let t = s.last_check_telemetry();
+            assert_eq!((s.stats().mul_refinements, s.stats().refinements), (1, 1));
+            assert_eq!(t.linear_work + t.cdcl_ticks + 4 * t.fresh_gates, linked + if left < 3 { 0 } else { left });
+            assert!(s.engine.is_none());
+            s.set_tick_limit(None);
+            s.set_max_refinements(1);
+            assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+        }
+    }
+
+    #[test]
+    fn theory_lemma_exhausting_the_last_tick_precedes_refinement_limit() {
+        fn query(ticks: u64) -> (Solver, SolveResult) {
+            let mut s = cdcl_only();
+            s.set_tick_limit(Some(ticks));
+            s.set_max_refinements(0);
+            let [x, y] = ["x", "y"].map(|n| s.declare_bool(n));
+            let f = s.declare_fun("f", &[Sort::Bool], Sort::Bool);
+            let (fx, fy) = (s.apply(f, &[x]), s.apply(f, &[y]));
+            let equal = s.eq(x, y);
+            let differ = s.xor(fx, fy);
+            s.begin_family();
+            let result = s.check_sat_assuming(&[equal, differ]);
             (s, result)
         }
+        let (reference, result) = query(u64::MAX);
+        assert!(matches!(result, SolveResult::Unknown(Reason::RefinementLimit)));
+        let t = reference.last_check_telemetry();
+        let (s, result) = query(t.linear_work + t.cdcl_ticks + 4 * t.fresh_gates);
+        assert_eq!(s.last_check_telemetry().refinements_uf, 1);
+        assert!(matches!(result, SolveResult::Unknown(Reason::TickLimit)));
+        assert!(s.engine.is_none());
+    }
 
-        let (reference, result) = query(None);
+    #[test]
+    fn lazy_link_tick_stop_precedes_refinement_limit_and_retires_the_family_engine() {
+        let (reference, result) = lazy_link_query(None, true);
         assert!(matches!(result, SolveResult::Unknown(Reason::RefinementLimit)));
         assert_eq!(reference.stats().mul_refinements, 1);
         let t = reference.last_check_telemetry();
         let cost = t.linear_work + t.cdcl_ticks + 4 * t.fresh_gates;
         for limit in [cost - 1, cost] {
-            let (mut s, result) = query(Some(limit));
+            let (mut s, result) = lazy_link_query(Some(limit), true);
             assert!(matches!(result, SolveResult::Unknown(Reason::TickLimit)), "{result:?}");
             let actual = s.last_check_telemetry();
             assert_eq!((actual.cdcl_calls, actual.fresh_gates), (1, t.fresh_gates));

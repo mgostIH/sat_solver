@@ -19,6 +19,7 @@ mod fp;
 pub(crate) trait Sink {
     fn new_var(&mut self) -> Var;
     fn add_clause(&mut self, lits: &[Lit]);
+    fn add_clause_bounded(&mut self, lits: &[Lit], ticks: u64) -> Blast<()>;
     fn work_ticks(&self) -> u64;
 }
 
@@ -46,6 +47,10 @@ impl Sink for CdclSink {
         self.solver.add_clause(lits);
     }
 
+    fn add_clause_bounded(&mut self, lits: &[Lit], ticks: u64) -> Blast<()> {
+        self.solver.add_clause_bounded(lits, ticks).map(|_| ()).map_err(|_| GateLimit::Ticks)
+    }
+
     fn work_ticks(&self) -> u64 {
         self.solver.stats().work_ticks()
     }
@@ -68,6 +73,11 @@ impl Sink for CnfSink {
 
     fn add_clause(&mut self, lits: &[Lit]) {
         self.cnf.add_clause(lits);
+    }
+
+    fn add_clause_bounded(&mut self, lits: &[Lit], _: u64) -> Blast<()> {
+        self.add_clause(lits);
+        Ok(())
     }
 
     fn work_ticks(&self) -> u64 {
@@ -243,17 +253,17 @@ impl<S: Sink> Blaster<S> {
         self.remaining_ticks().map(|_| ())
     }
 
-    /// Reserve the fixed insertion cost of all pending clauses (including
-    /// this one) before starting a batch. CDCL can also restore literals or
-    /// propagate, so check again at every insertion and after the last one.
+    /// Reserve a batch's known insertion cost up front. CDCL also meters
+    /// each insertion, including restored clauses and root propagation.
     pub fn add_batch_clause<const N: usize>(&mut self, clause: [Lit; N], pending: usize) -> Blast<()> {
         // sat-cdcl::insertion_ticks: five ticks per binary, three per unit.
-        if self.remaining_ticks()?.is_some_and(|ticks| ticks / (2 * N as u64 + 1) < pending as u64) {
-            return Err(GateLimit::Ticks);
-        }
-        self.sink.add_clause(&clause);
-        if pending == 1 {
-            self.poll()?;
+        if let Some(ticks) = self.remaining_ticks()? {
+            if pending > 1 && ticks / (2 * N as u64 + 1) < pending as u64 {
+                return Err(GateLimit::Ticks);
+            }
+            self.sink.add_clause_bounded(&clause, ticks)?;
+        } else {
+            self.sink.add_clause(&clause);
         }
         Ok(())
     }
@@ -273,21 +283,21 @@ impl<S: Sink> Blaster<S> {
         self.gate_count += 1;
         match g {
             Gate::And(a, b) => {
-                self.sink.add_clause(&[!z, a]);
-                self.sink.add_clause(&[!z, b]);
-                self.sink.add_clause(&[z, !a, !b]);
+                self.add_batch_clause([!z, a], 1)?;
+                self.add_batch_clause([!z, b], 1)?;
+                self.add_batch_clause([z, !a, !b], 1)?;
             }
             Gate::Xor(a, b) => {
-                self.sink.add_clause(&[!z, a, b]);
-                self.sink.add_clause(&[!z, !a, !b]);
-                self.sink.add_clause(&[z, !a, b]);
-                self.sink.add_clause(&[z, a, !b]);
+                self.add_batch_clause([!z, a, b], 1)?;
+                self.add_batch_clause([!z, !a, !b], 1)?;
+                self.add_batch_clause([z, !a, b], 1)?;
+                self.add_batch_clause([z, a, !b], 1)?;
             }
             Gate::Ite(c, t, e) => {
-                self.sink.add_clause(&[!c, !t, z]);
-                self.sink.add_clause(&[!c, t, !z]);
-                self.sink.add_clause(&[c, !e, z]);
-                self.sink.add_clause(&[c, e, !z]);
+                self.add_batch_clause([!c, !t, z], 1)?;
+                self.add_batch_clause([!c, t, !z], 1)?;
+                self.add_batch_clause([c, !e, z], 1)?;
+                self.add_batch_clause([c, e, !z], 1)?;
             }
         }
         self.gates.insert(g, z);
@@ -606,9 +616,8 @@ impl<S: Sink> Blaster<S> {
         let sum = self.add(&product, &wide(&r))?;
         let exact = self.equal(&sum, &wide(a))?;
         let below = self.less(&r[..s], &d[..s], false, false)?;
-        self.poll()?;
-        self.sink.add_clause(&[exact]);
-        self.sink.add_clause(&[below]);
+        self.add_batch_clause([exact], 2)?;
+        self.add_batch_clause([below], 1)?;
         Ok((q, r))
     }
 
@@ -1005,7 +1014,7 @@ impl<S: Sink> Blaster<S> {
             Kind::Const(_) => terms.bv_value(t).map_or_else(Vec::new, |v| self.const_bits(v)),
             Kind::Var(_) => match terms.sort(t) {
                 Sort::Bool | Sort::BitVec(_) | Sort::Fp(_) => (0..w).map(|_| self.fresh()).collect(),
-                Sort::RoundingMode => self.rounding_mode_word(),
+                Sort::RoundingMode => self.rounding_mode_word()?,
                 Sort::Array { .. } => Vec::new(),
             },
             Kind::Not => vec![!self.word(args[0])[0]],
@@ -1144,7 +1153,7 @@ impl<S: Sink> Blaster<S> {
             Kind::Select => (0..w).map(|_| self.fresh()).collect(),
             Kind::Apply(_) => {
                 if terms.sort(t) == Sort::RoundingMode {
-                    self.rounding_mode_word()
+                    self.rounding_mode_word()?
                 } else {
                     (0..w).map(|_| self.fresh()).collect()
                 }
@@ -1173,11 +1182,11 @@ impl<S: Sink> Blaster<S> {
     }
 
     /// Fresh bits of a rounding mode: a code at most 4.
-    fn rounding_mode_word(&mut self) -> Vec<Lit> {
+    fn rounding_mode_word(&mut self) -> Blast<Vec<Lit>> {
         let bits: Vec<Lit> = (0..3).map(|_| self.fresh()).collect();
-        self.sink.add_clause(&[!bits[2], !bits[1]]);
-        self.sink.add_clause(&[!bits[2], !bits[0]]);
-        bits
+        self.add_batch_clause([!bits[2], !bits[1]], 2)?;
+        self.add_batch_clause([!bits[2], !bits[0]], 1)?;
+        Ok(bits)
     }
 
     fn inline_rom(

@@ -74,7 +74,7 @@ impl Watch {
     }
 }
 
-/// Why a one-shot CNF load stopped, with the work charged before stopping.
+/// Why a bounded load or incremental insertion stopped, with the work charged before stopping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadStop {
     TickLimit(u64),
@@ -156,6 +156,9 @@ type LearnCallback = (usize, Arc<LearnFn>);
 pub struct Solver {
     config: Config,
     ok: bool,
+    // Nested insertions restoring eliminated variables share this allowance.
+    insertion_budget: Option<lucky::LuckyBudget>,
+    insertion_stop: Option<LoadStop>,
     /// None while external and internal variable indices coincide.
     external_to_internal: Option<Vec<u32>>,
     external_vars: u32,
@@ -325,6 +328,8 @@ impl Solver {
         Solver {
             config,
             ok: true,
+            insertion_budget: None,
+            insertion_stop: None,
             external_to_internal: None,
             external_vars: 0,
             vals: Vec::new(),
@@ -610,7 +615,13 @@ impl Solver {
     /// be resumed, and any proof output must be discarded. A root conflict is
     /// a successful load.
     pub fn load_cnf_bounded(mut self, cnf: &Cnf) -> Result<Self, LoadStop> {
-        assert!(self.ok && self.external_vars == 0 && self.stats.solves == 0 && self.stats.work_ticks() == 0);
+        assert!(
+            self.ok
+                && self.insertion_stop.is_none()
+                && self.external_vars == 0
+                && self.stats.solves == 0
+                && self.stats.work_ticks() == 0
+        );
         let mut budget = lucky::LuckyBudget::new(&self, self.work_limit.unwrap_or(u64::MAX));
         for clause in cnf.clauses() {
             budget.reserve(insertion_ticks(clause))?;
@@ -621,16 +632,7 @@ impl Solver {
                 self.ensure_vars(max);
             }
             if self.insert_clause(clause) {
-                let result = if self.config.retain_satisfied_watch {
-                    self.propagate_limited::<true>(&mut budget)
-                } else {
-                    self.propagate_limited::<false>(&mut budget)
-                };
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(_)) => self.mark_unsat(),
-                    Err(stop) => return Err(budget.load_stop(stop)),
-                }
+                self.propagate_insertion(&mut budget)?;
             }
             if !self.ok {
                 break;
@@ -648,15 +650,55 @@ impl Solver {
         Ok(self)
     }
 
+    fn propagate_insertion(&mut self, budget: &mut lucky::LuckyBudget) -> Result<(), LoadStop> {
+        let result = if self.config.retain_satisfied_watch {
+            self.propagate_limited::<true>(budget)
+        } else {
+            self.propagate_limited::<false>(budget)
+        };
+        if result.map_err(|stop| budget.load_stop(stop))?.is_some() {
+            self.mark_unsat();
+        }
+        Ok(())
+    }
+
+    /// Like `add_clause`, with a relative allowance for insertion and root
+    /// propagation, independent of the search limit. On interruption watches
+    /// may be incomplete: read statistics and discard the solver and proof.
+    /// A root conflict is a successful insertion returning `Ok(false)`.
+    pub fn add_clause_bounded(&mut self, lits: &[Lit], ticks: u64) -> Result<bool, LoadStop> {
+        let before = self.stats.work_ticks();
+        self.insertion_budget = Some(lucky::LuckyBudget::new(self, ticks));
+        let ok = self.add_clause(lits);
+        let spent = self.insertion_budget.take().unwrap().spent();
+        // Include pending watch scans on interruption, without recharging
+        // propagation or insertion ticks already published by the solver.
+        self.stats.work_extra += spent - (self.stats.work_ticks() - before);
+        if let Some(stop) = self.insertion_stop {
+            self.model = None;
+            self.failed.clear();
+            return Err(stop);
+        }
+        Ok(ok)
+    }
+
     /// Adds a permanent clause. Returns `false` once the formula is known unsatisfiable.
     ///
     /// Duplicate literals are removed, tautologies ignored, and literals false
     /// at the root level dropped.
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        assert!(self.insertion_stop.is_none(), "discard the interrupted solver");
         if !self.ok {
             return false;
         }
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
+            if max > self.external_vars
+                && let Some(budget) = &mut self.insertion_budget
+                && let Err(stop) = budget.reserve(u64::from(max - self.external_vars))
+            {
+                self.insertion_stop = Some(stop);
+                return false;
+            }
             self.ensure_vars(max);
         }
         if self.external_to_internal.is_some() {
@@ -668,10 +710,21 @@ impl Solver {
     }
 
     fn add_internal_clause(&mut self, lits: &[Lit]) -> bool {
-        if self.insert_clause(lits) && self.propagate().is_some() {
-            self.mark_unsat();
+        if let Some(budget) = &mut self.insertion_budget
+            && let Err(stop) = budget.reserve(insertion_ticks(lits))
+        {
+            self.insertion_stop = Some(stop);
+            return false;
         }
-        self.ok
+        if self.insert_clause(lits) {
+            if let Some(mut budget) = self.insertion_budget.take() {
+                self.insertion_stop = self.propagate_insertion(&mut budget).err();
+                self.insertion_budget = Some(budget);
+            } else if self.propagate().is_some() {
+                self.mark_unsat();
+            }
+        }
+        self.ok && self.insertion_stop.is_none()
     }
 
     /// True exactly when insertion enqueued a root unit to propagate.
@@ -683,7 +736,7 @@ impl Solver {
         }
         self.stats.work_extra = self.stats.work_extra.saturating_add(insertion_ticks(lits));
         self.restore_literals(lits);
-        if !self.ok {
+        if !self.ok || self.insertion_stop.is_some() {
             return false;
         }
         let mapped = lits.iter().any(|lit| self.representatives[lit.code()] != *lit);
@@ -726,6 +779,9 @@ impl Solver {
     /// Returns a definite UNSAT or an interruption; `None` means preprocessing
     /// completed without deciding satisfiability.
     pub fn preprocess(&mut self) -> Option<Status> {
+        if self.insertion_stop.is_some() {
+            return Some(Status::Unknown);
+        }
         if let Some(latch) = &self.callback_latch {
             latch.store(false, Ordering::Relaxed);
         }
@@ -820,6 +876,7 @@ impl Solver {
     /// resulting CNF is equisatisfiable, but models of eliminated variables
     /// require this solver's representative mapping to reconstruct.
     pub fn simplified_cnf(&self) -> Cnf {
+        assert!(self.insertion_stop.is_none(), "discard the interrupted solver");
         debug_assert_eq!(self.decision_level(), 0);
         let mut cnf = Cnf::with_vars(self.internal_num_vars());
         let mut output_vars = vec![0; self.internal_num_vars() as usize];
@@ -876,6 +933,9 @@ impl Solver {
 
     /// Solves under temporary `assumptions` (IPASIR semantics: they hold for this call only).
     pub fn solve_with_assumptions(&mut self, assumptions: &[Lit]) -> Status {
+        if self.insertion_stop.is_some() {
+            return Status::Unknown;
+        }
         if let Some(latch) = &self.callback_latch {
             latch.store(false, Ordering::Relaxed);
         }
@@ -2787,6 +2847,30 @@ mod tests {
         let loaded = exact.load_cnf_bounded(&cnf).unwrap();
         assert_eq!(loaded.num_vars(), 4096);
         assert_eq!(loaded.stats().work_ticks(), 4096);
+    }
+
+    #[test]
+    fn bounded_incremental_unit_stops_before_propagation_or_mid_watch_list() {
+        let x = Var::from_index(0).positive();
+        let fanout = 128;
+        let cost = 3 + 1 + 2 * u64::from(fanout);
+        for ticks in [3, 17, cost] {
+            let mut s = Solver::new(Config::baseline());
+            for i in 1..=fanout {
+                s.add_clause(&[!x, Var::from_index(i).positive()]);
+            }
+            let before = s.stats().work_ticks();
+            let result = s.add_clause_bounded(&[x], ticks);
+            assert_eq!(s.stats().work_ticks() - before, ticks);
+            if ticks == cost {
+                assert_eq!(result, Ok(true));
+                assert_eq!(s.solve_with_assumptions(&[!Var::from_index(fanout).positive()]), Status::Unsat);
+            } else {
+                assert_eq!(result, Err(LoadStop::TickLimit(ticks)));
+                assert_eq!(s.stats().propagations, u64::from(ticks > 3));
+                assert_eq!(s.solve(), Status::Unknown, "an incomplete watch list cannot be reused");
+            }
+        }
     }
 
     #[test]
