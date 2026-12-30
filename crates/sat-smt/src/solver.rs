@@ -82,8 +82,9 @@ pub struct Config {
     pub lazy_division_width: u32,
     /// Multiplications at least this wide with two non-constant operands start as
     /// fresh bits in the incremental engine: congruent pairs (operands equal in either
-    /// order) get lemmas first, and the multiplier is encoded once a candidate model
-    /// contradicts the term. The certified CNF always encodes multipliers eagerly.
+    /// order) get lemmas first. Wide products then get bounded guarded facts
+    /// and increasing exact low prefixes, finally the complete multiplier.
+    /// The certified CNF always encodes multipliers eagerly.
     /// `u32::MAX` disables it. The default equals `lazy_division_width`'s, so the
     /// product of a Euclidean fact is never an eager multiplier.
     pub lazy_mul_width: u32,
@@ -210,7 +211,7 @@ pub struct Stats {
     pub rewriter_unsat: u64,
     /// Cumulative solve preparation, not explicit visible-RAM difference calls.
     pub solve_forward: SolveForwardStats,
-    /// Guarded unsigned bounds during solve preparation; work is included in `linear_work`.
+    /// Scoped equality and difference reasoning during preparation; included in `linear_work`.
     pub bounds_work: u64,
     pub bounds_discharged: u64,
     pub bounds_alias_collapsed: u64,
@@ -275,6 +276,9 @@ pub struct Stats {
     pub mul_refinements: u64,
     /// Congruence lemmas between lazy multiplications.
     pub mul_congruence_lemmas: u64,
+    /// Guarded product facts and exact partial products installed.
+    pub mul_axiom_lemmas: u64,
+    pub mul_prefix_refinements: u64,
     /// Euclidean uniqueness lemmas added from quotient/remainder identities.
     pub euclid_lemmas: u64,
     /// Narrow extracted shifts encoded via demand-sliced mux cones.
@@ -304,7 +308,7 @@ pub struct CheckTelemetry {
     pub bounds_work: u64,
     /// Contradictory conjunctions and decided non-premise comparisons.
     pub bounds_discharged: u64,
-    /// May-alias store reads skipped in committed contextual rewrites.
+    /// May-alias store reads resolved to a definite hit or miss in committed contextual rewrites.
     pub bounds_alias_collapsed: u64,
     /// Optional bounds transactions declined at a local cap.
     pub bounds_cap_exits: u64,
@@ -438,8 +442,10 @@ struct SearchSession {
     theory: Theory,
     /// Lazy term pairs that already have a congruence lemma (see [`refine_lazy`]).
     congruent: FxMap<(Term, Term, bool), ()>,
-    /// Division facts already added (see [`division_axioms`]).
+    /// Arithmetic facts already installed for this engine.
     axioms: FxMap<Term, ()>,
+    /// Candidate-specific guards cannot postpone the exact circuit forever.
+    mul_rounds: FxMap<Term, u8>,
 }
 
 /// Reconstruct a linear projection simultaneously, or one single-use variable.
@@ -761,6 +767,8 @@ impl Solver {
             .saturating_add(self.stats.div_axiom_lemmas)
             .saturating_add(self.stats.mul_refinements)
             .saturating_add(self.stats.mul_congruence_lemmas)
+            .saturating_add(self.stats.mul_axiom_lemmas)
+            .saturating_add(self.stats.mul_prefix_refinements)
             .saturating_add(self.stats.euclid_lemmas);
         TelemetrySnapshot {
             terms: self.terms.len(),
@@ -2090,6 +2098,7 @@ impl Solver {
                 theory: Theory::new(config.rom_group_after, config.rom_group_domain),
                 congruent: FxMap::default(),
                 axioms: FxMap::default(),
+                mul_rounds: FxMap::default(),
             }
         });
         let terms = &mut self.terms;
@@ -2487,9 +2496,8 @@ fn add_lemmas(terms: &Terms, engine: &mut SearchSession, lemmas: &[Term]) -> Res
 /// Lazy division and multiplication terms the current assignment contradicts. Equal
 /// operations on equal operand values (in either order for products) with different
 /// results get congruence lemmas first, which settle queries whose sides compute
-/// equal values without encoding a circuit; then division terms with a wrong value get
-/// the valid division facts their values violate ([`division_axioms`]); otherwise
-/// every term with a wrong value gets its divider or multiplier. Terms of earlier
+/// equal values without encoding a circuit; then violated arithmetic facts
+/// and exact low product bits, and finally full circuits. Terms of earlier
 /// checks are refined too: their values still key array and function entries of the
 /// model. Returns `None` when nothing was added, otherwise whether a term below `roots`
 /// was involved (only those rounds count against the refinement limit). Each pair gets
@@ -2579,13 +2587,26 @@ fn refine_lazy(
     let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
     // One candidate assignment for every fact: facts often share their guards.
     let mut candidates = FxMap::default();
+    const FIRST_PREFIX: usize = 16;
+    const LAST_PREFIX: usize = 64;
+    const MAX_GUARD_ROUNDS: u8 = 2;
+    let mut mul_facts = 0;
     for &t in &wrong {
-        if terms.kind(t) == Kind::BvMul {
-            continue;
-        }
+        let product = terms.kind(t) == Kind::BvMul;
         let mut facts = Vec::new();
-        let eager_products = (terms.width(t) as usize) < blaster.lazy_mul_width;
-        division_axioms(terms, t, &value, eager_products, &mut facts);
+        if product {
+            if terms.width(t) as usize <= FIRST_PREFIX
+                || engine.mul_rounds.get(&t).copied().unwrap_or(0) >= MAX_GUARD_ROUNDS
+                || blaster.mul_prefix.contains_key(&t)
+            {
+                continue;
+            }
+            multiplication_axioms(terms, t, &value, &mut facts);
+        } else {
+            let eager_products = (terms.width(t) as usize) < blaster.lazy_mul_width;
+            division_axioms(terms, t, &value, eager_products, &mut facts);
+        }
+        let before = lemmas.len();
         for (l, partner) in facts {
             // The fact as built (subterms folded by their static domains, which raw lazy
             // values may contradict) must exclude the candidate, or it makes no progress.
@@ -2603,13 +2624,37 @@ fn refine_lazy(
                 charged |= current(&t) || partner.is_some_and(|p| current(&p));
             }
         }
+        if product && lemmas.len() > before {
+            *engine.mul_rounds.entry(t).or_default() += 1;
+            mul_facts += (lemmas.len() - before) as u64;
+        }
     }
     if !lemmas.is_empty() {
         add_lemmas(terms, engine, &lemmas)?;
-        stats.div_axiom_lemmas += lemmas.len() as u64;
+        stats.div_axiom_lemmas += lemmas.len() as u64 - mul_facts;
+        stats.mul_axiom_lemmas += mul_facts;
         return Ok(Some(charged));
     }
     let charged = wrong.iter().any(current);
+    let mut full = 0;
+    for i in 0..wrong.len() {
+        let t = wrong[i];
+        if terms.kind(t) == Kind::BvMul {
+            let k = engine.blaster.mul_prefix.get(&t).map_or(FIRST_PREFIX, |old| old * 2);
+            if k < terms.width(t) as usize && k <= LAST_PREFIX {
+                engine.blaster.refine_prefix(terms, t, k)?;
+                stats.mul_prefix_refinements += 1;
+                continue;
+            }
+            engine.mul_rounds.remove(&t);
+        }
+        wrong[full] = t;
+        full += 1;
+    }
+    wrong.truncate(full);
+    if wrong.is_empty() {
+        return Ok(Some(charged));
+    }
     // One batch: the registry of lazy terms is updated once.
     engine.blaster.refine_lazy(terms, &wrong)?;
     for &t in &wrong {
@@ -2716,6 +2761,7 @@ fn candidate_kind(terms: &Terms, t: Term, kind: Kind) -> bool {
         | Kind::BvAdd
         | Kind::BvSub
         | Kind::BvMul
+        | Kind::BvAnd
         | Kind::BvUlt
         | Kind::BvSlt
         | Kind::Extract { .. }
@@ -2752,6 +2798,7 @@ fn combine_candidate(terms: &Terms, t: Term, arg: &dyn Fn(usize) -> Option<BvVal
         Kind::BvAdd => arg(0)?.add(&arg(1)?),
         Kind::BvSub => arg(0)?.sub(&arg(1)?),
         Kind::BvMul => arg(0)?.mul(&arg(1)?),
+        Kind::BvAnd => arg(0)?.and(&arg(1)?),
         Kind::BvUlt => bool1(arg(0)?.ult(&arg(1)?)),
         Kind::BvSlt => bool1(arg(0)?.slt(&arg(1)?)),
         Kind::Extract { hi, lo } => arg(0)?.extract(hi, lo),
@@ -3040,6 +3087,80 @@ fn bounded_residual_division(
     }
     let result = terms.implies(premise, conclusion);
     Some(next_bound.map_or(result, |b| terms.and2(b, result)))
+}
+
+/// Model-guided *guards*, never assumptions about later models. The short
+/// cases and divisibility hold modulo 2^w; only the interval lemma requires
+/// a proof that the unsigned mathematical product is representable.
+fn multiplication_axioms(
+    terms: &mut Terms,
+    t: Term,
+    value: &dyn Fn(Term) -> Option<BvVal>,
+    out: &mut Vec<(Term, Option<Term>)>,
+) {
+    let (a, b) = (terms.arg(t, 0), terms.arg(t, 1));
+    let (Some(x), Some(y), Some(v)) = (value(a), value(b), value(t)) else { return };
+    let w = x.width();
+    for (factor, other, c) in [(a, b, &x), (b, a, &y)] {
+        let exact = if c.is_zero() {
+            terms.bv_zero(w)
+        } else if c.is_one() {
+            other
+        } else if c.is_ones() {
+            terms.bvneg(other)
+        } else if let Some(k) = c.power_of_two() {
+            let amount = terms.bv_u64(u64::from(k), w);
+            terms.bvshl(other, amount)
+        } else {
+            continue;
+        };
+        let constant = terms.bv(c.clone());
+        let guard = terms.eq_plain(factor, constant);
+        let equation = terms.eq_plain(t, exact);
+        out.push((terms.implies(guard, equation), None));
+        return;
+    }
+    let trailing = |n: &BvVal| {
+        n.limbs().iter().position(|&limb| limb != 0).map_or(w, |i| (64 * i) as u32 + n.limbs()[i].trailing_zeros())
+    };
+    let (i, j) = (trailing(&x), trailing(&y));
+    let zeros = (i + j).min(w);
+    if trailing(&v) < zeros {
+        let low_zero = |terms: &mut Terms, word, count| {
+            if count == 0 {
+                return terms.tt();
+            }
+            let mask = terms.bv(BvVal::ones(count).zero_extend(w - count));
+            let low = terms.bvand(word, mask);
+            let zero = terms.bv_zero(w);
+            terms.eq_plain(low, zero)
+        };
+        let ax = low_zero(terms, a, i);
+        let by = low_zero(terms, b, j);
+        let guard = terms.and2(ax, by);
+        let result = low_zero(terms, t, zeros);
+        out.push((terms.implies(guard, result), None));
+    }
+    let (p, q) = (w - x.leading_zeros(), w - y.leading_zeros());
+    // For 1 <= a < 2^p, 1 <= b < 2^q and p+q <= w:
+    // max(a,b) <= a*b < 2^(p+q). A wrapped product has no such lower bound.
+    if p + q <= w && (v.ult(&x) || v.ult(&y) || w - v.leading_zeros() > p + q) {
+        let fits = |terms: &mut Terms, word, bits| {
+            let upper = terms.bv(BvVal::ones(bits).zero_extend(w - bits));
+            terms.bvule(word, upper)
+        };
+        let zero = terms.bv_zero(w);
+        let positive_x = terms.bvult(zero, a);
+        let positive_y = terms.bvult(zero, b);
+        let small_x = fits(terms, a, p);
+        let small_y = fits(terms, b, q);
+        let guard = terms.and(&[positive_x, positive_y, small_x, small_y]);
+        let lower_x = terms.bvule(a, t);
+        let lower_y = terms.bvule(b, t);
+        let upper = fits(terms, t, p + q);
+        let bounds = terms.and(&[lower_x, lower_y, upper]);
+        out.push((terms.implies(guard, bounds), None));
+    }
 }
 
 /// Appends to `out` the valid facts about the lazy division term `t = op(a, d)` that
@@ -3917,6 +4038,123 @@ mod tests {
         index.probes.set(0);
         assert_eq!(index.shifted_upper(&terms, missing, d), Some((WIDTH, nonzero)));
         assert_eq!(index.probes.get(), WIDTH as usize, "at most one probe per possible shift");
+    }
+
+    #[test]
+    fn guarded_product_facts_are_true_even_after_wrap_and_guard_changes() {
+        let mut t = Terms::new();
+        let (a, b) = (t.declare_bv("a", 5), t.declare_bv("b", 5));
+        let product = t.bvmul(a, b);
+        let mut facts = Vec::new();
+        for (x, y, wrong) in [(0, 3, 5), (3, 1, 0), (31, 3, 1), (3, 8, 2), (6, 12, 1), (3, 5, 0), (3, 3, 30)] {
+            let candidate = |u| {
+                Some(BvVal::from_u64(
+                    if u == a {
+                        x
+                    } else if u == b {
+                        y
+                    } else {
+                        wrong
+                    },
+                    5,
+                ))
+            };
+            let before = facts.len();
+            multiplication_axioms(&mut t, product, &candidate, &mut facts);
+            assert!(
+                facts[before..].iter().any(|&(lemma, _)| {
+                    let value = |u| [a, b, product].contains(&u).then(|| candidate(u).unwrap());
+                    candidate_value(&t, lemma, &value, &mut FxMap::default()).is_some_and(|v| v.is_zero())
+                }),
+                "no violated fact for {x} * {y} = {wrong}"
+            );
+        }
+        let mut wrap = Vec::new();
+        let value = |u| {
+            Some(BvVal::from_u64(
+                if u == a {
+                    11
+                } else if u == b {
+                    9
+                } else {
+                    1
+                },
+                5,
+            ))
+        };
+        multiplication_axioms(&mut t, product, &value, &mut wrap);
+        assert!(wrap.is_empty(), "a wrapped product can be below either operand");
+        for x in 0..32 {
+            for y in 0..32 {
+                let mut m = Model::default();
+                m.vars.insert(a, Value::Bv(BvVal::from_u64(x, 5)));
+                m.vars.insert(b, Value::Bv(BvVal::from_u64(y, 5)));
+                for &(lemma, _) in &facts {
+                    assert_eq!(m.eval_bool(&t, lemma), Some(true), "x={x}, y={y}, lemma={lemma:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_high_product_error_forces_exact_prefixes_then_full_circuit() {
+        let mut s = cdcl_only();
+        s.update_config(|c| c.lazy_mul_width = 1);
+        s.begin_family();
+        assert!(s.check_sat().model().is_some());
+        let [a, b] = ["a", "b"].map(|n| s.declare_bv(n, 65));
+        let t = s.bvmul(a, b);
+        let e = s.engine.as_mut().unwrap();
+        e.blaster.blast(&s.terms, t).unwrap();
+        let x = BvVal::from_u64((1 << 40) + 3, 65);
+        let y = BvVal::from_u64((1 << 40) + 5, 65);
+        let product = x.mul(&y);
+        let mut pins = Vec::new();
+        for (term, value) in [(a, &x), (b, &y), (t, &product)] {
+            for (i, &bit) in e.blaster.bits(term).iter().enumerate() {
+                pins.push(if value.bit(i as u32) { bit } else { !bit });
+            }
+        }
+        pins[194] = !pins[194];
+        for k in [16, 32, 64, 65] {
+            assert_eq!(e.blaster.sink.solver.solve_with_assumptions(&pins), Status::Sat);
+            assert_eq!(refine_lazy(&mut s.terms, e, &[t], &mut None, &mut s.stats), Ok(Some(true)));
+            if k < 65 {
+                assert_eq!(e.blaster.mul_prefix[&t], k);
+                assert!(e.blaster.lazy.contains(&t));
+                pins[130 + k - 1] = !pins[130 + k - 1];
+                assert_eq!(e.blaster.sink.solver.solve_with_assumptions(&pins), Status::Unsat);
+                pins[130 + k - 1] = !pins[130 + k - 1];
+            }
+        }
+        assert_eq!(s.stats.mul_prefix_refinements, 3);
+        assert_eq!(s.stats.mul_refinements, 1);
+        assert!(e.blaster.mul_prefix.is_empty() && e.blaster.lazy.is_empty());
+        assert_eq!(e.blaster.sink.solver.solve_with_assumptions(&pins), Status::Unsat);
+        pins[194] = !pins[194];
+        assert_eq!(e.blaster.sink.solver.solve_with_assumptions(&pins), Status::Sat);
+    }
+
+    #[test]
+    fn multiplication_fact_is_guarded_across_family_probes_and_proof_mode() {
+        let mut s = cdcl_only();
+        s.update_config(|c| c.lazy_mul_width = 1);
+        let [a, b] = ["a", "b"].map(|n| s.declare_bv(n, 65));
+        let t = s.bvmul(a, b);
+        let zero = s.bv_zero(65);
+        let one = s.bv_u64(1, 65);
+        let (a_zero, a_one, b_one, goal) = (s.eq(a, zero), s.eq(a, one), s.eq(b, one), s.eq(t, one));
+        s.begin_family();
+        assert!(matches!(s.check_sat_assuming(&[a_zero, goal]), SolveResult::Unsat(_)));
+        assert!(s.stats.mul_axiom_lemmas > 0);
+        assert_eq!(s.stats.mul_refinements, 0);
+        for proof in [true, false] {
+            let result = s.check_sat_assuming_mode(&[a_one, b_one, goal], proof);
+            assert_eq!(result.model().unwrap().eval_bool(&s, goal), Some(true));
+            if proof {
+                assert_eq!(s.last_check_telemetry().bounds_work, 0);
+            }
+        }
     }
 
     /// Every distinct fact `division_axioms` emits, for any claimed result (and, up to

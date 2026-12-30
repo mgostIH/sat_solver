@@ -225,9 +225,12 @@ fn order_and_alias_facts_do_not_cross_disjuncts_or_family_probes() {
     s.assert(xy);
     s.begin_family();
     counterexample(&mut s, &[either]);
-    assert_eq!(s.last_check_telemetry().bounds_alias_collapsed, 1);
+    // The first branch proves a miss, the second proves a hit.
+    assert_eq!(s.last_check_telemetry().bounds_alias_collapsed, 2);
     before_blast(&mut s, &[yz, changed]);
     counterexample(&mut s, &[xz, changed]);
+    assert_eq!(s.last_check_telemetry().bounds_alias_collapsed, 1);
+    counterexample(&mut s, &[changed]);
     assert_eq!(s.last_check_telemetry().bounds_alias_collapsed, 0);
     before_blast(&mut s, &[first]);
     counterexample(&mut s, &[either]);

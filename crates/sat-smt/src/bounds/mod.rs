@@ -1,4 +1,4 @@
-//! B1: guarded unsigned differences, for solve preparation only.
+//! B1+: scoped equality, guarded differences and reads, for preparation only.
 //!
 //! In `A && R`, retain every premise in `A` verbatim, and rewrite only
 //! `R` under `A`. A contradiction in `A` refutes the conjunction. Each
@@ -6,11 +6,12 @@
 //! only its enclosing conjunctions. No fact is a permanent theory lemma.
 
 mod affine;
+mod equality;
 mod graph;
 #[cfg(test)]
 mod tests;
 
-use crate::array::{self, ForwardEffort, ForwardOutcome};
+use crate::array::{self, ForwardEffort, ForwardOutcome, IndexRelation};
 use crate::gf2_packed::HardStop;
 use crate::linear_bridge::Meter;
 use crate::term::FxMap;
@@ -37,6 +38,7 @@ struct Pass<'a> {
     collapsed: u64,
     local_caps: u64,
     changes: usize,
+    equalities: equality::Equalities,
 }
 
 #[derive(Default)]
@@ -289,7 +291,8 @@ fn collect_facts(
         match (terms.kind(t), pos) {
             (Kind::Not, _) => pending.push((terms.arg(t, 0), !pos)),
             (Kind::And, true) | (Kind::Or, false) => {
-                if pos && guards.disjoint.len() < MAX_DISJOINT
+                if pos
+                    && guards.disjoint.len() < MAX_DISJOINT
                     && let Some((atom0, atom1, a, b, len_a, len_b)) = parse_disjoint_and(terms, t)
                 {
                     guards.protect(atom0, added_protected);
@@ -307,11 +310,8 @@ fn collect_facts(
                 if args.len() == 2 {
                     if guards.extra.len() < MAX_GUARDS {
                         let parse_arm = |arm| {
-                            let (atom, arm_pos) = if terms.kind(arm) == Kind::Not {
-                                (terms.arg(arm, 0), !pos)
-                            } else {
-                                (arm, pos)
-                            };
+                            let (atom, arm_pos) =
+                                if terms.kind(arm) == Kind::Not { (terms.arg(arm, 0), !pos) } else { (arm, pos) };
                             let fact = Comparison::premise(terms, atom)?;
                             Some((strip_not(terms, atom), if arm_pos { fact } else { fact.negated() }))
                         };
@@ -329,21 +329,13 @@ fn collect_facts(
                                 guards.protect(strip_not(terms, c_term), added_protected);
                                 guards.protect(atom0, added_protected);
                                 guards.protect(atom1, added_protected);
-                                guards.disjoint.push(DisjointGuard {
-                                    cond: Some(cond),
-                                    a,
-                                    b,
-                                    len_a,
-                                    len_b,
-                                });
+                                guards.disjoint.push(DisjointGuard { cond: Some(cond), a, b, len_a, len_b });
                             }
                         }
                     }
                 }
             }
-            (Kind::BvUlt, false)
-                if guards.ite.len() < MAX_ITE_FACTS && terms.kind(terms.arg(t, 0)) == Kind::Ite =>
-            {
+            (Kind::BvUlt, false) if guards.ite.len() < MAX_ITE_FACTS && terms.kind(terms.arg(t, 0)) == Kind::Ite => {
                 // `!(ite(c, a, b) < rhs)` gives `rhs <= b` once `c` is refuted.
                 let lhs = terms.arg(t, 0);
                 let rhs = terms.arg(t, 1);
@@ -414,7 +406,7 @@ fn residual_atoms(
             continue;
         }
         visit(t)?;
-        if matches!(terms.kind(t), Kind::BvUlt | Kind::Eq) {
+        if matches!(terms.kind(t), Kind::BvUlt | Kind::BvSlt | Kind::Eq) {
             atoms.push(t);
         }
         let args = terms.args(t);
@@ -434,7 +426,7 @@ fn demands(terms: &Terms, roots: &[Term], graph: &mut Graph<'_>) -> Option<(Vec<
                 graph.demand_address(terms, terms.arg(t, 1))?;
             }
             Kind::Store => graph.demand_address(terms, terms.arg(t, 1))?,
-            Kind::BvUlt | Kind::Eq => {
+            Kind::BvUlt | Kind::BvSlt | Kind::Eq => {
                 if let Some(fact) = Comparison::parse(terms, t) {
                     graph.demand(terms, fact)?;
                 }
@@ -498,9 +490,9 @@ fn scan_demands(
                     missing = true;
                 }
             }
-            Kind::BvUlt | Kind::Eq => {
+            Kind::BvUlt | Kind::BvSlt | Kind::Eq => {
                 if let Some(fact) = Comparison::parse(terms, t)
-                    && (!graph.contains(fact.left()) || !graph.contains(fact.right()))
+                    && !graph.has_comparison(fact)
                 {
                     missing = true;
                 }
@@ -545,10 +537,13 @@ impl<'a> Pass<'a> {
         let mut disjunctions = Vec::new();
         for (i, &t) in out.iter().enumerate() {
             if let Some(fact) = Comparison::premise(terms, t) {
+                if [fact.left(), fact.right()].into_iter().any(|a| terms.kind(a) == Kind::Select) {
+                    guards.protect(strip_not(terms, t), &mut guard_snap.3);
+                }
                 inherited.push(fact);
             } else if terms.kind(t) == Kind::Or {
                 disjunctions.push(i);
-            } else {
+            } else if !self.equalities.protects(t) {
                 slots.push(i);
                 residual.push(t);
             }
@@ -565,7 +560,7 @@ impl<'a> Pass<'a> {
         let added_guards = guards.extra.len() > guard_snap.0
             || guards.ite.len() > guard_snap.1
             || guards.disjoint.len() > guard_snap.2;
-        if inherited.iter().any(|fact| fact.is_guard(terms)) {
+        if inherited.iter().any(|fact| fact.is_guard(terms)) || !self.equalities.is_empty() {
             let mut owned_graph: Option<Graph<'a>> = None;
             let mut local_ok = true;
             let mut refuted = false;
@@ -726,20 +721,9 @@ impl<'a> Pass<'a> {
                 inherited.truncate(prefix);
                 return Some(vec![terms.ff()]);
             }
-            let active_graph: Option<&Graph<'a>> = if local_ok {
-                if reused_parent {
-                    parent.map(|(g, _)| g)
-                } else {
-                    owned_graph.as_ref()
-                }
-            } else {
-                None
-            };
-            let usable_parent_arms = if reused_parent {
-                parent.and_then(|(_, pa)| pa)
-            } else {
-                None
-            };
+            let active_graph: Option<&Graph<'a>> =
+                if local_ok { if reused_parent { parent.map(|(g, _)| g) } else { owned_graph.as_ref() } } else { None };
+            let usable_parent_arms = if reused_parent { parent.and_then(|(_, pa)| pa) } else { None };
             let mut owned_arms: Option<Vec<ArmPair<'a>>> = None;
             if let Some(graph) = active_graph {
                 let has_arm_guards = !guards.extra.is_empty() || !guards.disjoint.is_empty();
@@ -763,14 +747,26 @@ impl<'a> Pass<'a> {
                     }
                     let cur_arms = owned_arms.as_deref().or(usable_parent_arms);
                     let hits = std::cell::Cell::new(0);
-                    let disequal = |a, b| {
-                        let proved = graph.prove_disequal(a, b)
+                    let alias = |a, b| {
+                        let answer = if graph.prove_disequal(a, b)
                             || (graph.contains(a)
                                 && graph.contains(b)
-                                && cur_arms
-                                    .is_some_and(|list| list.iter().any(|(ga, gb)| pair_disequal(ga, gb, a, b))));
-                        hits.set(hits.get() + u64::from(proved));
-                        proved
+                                && cur_arms.is_some_and(|list| list.iter().any(|(ga, gb)| pair_disequal(ga, gb, a, b))))
+                        {
+                            IndexRelation::ProvedDifferent
+                        } else if graph.prove_equal(a, b) {
+                            IndexRelation::ProvedEqual
+                        } else {
+                            self.equalities.index(a, b)
+                        };
+                        hits.set(
+                            hits.get()
+                                + u64::from(matches!(
+                                    answer,
+                                    IndexRelation::ProvedEqual | IndexRelation::ProvedDifferent
+                                )),
+                        );
+                        answer
                     };
                     if let Some((forwarded, outcome)) = array::forward_roots_with(
                         terms,
@@ -778,7 +774,7 @@ impl<'a> Pass<'a> {
                         self.stop,
                         self.effort,
                         self.committed_new_terms.saturating_add(self.outcome.new_terms as usize),
-                        Some(&disequal),
+                        Some(&alias),
                         Some(&guards.protected),
                     ) {
                         self.outcome.accumulate(outcome);
@@ -826,8 +822,7 @@ impl<'a> Pass<'a> {
                     };
                 }
                 if self.meter.charge(guards.protected.len()) {
-                    let mut memo: FxMap<Term, Term> =
-                        guards.protected.keys().map(|&p| (p, p)).collect();
+                    let mut memo: FxMap<Term, Term> = guards.protected.keys().map(|&p| (p, p)).collect();
                     let mut rewrite = false;
                     let mut need_arms_for_cmp = false;
                     let mut unresolved = Vec::new();
@@ -895,6 +890,9 @@ impl<'a> Pass<'a> {
             }
             let child_parent = active_graph.map(|g| (g, owned_arms.as_deref().or(usable_parent_arms)));
             for i in disjunctions {
+                if self.equalities.protects(out[i]) {
+                    continue;
+                }
                 let before = self.changes;
                 let mut choices = split(terms, terms.args(out[i]), Kind::Or, self.meter)?;
                 for child in &mut choices {
@@ -913,6 +911,9 @@ impl<'a> Pass<'a> {
             }
         } else {
             for i in disjunctions {
+                if self.equalities.protects(out[i]) {
+                    continue;
+                }
                 let before = self.changes;
                 let mut choices = split(terms, terms.args(out[i]), Kind::Or, self.meter)?;
                 for child in &mut choices {
@@ -936,6 +937,35 @@ impl<'a> Pass<'a> {
     }
 }
 
+/// Leave repeated uses of one free comparison in Boolean clauses to the
+/// embedded-anchor pass. There is no second word relation to combine with
+/// it, and building a child graph per occurrence duplicates that pass.
+fn propositional_only(terms: &Terms, base: &[Term], targets: &[Term]) -> bool {
+    let mut comparison = None;
+    let mut left = MAX_ROOTS;
+    for &root in base.iter().chain(targets) {
+        let clause = if terms.kind(root) == Kind::Or { terms.args(root) } else { std::slice::from_ref(&root) };
+        let Some(rest) = left.checked_sub(clause.len()) else { return false };
+        left = rest;
+        for &literal in clause {
+            let atom = strip_not(terms, literal);
+            match terms.kind(atom) {
+                Kind::Var(_) | Kind::Bool(_) => {}
+                Kind::BvSlt | Kind::BvUlt => {
+                    if comparison.is_some_and(|prior| prior != atom)
+                        || !Comparison::parse(terms, literal).is_some_and(|c| c.is_trivial_single(terms))
+                    {
+                        return false;
+                    }
+                    comparison = Some(atom);
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 /// Cheap unmetered pre-filter (bounded by `MAX_ROOTS`). Skip starting the
 /// scratch graph when there is no conjunction/disjunction, no residual target,
 /// no other premise, and at most one distinct guard that cannot refute itself.
@@ -943,11 +973,24 @@ fn may_apply(terms: &Terms, base: &[Term], targets: &[Term]) -> bool {
     let mut guard: Option<(Term, Comparison)> = None;
     let mut has_other_premise = false;
     let mut has_residual = false;
-    for (in_target, t) in
-        base.iter().map(|&t| (false, t)).chain(targets.iter().map(|&t| (true, t)))
-    {
+    for (in_target, t) in base.iter().map(|&t| (false, t)).chain(targets.iter().map(|&t| (true, t))) {
         if matches!(terms.kind(t), Kind::And | Kind::Or) {
             return true;
+        }
+        let atom = strip_not(terms, t);
+        if terms.kind(atom) == Kind::Eq {
+            let args = terms.args(atom);
+            // A lone constant binding beside pure parity obligations is
+            // already handled by substitution. Do not spend the packed
+            // algebraic pass's allowance traversing an unrelated XOR DAG.
+            let shared = t == atom
+                && base.len() + targets.len() > 1
+                && (terms.has_stores || args.iter().all(|&a| !matches!(terms.kind(a), Kind::Const(_))));
+            let consumer = args.iter().any(|&a| matches!(terms.kind(a), Kind::Apply(_) | Kind::Select));
+            let sum_pair = t != atom && args.iter().all(|&a| matches!(terms.kind(a), Kind::BvAdd | Kind::BvSub));
+            if shared || sum_pair || (consumer && base.len() + targets.len() > 1) {
+                return true;
+            }
         }
         if let Some(fact) = Comparison::premise(terms, t) {
             if fact.is_guard(terms) {
@@ -982,7 +1025,7 @@ pub(crate) fn simplify(
     }
     // Avoid starting an arithmetic pass on ordinary algebraic equalities or a
     // lone satisfiable guard with nothing else to simplify or contradict.
-    if !may_apply(terms, base, targets) {
+    if !may_apply(terms, base, targets) || propositional_only(terms, base, targets) {
         return Ok(None);
     }
     let local = MAX_WORK - telemetry.bounds_work;
@@ -1000,23 +1043,40 @@ pub(crate) fn simplify(
         collapsed: 0,
         local_caps: 0,
         changes: 0,
+        equalities: equality::Equalities::default(),
     };
     let ceiling = terms.len().saturating_add(array::SOLVE_TERMS);
+    let mut unchanged = false;
     let rewritten = terms.try_rewrite_bounded(ceiling, stop, |terms| {
         let mut facts = Vec::new();
-        for t in split(terms, base, Kind::And, &meter)? {
+        let base = split(terms, base, Kind::And, &meter)?;
+        for &t in &base {
             if let Some(fact) = Comparison::premise(terms, t) {
                 facts.push(fact);
             }
         }
         let mut guards = InheritedGuards::default();
-        let roots = pass.scope(terms, targets, &mut facts, &mut guards, None, 0)?;
+        let targets = split(terms, targets, Kind::And, &meter)?;
+        pass.equalities = equality::Equalities::build(terms, &base, &targets, &meter)?;
+        let lemmas = pass.equalities.lemmas(terms, &meter)?;
+        facts.extend(lemmas.iter().filter_map(|&lemma| Comparison::premise(terms, lemma)));
+        let mut roots = pass.scope(terms, &targets, &mut facts, &mut guards, None, 0)?;
+        if !lemmas.is_empty() && !roots.iter().any(|&r| terms.bool_value(r) == Some(false)) {
+            pass.changes += lemmas.len();
+            roots.extend(lemmas);
+        }
         // A read-only query can decline after a hard stop, including inside
         // forwarding. Never commit even an earlier result in that case.
-        (meter.charge(0) && !meter.exhausted.get() && !meter.cancelled.get()).then_some(roots)
+        if !meter.charge(0) || meter.exhausted.get() || meter.cancelled.get() || terms.over_limit() {
+            return None;
+        }
+        // While inspecting conditional sources we may have interned a
+        // negated guard. It belongs to the speculative rewrite, not to the
+        // persistent family, unless a consequence was actually committed.
+        unchanged = pass.changes == 0;
+        (!unchanged).then_some(roots)
     });
-    let (outcome, discharged, collapsed, local_caps, changes) =
-        (pass.outcome, pass.discharged, pass.collapsed, pass.local_caps, pass.changes);
+    let (outcome, discharged, collapsed, local_caps) = (pass.outcome, pass.discharged, pass.collapsed, pass.local_caps);
     telemetry.bounds_work += meter.spent.get();
     // Irreversible effort always persists; staged rewrite outcomes commit only
     // when the enclosing transaction succeeds.
@@ -1030,12 +1090,12 @@ pub(crate) fn simplify(
     if meter.exhausted.get() && ticks <= local {
         return Err(HardStop::TickLimit);
     }
-    if rewritten.is_none() {
+    if rewritten.is_none() && !unchanged {
         telemetry.bounds_cap_exits += 1;
         return Ok(None);
     }
     telemetry.bounds_discharged += discharged;
     telemetry.bounds_alias_collapsed += collapsed;
     telemetry.bounds_cap_exits += local_caps;
-    Ok(rewritten.filter(|_| changes > 0))
+    Ok(rewritten)
 }

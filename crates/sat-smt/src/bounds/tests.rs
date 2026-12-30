@@ -166,6 +166,127 @@ fn disjunctive_pointer_rewrites_are_equivalent_in_the_eager_encoding() {
 }
 
 #[test]
+fn select_values_are_opaque_vertices_not_a_monotone_array() {
+    for w in [4, 64, 72, 73] {
+        let mut s = Solver::new();
+        let p = s.declare_array("P", 4, w);
+        let j = s.declare_bv("j", 4);
+        let one = s.bv_u64(1, 4);
+        let next = s.bvadd(j, one);
+        let a = s.select(p, j);
+        let b = s.select(p, next);
+        let z = s.declare_bv("z", w);
+        let inc = s.bvult(a, b);
+        let upper = s.bvule(b, z);
+        let backwards = s.bvule(z, a);
+        let mut stats = CheckTelemetry::default();
+        let out = simplify(&mut s, &[], &[inc, upper, backwards], MAX_WORK, None, &mut stats).unwrap();
+        if w <= 72 {
+            assert_eq!(out, Some(vec![s.ff()]));
+            assert!(stats.bounds_discharged > 0);
+        } else {
+            assert_eq!(out, None);
+        }
+        let idx_order = s.bvult(j, next);
+        let reverse = s.bvult(b, a);
+        let result = s.check_sat_assuming(&[idx_order, reverse]);
+        let model = result.model().expect("index order cannot order the contents");
+        assert_eq!(model.eval_bool(&s, reverse), Some(true));
+    }
+}
+
+#[test]
+fn signed_lifts_need_their_own_no_overflow_proof() {
+    let mut t = Terms::new();
+    let x = t.declare_bv("x", 4);
+    let y = t.declare_bv("y", 4);
+    let one = t.bv_u64(1, 4);
+    let max = t.bv_u64(7, 4);
+    let zero = t.bv_zero(4);
+    let next = t.bvadd(x, one);
+    let diff = t.bvsub(x, y);
+    let signed = t.bvslt(x, next);
+    let unsigned = t.bvult(x, next);
+    let safe = t.bvslt(x, max);
+    let neg = t.bvslt(x, zero);
+    let pos = t.bvslt(zero, y);
+    let sub_less = t.bvslt(diff, x);
+    let unsigned_safe = t.bvult(x, max);
+    let queries = [signed, unsigned, sub_less, t.bvsle(y, diff), t.bvule(y, diff)];
+    for assumptions in [vec![], vec![safe], vec![neg], vec![pos], vec![unsigned_safe], vec![neg, pos]] {
+        let meter = Meter { limit: Some(MAX_WORK), ..Meter::default() };
+        let mut g = Graph::new(&meter);
+        for &root in &assumptions {
+            g.assume(&t, Comparison::parse(&t, root).unwrap()).unwrap();
+        }
+        for &query in &queries {
+            g.demand(&t, Comparison::parse(&t, query).unwrap()).unwrap();
+        }
+        assert_eq!(g.propagate(), GraphStatus::Ok);
+        if assumptions.is_empty() {
+            assert_eq!(g.prove_comparison(&t, signed), None);
+            assert_eq!(g.prove_comparison(&t, unsigned), None);
+        }
+        if assumptions == [safe] {
+            assert_eq!(g.prove_comparison(&t, signed), Some(true));
+            assert_eq!(g.prove_comparison(&t, unsigned), None, "-1 + 1 wraps as unsigned");
+        }
+        let premise = t.and(&assumptions);
+        for query in queries {
+            if let Some(value) = g.prove_comparison(&t, query) {
+                let violation = if value { t.not(query) } else { query };
+                let bad = t.and2(premise, violation);
+                assert_exhaustively_false(&t, bad, 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_index_hits_and_misses_preserve_the_other_branch() {
+    for equal in [true, false] {
+        let mut s = Solver::new();
+        let [i, j, v] = ["i", "j", "v"].map(|n| s.declare_bv(n, 4));
+        let g = s.declare_bool("g");
+        let zero = s.bv_zero(4);
+        let base = s.const_array(4, zero);
+        let store = s.store(base, i, v);
+        let read = s.select_unexpanded(store, j);
+        let hit = s.eq(i, j);
+        let condition = if equal { hit } else { s.not(hit) };
+        let source = s.implies(g, condition);
+        let goal = s.eq(read, v);
+        let before = s.and2(source, goal);
+        let mut stats = CheckTelemetry::default();
+        let roots = simplify(&mut s, &[], &[source, goal], MAX_WORK, None, &mut stats).unwrap().unwrap();
+        assert!(roots.contains(&source));
+        assert_eq!(stats.solve_forward.rewritten, 1);
+        let guarded = if equal {
+            s.or2(g, hit)
+        } else {
+            let ng = s.not(g);
+            s.and2(ng, hit)
+        };
+        let expected = s.ite_direct(guarded, v, zero);
+        let expected = s.eq(expected, v);
+        assert!(roots.contains(&expected), "{equal}: guarded predicate missing");
+        let after = s.and(&roots);
+        let mismatch = s.xor(before, after);
+        let cnf = s.certified_cnf_assuming(&[mismatch], 0).unwrap();
+        let mut solver = sat_cdcl::Solver::default();
+        solver.add_cnf(cnf.cnf());
+        assert_eq!(solver.solve(), Status::Unsat);
+        let mut hit_stats = CheckTelemetry::default();
+        let forced = simplify(&mut s, &[hit], &[goal], MAX_WORK, None, &mut hit_stats).unwrap().unwrap();
+        assert_eq!(forced, vec![s.tt()]);
+        assert_eq!(hit_stats.bounds_alias_collapsed, 1);
+        let miss = s.not(hit);
+        let not_goal = s.not(goal);
+        assert!(s.check_sat_assuming(&[miss, not_goal]).model().is_some(), "no probe-local hit escapes");
+    }
+}
+
+#[test]
 fn a_late_overlay_cap_rolls_back_the_earlier_rebuilt_or() {
     let mut terms = Terms::new();
     let [i, j, k] = ["i", "j", "k"].map(|n| terms.declare_bv(n, 8));

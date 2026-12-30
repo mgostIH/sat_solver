@@ -147,6 +147,9 @@ pub(crate) struct Blaster<S> {
     /// Division, remainder and multiplication terms with fresh result bits whose
     /// circuit is not encoded yet.
     pub lazy: Vec<Term>,
+    /// Low product bits already linked to exact gates. A partial product
+    /// never replaces the full-width lazy word in `slots`.
+    pub mul_prefix: FxMap<Term, usize>,
     /// Demand-slice narrow `extract(hi, lo, shift(src, sh))` cones instead of
     /// blasting the full barrel shifter.
     pub slice_shifts: bool,
@@ -179,6 +182,7 @@ impl<S: Sink> Blaster<S> {
             lazy_div_width: usize::MAX,
             lazy_mul_width: usize::MAX,
             lazy: Vec::new(),
+            mul_prefix: FxMap::default(),
             slice_shifts: true,
             sliced_shifts: 0,
         }
@@ -718,6 +722,24 @@ impl<S: Sink> Blaster<S> {
         }
     }
 
+    /// `xy mod 2^k = (x mod 2^k)(y mod 2^k) mod 2^k`. Link the original
+    /// output literals directly: a term-level extract would itself simplify
+    /// to a narrow product and fail to constrain the candidate's fresh bits.
+    pub fn refine_prefix(&mut self, terms: &Terms, t: Term, k: usize) -> Blast<()> {
+        let start = self.mul_prefix.get(&t).copied().unwrap_or(0);
+        debug_assert!(terms.kind(t) == Kind::BvMul && start < k && k < self.bits(t).len());
+        let x = self.bits(terms.arg(t, 0))[..k].to_vec();
+        let y = self.bits(terms.arg(t, 1))[..k].to_vec();
+        let exact = self.mul(&x, &y)?;
+        for (i, &e) in exact.iter().enumerate().skip(start) {
+            let f = self.bits(t)[i];
+            self.add_batch_clause([!f, e], 2 * (k - i))?;
+            self.add_batch_clause([f, !e], 2 * (k - i) - 1)?;
+        }
+        self.mul_prefix.insert(t, k);
+        Ok(())
+    }
+
     /// Stage the entire batch before linking any lazy result or removing its
     /// registry entry. A failed circuit leaves only completed definitions.
     pub fn refine_lazy(&mut self, terms: &Terms, batch: &[Term]) -> Blast<()> {
@@ -732,12 +754,13 @@ impl<S: Sink> Blaster<S> {
                 Kind::BvMul => self.mul(&x, &y)?,
                 kind => self.divide(kind, &x, &y)?,
             };
-            links += 2 * exact.len();
-            staged.push(exact);
+            let start = self.mul_prefix.get(&t).copied().unwrap_or(0);
+            links += 2 * (exact.len() - start);
+            staged.push((start, exact));
         }
-        for (&t, exact) in batch.iter().zip(staged) {
+        for (&t, (start, exact)) in batch.iter().zip(staged) {
             debug_assert_eq!(self.bits(t).len(), exact.len());
-            for (i, e) in exact.into_iter().enumerate() {
+            for (i, e) in exact.into_iter().enumerate().skip(start) {
                 let f = self.bits(t)[i];
                 self.add_batch_clause([!f, e], links)?;
                 self.add_batch_clause([f, !e], links - 1)?;
@@ -750,6 +773,7 @@ impl<S: Sink> Blaster<S> {
                 && head == t
             {
                 refined = tail;
+                self.mul_prefix.remove(t);
                 false
             } else {
                 true
@@ -783,56 +807,143 @@ impl<S: Sink> Blaster<S> {
         value.into_iter().map(|bit| self.ite(overflow, fill, bit)).collect()
     }
 
-    /// Returns `(src, amount, lo, hi, left, is_ashr)` when `t` is a strictly narrower
-    /// extract of an unblasted variable shift that should be encoded as a demand-driven
-    /// mux cone without populating the full shift term's blast slot.
-    fn slice_shift_target(&self, terms: &Terms, t: Term) -> Option<(Term, Term, usize, usize, bool, bool)> {
-        if !self.slice_shifts {
-            return None;
-        }
-        let Kind::Extract { hi, lo } = terms.kind(t) else {
-            return None;
-        };
+    /// Find the frontier of a projected shift cone before scheduling any
+    /// work. Carry the possible source window through lane boundaries so an
+    /// unused half of a concat need not be blasted at all. Bound occurrences
+    /// (not just distinct nodes) and depth of the subsequent projection.
+    fn slice_frontier(&self, terms: &Terms, t: Term) -> Option<Vec<Term>> {
+        let Kind::Extract { hi, lo } = terms.kind(t) else { return None };
         let inner = terms.arg(t, 0);
-        if self.is_blasted(inner) {
+        if !self.slice_shifts || self.is_blasted(inner) || hi - lo + 1 >= terms.width(inner) {
             return None;
         }
-        let width = terms.width(inner) as usize;
-        let (lo, hi) = (lo as usize, hi as usize);
-        if hi - lo + 1 >= width {
-            return None;
+        let mut leaves = Vec::new();
+        let mut pending = vec![(inner, lo, hi, 0)];
+        let mut shifts = false;
+        let mut visits = 0;
+        while let Some((word, lo, hi, depth)) = pending.pop() {
+            visits += 1;
+            if visits > 128 || depth > 16 {
+                return None;
+            }
+            if self.is_blasted(word) {
+                continue;
+            }
+            let args = terms.args(word);
+            let d = depth + 1;
+            match terms.kind(word) {
+                Kind::Extract { lo: offset, .. } => pending.push((args[0], lo + offset, hi + offset, d)),
+                Kind::Concat => {
+                    let split = terms.width(args[1]);
+                    if hi >= split {
+                        pending.push((args[0], lo.saturating_sub(split), hi - split, d));
+                    }
+                    if lo < split {
+                        pending.push((args[1], lo, hi.min(split - 1), d));
+                    }
+                }
+                Kind::SignExt(_) => {
+                    let sign = terms.width(args[0]) - 1;
+                    pending.push((args[0], lo.min(sign), hi.min(sign), d));
+                }
+                Kind::Ite => {
+                    leaves.push(args[0]);
+                    pending.push((args[1], lo, hi, d));
+                    pending.push((args[2], lo, hi, d));
+                }
+                Kind::BvNot | Kind::BvAnd | Kind::BvOr | Kind::BvXor => {
+                    pending.extend(args.iter().map(|&a| (a, lo, hi, d)));
+                }
+                Kind::BvShl | Kind::BvLshr | Kind::BvAshr => {
+                    shifts = true;
+                    // Every bit of the selector participates, including the
+                    // portion beyond ceil(log2(width)).
+                    leaves.push(args[1]);
+                    let (lo, hi) = if terms.kind(word) == Kind::BvShl { (0, hi) } else { (lo, terms.width(word) - 1) };
+                    pending.push((args[0], lo, hi, d));
+                }
+                _ => leaves.push(word),
+            }
         }
-        let (left, is_ashr) = match terms.kind(inner) {
-            Kind::BvLshr => (false, false),
-            Kind::BvShl => (true, false),
-            Kind::BvAshr => (false, true),
-            _ => return None,
-        };
-        Some((terms.arg(inner, 0), terms.arg(inner, 1), lo, hi, left, is_ashr))
+        shifts.then_some(leaves)
     }
 
-    /// Demand-driven mux cone for bits `lo..=hi` of `shift(src, amount)`.
-    ///
-    /// Plans demanded index sets LSB-to-MSB (`0..stages`), then materializes mux stages
-    /// MSB-to-LSB (`stages - 1` down to `0`) so demanded indices expand from the output
-    /// slice instead of sweeping the full word across every stage. Overflow checking
-    /// (`or_all(high)`) is deferred until planning confirms at least one non-fill bit
-    /// survives. Out-of-range positions and `amount >= src.len()` preserve `fill`.
-    fn shift_slice(
-        &mut self,
-        src: &[Lit],
-        amount: &[Lit],
-        lo: usize,
-        hi: usize,
-        left: bool,
-        fill: Lit,
-    ) -> Result<Vec<Lit>, GateLimit> {
-        let n = src.len();
-        let out_len = hi - lo + 1;
-        let stages = bits_for(n);
-        let split = stages.min(amount.len());
-        let (low, high) = amount.split_at(split);
-        let mut demanded: Vec<usize> = (lo..=hi).collect();
+    /// Sorted, distinct positions in little-endian order. Only complete
+    /// words at the frontier and the final extract receive cache slots.
+    fn project(&mut self, terms: &Terms, t: Term, mut demand: Vec<usize>) -> Blast<Vec<Lit>> {
+        self.poll()?;
+        if demand.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_blasted(t) {
+            let bits = self.bits(t);
+            return Ok(demand.into_iter().map(|i| bits[i]).collect());
+        }
+        let a = terms.args(t);
+        match terms.kind(t) {
+            Kind::Extract { lo, .. } => {
+                for j in &mut demand {
+                    *j += lo as usize;
+                }
+                self.project(terms, a[0], demand)
+            }
+            Kind::Concat => {
+                let split = terms.width(a[1]) as usize;
+                let mut high = demand.split_off(demand.partition_point(|&j| j < split));
+                for j in &mut high {
+                    *j -= split;
+                }
+                let mut result = self.project(terms, a[1], demand)?;
+                result.extend(self.project(terms, a[0], high)?);
+                Ok(result)
+            }
+            Kind::SignExt(_) => {
+                let len = demand.len();
+                let sign = terms.width(a[0]) as usize - 1;
+                if demand[len - 1] > sign {
+                    demand.truncate(demand.partition_point(|&j| j < sign));
+                    demand.push(sign);
+                }
+                let mut result = self.project(terms, a[0], demand)?;
+                result.resize(len, *result.last().expect("nonempty projection"));
+                Ok(result)
+            }
+            Kind::BvNot => {
+                let mut result = self.project(terms, a[0], demand)?;
+                for bit in &mut result {
+                    *bit = !*bit;
+                }
+                Ok(result)
+            }
+            kind @ (Kind::Ite | Kind::BvAnd | Kind::BvOr | Kind::BvXor) => {
+                let offset = usize::from(kind == Kind::Ite);
+                let mut x = self.project(terms, a[offset], demand.clone())?;
+                let y = self.project(terms, a[offset + 1], demand)?;
+                for (u, v) in x.iter_mut().zip(y) {
+                    *u = match kind {
+                        Kind::Ite => self.ite(self.lit(a[0]), *u, v)?,
+                        Kind::BvAnd => self.and(*u, v)?,
+                        Kind::BvOr => self.or(*u, v)?,
+                        _ => self.xor(*u, v)?,
+                    };
+                }
+                Ok(x)
+            }
+            Kind::BvShl | Kind::BvLshr | Kind::BvAshr => self.shift_slice(terms, t, demand),
+            _ => unreachable!("projection frontier must be fully encoded"),
+        }
+    }
+
+    /// Propagate output demand through each mux stage *before* asking the
+    /// source for bits. A nested shift therefore gets only surviving lanes.
+    fn shift_slice(&mut self, terms: &Terms, t: Term, mut demanded: Vec<usize>) -> Blast<Vec<Lit>> {
+        let src = terms.arg(t, 0);
+        let amount = self.word(terms.arg(t, 1));
+        let n = terms.width(src) as usize;
+        let left = terms.kind(t) == Kind::BvShl;
+        let signed = terms.kind(t) == Kind::BvAshr;
+        let out_len = demanded.len();
+        let (low, high) = amount.split_at(bits_for(n).min(amount.len()));
         let mut plan: Vec<(usize, Lit, bool, Vec<usize>)> = Vec::with_capacity(low.len());
         for (stage, &sel) in low.iter().enumerate() {
             match self.as_const(sel) {
@@ -856,21 +967,26 @@ impl<S: Sink> Blaster<S> {
                 }
             }
             if demanded.is_empty() {
-                return Ok(vec![fill; out_len]);
+                break;
             }
         }
-        // Every output bit (including overflow) selects among {src[j] | j in demanded} U {fill};
-        // if every surviving source bit already equals `fill`, skip `or_all(high)` completely.
-        if demanded.iter().all(|&j| src[j] == fill) {
+        if high.iter().any(|&s| self.as_const(s) == Some(true)) {
+            demanded.clear();
+        }
+        // Arithmetic fill always comes from the original source sign, even
+        // if all surviving source positions were shifted out.
+        if signed && demanded.last() != Some(&(n - 1)) {
+            demanded.push(n - 1);
+        }
+        let mut cur_values = self.project(terms, src, demanded.clone())?;
+        let fill = if signed { *cur_values.last().expect("sign source") } else { !self.t };
+        self.sliced_shifts += 1;
+        if cur_values.iter().all(|&bit| bit == fill) {
             return Ok(vec![fill; out_len]);
         }
         let overflow = self.or_all(high)?;
         self.poll()?;
-        if self.as_const(overflow) == Some(true) {
-            return Ok(vec![fill; out_len]);
-        }
         let mut cur_indices = demanded;
-        let mut cur_values: Vec<Lit> = cur_indices.iter().map(|&j| src[j]).collect();
         for (stage, sel, always_shift, out_indices) in plan.into_iter().rev() {
             let step = 1usize << stage;
             let mut next_values = Vec::with_capacity(out_indices.len());
@@ -902,6 +1018,8 @@ impl<S: Sink> Blaster<S> {
             cur_values = next_values;
             self.poll()?;
         }
+        // With no active low stage the extra sign source was not consumed.
+        cur_values.truncate(out_len);
         debug_assert_eq!(cur_values.len(), out_len);
         cur_values.into_iter().map(|bit| self.ite(overflow, fill, bit)).collect()
     }
@@ -956,19 +1074,16 @@ impl<S: Sink> Blaster<S> {
     pub fn blast(&mut self, terms: &Terms, root: Term) -> Blast<()> {
         self.poll()?;
         let mut stack = vec![(root, false)];
+        let mut slices = Vec::new();
         while let Some((t, ready)) = stack.pop() {
             if self.is_blasted(t) {
                 continue;
             }
             if !ready {
                 stack.push((t, true));
-                if let Some((src, sh, ..)) = self.slice_shift_target(terms, t) {
-                    if !self.is_blasted(sh) {
-                        stack.push((sh, false));
-                    }
-                    if !self.is_blasted(src) {
-                        stack.push((src, false));
-                    }
+                if let Some(frontier) = self.slice_frontier(terms, t) {
+                    slices.push(t);
+                    stack.extend(frontier.into_iter().map(|a| (a, false)));
                     continue;
                 }
                 for &a in terms.eval_args(t).iter().rev() {
@@ -989,13 +1104,11 @@ impl<S: Sink> Blaster<S> {
                 continue;
             }
             self.poll()?;
-            if let Some((src, sh, lo, hi, left, is_ashr)) = self.slice_shift_target(terms, t) {
-                let src_bits = self.word(src);
-                let sh_bits = self.word(sh);
-                let fill = if is_ashr { src_bits[src_bits.len() - 1] } else { !self.t };
-                let bits = self.shift_slice(&src_bits, &sh_bits, lo, hi, left, fill)?;
+            if slices.last() == Some(&t) {
+                slices.pop();
+                let Kind::Extract { hi, lo } = terms.kind(t) else { unreachable!() };
+                let bits = self.project(terms, terms.arg(t, 0), (lo as usize..=hi as usize).collect())?;
                 self.poll()?;
-                self.sliced_shifts += 1;
                 self.set_bits(t, &bits);
                 continue;
             }
@@ -1370,6 +1483,60 @@ mod tests {
         assert_eq!(blaster.gate_count, subtraction, "the borrow reuses the subtraction's carry chain");
         blaster.blast(&terms, unpaired).expect("no gate limit");
         assert!(blaster.gate_count > subtraction, "an unpaired comparison needs its own chain");
+    }
+
+    #[test]
+    fn nested_lane_projections_match_full_barrels_for_every_selector() {
+        use sat_types::Status;
+        for signed in [false, true] {
+            let mut t = Terms::new();
+            let x = t.declare_bv("x", 7);
+            let amount = t.declare_bv("amount", 7);
+            let lane = if signed { t.bvashr(x, amount) } else { t.bvlshr(x, amount) };
+            let unused = t.declare_bv("unused", 7);
+            let other = t.bvudiv(unused, x);
+            let packed = t.concat(other, lane);
+            let index = t.declare_bv("index", 14);
+            let moved = t.bvshl(packed, index);
+            let result = t.extract(moved, 5, 2);
+            let mut b = Blaster::new(CnfSink::default(), u64::MAX, 0);
+            b.blast(&t, result).unwrap();
+            assert_eq!(b.sliced_shifts, 2);
+            for skipped in [other, unused, lane, packed, moved] {
+                assert!(!b.is_blasted(skipped));
+            }
+            b.slice_shifts = false;
+            b.blast(&t, moved).unwrap();
+            let projected: [Lit; 4] = b.bits(result).try_into().unwrap();
+            let full: [Lit; 4] = b.bits(moved)[2..=5].try_into().unwrap();
+            let different = !b.equal(&projected, &full).unwrap();
+            let mut cdcl = sat_cdcl::Solver::default();
+            cdcl.add_cnf(&b.sink.cnf);
+            assert_eq!(cdcl.solve_with_assumptions(&[different]), Status::Unsat);
+        }
+    }
+
+    #[test]
+    fn arithmetic_fill_does_not_add_a_lane_when_low_selector_is_zero() {
+        let mut t = Terms::new();
+        let x = t.declare_bv("x", 9);
+        let high = t.declare_bv("high", 5);
+        let zero = t.bv_zero(4);
+        let amount = t.concat(high, zero);
+        let shift = t.bvashr(x, amount);
+        let lane = t.extract(shift, 3, 1);
+        let mut b = Blaster::new(CnfSink::default(), u64::MAX, 0);
+        b.blast(&t, lane).unwrap();
+        assert_eq!(b.bits(lane).len(), 3);
+        let mut cdcl = sat_cdcl::Solver::default();
+        cdcl.add_cnf(&b.sink.cnf);
+        for sign in [false, true] {
+            let mut pins = vec![b.bits(high)[4], if sign { b.bits(x)[8] } else { !b.bits(x)[8] }];
+            pins.extend(b.bits(lane).iter().map(|&bit| if sign { bit } else { !bit }));
+            assert_eq!(cdcl.solve_with_assumptions(&pins), sat_types::Status::Sat);
+            pins[2] = !pins[2];
+            assert_eq!(cdcl.solve_with_assumptions(&pins), sat_types::Status::Unsat);
+        }
     }
 
     #[test]

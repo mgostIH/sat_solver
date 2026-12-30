@@ -364,6 +364,15 @@ impl Theory {
             let mut premises = Vec::new();
             let mut cur = array;
             let (target, consistent) = loop {
+                // A long run of misses yields one implication to an opaque
+                // suffix read. Its own ROW obligation remains in the registry.
+                if premises.len() == 128 {
+                    let suffix = terms.select_unexpanded(cur, i);
+                    if terms.over_limit() {
+                        return;
+                    }
+                    break (suffix, blaster.is_blasted(suffix) && val(suffix) == sv);
+                }
                 match terms.kind(cur) {
                     Kind::Store => {
                         let (base, j, v) = (terms.arg(cur, 0), terms.arg(cur, 1), terms.arg(cur, 2));
@@ -917,6 +926,37 @@ mod tests {
         };
         let (small, large) = (run(2_048), run(16_384));
         assert!(large < small * 24, "{large:?} for 16,384 per family vs {small:?} for 2,048");
+    }
+
+    #[test]
+    fn a_long_miss_chain_keeps_the_unexpanded_suffix_obligation() {
+        use crate::blast::CnfSink;
+        let mut terms = Terms::new();
+        let zero = terms.bv_zero(8);
+        let one = terms.bv_u64(1, 8);
+        let mut array = terms.const_array(8, zero);
+        let mut suffix = array;
+        for i in 1..=129 {
+            let index = terms.bv_u64(i, 8);
+            array = terms.store(array, index, one);
+            if i == 1 {
+                suffix = array;
+            }
+        }
+        let read = terms.select_unexpanded(array, zero);
+        let rest = terms.select_unexpanded(suffix, zero);
+        let mut b = Blaster::new(CnfSink::default(), u64::MAX, 0);
+        b.blast(&terms, read).unwrap();
+        let mut sat = sat_cdcl::Solver::default();
+        sat.add_cnf(&b.sink.cnf);
+        sat.ensure_vars(b.sink.cnf.num_vars());
+        assert_eq!(sat.solve(), sat_types::Status::Sat);
+        let mut theory = Theory::default();
+        let mut out = Vec::new();
+        theory.read_over_write(&mut terms, &b, &sat, &mut out);
+        assert_eq!(out, [terms.eq(read, rest)]);
+        b.blast(&terms, out[0]).unwrap();
+        assert!(b.selects.contains(&rest));
     }
 
     #[test]

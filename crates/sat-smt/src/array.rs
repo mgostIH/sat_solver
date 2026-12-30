@@ -3,7 +3,7 @@
 //!
 //! Soundness invariants:
 //! - Forwarding simplifies a store read on `Same` or `Different` from
-//!   [`address::classify_address_pair`], or a check-local proof of disequality
+//!   [`address::classify_address_pair`], or a check-local proof of equality/disequality
 //!   during preparation. Every remaining `MayAlias` emits a shared `ite(pred, v, rest)`
 //!   using a canonicalized modular equality predicate, and hitting any depth, DAG, or
 //!   term limit falls back cleanly to `terms.select(cur, index)` (lazy array theory).
@@ -218,6 +218,19 @@ impl ForwardOutcome {
     }
 }
 
+/// Check-local consequences. `guards` only *suffice* for the indicated
+/// relation: the other branch must still test the actual address equality.
+/// Borrow the explanation so it cannot survive rollback of its proof scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexRelation<'a> {
+    ProvedEqual,
+    ProvedDifferent,
+    ConditionalEquality { guards: &'a [Term], premises: &'a [Term], equal: bool },
+    Unknown,
+}
+
+type IndexOracle<'a> = dyn Fn(Term, Term) -> IndexRelation<'a> + 'a;
+
 struct SolveMeter {
     visits_left: u64,
     aliases_left: u64,
@@ -372,7 +385,7 @@ impl ForwardContext {
         index: Term,
         stop: Option<Term>,
         mut meter: Option<&mut SolveMeter>,
-        disequal: Option<&dyn Fn(Term, Term) -> bool>,
+        oracle: Option<&IndexOracle<'_>>,
     ) -> Option<Term> {
         self.bind_arena(terms);
         let Sort::Array { index: iw, .. } = terms.sort(array) else {
@@ -419,8 +432,22 @@ impl ForwardContext {
                             }
                             let (base, j, val) = (terms.arg(arr, 0), terms.arg(arr, 1), terms.arg(arr, 2));
                             let (mut rel, key) = address::classify_and_key(terms, index, j);
-                            if rel == AddressRelation::MayAlias && disequal.is_some_and(|prove| prove(index, j)) {
-                                rel = AddressRelation::Different;
+                            let mut conditional = None;
+                            if rel == AddressRelation::MayAlias
+                                && let Some(prove) = oracle
+                            {
+                                match prove(index, j) {
+                                    IndexRelation::ProvedEqual => rel = AddressRelation::Same,
+                                    IndexRelation::ProvedDifferent => rel = AddressRelation::Different,
+                                    IndexRelation::ConditionalEquality { guards, premises, equal } => {
+                                        debug_assert!(!guards.is_empty() && !premises.is_empty());
+                                        if let Some(meter) = meter.as_deref_mut() {
+                                            meter.charge(terms, guards.len() + premises.len())?;
+                                        }
+                                        conditional = Some((guards, equal));
+                                    }
+                                    IndexRelation::Unknown => {}
+                                }
                             }
                             match rel {
                                 AddressRelation::Same => {
@@ -464,6 +491,19 @@ impl ForwardContext {
                                         &mut self.stats.alias,
                                         &mut self.stats.alias_pred_reused,
                                     );
+                                    let cond = if let Some((guards, equal)) = conditional {
+                                        let enabled = terms.and(guards);
+                                        // One hit/miss predicate and one shared tail, not
+                                        // one copy of the remaining chain per guard.
+                                        if equal {
+                                            terms.or2(enabled, cond)
+                                        } else {
+                                            let disabled = terms.not(enabled);
+                                            terms.and2(disabled, cond)
+                                        }
+                                    } else {
+                                        cond
+                                    };
                                     self.pending_nodes += 1;
                                     stack.push(ForwardFrame::StoreWrap { arr, cond, value: val, base, reserved: true });
                                     stack.push(ForwardFrame::Enter { arr: base, depth: depth + 1 });
@@ -545,7 +585,7 @@ impl ForwardContext {
         terms: &mut Terms,
         roots: &'a [Term],
         meter: &mut SolveMeter,
-        disequal: Option<&dyn Fn(Term, Term) -> bool>,
+        oracle: Option<&IndexOracle<'_>>,
         barriers: Option<&FxMap<Term, ()>>,
     ) -> Option<Cow<'a, [Term]>> {
         meter.charge(terms, roots.len())?;
@@ -577,7 +617,7 @@ impl ForwardContext {
                 args.extend(children.iter().map(|a| memo[a]));
                 let rewritten = if terms.kind(t) == Kind::Select && terms.kind(args[0]) == Kind::Store {
                     meter.effort.selects += 1;
-                    let read = self.select_metered(terms, args[0], args[1], None, Some(meter), disequal)?;
+                    let read = self.select_metered(terms, args[0], args[1], None, Some(meter), oracle)?;
                     meter.rewritten += u64::from(read != t);
                     read
                 } else if args == children {
@@ -613,7 +653,7 @@ pub(crate) fn forward_roots(
 }
 
 /// One fresh forwarding memo per oracle scope. The caller must retain all
-/// premises used by `disequal` alongside the returned roots. Any term in
+/// premises used by `oracle` alongside the returned roots. Any term in
 /// `barriers` is treated as an opaque identity so premises never rewrite their
 /// own descendants. Irreversible effort updates `effort` even when the
 /// transaction aborts; committed node growth and rewrite counts are returned
@@ -624,7 +664,7 @@ pub(crate) fn forward_roots_with(
     stop: Option<&Arc<AtomicBool>>,
     effort: &mut ForwardEffort,
     committed_new_terms: usize,
-    disequal: Option<&dyn Fn(Term, Term) -> bool>,
+    oracle: Option<&IndexOracle<'_>>,
     barriers: Option<&FxMap<Term, ()>>,
 ) -> Option<(Vec<Term>, ForwardOutcome)> {
     if roots.is_empty() || !terms.has_stores {
@@ -645,7 +685,7 @@ pub(crate) fn forward_roots_with(
     };
     let result = terms.try_rewrite_bounded(ceiling, stop, |terms| {
         let mut context = ForwardContext::for_terms(terms, config);
-        let result = context.rewrite_roots(terms, roots, &mut meter, disequal, barriers);
+        let result = context.rewrite_roots(terms, roots, &mut meter, oracle, barriers);
         let work = context.into_stats();
         meter.effort.alias = work.alias;
         meter.effort.alias_pred_reused = work.alias_pred_reused;
@@ -1042,7 +1082,8 @@ mod tests {
         let i = t.declare_bv("i", 16);
         let start = t.len();
         let stop = Arc::new(AtomicBool::new(false));
-        let mut meter = SolveMeter { visits_left: 8, aliases_left: SOLVE_ALIASES, effort: ForwardEffort::default(), rewritten: 0 };
+        let mut meter =
+            SolveMeter { visits_left: 8, aliases_left: SOLVE_ALIASES, effort: ForwardEffort::default(), rewritten: 0 };
         let mut context = ForwardContext::new(ForwardConfig::default());
         assert_eq!(context.select_metered(&mut t, array, i, None, Some(&mut meter), None), None);
         assert_eq!(meter.visits_left, 0);

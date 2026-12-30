@@ -1,6 +1,6 @@
-//! A vertex denotes the *unsigned value* of an existing word, not a residue
-//! lifted through its operands. Only after resolving the carry/borrow can we
-//! substitute the defining arithmetic over the integers.
+//! Signed and unsigned integer lifts have distinct vertices. BV operations
+//! stay modular until bounds prove a carry/borrow or rule out signed overflow.
+//! A read is an opaque word: no edge is inferred from the order of its indices.
 
 use super::affine::Form;
 use crate::linear_bridge::Meter;
@@ -47,11 +47,32 @@ enum Relation {
     Ne,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lift {
+    Unsigned,
+    Signed,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Comparison {
     left: Term,
     right: Term,
     relation: Relation,
+    lift: Lift,
+}
+
+pub(super) fn store_read(terms: &Terms, t: Term) -> bool {
+    terms.kind(t) == Kind::Select && terms.kind(terms.arg(t, 0)) == Kind::Store
+}
+
+fn arithmetic(terms: &Terms, mut x: Term) -> bool {
+    if terms.kind(x) == Kind::Concat && terms.bv_value(terms.arg(x, 0)).is_some_and(|c| c.is_zero()) {
+        x = terms.arg(x, 1);
+    }
+    matches!(
+        terms.kind(x),
+        Kind::Var(_) | Kind::Const(_) | Kind::BvAdd | Kind::BvSub | Kind::Concat | Kind::Extract { .. } | Kind::Select
+    )
 }
 
 impl Comparison {
@@ -59,9 +80,9 @@ impl Comparison {
         let negated = terms.kind(root) == Kind::Not;
         let atom = if negated { terms.arg(root, 0) } else { root };
         let (relation, swap) = match (terms.kind(atom), negated) {
-            (Kind::BvUlt, false) => (Relation::Lt, false),
-            // bvule(a,b) is represented as !(b < a).
-            (Kind::BvUlt, true) => (Relation::Le, true),
+            (Kind::BvUlt | Kind::BvSlt, false) => (Relation::Lt, false),
+            // Both <= operators are represented as !(b < a).
+            (Kind::BvUlt | Kind::BvSlt, true) => (Relation::Le, true),
             (Kind::Eq, false) => (Relation::Eq, false),
             (Kind::Eq, true) => (Relation::Ne, false),
             _ => return None,
@@ -72,24 +93,20 @@ impl Comparison {
             return None;
         }
         modulus(terms.width(left))?;
-        Some(Self { left, right, relation })
+        let lift = if terms.kind(atom) == Kind::BvSlt { Lift::Signed } else { Lift::Unsigned };
+        Some(Self { left, right, relation, lift })
     }
 
-    /// Keep observations of memory and opaque operations as targets of
-    /// rewriting, not premises for simplifying themselves. Zero extension
-    /// preserves a value; it does not turn an opaque word into arithmetic.
+    /// Inequalities on reads can support other comparisons. Direct ROW
+    /// equalities remain targets, never premises for forwarding themselves.
     pub(super) fn premise(terms: &Terms, root: Term) -> Option<Self> {
         let fact = Self::parse(terms, root)?;
-        let arithmetic = |mut x| {
-            if terms.kind(x) == Kind::Concat && terms.bv_value(terms.arg(x, 0)).is_some_and(|c| c.is_zero()) {
-                x = terms.arg(x, 1);
-            }
-            matches!(
-                terms.kind(x),
-                Kind::Var(_) | Kind::Const(_) | Kind::BvAdd | Kind::BvSub | Kind::Concat | Kind::Extract { .. }
-            )
-        };
-        (arithmetic(fact.left) && arithmetic(fact.right)).then_some(fact)
+        if matches!(fact.relation, Relation::Eq | Relation::Ne)
+            && (store_read(terms, fact.left) || store_read(terms, fact.right))
+        {
+            return None;
+        }
+        (arithmetic(terms, fact.left) && arithmetic(terms, fact.right)).then_some(fact)
     }
 
     pub(super) fn left(self) -> Term {
@@ -109,10 +126,10 @@ impl Comparison {
 
     pub(super) fn negated(self) -> Self {
         match self.relation {
-            Relation::Lt => Self { left: self.right, right: self.left, relation: Relation::Le },
-            Relation::Le => Self { left: self.right, right: self.left, relation: Relation::Lt },
-            Relation::Eq => Self { left: self.left, right: self.right, relation: Relation::Ne },
-            Relation::Ne => Self { left: self.left, right: self.right, relation: Relation::Eq },
+            Relation::Lt => Self { left: self.right, right: self.left, relation: Relation::Le, ..self },
+            Relation::Le => Self { left: self.right, right: self.left, relation: Relation::Lt, ..self },
+            Relation::Eq => Self { relation: Relation::Ne, ..self },
+            Relation::Ne => Self { relation: Relation::Eq, ..self },
         }
     }
 
@@ -121,16 +138,12 @@ impl Comparison {
             return None;
         }
         modulus(terms.width(left))?;
-        let arithmetic = |mut x| {
-            if terms.kind(x) == Kind::Concat && terms.bv_value(terms.arg(x, 0)).is_some_and(|c| c.is_zero()) {
-                x = terms.arg(x, 1);
-            }
-            matches!(
-                terms.kind(x),
-                Kind::Var(_) | Kind::Const(_) | Kind::BvAdd | Kind::BvSub | Kind::Concat | Kind::Extract { .. }
-            )
-        };
-        (arithmetic(left) && arithmetic(right)).then_some(Self { left, right, relation: Relation::Le })
+        (arithmetic(terms, left) && arithmetic(terms, right)).then_some(Self {
+            left,
+            right,
+            relation: Relation::Le,
+            lift: Lift::Unsigned,
+        })
     }
 
     /// A single standalone guard with no domains or other premises is
@@ -138,11 +151,13 @@ impl Comparison {
     /// unconstrained variable or a non-boundary constant.
     pub(super) fn is_trivial_single(self, terms: &Terms) -> bool {
         let plain = |x| {
-            matches!(terms.kind(x), Kind::Var(_))
+            (matches!(terms.kind(x), Kind::Var(_))
+                || (terms.kind(x) == Kind::Select && matches!(terms.kind(terms.arg(x, 0)), Kind::Var(_))))
                 && terms.domain(x).is_none_or(|d| *d == crate::domain::Domain::top(terms.width(x)))
         };
         match (plain(self.left), plain(self.right)) {
             (true, true) => self.left != self.right,
+            _ if self.lift == Lift::Signed => false,
             (true, false) => terms.bv_value(self.right).is_some_and(|v| match self.relation {
                 Relation::Lt => !v.is_zero(),
                 Relation::Le | Relation::Ne => true,
@@ -170,6 +185,15 @@ struct Modular {
     x: Id,
     y: Id,
     subtract: bool,
+    modulus: i128,
+}
+
+/// `signed = unsigned` or `signed = unsigned - modulus`. Neither
+/// conversion is available until at least one lift proves the sign.
+#[derive(Clone, Copy)]
+struct SignLink {
+    signed: Id,
+    unsigned: Id,
     modulus: i128,
 }
 
@@ -201,6 +225,9 @@ pub(super) enum Definition {
 pub(super) struct Graph<'m> {
     pub(super) meter: &'m Meter<'m>,
     ids: FxMap<Term, Id>,
+    signed_ids: FxMap<Term, Id>,
+    signs: Vec<SignLink>,
+    signed_operations: Vec<Modular>,
     pub(super) definitions: Vec<Definition>,
     edges: Vec<Edge>,
     adj: Vec<Vec<usize>>,
@@ -229,6 +256,9 @@ impl<'m> Graph<'m> {
         Self {
             meter,
             ids: FxMap::default(),
+            signed_ids: FxMap::default(),
+            signs: Vec::new(),
+            signed_operations: Vec::new(),
             definitions: vec![Definition::Constant(0)],
             edges: Vec::new(),
             adj: vec![Vec::new()],
@@ -277,11 +307,7 @@ impl<'m> Graph<'m> {
     }
 
     fn charge(&self, n: usize) -> Option<()> {
-        if self.meter.charge(n) {
-            Some(())
-        } else {
-            self.fail(FailKind::Meter)
-        }
+        if self.meter.charge(n) { Some(()) } else { self.fail(FailKind::Meter) }
     }
 
     /// `x - y <= upper`. A duplicate edge only tightens.
@@ -320,19 +346,11 @@ impl<'m> Graph<'m> {
         self.edge(y, x, neg)
     }
 
-    /// Registration reserves the vertex before descending, bounding even a
-    /// path through a deeply shared sum by the vertex cap.
-    fn register(&mut self, terms: &Terms, term: Term) -> Option<Id> {
-        self.charge(1)?;
-        if let Some(&id) = self.ids.get(&term) {
-            return Some(id);
-        }
-        let m = modulus(terms.width(term)).or_else(|| self.fail(FailKind::Width))?;
+    fn vertex(&mut self) -> Option<Id> {
         let z = self.definitions.len();
         if z >= VERTICES {
             return self.fail(FailKind::Vertices);
         }
-        self.ids.insert(term, z);
         self.definitions.push(Definition::Atom);
         self.adj.push(Vec::new());
         self.rev_adj.push(Vec::new());
@@ -343,6 +361,19 @@ impl<'m> Graph<'m> {
             row.take();
         }
         self.dirty = false;
+        Some(z)
+    }
+
+    /// Registration reserves the vertex before descending, bounding even a
+    /// path through a deeply shared sum by the vertex cap.
+    fn register(&mut self, terms: &Terms, term: Term) -> Option<Id> {
+        self.charge(1)?;
+        if let Some(&id) = self.ids.get(&term) {
+            return Some(id);
+        }
+        let m = modulus(terms.width(term)).or_else(|| self.fail(FailKind::Width))?;
+        let z = self.vertex()?;
+        self.ids.insert(term, z);
         if let Some(c) = terms.bv_value(term) {
             let value = c
                 .limbs()
@@ -389,10 +420,33 @@ impl<'m> Graph<'m> {
         Some(z)
     }
 
+    fn signed(&mut self, terms: &Terms, term: Term) -> Option<Id> {
+        self.charge(1)?;
+        if let Some(&id) = self.signed_ids.get(&term) {
+            return Some(id);
+        }
+        let unsigned = self.register(terms, term)?;
+        let m = modulus(terms.width(term))?;
+        let z = self.vertex()?;
+        self.signed_ids.insert(term, z);
+        self.range(z, ZERO, -(m / 2), m / 2 - 1)?;
+        self.signs.push(SignLink { signed: z, unsigned, modulus: m });
+        if matches!(terms.kind(term), Kind::BvAdd | Kind::BvSub) {
+            let x = self.signed(terms, terms.arg(term, 0))?;
+            let y = self.signed(terms, terms.arg(term, 1))?;
+            let subtract = terms.kind(term) == Kind::BvSub;
+            self.signed_operations.push(Modular { z, x, y, subtract, modulus: m });
+        }
+        Some(z)
+    }
+
     pub(super) fn clone_fresh(&self) -> Self {
         Self {
             meter: self.meter,
             ids: self.ids.clone(),
+            signed_ids: self.signed_ids.clone(),
+            signs: self.signs.clone(),
+            signed_operations: self.signed_operations.clone(),
             definitions: self.definitions.clone(),
             edges: self.edges.clone(),
             adj: self.adj.clone(),
@@ -498,8 +552,23 @@ impl<'m> Graph<'m> {
         Some(())
     }
 
+    fn endpoints(&self, fact: Comparison) -> Option<(Id, Id)> {
+        let map = match fact.lift {
+            Lift::Unsigned => &self.ids,
+            Lift::Signed => &self.signed_ids,
+        };
+        Some((*map.get(&fact.left)?, *map.get(&fact.right)?))
+    }
+
+    pub(super) fn has_comparison(&self, fact: Comparison) -> bool {
+        self.endpoints(fact).is_some()
+    }
+
     pub(super) fn demand(&mut self, terms: &Terms, fact: Comparison) -> Option<(Id, Id)> {
-        Some((self.register(terms, fact.left)?, self.register(terms, fact.right)?))
+        match fact.lift {
+            Lift::Unsigned => Some((self.register(terms, fact.left)?, self.register(terms, fact.right)?)),
+            Lift::Signed => Some((self.signed(terms, fact.left)?, self.signed(terms, fact.right)?)),
+        }
     }
 
     pub(super) fn assume(&mut self, terms: &Terms, fact: Comparison) -> Option<()> {
@@ -663,16 +732,42 @@ impl<'m> Graph<'m> {
         for &Sum { z, x: a, y: b, offset } in &self.resolved {
             let upper = self.hi(z)?.checked_sub(offset).or_else(|| self.fail(FailKind::Overflow))?;
             for (p, q) in [(a, b), (b, a)] {
-                let delta = self
-                    .bound(x, p)?
-                    .checked_add(self.bound(y, q)?)
-                    .or_else(|| self.fail(FailKind::Overflow))?;
+                let delta =
+                    self.bound(x, p)?.checked_add(self.bound(y, q)?).or_else(|| self.fail(FailKind::Overflow))?;
                 if upper.checked_add(delta).or_else(|| self.fail(FailKind::Overflow))? < m {
                     return Some(true);
                 }
             }
         }
         Some(false)
+    }
+
+    fn convert_signed(&mut self) -> Option<()> {
+        for i in 0..self.signs.len() {
+            let SignLink { signed, unsigned, modulus: m } = self.signs[i];
+            let half = m / 2;
+            if self.hi(unsigned)? < half || self.lo(signed)? >= 0 {
+                self.range(signed, unsigned, 0, 0)?;
+            } else if self.lo(unsigned)? >= half || self.hi(signed)? < 0 {
+                self.range(signed, unsigned, -m, -m)?;
+            }
+        }
+        for i in 0..self.signed_operations.len() {
+            let Modular { z, x, y, subtract, modulus: m } = self.signed_operations[i];
+            if !matches!(self.definitions[z], Definition::Atom) {
+                continue;
+            }
+            let (lo, hi) = if subtract {
+                (self.lo(x)?.checked_sub(self.hi(y)?), self.hi(x)?.checked_sub(self.lo(y)?))
+            } else {
+                (self.lo(x)?.checked_add(self.lo(y)?), self.hi(x)?.checked_add(self.hi(y)?))
+            };
+            let (Some(lo), Some(hi)) = (lo, hi) else { return self.fail(FailKind::Overflow) };
+            if lo >= -(m / 2) && hi < m / 2 {
+                self.lift_exact(x, y, z, subtract, 0)?;
+            }
+        }
+        Some(())
     }
 
     fn resolve(&mut self, op: Modular) -> Option<()> {
@@ -706,6 +801,12 @@ impl<'m> Graph<'m> {
         } else {
             return Some(());
         };
+        self.lift_exact(x, y, z, subtract, offset)
+    }
+
+    /// Only resolved modular relations enter affine expansion: `offset` is
+    /// zero with a no-wrap proof, or exactly ±M with a carry/borrow proof.
+    fn lift_exact(&mut self, x: Id, y: Id, z: Id, subtract: bool, offset: i128) -> Option<()> {
         self.definitions[z] = Definition::Arithmetic { x, y, subtract, offset };
         let sum = if subtract {
             Sum { z: x, x: z, y, offset: offset.checked_neg().or_else(|| self.fail(FailKind::Overflow))? }
@@ -823,6 +924,7 @@ impl<'m> Graph<'m> {
                     return None;
                 }
             }
+            self.convert_signed()?;
             self.prefixes()?;
             if self.refuted_flag.get() {
                 return None;
@@ -863,6 +965,11 @@ impl<'m> Graph<'m> {
         Some(self.at_most(x, y, -1)? || self.at_most(y, x, -1)?)
     }
 
+    pub(super) fn prove_equal(&self, a: Term, b: Term) -> bool {
+        let (Some(&x), Some(&y)) = (self.ids.get(&a), self.ids.get(&b)) else { return false };
+        self.at_most(x, y, 0) == Some(true) && self.at_most(y, x, 0) == Some(true)
+    }
+
     pub(super) fn prove_disequal(&self, a: Term, b: Term) -> bool {
         let (Some(&x), Some(&y)) = (self.ids.get(&a), self.ids.get(&b)) else { return false };
         self.distinct(x, y) == Some(true)
@@ -871,8 +978,7 @@ impl<'m> Graph<'m> {
     /// Check the *opposite* of a retained fact, including when both
     /// directions have become provable in a contradictory scope.
     pub(super) fn refuted(&self, fact: Comparison) -> Option<bool> {
-        let x = *self.ids.get(&fact.left)?;
-        let y = *self.ids.get(&fact.right)?;
+        let (x, y) = self.endpoints(fact)?;
         match fact.relation {
             Relation::Lt => self.at_most(y, x, 0),
             Relation::Le => self.at_most(y, x, -1),
@@ -886,8 +992,7 @@ impl<'m> Graph<'m> {
         if self.refuted(fact)? {
             return Some(false);
         }
-        let x = self.ids[&fact.left];
-        let y = self.ids[&fact.right];
+        let (x, y) = self.endpoints(fact)?;
         let holds = match fact.relation {
             Relation::Lt => self.at_most(x, y, -1)?,
             Relation::Le => self.at_most(x, y, 0)?,
@@ -902,8 +1007,7 @@ impl<'m> Graph<'m> {
     /// child overlay multiplies work sharply with minimal extra gain.
     pub(super) fn prove_comparison_fast(&self, terms: &Terms, atom: Term) -> Option<bool> {
         let fact = Comparison::parse(terms, atom)?;
-        let x = *self.ids.get(&fact.left)?;
-        let y = *self.ids.get(&fact.right)?;
+        let (x, y) = self.endpoints(fact)?;
         let le = |a, b, limit| self.bound(a, b).map(|v| v <= limit);
         let ne = |a, b| {
             self.different.iter().any(|&p| p == (a, b) || p == (b, a))
