@@ -285,14 +285,14 @@ fn charge(s: &mut Solver, cost: u64) -> bool {
 /// A callback cannot borrow mutable solver state. Its own charges and the
 /// fixed dispatch cost are committed even on an inconclusive return.
 fn invoke<R>(s: &mut Solver, call: impl FnOnce(&Solver, &mut TheoryBudget) -> R) -> Result<R, ()> {
-    if !charge(s, 1) || s.work_limit_reached() {
+    if !charge(s, 1) || s.cancelled() {
         return Err(());
     }
     let left = remaining(s);
     let mut budget = TheoryBudget { remaining: left, exhausted: false };
     let result = call(s, &mut budget);
     s.stats.work_extra += left - budget.remaining;
-    if budget.exhausted || s.work_limit_reached() { Err(()) } else { Ok(result) }
+    if budget.exhausted || s.cancelled() { Err(()) } else { Ok(result) }
 }
 
 pub(super) enum Step {

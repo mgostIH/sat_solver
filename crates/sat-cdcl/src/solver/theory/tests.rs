@@ -380,6 +380,22 @@ fn cancellation_during_consistent_final_check_discards_the_candidate() {
 }
 
 #[test]
+fn cancellation_during_final_lemmas_skips_installation() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let theory = Hidden {
+        stop_on_final: Some(stop.clone()),
+        final_reply: Some(FinalCheck::Lemmas(vec![TheoryLemma { lemma_id: 7, clause: vec![] }])),
+        ..Hidden::default()
+    };
+    let mut session = TheorySession::new(Config::default(), registry(1), theory);
+    session.set_terminate_flag(stop);
+    assert_eq!(session.solve(1000), Status::Unknown);
+    assert_eq!(session.theory().final_calls, 1);
+    assert!(session.installed().is_empty());
+    assert!(session.solver().ok);
+}
+
+#[test]
 fn tiny_online_budget_stops_inside_binary_fanout_and_releases_the_assumption() {
     let mut session = TheorySession::new(Config::default(), registry(1), Hidden::default());
     for x in 2..=513 {

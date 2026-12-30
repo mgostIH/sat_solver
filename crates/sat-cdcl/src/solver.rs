@@ -520,6 +520,13 @@ impl Solver {
             || self.callback_latch.as_ref().is_some_and(|latch| latch.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn cancelled(&self) -> bool {
+        self.work_limit_reached()
+            || self.terminate.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.callback_terminated()
+            || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
