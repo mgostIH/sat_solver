@@ -352,6 +352,7 @@ fn bootstrap_reserves_truth_unit_and_keeps_interrupted_setup_ticks() {
     s.set_term_limit(Some(limit));
     assert!(matches!(s.check_sat_assuming(&[hit]), SolveResult::Unknown(Reason::TermLimit)));
     assert!(s.last_online_stats().setup_ticks > 0);
+    assert!(s.last_online_stats().atoms > 0);
     assert_eq!(s.last_check_telemetry().cdcl_ticks, 0);
 }
 
@@ -385,16 +386,18 @@ fn retired_witness_terms_are_bounded_and_distinct_pairs_can_differ_at_disjoint_i
     }
 }
 
+struct Cancel(Arc<AtomicBool>, usize);
+
+impl Charge for Cancel {
+    fn spend(&mut self, _: usize) -> Result<(), Stop> {
+        self.1 += 1;
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[test]
 fn registration_interrupts_between_repeated_roots_without_falling_back() {
-    struct Cancel(Arc<AtomicBool>, usize);
-    impl Charge for Cancel {
-        fn spend(&mut self, _: usize) -> Result<(), Stop> {
-            self.1 += 1;
-            self.0.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-    }
     let mut ts = Terms::new();
     let roots = [ts.declare_bool("x"); 1024];
     let flag = Arc::new(AtomicBool::new(false));
@@ -405,6 +408,31 @@ fn registration_interrupts_between_repeated_roots_without_falling_back() {
     let sink = OnlineSink::new(&mut ts, &roots, &[], &Config::default(), Some(&flag), &mut ticks);
     assert!(matches!(sink, Err(GateLimit::Interrupted)));
     assert_eq!(ticks, u64::MAX);
+}
+
+#[test]
+fn cancellation_during_an_oversized_root_interrupts_the_empty_fallback() {
+    let mut s = Solver::new();
+    s.set_online(true);
+    let x = s.declare_bool("x");
+    let f = s.declare_fun("f", &vec![Sort::Bool; MAX_OPERANDS + 1], Sort::Bool);
+    let root = s.apply(f, &vec![x; MAX_OPERANDS + 1]);
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut meter = Cancel(flag.clone(), 0);
+    let plan = Adapter::prepare(&mut s, &[root], &[], Some(&flag), &mut meter);
+    assert!(matches!(plan, Err(Stop::Limit)));
+    let mut ticks = u64::MAX;
+    assert!(matches!(Adapter::fallback(&mut s, Some(&flag), &mut ticks), Err(GateLimit::Interrupted)));
+
+    // No roots or equations to poll: cancellation during setup must still
+    // be seen at the adapter's return boundary.
+    flag.store(false, Ordering::Relaxed);
+    assert!(matches!(Adapter::prepare(&mut s, &[], &[], Some(&flag), &mut meter), Err(Stop::Interrupted)));
+
+    s.set_tick_limit(Some(4));
+    assert!(matches!(s.check_sat_assuming(&[root]), SolveResult::Unknown(Reason::TickLimit)));
+    assert!(s.last_online_stats().registration_declined);
+    assert_eq!(s.last_check_telemetry().cdcl_ticks, 0);
 }
 
 #[test]
@@ -506,6 +534,27 @@ fn a_contradicted_later_raw_occurrence_retains_the_implication() {
     let proof = raw.prove_online(run.ledger(), BooleanProofMode::RupOriented, ElaborationLimits::default()).unwrap();
     assert_eq!(proof.lemmas.len(), 1);
     assert_eq!(proof.lemmas[0].clause.len(), 3);
+}
+
+#[test]
+fn repeated_raw_roots_consume_only_the_last_reason_for_the_same_signed_atom() {
+    let raw = raw_transitivity(false);
+    let run = raw.solve_online(Config::default()).unwrap();
+    let mut ledger = TheoryLemmaLedger::default();
+    let lowered: Vec<_> = (0..raw.expressions().len()).map(|i| run.term(raw.expression_id(i)).unwrap()).collect();
+    let xz = raw.expressions()[raw.assumptions()[0].index()].args[0];
+    let [xy, yz, xz] = [raw.assertions()[0], raw.assertions()[2], xz].map(|id| {
+        let boolean = Var::from_index(ledger.atoms.len() as u32).positive();
+        ledger.atoms.push(AtomBinding { term: lowered[id.index()], boolean, raw: Vec::new() });
+        boolean
+    });
+    ledger.record(Rule::Equality, &[yz, !xz], Some(!xy), None);
+    let last = ledger.record(Rule::Equality, &[yz, !xz], Some(!xy), None);
+    ledger.bind_raw(raw.clone(), &lowered);
+    assert_eq!(ledger.atoms[0].raw, raw.assertions()[..2]);
+    let proof = raw.prove_online(&ledger, BooleanProofMode::RupOriented, ElaborationLimits::default()).unwrap();
+    assert_eq!(proof.lemmas.len(), 1);
+    assert_eq!(proof.lemmas[0].id, last);
 }
 
 #[test]

@@ -181,11 +181,24 @@ impl ProofQuery {
         if ledger.source() != Some(self) {
             return Err(OnlineProofError::WrongQuery);
         }
+        // bind_raw assigns each source position to at most one proxy.
+        // Consume a signed demand once, regardless of its raw multiplicity.
+        let mut canonical = FxMap::default();
+        for binding in ledger.atoms() {
+            for &id in &binding.raw {
+                if canonical.insert(id, binding.raw[0]).is_some() {
+                    return Err(OnlineProofError::UnmappedAtom);
+                }
+            }
+        }
         let mut needed = FxMap::default();
         for &root in self.assertions().iter().chain(self.assumptions()) {
             let expr = &self.expressions()[root.index()];
-            let pair = if expr.op == OriginOp::Builtin(Kind::Not) { (expr.args[0], true) } else { (root, false) };
-            needed.insert(pair, ());
+            let (atom, positive) =
+                if expr.op == OriginOp::Builtin(Kind::Not) { (expr.args[0], true) } else { (root, false) };
+            if let Some(&id) = canonical.get(&atom) {
+                needed.insert((id, positive), ());
+            }
         }
         let raw = |lit: TheoryLiteral| -> Result<RawLiteral, OnlineProofError> {
             let binding = ledger.atoms().get(lit.boolean.var().index()).ok_or(OnlineProofError::UnmappedAtom)?;
@@ -203,9 +216,8 @@ impl ProofQuery {
                 continue;
             }
             let conclusion = e.conclusion.map(raw).transpose()?;
-            if let (Some(q), Some(lit)) = (conclusion, e.conclusion) {
-                let aliases = &ledger.atoms()[lit.boolean.var().index()].raw;
-                if !aliases.iter().any(|&id| needed.remove(&(id, q.positive)).is_some()) {
+            if let Some(q) = conclusion {
+                if needed.remove(&(q.atom, q.positive)).is_none() {
                     continue;
                 }
             } else if conflict {

@@ -1245,11 +1245,13 @@ impl Solver {
             Err(stop) => return SolveResult::Unknown(stop.into()),
         };
         if self.terms.over_limit() {
+            self.online_stats = sink.finish().0;
             return SolveResult::Unknown(Reason::TermLimit);
         }
         // Blaster::new inserts the truth unit (3 ticks) and dequeues it
         // from the empty watch list (1). begin_check counts both from zero.
         if remaining < 4 {
+            self.online_stats = sink.finish().0;
             return SolveResult::Unknown(Reason::TickLimit);
         }
         let mut engine = SearchSession::new(sink, &self.config, gates);

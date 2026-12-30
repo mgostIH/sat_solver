@@ -211,7 +211,7 @@ impl Adapter {
                 }
             }
         }
-        Ok(Self {
+        let adapter = Self {
             ledger: TheoryLemmaLedger::new(ts, &plan, assumptions, poll)?,
             stats: OnlineStats { atoms: n as u64, ..OnlineStats::default() },
             euf: Euf::new(ts, &plan, meter)?,
@@ -224,7 +224,18 @@ impl Adapter {
             dirty: true,
             conflict: None,
             stopped: false,
-        })
+        };
+        poll()?;
+        Ok(adapter)
+    }
+
+    fn fallback(ts: &mut Terms, terminate: Option<&Arc<AtomicBool>>, ticks: &mut u64) -> Result<Self, GateLimit> {
+        let mut empty = Self::prepare(ts, &[], &[], terminate, ticks).map_err(|stop| match stop {
+            Stop::Interrupted => GateLimit::Interrupted,
+            Stop::Limit => GateLimit::Ticks,
+        })?;
+        empty.stats.registration_declined = true;
+        Ok(empty)
     }
 
     fn push(&mut self, lit: Lit, meter: &mut impl Charge) -> Result<(), Stop> {
@@ -392,11 +403,7 @@ impl OnlineSink {
             Ok(adapter) => adapter,
             Err(Stop::Interrupted) => return Err(GateLimit::Interrupted),
             Err(Stop::Limit) if *ticks == 0 => return Err(GateLimit::Ticks),
-            Err(Stop::Limit) => {
-                let mut empty = Adapter::prepare(ts, &[], &[], None, ticks).map_err(|_| GateLimit::Ticks)?;
-                empty.stats.registration_declined = true;
-                empty
-            }
+            Err(Stop::Limit) => Adapter::fallback(ts, terminate, ticks)?,
         };
         adapter.stats.setup_ticks = start - *ticks;
         let registry =
@@ -404,6 +411,9 @@ impl OnlineSink {
         let mut session = TheorySession::new(config.cdcl.clone(), registry, adapter);
         if let Some(flag) = terminate {
             session.set_terminate_flag(flag.clone());
+            if flag.load(Ordering::Relaxed) {
+                return Err(GateLimit::Interrupted);
+            }
         }
         Ok(Self { session, linked: 0 })
     }
