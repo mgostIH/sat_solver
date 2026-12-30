@@ -377,6 +377,12 @@ impl Solver {
             if !self.eliminated[v] {
                 continue;
             }
+            if let Some(budget) = &mut self.insertion_budget
+                && let Err(stop) = budget.reserve(1)
+            {
+                self.insertion_stop = Some(stop);
+                return;
+            }
             self.eliminated[v] = false;
             let record = self.extension[self.elimination_index[v]].take().expect("elimination record");
             self.elimination_index[v] = usize::MAX;
@@ -389,6 +395,12 @@ impl Solver {
                 self.heap.insert(v as u32, &self.activity);
             }
             for (_, clause) in record.clauses {
+                if let Some(budget) = &mut self.insertion_budget
+                    && let Err(stop) = budget.reserve(clause.len() as u64 + 1)
+                {
+                    self.insertion_stop = Some(stop);
+                    return;
+                }
                 for lit in &clause {
                     pending.push(self.representatives[lit.code()].var().index());
                 }
@@ -401,6 +413,12 @@ impl Solver {
             let live = (self.stats.eliminated_vars - self.stats.eliminate_restored) as usize;
             let dead = self.extension.len() - live;
             if dead >= 64 && dead >= live {
+                if let Some(budget) = &mut self.insertion_budget
+                    && let Err(stop) = budget.reserve(self.extension.len() as u64)
+                {
+                    self.insertion_stop = Some(stop);
+                    return;
+                }
                 let mut next = 0;
                 self.extension.retain(|record| {
                     if let Some(record) = record {

@@ -691,6 +691,14 @@ impl Solver {
         if !self.ok {
             return false;
         }
+        // Reserve before scanning or remapping so oversized external clauses
+        // cannot bypass the insertion budget before entering `insert_clause`.
+        if let Some(budget) = &mut self.insertion_budget
+            && let Err(stop) = budget.reserve(insertion_ticks(lits))
+        {
+            self.insertion_stop = Some(stop);
+            return false;
+        }
         if let Some(max) = lits.iter().map(|l| l.var().index() as u32 + 1).max() {
             if max > self.external_vars
                 && let Some(budget) = &mut self.insertion_budget
@@ -703,14 +711,19 @@ impl Solver {
         }
         if self.external_to_internal.is_some() {
             let mapped: Vec<_> = lits.iter().map(|&lit| self.internal_lit(lit)).collect();
-            self.add_internal_clause(&mapped)
+            self.add_internal_clause_inner(&mapped, false)
         } else {
-            self.add_internal_clause(lits)
+            self.add_internal_clause_inner(lits, false)
         }
     }
 
     fn add_internal_clause(&mut self, lits: &[Lit]) -> bool {
-        if let Some(budget) = &mut self.insertion_budget
+        self.add_internal_clause_inner(lits, true)
+    }
+
+    fn add_internal_clause_inner(&mut self, lits: &[Lit], reserve: bool) -> bool {
+        if reserve
+            && let Some(budget) = &mut self.insertion_budget
             && let Err(stop) = budget.reserve(insertion_ticks(lits))
         {
             self.insertion_stop = Some(stop);
