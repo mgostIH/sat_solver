@@ -265,19 +265,28 @@ impl Driver {
                 let [_, SExpr::Keyword(key), value] = items.as_slice() else {
                     return Err("set-option expects a keyword and one value".into());
                 };
-                let enabled = match value {
-                    SExpr::Symbol(s) if s == "true" => true,
-                    SExpr::Symbol(s) if s == "false" => false,
-                    _ => return Err(format!("set-option :{key} expects true or false")),
+                let boolean = || match value {
+                    SExpr::Symbol(s) if s == "true" => Ok(true),
+                    SExpr::Symbol(s) if s == "false" => Ok(false),
+                    _ => Err(format!("set-option :{key} expects true or false")),
                 };
-                match key.as_str() {
-                    "print-success" => self.print_success = enabled,
-                    "produce-models" => self.produce_models = enabled,
-                    "global-declarations" if !enabled => {} // Declarations are scoped by push/pop.
-                    "global-declarations" => return Err("unsupported option :global-declarations true".into()),
+                let (print_success, produce_models) = match key.as_str() {
+                    "print-success" => (boolean()?, self.produce_models),
+                    "produce-models" => (self.print_success, boolean()?),
+                    "global-declarations" => {
+                        if boolean()? {
+                            return Err("unsupported option :global-declarations true".into());
+                        }
+                        (self.print_success, self.produce_models)
+                    }
                     _ => return Err(format!("unsupported option :{key}")),
+                };
+                // Acknowledge under the proposed policy before committing either change.
+                if print_success {
+                    w(out, "success")?;
                 }
-                self.success(out)?;
+                self.print_success = print_success;
+                self.produce_models = produce_models;
             }
             "declare-const" => {
                 let (Some(n), Some(s)) = (items.get(1).and_then(SExpr::symbol), items.get(2)) else {

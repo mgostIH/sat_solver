@@ -3362,6 +3362,25 @@ mod tests {
     }
 
     #[test]
+    fn cut_candidates_are_charged_once_per_engine_not_per_check() {
+        let mut s = cdcl_only();
+        let a = s.declare_bool("a");
+        let b = s.declare_bool("b");
+        let gate = s.or2(a, b);
+        s.assert(gate);
+        // OR is one complemented AND. Only the first check runs root congruence.
+        for (reset, delta, total) in [(false, 1, 1), (false, 0, 1), (true, 1, 2)] {
+            if reset {
+                s.reset_engine();
+            }
+            assert!(s.check_sat().model().is_some());
+            assert_eq!(s.last_check_telemetry().cdcl.cut_and_gates, delta);
+            assert_eq!(s.telemetry().cdcl.cut_and_gates, total);
+            assert_eq!(s.stats().cdcl.cut_and_gates, total);
+        }
+    }
+
+    #[test]
     fn fresh_checks_charge_local_ticks_and_publish_lifetime_totals() {
         let mut s = shift_query();
         s.set_tick_limit(Some(u64::MAX));

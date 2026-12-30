@@ -94,6 +94,22 @@ fn strict_rup_round_trip_has_the_same_wire_and_requires_a_final_empty_step() {
 }
 
 #[test]
+fn pivot_tautology_requires_coverage_and_a_rup_resolvent_until_deleted() {
+    let mut cnf = square();
+    cnf.add_dimacs_clause(&[3, -3]);
+    let limits = Limits::default();
+    // SLR1 resolves [3] with [3, -3] to [3], not a tautology. Clause 5
+    // cannot be skipped or justified by an empty chain while active.
+    assert_eq!(elaborate(&cnf, &text(b"3 0\n1 0\n0\n"), limits), Err(Error::InvalidRat));
+    let mut proof = round_trip(&cnf, &text(b"d 3 -3 0\n3 0\n1 0\n0\n"));
+    assert_eq!(proof.steps.remove(0), LratStep::Delete { id: 5 });
+    assert_eq!(proof.validate(&cnf, limits), Err(Error::InvalidRat));
+    let LratStep::Rat { blocks, .. } = &mut proof.steps[0] else { panic!("expected RAT") };
+    blocks.push(RatBlock { opposite: 5, hints: vec![] });
+    assert_eq!(proof.validate(&cnf, limits), Err(Error::InvalidHints));
+}
+
+#[test]
 fn rat_covers_each_opposite_and_only_tautologies_have_empty_hints() {
     let (cnf, proof) = rat();
     let mut a = round_trip(&cnf, &proof);

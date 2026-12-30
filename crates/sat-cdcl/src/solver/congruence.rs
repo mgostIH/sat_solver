@@ -843,7 +843,7 @@ impl Solver {
             let mut merged = self.close_congruence(&mut extracted, &mut budget, &mut parent, initial_merged);
             self.stats.work_extra = self.stats.work_extra.saturating_add(budget.ticks);
             if self.ok && cuts_enabled && !budget.stopped {
-                self.stats.cut_and_gates = binary_ands as u64;
+                self.stats.cut_and_gates += binary_ands as u64;
                 merged |= self.cut_sweep(&extracted[..and_end], binary_ands, &mut parent);
             }
             drop(extracted);
@@ -859,6 +859,27 @@ mod tests {
     use super::*;
     use crate::Config;
     use sat_types::Var;
+
+    #[test]
+    fn cut_candidates_accumulate_even_when_the_second_scan_is_smaller() {
+        let mut solver = Solver::new(Config { congruence: true, cut_sweep: CutSweep::Always, ..Config::baseline() });
+        for base in [0, 3] {
+            let [a, b, y] = [base, base + 1, base + 2].map(|i| Var::from_index(i).positive());
+            solver.add_clause(&[!y, a]);
+            solver.add_clause(&[!y, b]);
+            solver.add_clause(&[y, !a, !b]);
+        }
+        solver.congruence();
+        let first = solver.stats().counters();
+        assert_eq!(first.cut_and_gates, 2);
+
+        solver.add_clause(&[Var::from_index(0).negative()]);
+        assert!(solver.propagate().is_none());
+        solver.congruence();
+        let second = solver.stats().counters();
+        assert_eq!(second.delta_since(&first).cut_and_gates, 1);
+        assert_eq!(second.cut_and_gates, 3);
+    }
 
     #[test]
     fn index_respects_remaining_work() {

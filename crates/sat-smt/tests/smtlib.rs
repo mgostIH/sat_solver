@@ -30,6 +30,26 @@ fn supported_options_change_only_the_requested_behavior() {
 }
 
 #[test]
+fn options_check_the_key_first_and_commit_only_after_acknowledgement() {
+    let mut driver = Driver::default();
+    let mut out = Vec::new();
+    let err = driver.run("(set-option :random-seed 42)", &mut out).unwrap_err();
+    assert_eq!(err, "unsupported option :random-seed");
+    assert_eq!(out, b"(error \"unsupported option :random-seed\")\n");
+
+    // A zero-capacity writer rejects the success response.
+    assert!(driver.run("(set-option :print-success true)", &mut &mut [][..]).is_err());
+    out.clear();
+    driver.run("(assert true) (check-sat)", &mut out).unwrap();
+    assert_eq!(out, b"sat\n");
+    driver.run("(set-option :print-success true)", &mut out).unwrap();
+    assert!(driver.run("(set-option :produce-models false)", &mut &mut [][..]).is_err());
+    out.clear();
+    driver.run("(get-value (true))", &mut out).unwrap();
+    assert_eq!(out, b"((true true))\n");
+}
+
+#[test]
 fn invalid_options_report_errors_without_changing_print_success() {
     for bad in [
         "(set-option)",

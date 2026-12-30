@@ -105,6 +105,7 @@ pub struct Stats {
     /// Gate reductions to a unit or a unary equivalence.
     pub congruence_units: u64,
     pub congruence_unary: u64,
+    /// Sum of distinct binary AND outputs per completed scan, before cut admission.
     pub cut_and_gates: u64,
     pub cut_rounds: u64,
     pub cut_nodes: u64,
@@ -157,6 +158,8 @@ pub struct Stats {
     pub eliminate_remaining_clauses: u64,
     pub eliminate_initial_literals: u64,
     pub eliminate_remaining_literals: u64,
+    /// Resolvents emitted in the engine's first elimination round. These and
+    /// their literals count events across engines, not formula size snapshots.
     pub eliminate_initial_resolvents: u64,
     pub eliminate_initial_resolvent_literals: u64,
     pub eliminate_initial_resolvent_max: u64,
