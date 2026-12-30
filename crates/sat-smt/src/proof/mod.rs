@@ -18,7 +18,7 @@ mod support;
 
 pub use boolean_proof::{BooleanProof, BooleanProofError, BooleanProofMode, BooleanProofOutcome};
 pub use budget::{ProofLimit, ProofProfile, QueryWork};
-pub use canonical::{CanonicalCircuitProfile, CanonicalCnf, CircuitError};
+pub use canonical::{CanonicalCircuitProfile, CanonicalCnf, CircuitError, RootFrame};
 pub use equality::{AffineConclusion, AffineEqualityEvidence, AffineProfile, AtomOrigin, BitRoot};
 pub use event::{
     BooleanRefutation, DerivationEvent, EvidenceResult, ExpressionEvent, ProofError, ProofInterrupt, ProofNodeId,

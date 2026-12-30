@@ -3,6 +3,7 @@
 use super::{Input, ProofOrigin, ProofQuery};
 use crate::proof::{
     Declaration, DeclarationId, OriginExpr, OriginExprId, OriginOp, ProofError, ProofLimit, ProofProfile, QueryWork,
+    RootFrame,
 };
 use crate::term::FxMap;
 use crate::{BvVal, Kind, MAX_WIDTH, Sort};
@@ -128,9 +129,39 @@ impl ProofQuery {
         requested_outputs: &[u32],
         profile: ProofProfile,
     ) -> Result<Self, ProofError> {
+        Self::from_raw_frame(
+            declarations,
+            nodes,
+            RootFrame::Ordered(assertions),
+            assumptions,
+            requested_outputs,
+            profile,
+        )
+    }
+
+    /// Like [`Self::from_raw`], optionally removing a designated synthetic
+    /// conjunction before traversal. Its node is still validated. The captured
+    /// input records the resulting ordered roots, not the transport wrapper.
+    pub fn from_raw_frame(
+        declarations: Vec<RawDeclaration>,
+        nodes: Vec<RawNode>,
+        frame: RootFrame<'_>,
+        assumptions: &[u32],
+        requested_outputs: &[u32],
+        profile: ProofProfile,
+    ) -> Result<Self, ProofError> {
         if nodes.len() > profile.max_origin_nodes || nodes.len() > u32::MAX as usize {
             return Err(ProofError::BudgetExceeded(ProofLimit::OriginNodes));
         }
+        let assertions = match frame {
+            RootFrame::Ordered(roots) => roots,
+            RootFrame::SyntheticAnd(id) => {
+                let Some(RawNode { op: RawOp::Builtin(Kind::And), args, .. }) = nodes.get(id as usize) else {
+                    return Err(ProofError::InvalidRawRoot(id));
+                };
+                args.as_ref()
+            }
+        };
         let mut work = QueryWork::default();
         work.reserve_origin::<Declaration>(declarations.len(), profile)?;
         work.reserve_origin::<OriginExpr>(nodes.len(), profile)?;

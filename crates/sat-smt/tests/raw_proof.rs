@@ -1,6 +1,7 @@
 use sat_smt::proof::{
     BooleanProofMode, BooleanProofOutcome, CircuitError, Declaration, ElaborationLimits, LratProfile, OriginOp,
-    ProofError, ProofLimit, ProofOrigin, ProofProfile, ProofQuery, RawDeclaration, RawNode, RawOp, TheoryRule,
+    ProofError, ProofLimit, ProofOrigin, ProofProfile, ProofQuery, RawDeclaration, RawNode, RawOp, RootFrame,
+    TheoryRule,
 };
 use sat_smt::{BvVal, Kind, MAX_WIDTH, Solver, Sort};
 use sat_types::check_model;
@@ -28,6 +29,90 @@ fn refute(query: &ProofQuery) {
     };
     assert_eq!(proof.canonical.query(), query);
     proof.lrat.validate(proof.canonical.cnf(), limits).unwrap();
+}
+
+fn vector(query: &ProofQuery, vars: u32, clauses: u64, roots: &[i32], digest: &str) {
+    let c = query.canonical_cnf().unwrap();
+    let id = c.original();
+    assert_eq!((id.variables, id.clauses), (vars, clauses));
+    let tail = c.cnf().clauses().skip(clauses as usize - roots.len());
+    for (clause, &lit) in tail.zip(roots) {
+        assert_eq!(clause.len(), 1);
+        assert_eq!(clause[0].to_dimacs(), lit);
+    }
+    assert_eq!(id.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(), digest);
+}
+
+#[test]
+fn symbolic_root_frame_splits_only_the_designated_wrapper() {
+    let b = Sort::Bool;
+    let make = |frame| {
+        ProofQuery::from_raw_frame(
+            vec![decl(9, b), decl(7, b)],
+            vec![
+                var(9, b),
+                var(7, b),
+                var(9, b),
+                builtin(b, Kind::Not, &[2]),
+                builtin(b, Kind::And, &[0, 1]),
+                builtin(b, Kind::Bool(true), &[]),
+                builtin(b, Kind::Bool(false), &[]),
+                builtin(b, Kind::And, &[4, 3, 4, 5, 6]),
+            ],
+            frame,
+            &[],
+            &[],
+            original(),
+        )
+    };
+    let q = make(RootFrame::SyntheticAnd(7)).unwrap();
+    assert_eq!(q, make(RootFrame::Ordered(&[4, 3, 4, 5, 6])).unwrap());
+    vector(&q, 4, 9, &[4, -2, 4, 1, -1], "206bd92ee55ba4ec001b7c32d386afdcfa1d6966356b4f9f70f7c90806aa5bb2");
+    let id = q.canonical_cnf().unwrap().original();
+    for other in [&[7][..], &[0, 1, 3, 0, 1, 5, 6], &[4, 4, 3, 5, 6], &[4, 3, 5, 6]] {
+        assert_ne!(make(RootFrame::Ordered(other)).unwrap().canonical_cnf().unwrap().original(), id);
+    }
+    for bad in [0, 3, 9] {
+        assert!(matches!(make(RootFrame::SyntheticAnd(bad)), Err(ProofError::InvalidRawRoot(i)) if i == bad));
+    }
+    refute(&q);
+}
+
+#[test]
+fn symbolic_comparisons_reverse_before_dfs_without_comparison_sharing() {
+    let (b, w, wide) = (Sort::Bool, Sort::BitVec(2), Sort::BitVec(3));
+    let q = ProofQuery::from_raw(
+        vec![decl(9, w), decl(7, w)],
+        vec![
+            var(9, w),
+            var(7, w),
+            var(7, w),
+            builtin(b, Kind::BvUlt, &[1, 0]),
+            builtin(b, Kind::Not, &[3]),      // Ule(a, b)
+            builtin(b, Kind::BvUlt, &[2, 0]), // distinct strict comparison
+            builtin(b, Kind::BvSlt, &[1, 0]),
+            builtin(b, Kind::Not, &[6]), // Sle(a, b)
+            RawNode { sort: Sort::BitVec(1), op: RawOp::Constant(BvVal::zero(1)), args: Box::default() },
+            builtin(wide, Kind::Concat, &[8, 0]),
+            builtin(w, Kind::Extract { hi: 1, lo: 0 }, &[1]),
+            builtin(wide, Kind::SignExt(1), &[10]),
+            builtin(b, Kind::Eq, &[9, 11]),
+        ],
+        &[4, 5, 7],
+        &[12, 4],
+        &[0, 1, 2, 9, 11],
+        original(),
+    )
+    .unwrap();
+    let c = q.canonical_cnf().unwrap();
+    let words: Vec<Vec<_>> = q
+        .requested_outputs()
+        .iter()
+        .map(|&id| c.bits(id).unwrap().iter().map(|lit| lit.to_dimacs()).collect())
+        .collect();
+    assert_eq!(words, [vec![4, 5], vec![2, 3], vec![2, 3], vec![4, 5, -1], vec![2, 3, 3]]);
+    vector(&q, 21, 68, &[-9, 13, -17, 21, -9], "f6ebf6a31f5e2d1d60013e9aa74278b7ba821aa72eb255158b30c7e493eb6f97");
+    refute(&q);
 }
 
 #[test]

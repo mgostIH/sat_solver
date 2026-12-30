@@ -6,21 +6,44 @@ use crate::{Kind, Sort};
 use sat_proof_elab::{ElaborationError, OriginalClauseIdentity};
 use sat_types::{Cnf, Lit, Var};
 
-/// Canonical **captured DAG** circuit profile. V1 uses `ProofQuery`'s constraint
-/// prefix: postorder DFS over assertions then assumptions, visiting operands
-/// left to right and emitting each node once. Output-only terms are excluded.
-/// The order is the supplied DAG's, not a normalization of arbitrary syntax.
+/// How to obtain the ordered assertions for [`ProofQuery::from_raw_frame`].
+/// Assumptions always follow them as separate roots. The frame itself is
+/// not a gate: both representations capture the same ordered occurrences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootFrame<'a> {
+    /// Raw node positions, as in [`ProofQuery::from_raw`]. Even an `And`
+    /// in this list is one real expression and contributes exactly one unit.
+    Ordered(&'a [u32]),
+    /// Explicitly designate one synthetic outer `And` by raw node position.
+    /// Use only its immediate children, never flatten their conjunctions.
+    SyntheticAnd(u32),
+}
+
+/// Canonical **captured DAG** circuit profile. The pure Bool/BV V1 profile
+/// corresponds to `ir-cert-check::circuit::encode_symbolic_roots` (not the
+/// legacy comparison-sharing encoder). Traverse the [`RootFrame`] assertions
+/// then assumptions by postorder DFS, visiting args `0..n` and emitting each
+/// node ID once, not once per occurrence. Output-only terms are excluded.
+/// Equal syntax at distinct node IDs is **not** shared. Never flatten `And`.
+///
+/// Desugar before DFS: `Ule(a,b) = Not(Ult(b,a))`, `Sle(a,b) = Not(Slt(b,a))`
+/// (visit b first; a fresh strict node for each distinct non-strict node),
+/// `Implies(a,b) = Or(Not(a),b)`, `ZeroExtend(k,a) = Concat(0_k,a)` for
+/// k > 0, identity for k = 0. No comparison cache, including across identity
+/// extensions, full-width extracts or repeated variable references.
 ///
 /// DIMACS 1 is T (first clause `[1]`); F is -1. Every allocation uses the next
 /// positive number. Scalar variables get consecutive bits at the first node
-/// of each declaration; all other nodes naming it reuse that range. Bool
+/// of each declaration ID (never keyed by name); all other nodes naming it reuse that range. Bool
 /// has one bit; all words and all per-bit loops are least significant first.
 /// Constants are signed references to 1. Arrays have no bits. Selects, array
 /// equalities and applications use marked fresh ranges; see
 /// [`TheoryReductionEvidence`] for their allocation and lemma order. Following
 /// all definitions and theory units, append single-literal units for assertions
 /// then assumptions in order, preserving signs, repetitions and constants.
-/// Original IDs and SHA-256 use [`OriginalClauseIdentity`] in this exact order.
+/// Original IDs and SHA-256 use [`OriginalClauseIdentity`] in this exact order:
+/// ASCII `p cnf V N\n`, then signed decimal literals each followed by one
+/// space and `0\n` per clause, without sorting, deduplication or comments.
 ///
 /// No gate sorting, sharing or extra simplification. NOT negates a literal.
 /// AND absorbs F, drops T, maps identical inputs to themselves and complements
