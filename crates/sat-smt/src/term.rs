@@ -163,6 +163,51 @@ struct Node {
     sort: Sort,
     start: u32,
     len: u32,
+    word: WordState,
+}
+
+/// Membership is transitive over *evaluation* operands. During the exclusive
+/// cardinality walk, eligible nodes double as the queue and visited set. The
+/// tail links to itself; no reserved term ID, recursion or arena-sized scratch.
+#[derive(Clone, Copy)]
+enum WordState {
+    Unsupported,
+    Ready,
+    Queued(Term),
+}
+
+struct WordQueue<'a> {
+    nodes: &'a mut [Node],
+    first: Option<Term>,
+    last: Option<Term>,
+}
+
+impl WordQueue<'_> {
+    fn enqueue(&mut self, t: Term) {
+        if matches!(self.nodes[t.index()].word, WordState::Ready) {
+            self.nodes[t.index()].word = WordState::Queued(t);
+            if let Some(last) = self.last.replace(t) {
+                self.nodes[last.index()].word = WordState::Queued(t);
+            } else {
+                self.first = Some(t);
+            }
+        }
+    }
+
+    fn next(&self, t: Term) -> Option<Term> {
+        let WordState::Queued(next) = self.nodes[t.index()].word else { unreachable!() };
+        (next != t).then_some(next)
+    }
+}
+
+impl Drop for WordQueue<'_> {
+    fn drop(&mut self) {
+        // Clear only the active cone, including on an early decline or unwind.
+        while let Some(t) = self.first {
+            self.first = self.next(t);
+            self.nodes[t.index()].word = WordState::Ready;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -710,6 +755,38 @@ impl Terms {
         &self.args[n.start as usize..(n.start + n.len) as usize]
     }
 
+    pub(crate) fn word_fragment(&self, roots: &[Term]) -> bool {
+        roots.iter().all(|t| matches!(self.nodes[t.index()].word, WordState::Ready))
+    }
+
+    /// Visit each distinct word input once, including private FP choices.
+    /// A rejected product or cancellation need not walk the remaining cone.
+    pub(crate) fn visit_word_inputs(
+        &mut self,
+        roots: &[Term],
+        mut visit: impl FnMut(Term, Sort) -> Option<()>,
+    ) -> Option<()> {
+        if !self.word_fragment(roots) {
+            return None;
+        }
+        let mut queue = WordQueue { nodes: &mut self.nodes, first: None, last: None };
+        for &root in roots {
+            queue.enqueue(root);
+        }
+        let mut current = queue.first;
+        while let Some(t) = current {
+            let node = queue.nodes[t.index()];
+            if matches!(node.kind, Kind::Var(_)) {
+                visit(t, node.sort)?;
+            }
+            for &child in &self.args[node.start as usize..(node.start + node.len) as usize] {
+                queue.enqueue(child);
+            }
+            current = queue.next(t);
+        }
+        Some(())
+    }
+
     pub fn arg(&self, t: Term, i: usize) -> Term {
         self.args(t)[i]
     }
@@ -853,7 +930,12 @@ impl Terms {
         let id = Term(u32::try_from(self.nodes.len()).expect("term store exceeds 2^32 terms"));
         let start = u32::try_from(self.args.len()).expect("term argument arena exceeds 2^32 entries");
         self.args.extend_from_slice(args);
-        self.nodes.push(Node { kind, sort, start, len: args.len() as u32 });
+        let word = if crate::word_eval::supports(kind, sort, args.len()) && self.word_fragment(args) {
+            WordState::Ready
+        } else {
+            WordState::Unsupported
+        };
+        self.nodes.push(Node { kind, sort, start, len: args.len() as u32, word });
         self.domains.push(dom);
         if let Some(d) = fp_domain {
             self.fp_domains.insert(id, d);
@@ -1098,7 +1180,7 @@ impl Terms {
     }
 
     /// The literal's atom and polarity: `not x` is `(x, false)`.
-    fn polarity(&self, t: Term) -> (Term, bool) {
+    pub(crate) fn polarity(&self, t: Term) -> (Term, bool) {
         if self.kind(t) == Kind::Not { (self.arg(t, 0), false) } else { (t, true) }
     }
 

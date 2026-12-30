@@ -16,9 +16,61 @@
 //! other back ends (for example a GPU kernel over the same program).
 
 use crate::bv::{BvVal, mask64, narrow};
+use crate::domain::Domain;
 use crate::fp::FpOp;
 use crate::rom::{Endian, RomTable};
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
+use std::borrow::Cow;
+
+pub(crate) const MAX_PROBE_INSTRS: usize = 2048;
+
+/// Local part of word eligibility; Terms combines it with operand eligibility
+/// once at interning, including hidden operands of floating-point operators.
+pub(crate) fn supports(kind: Kind, sort: Sort, arity: usize) -> bool {
+    (1..=64).contains(&sort.width())
+        && !matches!(kind, Kind::Select | Kind::Store | Kind::ConstArray | Kind::RomArray { .. } | Kind::Apply(_))
+        && (!matches!(kind, Kind::Fp(_)) || arity <= 3)
+}
+
+/// Fixed bits and intervals apply in addition to the five valid RM encodings.
+pub(crate) fn input_domain(domains: &FxMap<Term, Domain>, x: Term, sort: Sort) -> Domain {
+    let w = sort.width();
+    let d = domains.get(&x).copied().unwrap_or_else(|| Domain::top(w));
+    if sort == Sort::RoundingMode { d.meet(Domain { hi: 4, ..Domain::top(w) }, w) } else { d }
+}
+
+/// One bounded, immutable compilation, never an assignment or a domain. A
+/// term in the same arena fixes its declarations, private inputs and tables.
+/// Both routes use the same instruction semantics. Recheck all execution
+/// limits and domains per call; never retain an unbounded exhaustive program.
+#[derive(Default)]
+pub(crate) struct ProgramCache {
+    entry: Option<Box<CachedProgram>>,
+}
+
+struct CachedProgram {
+    arena: u64,
+    roots: Box<[Term]>,
+    program: Program,
+}
+
+impl ProgramCache {
+    pub fn lookup(&self, terms: &Terms, roots: &[Term]) -> Option<&Program> {
+        let entry = self.entry.as_ref()?;
+        (entry.arena == terms.arena_id() && entry.roots.as_ref() == roots).then_some(&entry.program)
+    }
+
+    pub fn get(&mut self, terms: &Terms, roots: &[Term], bounded: bool) -> Option<Cow<'_, Program>> {
+        if self.lookup(terms, roots).is_none() {
+            let (program, fits_probe) = Program::compile_with(terms, roots, bounded)?;
+            if !fits_probe {
+                return Some(Cow::Owned(program));
+            }
+            self.entry = Some(Box::new(CachedProgram { arena: terms.arena_id(), roots: roots.into(), program }));
+        }
+        Some(Cow::Borrowed(&self.entry.as_ref().expect("matching compilation").program))
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -137,16 +189,16 @@ impl Program {
     /// Compiles `roots`, or `None` when a term is outside the word fragment (arrays,
     /// functions, or wider than 64 bits).
     pub fn compile(terms: &Terms, roots: &[Term]) -> Option<Program> {
-        Self::compile_with::<false>(terms, roots, 0)
+        Self::compile_with(terms, roots, false).map(|(program, _)| program)
     }
 
-    /// Like `compile`, but declines if traversal or generated code exceeds the
-    /// probe's size bound. The unbounded exhaustive path uses the same compiler.
-    pub(crate) fn compile_bounded(terms: &Terms, roots: &[Term], limit: usize) -> Option<Program> {
-        Self::compile_with::<true>(terms, roots, limit)
-    }
-
-    fn compile_with<const BOUNDED: bool>(terms: &Terms, roots: &[Term], limit: usize) -> Option<Program> {
+    /// Check every probe limit even on the exhaustive route: an instruction
+    /// count alone does not bound visits or the pending traversal stack.
+    fn compile_with(terms: &Terms, roots: &[Term], bounded: bool) -> Option<(Program, bool)> {
+        let mut fits_probe = roots.len() <= MAX_PROBE_INSTRS;
+        if (bounded && !fits_probe) || !terms.word_fragment(roots) {
+            return None;
+        }
         let mut reg: FxMap<Term, u32> = FxMap::default();
         let mut program = Program {
             instrs: Vec::new(),
@@ -162,32 +214,31 @@ impl Program {
             // share most of their graph.
             let mut stack = vec![(root, false)];
             while let Some((t, expanded)) = stack.pop() {
-                if BOUNDED {
-                    visits += 1;
-                    if visits > limit.saturating_mul(4) {
-                        return None;
-                    }
+                visits += 1;
+                fits_probe &= visits <= MAX_PROBE_INSTRS * 4;
+                if bounded && !fits_probe {
+                    return None;
                 }
                 if reg.contains_key(&t) {
                     continue;
                 }
                 if !expanded {
                     let args = terms.eval_args(t);
-                    if BOUNDED && stack.len().saturating_add(args.len()) >= limit {
+                    fits_probe &= stack.len().saturating_add(args.len()) < MAX_PROBE_INSTRS;
+                    if bounded && !fits_probe {
                         return None;
                     }
                     stack.push((t, true));
                     stack.extend(args.iter().rev().filter(|a| !reg.contains_key(a)).map(|&a| (a, false)));
                     continue;
                 }
-                if BOUNDED {
-                    let emitted = match terms.kind(t) {
-                        Kind::And | Kind::Or => terms.args(t).len() - 1,
-                        _ => 1,
-                    };
-                    if emitted > limit - program.instrs.len() {
-                        return None;
-                    }
+                let emitted = match terms.kind(t) {
+                    Kind::And | Kind::Or => terms.args(t).len() - 1,
+                    _ => 1,
+                };
+                fits_probe &= emitted <= MAX_PROBE_INSTRS.saturating_sub(program.instrs.len());
+                if bounded && !fits_probe {
+                    return None;
                 }
                 let instr = program.instr(terms, t, &reg, &mut table_ids)?;
                 reg.insert(t, program.instrs.len() as u32);
@@ -195,24 +246,12 @@ impl Program {
             }
             program.checks.push((program.instrs.len(), reg[&root]));
         }
-        Some(program)
+        Some((program, fits_probe))
     }
 
     fn instr(&mut self, terms: &Terms, t: Term, reg: &FxMap<Term, u32>, tables: &mut FxMap<u32, u32>) -> Option<Instr> {
-        let word = |s: Sort| match s {
-            Sort::Bool | Sort::RoundingMode => true,
-            Sort::BitVec(w) => w <= 64,
-            Sort::Fp(f) => f.width() <= 64,
-            Sort::Array { .. } => false,
-        };
-        if !word(terms.sort(t)) {
-            return None;
-        }
         let out = terms.width(t);
         let args = terms.eval_args(t);
-        if args.iter().any(|&a| !word(terms.sort(a))) {
-            return None;
-        }
         let r = |i: usize| reg[&args[i]];
         let arg_width = args.first().map_or(out, |&a| terms.width(a));
         let mut instr = Instr { op: Op::Const(0), a: 0, b: 0, c: 0, width: out, out };
@@ -402,6 +441,39 @@ impl Program {
             }
         };
         v & m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_requires_the_ordered_roots_arena_and_probe_limits() {
+        let mut cache = ProgramCache::default();
+        let mut terms = Terms::new();
+        let x = terms.declare_bool("same");
+        let y = terms.declare_bool("same");
+        let roots = [x, y, x];
+        let first = cache.get(&terms, &roots, false).unwrap();
+        assert_eq!(first.inputs, [x, y]);
+        let code = first.instrs.as_ptr();
+        drop(first);
+        assert_eq!(cache.get(&terms, &roots, true).unwrap().instrs.as_ptr(), code);
+        assert!(cache.lookup(&terms, &[x, y]).is_none());
+        assert_eq!(cache.get(&terms, &[y, x, x], true).unwrap().inputs, [y, x]);
+
+        let mut other = Terms::new();
+        let a = other.declare_bool("same");
+        let b = other.not(a);
+        assert_eq!([b, a, a], [y, x, x]); // Same indices, different declarations and meaning.
+        let p = cache.get(&other, &[b, a, a], true).unwrap();
+        assert_eq!(p.num_inputs(), 1);
+        assert!(!p.run(&[1], &mut [0; 2]));
+        drop(p);
+        let roots = vec![a; MAX_PROBE_INSTRS + 1];
+        assert_eq!(cache.get(&other, &roots, false).unwrap().instrs.len(), 1);
+        assert!(cache.get(&other, &roots, true).is_none(), "one instruction, too many roots");
     }
 }
 

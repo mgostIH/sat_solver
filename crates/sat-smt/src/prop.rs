@@ -7,23 +7,28 @@ use crate::fp::{Format, FpOp};
 use crate::model::Model;
 use crate::solver::scalar;
 use crate::term::{FxMap, Sort, Term, Terms};
-use crate::word_eval::{Instr, Op, Program};
+use crate::word_eval::{Instr, MAX_PROBE_INSTRS, Op, Program, ProgramCache, input_domain};
 
-const MAX_INSTRS: usize = 2048;
 const ROM_SCAN: u32 = 256;
 
 pub(crate) struct Probe {
     pub steps: u64,
-    /// Static `program.instrs.len()` compiled for this probe run.
+    /// Static instruction count for this probe run, including cache hits.
     pub program_ops: u64,
     pub model: Option<Model>,
 }
 
-pub(crate) fn run(terms: &Terms, roots: &[Term], domains: &FxMap<Term, Domain>, budget: u64) -> Option<Probe> {
-    if roots.is_empty() || roots.len() > MAX_INSTRS {
+pub(crate) fn run(
+    terms: &Terms,
+    roots: &[Term],
+    domains: &FxMap<Term, Domain>,
+    budget: u64,
+    programs: &mut ProgramCache,
+) -> Option<Probe> {
+    if roots.is_empty() || roots.len() > MAX_PROBE_INSTRS || !terms.word_fragment(roots) {
         return None;
     }
-    let program = Program::compile_bounded(terms, roots, MAX_INSTRS)?;
+    let program = programs.get(terms, roots, true)?;
     let program_ops = program.instrs.len() as u64;
     let mut bounds = Vec::with_capacity(program.inputs.len());
     let mut inputs = Vec::with_capacity(program.inputs.len());
@@ -32,11 +37,7 @@ pub(crate) fn run(terms: &Terms, roots: &[Term], domains: &FxMap<Term, Domain>, 
     for &x in &program.inputs {
         let sort = terms.sort(x);
         let w = sort.width();
-        let d = if sort == Sort::RoundingMode {
-            Domain { hi: 4, ..Domain::top(w) }
-        } else {
-            domains.get(&x).copied().unwrap_or_else(|| Domain::top(w))
-        };
+        let d = input_domain(domains, x, sort);
         let lo = d.min_member(w)?;
         free_bits = free_bits.saturating_add((mask64(w) & !(d.ones | d.zeros)).count_ones());
         inputs.push(lo);
@@ -45,7 +46,7 @@ pub(crate) fn run(terms: &Terms, roots: &[Term], domains: &FxMap<Term, Domain>, 
     if free_bits <= 8 {
         return None;
     }
-    let mut search = Search::new(program, bounds, inputs);
+    let mut search = Search::new(&program, bounds, inputs);
     let mut steps = 0;
     loop {
         let start = (search.rng.next() % search.program.checks.len() as u64) as usize;
@@ -89,8 +90,8 @@ impl Rng {
     }
 }
 
-struct Search {
-    program: Program,
+struct Search<'a> {
+    program: &'a Program,
     bounds: Vec<Domain>,
     inputs: Vec<u64>,
     regs: Vec<u64>,
@@ -113,14 +114,14 @@ fn operands(program: &Program, i: Instr) -> ([usize; 3], usize) {
     ([i.a as usize, i.b as usize, i.c as usize], len)
 }
 
-impl Search {
-    fn new(program: Program, bounds: Vec<Domain>, inputs: Vec<u64>) -> Self {
+impl<'a> Search<'a> {
+    fn new(program: &'a Program, bounds: Vec<Domain>, inputs: Vec<u64>) -> Self {
         let n = program.instrs.len();
         let mut regs = vec![0; n];
         let mut changes = vec![false; n];
         for (r, &i) in program.instrs.iter().enumerate() {
             regs[r] = program.step(&i, &inputs, &regs);
-            let (args, len) = operands(&program, i);
+            let (args, len) = operands(program, i);
             changes[r] = match i.op {
                 Op::Input(x) => bounds[x as usize].value().is_none(),
                 _ => args[..len].iter().any(|&a| changes[a]),
@@ -140,7 +141,7 @@ impl Search {
         // The instruction order is topological. A node outside the changed cone
         // is not evaluated, and propagation stops on edges whose value is unchanged.
         for (r, &i) in self.program.instrs.iter().enumerate().skip(r + 1) {
-            let (args, len) = operands(&self.program, i);
+            let (args, len) = operands(self.program, i);
             if args[..len].iter().any(|&a| self.dirty[a]) {
                 let value = self.program.step(&i, &self.inputs, &self.regs);
                 self.dirty[r] = self.regs[r] != value;
@@ -184,7 +185,7 @@ impl Search {
                 return;
             }
             let seed = self.rng.next();
-            let (args, len) = operands(&self.program, i);
+            let (args, len) = operands(self.program, i);
             if len == 0 {
                 return;
             }
@@ -341,7 +342,7 @@ impl Search {
             _ => unreachable!(),
         };
         let (sort, sorts) = &self.program.signatures[signature as usize];
-        let (args, _) = operands(&self.program, i);
+        let (args, _) = operands(self.program, i);
         let x = args[j];
         let other = self.regs[args[usize::from(j == 0)]];
         let f = match (*sort, sorts[j]) {

@@ -283,9 +283,11 @@ fn interrupted_store_discovery_and_cached_roots_respect_gate_limits() {
         let goal = s.eq(read, zero);
         s.begin_family();
         if lifetime {
-            for probes in [&[goal][..], &[goal], &[]] {
-                assert!(matches!(s.check_sat_assuming(probes), SolveResult::Unknown(Reason::GateLimit)));
+            for _ in 0..2 {
+                assert!(matches!(s.check_sat_assuming(&[goal]), SolveResult::Unknown(Reason::GateLimit)));
+                assert_eq!(s.stats().gates, 0);
             }
+            assert!(s.check_sat().model().is_some(), "the empty sibling needs no gates");
         } else {
             assert!(matches!(s.check_sat_assuming(&[goal]), SolveResult::Unknown(Reason::TickLimit)));
             s.set_tick_limit(None);

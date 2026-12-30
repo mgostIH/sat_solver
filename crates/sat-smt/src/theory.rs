@@ -69,7 +69,7 @@ fn agree(terms: &Terms, a: Term, b: Term, positions: &[usize], budget: &mut u64)
 
 /// Takes `n` units of work from `budget`.
 fn charge(budget: &mut u64, n: usize) -> Result<(), GateLimit> {
-    *budget = budget.checked_sub(n as u64).ok_or(GateLimit)?;
+    *budget = budget.checked_sub(n as u64).ok_or(GateLimit::Lifetime)?;
     Ok(())
 }
 
@@ -787,7 +787,7 @@ impl Theory {
             }
             let (mut pairs, mut budget) = (Vec::new(), blaster.gate_limit.max(PAIR_WORK_FLOOR));
             for apps in by_fun.values() {
-                compatible_pairs(terms, apps, &mut pairs, &mut budget).map_err(|GateLimit| Reason::GateLimit)?;
+                compatible_pairs(terms, apps, &mut pairs, &mut budget)?;
             }
             for (a1, a2) in pairs {
                 over(terms)?;
