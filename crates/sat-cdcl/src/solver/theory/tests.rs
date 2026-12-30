@@ -36,6 +36,7 @@ struct Hidden {
     expanded_at: Option<(u32, usize, usize)>,
     registry_sizes: Vec<usize>,
     final_reply: Option<FinalCheck>,
+    stop_on_final: Option<Arc<AtomicBool>>,
     spend_all: bool,
     force_opposite: bool,
 }
@@ -100,6 +101,9 @@ impl ExternalTheory for Hidden {
 
     fn final_check(&mut self, candidate: &[bool], budget: &mut TheoryBudget) -> FinalCheck {
         self.final_calls += 1;
+        if let Some(flag) = self.stop_on_final.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         assert_eq!(candidate.len(), self.trail.len());
         assert!(self.trail.iter().all(|l| candidate[l.var().index()] != l.is_negative()));
         if self.spend_all {
@@ -173,12 +177,14 @@ fn observes_roots_nonatoms_assumptions_and_empty_levels_then_releases() {
 
 #[test]
 fn root_boolean_conflict_precedes_observation_even_without_budget() {
-    for ticks in [1, 1000] {
+    // One propagation and two watches prove the conflict at exactly three ticks.
+    for ticks in [3, 1000] {
         let mut session = TheorySession::new(Config::default(), registry(2), Hidden::default());
         session.add_clause(&lits(&[-1, 2]));
         session.add_clause(&lits(&[-1, -2]));
         // Queue the root unit just as a root expansion would, leaving BCP to search.
         assert!(session.solver.insert_clause(&[l(1)]));
+        assert_eq!(session.solve(1), Status::Unknown); // Not yet proved; the unit must survive.
         assert_eq!(session.solve(ticks), Status::Unsat);
         assert!(session.theory().prefixes.is_empty());
         assert_eq!(session.theory().final_calls, 0);
@@ -357,6 +363,65 @@ fn invalid_explanations_exhaustion_and_incomplete_final_check_fail_closed() {
         assert_eq!(session.solve(1000), Status::Unknown);
         assert!(session.solver().model().is_none() && session.installed().is_empty());
         assert_eq!(session.solve(1000), Status::Sat);
+    }
+}
+
+#[test]
+fn cancellation_during_consistent_final_check_discards_the_candidate() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let theory = Hidden { stop_on_final: Some(stop.clone()), ..Hidden::default() };
+    let mut session = TheorySession::new(Config::default(), registry(1), theory);
+    session.set_terminate_flag(stop.clone());
+    assert_eq!(session.solve(1000), Status::Unknown);
+    assert_eq!(session.theory().final_calls, 1);
+    assert!(session.solver().model().is_none() && session.theory().trail.is_empty());
+    stop.store(false, Ordering::Relaxed);
+    assert_eq!(session.solve(1000), Status::Sat);
+}
+
+#[test]
+fn tiny_online_budget_stops_inside_binary_fanout_and_releases_the_assumption() {
+    let mut session = TheorySession::new(Config::default(), registry(1), Hidden::default());
+    for x in 2..=513 {
+        session.add_clause(&[l(-1), l(x)]);
+    }
+    let before = session.solver().stats().work_ticks();
+    assert_eq!(session.solve_with_assumptions(&[l(1)], 10), Status::Unknown);
+    let s = session.solver();
+    assert_eq!(s.stats().work_ticks() - before, 10);
+    assert_eq!(s.stats().propagations, 1);
+    assert!(s.trail.is_empty() && s.qhead == 0 && session.theory().trail.is_empty());
+    assert_eq!(session.solve_with_assumptions(&[l(-1), l(-513)], 100000), Status::Sat);
+    assert_eq!(session.solve_with_assumptions(&[l(1)], 100000), Status::Sat);
+    assert!((2..=513).all(|x| session.solver().model_value(l(x)) == Some(true)));
+}
+
+#[test]
+fn interrupted_root_scan_preserves_moved_pending_and_retained_watches() {
+    for ticks in 1..=32 {
+        let config = Config { retain_satisfied_watch: ticks % 2 == 0, ..Config::default() };
+        let mut session = TheorySession::new(config, registry(1), Hidden::default());
+        for x in 2..18 {
+            if x % 2 == 0 {
+                session.add_clause(&[l(-1), l(x), l(18)]);
+            } else {
+                session.add_clause(&[l(-1), l(x)]);
+            }
+        }
+        assert!(session.solver.insert_clause(&[l(1)]));
+        let before = session.solver().stats().work_ticks();
+        assert_eq!(session.solve(ticks), Status::Unknown);
+        let s = session.solver();
+        assert!(s.stats().work_ticks() - before <= ticks);
+        assert_eq!(s.qhead, 0);
+        assert_eq!(s.watches.iter().map(Vec::len).sum::<usize>(), 32);
+        for c in s.db.refs() {
+            for lit in &s.db.lits(c)[..2] {
+                assert_eq!(s.watches[lit.code()].iter().filter(|w| w.cref() == c).count(), 1);
+            }
+        }
+        assert_eq!(session.solve_with_assumptions(&[l(-18)], 10000), Status::Sat);
+        assert!((1..18).all(|x| session.solver().model_value(l(x)) == Some(true)));
     }
 }
 

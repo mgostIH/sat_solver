@@ -138,8 +138,8 @@ pub trait ExternalTheory {
     /// The full candidate in variable-index order, not just the atom view.
     fn final_check(&mut self, candidate: &[bool], budget: &mut TheoryBudget) -> FinalCheck;
 
-    /// Called only at level zero. Propose, do not commit: installation is
-    /// acknowledged by the next observation of the extended registry.
+    /// Called only at level zero. Propose, do not commit: the next observation
+    /// sees the extended registry unless a definition already refuted the root.
     fn expand_root(&mut self, _next_var: u32, _budget: &mut TheoryBudget) -> Option<RootExpansion> {
         None
     }
@@ -191,6 +191,8 @@ impl<T: ExternalTheory> TheorySession<T> {
         &self.registry
     }
 
+    /// All fresh atoms commit together. Definitions are recorded in insertion
+    /// order up to and including any definition that refutes the root.
     pub fn installed(&self) -> &[TheoryLemma] {
         &self.installed
     }
@@ -488,12 +490,13 @@ impl Driver<'_> {
         Ok(Step::Changed)
     }
 
-    pub(super) fn finish(&mut self, s: &mut Solver) -> Result<Option<Status>, ()> {
+    pub(super) fn finish(&mut self, s: &mut Solver, start_conflicts: u64) -> Result<Option<Status>, ()> {
         if !charge(s, u64::from(s.num_vars())) {
             return Err(());
         }
         s.save_model();
         match invoke(s, |s, budget| self.theory.final_check(s.model.as_deref().expect("candidate"), budget))? {
+            FinalCheck::Consistent if s.limit_reached(start_conflicts, true) => Err(()),
             FinalCheck::Consistent => Ok(Some(Status::Sat)),
             FinalCheck::Incomplete => Err(()),
             FinalCheck::Lemmas(lemmas) => {

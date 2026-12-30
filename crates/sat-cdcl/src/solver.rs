@@ -1203,9 +1203,9 @@ impl Solver {
         // The unlimited specialization has neither a budget nor an error path.
         let unlimited = |_| Ok::<(), std::convert::Infallible>(());
         let Ok(conflict) = if self.config.retain_satisfied_watch {
-            self.propagate_inner::<false, true, _>(unlimited)
+            self.propagate_inner::<false, true, false, _>(unlimited)
         } else {
-            self.propagate_inner::<false, false, _>(unlimited)
+            self.propagate_inner::<false, false, false, _>(unlimited)
         };
         conflict
     }
@@ -1216,10 +1216,25 @@ impl Solver {
         &mut self,
         budget: &mut lucky::LuckyBudget,
     ) -> Result<Option<ClauseRef>, lucky::PropagationStop> {
-        self.propagate_inner::<true, RETAIN, _>(|amount| budget.spend(amount))
+        self.propagate_inner::<true, RETAIN, false, _>(|amount| budget.spend(amount))
     }
 
-    fn propagate_inner<const LIMITED: bool, const RETAIN: bool, Stop>(
+    fn propagate_online(&mut self) -> Result<Option<ClauseRef>, lucky::PropagationStop> {
+        let before = self.stats.work_ticks();
+        let mut budget = lucky::LuckyBudget::new(self, self.work_limit.unwrap().saturating_sub(before));
+        let spend = |amount| budget.spend(amount);
+        let result = if self.config.retain_satisfied_watch {
+            self.propagate_inner::<true, true, true, _>(spend)
+        } else {
+            self.propagate_inner::<true, false, true, _>(spend)
+        };
+        // Include watch-list growth and partially scanned clauses without
+        // charging ticks already published by the ordinary counters twice.
+        self.stats.work_extra += budget.spent() - (self.stats.work_ticks() - before);
+        result
+    }
+
+    fn propagate_inner<const LIMITED: bool, const RETAIN: bool, const RESUME: bool, Stop>(
         &mut self,
         mut spend: impl FnMut(u64) -> Result<(), Stop>,
     ) -> Result<Option<ClauseRef>, Stop> {
@@ -1236,12 +1251,25 @@ impl Solver {
             let mut ws = std::mem::take(&mut self.watches[false_lit.code()]);
             let n = ws.len();
             let (mut i, mut j) = (0, 0);
+            let mut interrupted = None;
             'next_watch: while i < n {
-                if LIMITED {
-                    spend(1)?;
+                // No debit after committing a watch move: on interruption
+                // the current watch must still belong to the unread suffix.
+                macro_rules! watch_spend {
+                    ($cost:expr) => {
+                        if LIMITED && let Err(stop) = spend($cost) {
+                            if !RESUME {
+                                return Err(stop);
+                            }
+                            i -= 1;
+                            interrupted = Some(stop);
+                            break 'next_watch;
+                        }
+                    };
                 }
-                let w = ws[i];
                 i += 1;
+                watch_spend!(1);
+                let w = ws[i - 1];
                 let blocker_value = self.vals[w.blocker.code()];
                 if blocker_value > 0 {
                     ws[j] = w;
@@ -1258,9 +1286,7 @@ impl Solver {
                     self.assign(w.blocker, w.cref());
                     continue;
                 }
-                if LIMITED {
-                    spend(1)?;
-                }
+                watch_spend!(1);
                 let cref = w.cref();
                 self.stats.ticks += 1;
                 let saved = self.config.watch_saved_position && self.db.len(cref) >= SAVED_POSITION_MIN_LEN;
@@ -1293,9 +1319,7 @@ impl Solver {
                 };
                 let blocked = 'scan: {
                     for (offset, slot) in after.iter_mut().enumerate() {
-                        if LIMITED {
-                            spend(1)?;
-                        }
+                        watch_spend!(1);
                         let candidate = *slot;
                         let value = self.vals[candidate.code()];
                         if value >= 0 {
@@ -1303,24 +1327,22 @@ impl Solver {
                             if can_retain(candidate, value) {
                                 break 'scan Some((candidate, offset + 1, next));
                             }
+                            let target = &mut self.watches[candidate.code()];
+                            if LIMITED && target.len() == target.capacity() {
+                                watch_spend!(target.len() as u64);
+                            }
                             *second = candidate;
                             *slot = false_lit;
                             self.stats.watch_replacement_probes += (offset + 1) as u64;
                             if saved {
                                 self.db.set_saved_position(cref, next);
                             }
-                            let target = &mut self.watches[candidate.code()];
-                            if LIMITED && target.len() == target.capacity() {
-                                spend(target.len() as u64)?;
-                            }
                             target.push(kept);
                             continue 'next_watch;
                         }
                     }
                     for (offset, slot) in before.iter_mut().enumerate() {
-                        if LIMITED {
-                            spend(1)?;
-                        }
+                        watch_spend!(1);
                         let candidate = *slot;
                         let value = self.vals[candidate.code()];
                         if value >= 0 {
@@ -1328,14 +1350,14 @@ impl Solver {
                             if can_retain(candidate, value) {
                                 break 'scan Some((candidate, probes, offset + 3));
                             }
+                            let target = &mut self.watches[candidate.code()];
+                            if LIMITED && target.len() == target.capacity() {
+                                watch_spend!(target.len() as u64);
+                            }
                             *second = candidate;
                             *slot = false_lit;
                             self.stats.watch_replacement_probes += probes as u64;
                             self.db.set_saved_position(cref, offset + 3);
-                            let target = &mut self.watches[candidate.code()];
-                            if LIMITED && target.len() == target.capacity() {
-                                spend(target.len() as u64)?;
-                            }
                             target.push(kept);
                             continue 'next_watch;
                         }
@@ -1368,16 +1390,27 @@ impl Solver {
             // Each visited watch costs one unit, including the conflicting watch.
             // On interruption the limited caller has its own running count.
             self.stats.work_extra = self.stats.work_extra.saturating_add(i as u64);
-            if conflict.is_some() {
-                if LIMITED {
-                    spend((n - i) as u64)?;
+            if conflict.is_some() || (RESUME && interrupted.is_some()) {
+                if RESUME {
+                    // Fill holes left by moved watches from the end. Work is
+                    // bounded by visits, not the size of the untouched suffix.
+                    let fill = (i - j).min(n - i);
+                    ws.copy_within(n - fill.., j);
+                } else {
+                    if LIMITED {
+                        spend((n - i) as u64)?;
+                    }
+                    ws.copy_within(i..n, j);
                 }
-                ws.copy_within(i..n, j);
                 j += n - i;
             }
             ws.truncate(j);
             debug_assert!(self.watches[false_lit.code()].is_empty());
             self.watches[false_lit.code()] = ws;
+            if RESUME && let Some(stop) = interrupted {
+                self.qhead -= 1; // Replay this literal if it survives cancellation to root.
+                return Err(stop);
+            }
             if conflict.is_some() {
                 self.qhead = self.trail.len();
                 break;
@@ -1969,8 +2002,9 @@ impl Solver {
         'search: loop {
             let mode = usize::from(self.stable);
             let propagations = self.stats.propagations;
-            let mut conflict = self.propagate();
+            let propagation = if ONLINE { self.propagate_online() } else { Ok(self.propagate()) };
             self.stats.mode_propagations[mode] += self.stats.propagations - propagations;
+            let Ok(mut conflict) = propagation else { return Episode::Done(Status::Unknown) };
             if ONLINE {
                 // A root Boolean conflict is conclusive even if there is
                 // no observation budget left.
@@ -2115,7 +2149,7 @@ impl Solver {
                     Some(lit) => lit,
                     None => {
                         if ONLINE {
-                            match online.as_deref_mut().unwrap().finish(self) {
+                            match online.as_deref_mut().unwrap().finish(self, start_conflicts) {
                                 Ok(Some(status)) => return Episode::Done(status),
                                 Ok(None) => continue,
                                 Err(()) => return Episode::Done(Status::Unknown),
