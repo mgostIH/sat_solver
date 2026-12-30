@@ -172,6 +172,20 @@ fn observes_roots_nonatoms_assumptions_and_empty_levels_then_releases() {
 }
 
 #[test]
+fn root_boolean_conflict_precedes_observation_even_without_budget() {
+    for ticks in [1, 1000] {
+        let mut session = TheorySession::new(Config::default(), registry(2), Hidden::default());
+        session.add_clause(&lits(&[-1, 2]));
+        session.add_clause(&lits(&[-1, -2]));
+        // Queue the root unit just as a root expansion would, leaving BCP to search.
+        assert!(session.solver.insert_clause(&[l(1)]));
+        assert_eq!(session.solve(ticks), Status::Unsat);
+        assert!(session.theory().prefixes.is_empty());
+        assert_eq!(session.theory().final_calls, 0);
+    }
+}
+
+#[test]
 fn delayed_conflict_backjumps_from_its_highest_level_and_restarts() {
     for force_opposite in [false, true] {
         let t = Hidden { rules: vec![lits(&[-1, -2])], delay: 4, force_opposite, ..Hidden::default() };

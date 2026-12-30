@@ -111,6 +111,8 @@ impl Equalities {
             }
             if terms.has_stores {
                 let mut pending = vec![a, b];
+                // The other disjunct becomes a guard in the forwarded read.
+                pending.extend(other);
                 for _ in 0..64 {
                     let Some(t) = pending.pop() else { break };
                     let args = terms.args(t);

@@ -1972,11 +1972,13 @@ impl Solver {
             let mut conflict = self.propagate();
             self.stats.mode_propagations[mode] += self.stats.propagations - propagations;
             if ONLINE {
-                // A failed observation cannot undo a root-level Boolean
-                // conflict whose watch queue has already been consumed.
+                // A root Boolean conflict is conclusive even if there is
+                // no observation budget left.
                 if conflict.is_some() && self.decision_level() == 0 {
                     self.mark_unsat();
-                } else if self.limit_reached(start_conflicts, true) {
+                    return Episode::Done(Status::Unsat);
+                }
+                if self.limit_reached(start_conflicts, true) {
                     return Episode::Done(Status::Unknown);
                 }
                 match online.as_deref_mut().unwrap().step(self, conflict) {

@@ -196,6 +196,59 @@ fn select_values_are_opaque_vertices_not_a_monotone_array() {
 }
 
 #[test]
+fn inherited_signed_guards_need_more_than_unsigned_endpoints() {
+    let mut t = Terms::new();
+    let [a, b] = ["a", "b"].map(|n| t.declare_bv(n, 8));
+    let one = t.bv_u64(1, 8);
+    let lt = t.bvult(a, b);
+    let slt = t.bvslt(a, b);
+    let unsigned = Comparison::parse(&t, lt).unwrap();
+    let signed = Comparison::parse(&t, slt).unwrap();
+    let meter = Meter::default();
+    for ite in [true, false] {
+        let mut guards = InheritedGuards::default();
+        if ite {
+            guards.ite.push((signed, unsigned));
+        } else {
+            guards.disjoint.push(DisjointGuard { cond: Some(signed), a, b, len_a: one, len_b: one });
+        }
+        let mut graph = Graph::new(&meter);
+        graph.demand(&t, unsigned).unwrap();
+        assert!(scan_demands(&t, &[], &guards, &graph, &meter).unwrap().2);
+        demand_guards(&t, &guards, &mut graph).unwrap();
+        assert!(!scan_demands(&t, &[], &guards, &graph, &meter).unwrap().2);
+    }
+}
+
+#[test]
+fn extended_store_reads_are_forwarding_targets_but_order_premises_are_barriers() {
+    let mut t = Terms::new();
+    let [i, j, v] = ["i", "j", "v"].map(|n| t.declare_bv(n, 8));
+    let limit = t.declare_bv("limit", 9);
+    let p = t.declare_bool("p");
+    let a = t.declare_array("a", 8, 8);
+    let store = t.store(a, i, v);
+    let read = t.select_unexpanded(store, j);
+    let wide = t.zext(read, 1);
+    let eq = t.eq_plain(wide, limit);
+    for root in [eq, t.not(eq)] {
+        assert!(Comparison::premise(&t, root).is_none());
+    }
+    let order = t.bvult(wide, limit);
+    let nested = t.xor(order, p);
+    let mut stats = CheckTelemetry::default();
+    assert_eq!(simplify(&mut t, &[], &[order, nested], MAX_WORK, None, &mut stats), Ok(None));
+    assert_eq!((stats.bounds_discharged, stats.solve_forward.rewritten), (0, 0));
+
+    let zero = t.bv_zero(8);
+    let guard = t.eq(read, zero);
+    let hit = t.eq(i, j);
+    let source = t.or2(guard, hit);
+    let facts = equality::Equalities::build(&mut t, &[], &[source], &Meter::default()).unwrap();
+    assert!(matches!(facts.index(i, j), IndexRelation::Unknown));
+}
+
+#[test]
 fn signed_lifts_need_their_own_no_overflow_proof() {
     let mut t = Terms::new();
     let x = t.declare_bv("x", 4);

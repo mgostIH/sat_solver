@@ -460,7 +460,7 @@ fn scan_demands(
     let mut reads = false;
     let mut missing = false;
     for &(cond, _) in &guards.ite {
-        if !graph.contains(cond.left()) || !graph.contains(cond.right()) {
+        if !graph.has_comparison(cond) {
             missing = true;
             break;
         }
@@ -468,7 +468,7 @@ fn scan_demands(
     if !missing {
         for dg in &guards.disjoint {
             if let Some(cond) = dg.cond
-                && (!graph.contains(cond.left()) || !graph.contains(cond.right()))
+                && !graph.has_comparison(cond)
             {
                 missing = true;
                 break;
@@ -537,7 +537,10 @@ impl<'a> Pass<'a> {
         let mut disjunctions = Vec::new();
         for (i, &t) in out.iter().enumerate() {
             if let Some(fact) = Comparison::premise(terms, t) {
-                if [fact.left(), fact.right()].into_iter().any(|a| terms.kind(a) == Kind::Select) {
+                if [fact.left(), fact.right()]
+                    .into_iter()
+                    .any(|a| terms.kind(graph::strip_zext(terms, a)) == Kind::Select)
+                {
                     guards.protect(strip_not(terms, t), &mut guard_snap.3);
                 }
                 inherited.push(fact);

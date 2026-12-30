@@ -61,16 +61,22 @@ pub(super) struct Comparison {
     lift: Lift,
 }
 
+pub(super) fn strip_zext(terms: &Terms, x: Term) -> Term {
+    if terms.kind(x) == Kind::Concat && terms.bv_value(terms.arg(x, 0)).is_some_and(|c| c.is_zero()) {
+        terms.arg(x, 1)
+    } else {
+        x
+    }
+}
+
 pub(super) fn store_read(terms: &Terms, t: Term) -> bool {
+    let t = strip_zext(terms, t);
     terms.kind(t) == Kind::Select && terms.kind(terms.arg(t, 0)) == Kind::Store
 }
 
-fn arithmetic(terms: &Terms, mut x: Term) -> bool {
-    if terms.kind(x) == Kind::Concat && terms.bv_value(terms.arg(x, 0)).is_some_and(|c| c.is_zero()) {
-        x = terms.arg(x, 1);
-    }
+fn arithmetic(terms: &Terms, x: Term) -> bool {
     matches!(
-        terms.kind(x),
+        terms.kind(strip_zext(terms, x)),
         Kind::Var(_) | Kind::Const(_) | Kind::BvAdd | Kind::BvSub | Kind::Concat | Kind::Extract { .. } | Kind::Select
     )
 }
