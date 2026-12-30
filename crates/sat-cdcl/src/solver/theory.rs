@@ -517,6 +517,9 @@ impl Driver<'_> {
                     return Err(());
                 }
                 self.restart(s);
+                if s.cancelled() {
+                    return Err(());
+                }
                 let batch = RootExpansion { new_vars: 0, atoms: Vec::new(), definitions: lemmas };
                 let installed = self.install_root(s, batch, false)?;
                 Ok(matches!(installed, Step::Refuted).then_some(Status::Unsat))

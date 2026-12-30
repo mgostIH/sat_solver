@@ -37,6 +37,7 @@ struct Hidden {
     registry_sizes: Vec<usize>,
     final_reply: Option<FinalCheck>,
     stop_on_final: Option<Arc<AtomicBool>>,
+    stop_on_backtrack: Option<Arc<AtomicBool>>,
     spend_all: bool,
     force_opposite: bool,
 }
@@ -64,6 +65,9 @@ impl ExternalTheory for Hidden {
         self.trail.truncate(retained);
         self.levels.truncate(levels);
         self.rollbacks.push((retained, levels));
+        if let Some(flag) = self.stop_on_backtrack.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     fn propagate(&mut self, budget: &mut TheoryBudget) -> Propagation {
@@ -390,6 +394,22 @@ fn cancellation_during_final_lemmas_skips_installation() {
     let mut session = TheorySession::new(Config::default(), registry(1), theory);
     session.set_terminate_flag(stop);
     assert_eq!(session.solve(1000), Status::Unknown);
+    assert_eq!(session.theory().final_calls, 1);
+    assert!(session.installed().is_empty());
+    assert!(session.solver().ok);
+}
+
+#[test]
+fn cancellation_during_final_lemma_rollback_skips_installation() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let theory = Hidden {
+        stop_on_backtrack: Some(stop.clone()),
+        final_reply: Some(FinalCheck::Lemmas(vec![TheoryLemma { lemma_id: 8, clause: vec![] }])),
+        ..Hidden::default()
+    };
+    let mut session = TheorySession::new(Config::default(), registry(1), theory);
+    session.set_terminate_flag(stop);
+    assert_eq!(session.solve_with_assumptions(&[l(1)], 1000), Status::Unknown);
     assert_eq!(session.theory().final_calls, 1);
     assert!(session.installed().is_empty());
     assert!(session.solver().ok);
