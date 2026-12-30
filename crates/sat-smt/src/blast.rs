@@ -229,6 +229,14 @@ impl<S: Sink> Blaster<S> {
         self.words.push((start, bits.len() as u32));
     }
 
+    /// Attach an already allocated, private root-expansion word. No other
+    /// term may bypass its encoding or replace an existing Boolean range.
+    pub(crate) fn bind_auxiliary(&mut self, terms: &Terms, t: Term, bits: &[Lit]) {
+        debug_assert!(terms.is_var(t) && terms.sort(t).is_bv() && !self.is_blasted(t));
+        debug_assert_eq!(terms.width(t) as usize, bits.len());
+        self.set_bits(t, bits);
+    }
+
     fn fresh(&mut self) -> Lit {
         self.sink.new_var().positive()
     }

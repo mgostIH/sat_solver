@@ -294,23 +294,33 @@ impl Theory {
         true
     }
 
-    /// Lemmas that are eager by nature: the extensionality witness of each array equality.
-    pub fn eager<S: Sink>(&mut self, terms: &mut Terms, blaster: &Blaster<S>) -> Vec<Lemma> {
+    /// The same witness semantics for eager and demand-driven instantiation.
+    pub fn witness(&mut self, terms: &mut Terms, e: Term, k: Term) -> Term {
+        self.skolems.insert(e, k);
+        let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
+        let (ra, rb) = (terms.select_unexpanded(a, k), terms.select_unexpanded(b, k));
+        terms.eq(ra, rb)
+    }
+
+    /// The online session owns the deferred pairs, all others stay eager.
+    pub fn eager<S: Sink>(
+        &mut self,
+        terms: &mut Terms,
+        blaster: &Blaster<S>,
+        deferred: impl Fn(Term) -> bool,
+    ) -> Vec<Lemma> {
         let mut out = Vec::new();
         for &e in &blaster.array_eqs {
             // Past the term limit the check stops; the rest wait for a later check.
             if terms.over_limit() {
                 break;
             }
-            if self.skolems.contains_key(&e) {
+            if self.skolems.contains_key(&e) || deferred(e) {
                 continue;
             }
-            let (a, b) = (terms.arg(e, 0), terms.arg(e, 1));
-            let Sort::Array { index, .. } = terms.sort(a) else { continue };
+            let Sort::Array { index, .. } = terms.sort(terms.arg(e, 0)) else { continue };
             let k = terms.auxiliary(Sort::BitVec(index));
-            self.skolems.insert(e, k);
-            let (ra, rb) = (terms.select_unexpanded(a, k), terms.select_unexpanded(b, k));
-            let same = terms.eq(ra, rb);
+            let same = self.witness(terms, e, k);
             let differ = terms.not(same);
             let lemma = terms.or2(e, differ);
             self.stats.extensionality_lemmas += u64::from(self.push(&mut out, lemma, terms));
@@ -707,7 +717,7 @@ impl Theory {
         rom_limit: u64,
     ) -> Result<Vec<Lemma>, Reason> {
         let over = |terms: &Terms| if terms.over_limit() { Err(Reason::TermLimit) } else { Ok(()) };
-        let mut out = self.eager(terms, blaster);
+        let mut out = self.eager(terms, blaster, |_| false);
         over(terms)?;
         // Read-over-write: one case lemma per store along each read's chain.
         for &s in &blaster.selects {

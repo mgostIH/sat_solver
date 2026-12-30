@@ -22,6 +22,7 @@ use crate::gf2_packed::{self, Gf2PackedDecline, Gf2PackedOptions, HardStop};
 use crate::linear_bridge::{Basis, BridgeOptions, Scope};
 use crate::model::{ArrayModel, Model, Value};
 use crate::obligation::{self, ObligationBudget, ObligationContext, ObligationTelemetry};
+use crate::online::{self, FreshWitness, OnlineSink, OnlineStats, TheoryLemmaLedger};
 use crate::prop;
 use crate::term::{FxMap, Kind, Sort, Term, Terms};
 use crate::theory::{Assignment, Theory, TheoryStats, word_value};
@@ -436,9 +437,37 @@ struct Retired {
     extensionality_exclusions: u64,
 }
 
-/// Incremental resources shared across checks until `reset_engine`.
-struct SearchSession {
-    blaster: Blaster<CdclSink>,
+/// Policy boundary, outside the propagation hot path. Both engines use
+/// identical candidate checks, arithmetic refinement and model construction.
+pub(crate) trait SearchSink: Sink {
+    fn solver(&self) -> &sat_cdcl::Solver;
+    fn solve(&mut self, assumptions: &[Lit], remaining: Option<u64>) -> Status;
+
+    fn deferred(&self, _eq: Term) -> bool {
+        false
+    }
+
+    fn pending(&mut self) -> Option<(Term, FreshWitness)> {
+        None
+    }
+}
+
+impl SearchSink for CdclSink {
+    fn solver(&self) -> &sat_cdcl::Solver {
+        &self.solver
+    }
+
+    fn solve(&mut self, assumptions: &[Lit], remaining: Option<u64>) -> Status {
+        let now = self.work_ticks();
+        self.solver.set_tick_limit(remaining.map(|ticks| now.saturating_add(ticks)));
+        self.solver.solve_with_assumptions(assumptions)
+    }
+}
+
+/// Incremental resources shared across checks until `reset_engine`. An
+/// online instance instead retires with its frozen atom view after one query.
+struct SearchSession<S = CdclSink> {
+    blaster: Blaster<S>,
     theory: Theory,
     /// Lazy term pairs that already have a congruence lemma (see [`refine_lazy`]).
     congruent: FxMap<(Term, Term, bool), ()>,
@@ -446,6 +475,22 @@ struct SearchSession {
     axioms: FxMap<Term, ()>,
     /// Candidate-specific guards cannot postpone the exact circuit forever.
     mul_rounds: FxMap<Term, u8>,
+}
+
+impl<S: SearchSink> SearchSession<S> {
+    fn new(sink: S, config: &Config, lifetime_gates: u64) -> Self {
+        let mut blaster = Blaster::new(sink, lifetime_gates, config.rom_inline_limit);
+        blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
+        blaster.lazy_mul_width = usize::try_from(config.lazy_mul_width).unwrap_or(usize::MAX);
+        blaster.slice_shifts = config.slice_shifts;
+        Self {
+            blaster,
+            theory: Theory::new(config.rom_group_after, config.rom_group_domain),
+            congruent: FxMap::default(),
+            axioms: FxMap::default(),
+            mul_rounds: FxMap::default(),
+        }
+    }
 }
 
 /// Reconstruct a linear projection simultaneously, or one single-use variable.
@@ -569,6 +614,9 @@ pub struct Solver {
     scopes: Vec<usize>,
     engine: Option<SearchSession>,
     retired: Retired,
+    online: bool,
+    online_stats: OnlineStats,
+    online_ledger: Option<TheoryLemmaLedger>,
     family: Option<Box<Family>>,
     evaluator: Box<dyn WordEvaluator>,
     programs: ProgramCache,
@@ -616,6 +664,9 @@ impl Solver {
             scopes: Vec::new(),
             engine: None,
             retired: Retired::default(),
+            online: false,
+            online_stats: OnlineStats::default(),
+            online_ledger: None,
             family: None,
             evaluator: Box::new(CpuWordEvaluator),
             programs: ProgramCache::default(),
@@ -1028,6 +1079,29 @@ impl Solver {
         self.family = None;
     }
 
+    /// Opt in to query-local online reasoning over the asserted terms. This
+    /// route keeps the original atoms instead of projecting variables, caching
+    /// family clauses, or solving with the word-level probes. Off by default.
+    pub fn set_online(&mut self, enabled: bool) {
+        if self.online != enabled {
+            self.reset_engine();
+            self.online = enabled;
+        }
+    }
+
+    pub fn last_online_stats(&self) -> &OnlineStats {
+        &self.online_stats
+    }
+
+    /// The last check only. No raw identity is inferred from optimized terms.
+    pub fn theory_lemma_ledger(&self) -> Option<&TheoryLemmaLedger> {
+        self.online_ledger.as_ref()
+    }
+
+    pub(crate) fn take_online_ledger(&mut self) -> Option<TheoryLemmaLedger> {
+        self.online_ledger.take()
+    }
+
     pub fn check_sat(&mut self) -> SolveResult {
         self.check_sat_assuming(&[])
     }
@@ -1052,6 +1126,8 @@ impl Solver {
         }
         self.work = CheckWork { tick_limit: self.config.tick_limit, proof_mode, ..CheckWork::default() };
         self.last_telemetry = CheckTelemetry::default();
+        self.online_stats = OnlineStats::default();
+        self.online_ledger = None;
         // Restore solver policy if the low-level Terms::set_limit was used directly.
         self.terms.set_limit(self.config.builder_term_limit());
         QueryScope { assumptions, before, family_active, preflight_over_limit: self.terms.over_limit() }
@@ -1118,6 +1194,9 @@ impl Solver {
         for &a in assumptions {
             assert!(self.terms.sort(a).is_bool(), "assumptions are Boolean");
         }
+        if self.online {
+            return self.check_online(assumptions);
+        }
         if let Some(family) = self.family.take() {
             let mut scope = FamilyScope { solver: self, family: Some(family) };
             let family = scope.family.as_deref_mut().expect("active family");
@@ -1137,6 +1216,76 @@ impl Solver {
             Err(result) => return result,
         };
         self.search(&original, &prepared, None)
+    }
+
+    fn check_online(&mut self, assumptions: &[Term]) -> SolveResult {
+        let prepared = PreparedQuery {
+            roots: self.assertions.iter().chain(assumptions).copied().collect(),
+            domains: FxMap::default(),
+            evaluate: Vec::new(),
+            recover: Vec::new(),
+        };
+        self.last_telemetry.prepared_roots = prepared.roots.len() as u64;
+        let mut remaining = self.work.remaining_ticks();
+        let Some(gates) = self.config.gate_limit.checked_sub(self.retired.gates) else {
+            return SolveResult::Unknown(Reason::GateLimit);
+        };
+        let sink = match OnlineSink::new(
+            &mut self.terms,
+            &prepared.roots,
+            assumptions,
+            &self.config,
+            self.terminate.as_ref(),
+            &mut remaining,
+        ) {
+            Ok(sink) => sink,
+            Err(stop) => {
+                self.online_stats.setup_ticks = self.work.remaining_ticks() - remaining;
+                return SolveResult::Unknown(stop.into());
+            }
+        };
+        if self.terms.over_limit() {
+            return SolveResult::Unknown(Reason::TermLimit);
+        }
+        let mut engine = SearchSession::new(sink, &self.config, gates);
+        engine.blaster.begin_check(0, self.work.cdcl_budget().map(|_| remaining));
+        let result = (|| {
+            let b = &mut engine.blaster;
+            OnlineSink::bind(&self.terms, b)?;
+            let mut lits = Vec::with_capacity(prepared.roots.len());
+            for &r in &prepared.roots {
+                b.blast(&self.terms, r)?;
+                lits.push(b.lit(r));
+            }
+            Self::refine_session(
+                &mut self.terms,
+                &mut self.stats,
+                &mut engine,
+                &prepared,
+                &lits,
+                self.config.max_refinements,
+            )
+        })();
+        // Retire even an interrupted definition batch. No atom, assumption
+        // literal or partially initialized witness survives to a sibling.
+        self.stats.gates = self.retired.gates.saturating_add(engine.blaster.gate_count);
+        self.stats.cdcl = self.retired.cdcl.saturating_add(&engine.blaster.sink.solver().stats().counters());
+        self.stats.cdcl_ticks = self.stats.cdcl.work_ticks;
+        self.stats.conflicts = self.stats.cdcl.conflicts;
+        self.stats.decisions = self.stats.cdcl.decisions;
+        self.stats.sliced_shifts = self.retired.sliced_shifts.saturating_add(engine.blaster.sliced_shifts);
+        self.stats.theory = self.retired.theory.saturating_add(engine.theory.stats);
+        self.retired.extensionality_exclusions =
+            self.retired.extensionality_exclusions.saturating_add(engine.theory.extensionality_exclusions);
+        let (stats, ledger) = engine.blaster.sink.finish();
+        self.online_stats = stats;
+        self.online_ledger = Some(ledger);
+        self.reset_engine();
+        match result {
+            Ok(SolveResult::Sat(model)) => self.finish_model(model, &prepared.roots, &prepared.recover),
+            Ok(other) => other,
+            Err(stop) => SolveResult::Unknown(stop.into()),
+        }
     }
 
     fn check_family(&mut self, f: &mut Family) -> SolveResult {
@@ -2089,17 +2238,7 @@ impl Solver {
             if let Some(flag) = &self.terminate {
                 cdcl.set_terminate_flag(flag.clone());
             }
-            let mut blaster = Blaster::new(CdclSink::new(cdcl), lifetime_gates, config.rom_inline_limit);
-            blaster.lazy_div_width = usize::try_from(config.lazy_division_width).unwrap_or(usize::MAX);
-            blaster.lazy_mul_width = usize::try_from(config.lazy_mul_width).unwrap_or(usize::MAX);
-            blaster.slice_shifts = config.slice_shifts;
-            SearchSession {
-                blaster,
-                theory: Theory::new(config.rom_group_after, config.rom_group_domain),
-                congruent: FxMap::default(),
-                axioms: FxMap::default(),
-                mul_rounds: FxMap::default(),
-            }
+            SearchSession::new(CdclSink::new(cdcl), config, lifetime_gates)
         });
         let terms = &mut self.terms;
         if engine.blaster.gate_count > lifetime_gates {
@@ -2126,6 +2265,26 @@ impl Solver {
             }
             activation.as_slice()
         };
+        let result = Self::refine_session(terms, &mut self.stats, engine, prepared, assumptions, max_refinements)?;
+        // Deactivation is mandatory even after a refinement stop. If it
+        // cannot finish within budget, retire the engine instead.
+        if let Some(act) = activation {
+            engine.blaster.add_batch_clause([!act], 1)?;
+            if engine.blaster.remaining_ticks()? == Some(0) {
+                return Err(GateLimit::Ticks);
+            }
+        }
+        Ok(result)
+    }
+
+    fn refine_session<S: SearchSink>(
+        terms: &mut Terms,
+        stats: &mut Stats,
+        engine: &mut SearchSession<S>,
+        prepared: &PreparedQuery,
+        assumptions: &[Lit],
+        max_refinements: u64,
+    ) -> Result<SolveResult, GateLimit> {
         let mut refinements = 0u64;
         // Terms below this check's roots, once a lazy term needs checking.
         let mut cone: Option<FxMap<Term, ()>> = None;
@@ -2134,7 +2293,7 @@ impl Solver {
             if terms.over_limit() {
                 break SolveResult::Unknown(Reason::TermLimit);
             }
-            let lemmas = engine.theory.eager(terms, &engine.blaster);
+            let lemmas = engine.theory.eager(terms, &engine.blaster, |e| engine.blaster.sink.deferred(e));
             add_lemmas(terms, engine, &lemmas)?;
             // The eager lemmas build terms: no search past the limit.
             if terms.over_limit() {
@@ -2144,11 +2303,8 @@ impl Solver {
             if remaining == Some(0) {
                 return Err(GateLimit::Ticks);
             }
-            let cdcl = &mut engine.blaster.sink.solver;
-            let now = cdcl.stats().work_ticks();
-            cdcl.set_tick_limit(remaining.map(|ticks| now.saturating_add(ticks)));
-            self.stats.sat_calls += 1;
-            let status = cdcl.solve_with_assumptions(assumptions);
+            stats.sat_calls += 1;
+            let status = engine.blaster.sink.solve(assumptions, remaining);
             if engine.blaster.remaining_ticks().is_err() {
                 break SolveResult::Unknown(Reason::TickLimit);
             }
@@ -2157,24 +2313,37 @@ impl Solver {
                 Status::Unknown => break SolveResult::Unknown(Reason::TickLimit),
                 Status::Sat => {}
             }
-            if let Some(charged) = refine_lazy(terms, engine, &prepared.roots, &mut cone, &mut self.stats)? {
+            let mut linked = false;
+            while let Some((eq, fresh)) = engine.blaster.sink.pending() {
+                online::link(terms, &mut engine.blaster, &mut engine.theory, eq, fresh)?;
+                linked = true;
+            }
+            if linked {
+                refinements += 1;
+                stats.refinements += 1;
+                if refinements > max_refinements {
+                    break SolveResult::Unknown(Reason::RefinementLimit);
+                }
+                continue;
+            }
+            if let Some(charged) = refine_lazy(terms, engine, &prepared.roots, &mut cone, stats)? {
                 if engine.blaster.remaining_ticks()? == Some(0) {
                     return Err(GateLimit::Ticks);
                 }
                 if charged {
                     refinements += 1;
-                    self.stats.refinements += 1;
+                    stats.refinements += 1;
                     if refinements > max_refinements {
                         break SolveResult::Unknown(Reason::RefinementLimit);
                     }
                 }
                 continue;
             }
-            let lemmas = engine.theory.check(terms, &engine.blaster, &engine.blaster.sink.solver);
+            let lemmas = engine.theory.check(terms, &engine.blaster, engine.blaster.sink.solver());
             let incomplete = engine.theory.incomplete.take();
             // A check the term limit cut short accepts no model.
             if lemmas.is_empty() && incomplete.is_none() && !terms.over_limit() {
-                let model = build_model(terms, &engine.blaster, &engine.blaster.sink.solver, &engine.theory);
+                let model = build_model(terms, &engine.blaster, engine.blaster.sink.solver(), &engine.theory);
                 break SolveResult::Sat(model);
             }
             // The theory records lemmas as asserted when it generates them, so they are
@@ -2199,20 +2368,12 @@ impl Solver {
             };
             if charged {
                 refinements += 1;
-                self.stats.refinements += 1;
+                stats.refinements += 1;
                 if refinements > max_refinements {
                     break SolveResult::Unknown(Reason::RefinementLimit);
                 }
             }
         };
-        // Deactivation is mandatory even after a refinement stop. If it
-        // cannot finish within budget, retire the engine instead.
-        if let Some(act) = activation {
-            engine.blaster.add_batch_clause([!act], 1)?;
-            if engine.blaster.remaining_ticks()? == Some(0) {
-                return Err(GateLimit::Ticks);
-            }
-        }
         Ok(result)
     }
 
@@ -2484,7 +2645,7 @@ fn count_active(terms: &Terms, assertions: &[Term], assumptions: &[Term]) -> (us
     (active_terms, active_selects, active_uapps)
 }
 
-fn add_lemmas(terms: &Terms, engine: &mut SearchSession, lemmas: &[Term]) -> Result<(), GateLimit> {
+fn add_lemmas<S: Sink>(terms: &Terms, engine: &mut SearchSession<S>, lemmas: &[Term]) -> Result<(), GateLimit> {
     for (i, &l) in lemmas.iter().enumerate() {
         engine.blaster.blast(terms, l)?;
         let lit = engine.blaster.lit(l);
@@ -2505,9 +2666,9 @@ fn add_lemmas(terms: &Terms, engine: &mut SearchSession, lemmas: &[Term]) -> Res
 /// circuits (a lemma that simplifies to true, or one the raw values of other lazy terms
 /// satisfy, need not exclude the assignment), so every round adds a pair, a fact or a
 /// circuit and the refinement loop ends; facts create no division terms.
-fn refine_lazy(
+fn refine_lazy<S: SearchSink>(
     terms: &mut Terms,
-    engine: &mut SearchSession,
+    engine: &mut SearchSession<S>,
     roots: &[Term],
     cone: &mut Option<FxMap<Term, ()>>,
     stats: &mut Stats,
@@ -2516,7 +2677,7 @@ fn refine_lazy(
         return Ok(None);
     }
     let blaster = &engine.blaster;
-    let assignment = &blaster.sink.solver;
+    let assignment = blaster.sink.solver();
     // By kind and operand values (sorted for products): the first term and its
     // first operand's value and result.
     let mut first: FxMap<(Kind, BvVal, BvVal), (Term, BvVal, BvVal)> = FxMap::default();
@@ -2584,7 +2745,7 @@ fn refine_lazy(
     // regenerated from raw values that its folded form already satisfies charges nothing).
     let mut queued: FxMap<Term, ()> = FxMap::default();
     let blaster = &engine.blaster;
-    let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, &blaster.sink.solver, u));
+    let value = |u: Term| blaster.is_blasted(u).then(|| word_value(blaster, blaster.sink.solver(), u));
     // One candidate assignment for every fact: facts often share their guards.
     let mut candidates = FxMap::default();
     const FIRST_PREFIX: usize = 16;

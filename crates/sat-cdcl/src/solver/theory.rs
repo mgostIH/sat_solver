@@ -187,6 +187,11 @@ impl<T: ExternalTheory> TheorySession<T> {
         &self.theory
     }
 
+    /// Retire the Boolean solver and recover the callback's owned evidence.
+    pub fn into_theory(self) -> T {
+        self.theory
+    }
+
     pub fn registry(&self) -> &AtomRegistry {
         &self.registry
     }
@@ -203,6 +208,11 @@ impl<T: ExternalTheory> TheorySession<T> {
 
     pub fn add_clause(&mut self, clause: &[Lit]) -> bool {
         self.solver.add_clause(clause)
+    }
+
+    /// As with [`Solver::add_clause_bounded`], discard this session on error.
+    pub fn add_clause_bounded(&mut self, clause: &[Lit], ticks: u64) -> Result<bool, super::LoadStop> {
+        self.solver.add_clause_bounded(clause, ticks)
     }
 
     pub fn set_terminate_flag(&mut self, flag: Arc<AtomicBool>) {

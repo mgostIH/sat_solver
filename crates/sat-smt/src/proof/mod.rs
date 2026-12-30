@@ -11,6 +11,7 @@ mod event;
 mod exchange;
 mod gf2;
 mod modular;
+mod online;
 mod origin;
 mod query;
 mod reduction;
@@ -31,6 +32,7 @@ pub use exchange::{
 pub(crate) use exchange::{Links, Trace};
 pub use gf2::{Gf2ContradictionEvidence, Gf2ExtractionEvidence, Gf2Row, Gf2Rule};
 pub use modular::{ModAtom, ModContradictionEvidence, ModExtractionEvidence, ModRow, ModStep, ResizeRule};
+pub use online::{CertifiedLemma, OnlineProof, OnlineProofError, OnlineSearch};
 pub use origin::{Declaration, DeclarationId, OriginExpr, OriginExprId, OriginOp};
 pub use query::{InputIdentity, ProofOrigin, ProofQuery, RawDeclaration, RawNode, RawOp};
 pub use reduction::{
