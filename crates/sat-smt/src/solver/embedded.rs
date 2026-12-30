@@ -18,6 +18,9 @@ pub(super) struct Budget {
     visits: usize,
     work: u64,
     introduced: usize,
+    // Only committed operand slots. A retained base and its first probe may
+    // rebuild the very same DAG edge in separate transactions.
+    counted: FxMap<(Term, usize), ()>,
 }
 
 struct Anchor {
@@ -115,10 +118,10 @@ impl Solver {
                 return None;
             }
             budget.visits += 1;
-            for &a in args {
+            for (slot, &a) in args.iter().enumerate() {
                 if let Some(anchor) = anchors.get_mut(&a) {
                     anchor.embedded = true;
-                    parents.push(t);
+                    parents.push((t, slot));
                 }
                 stack.push(a);
             }
@@ -155,14 +158,18 @@ impl Solver {
             }
             // Count a DAG edge only if its parent was actually rebuilt, not
             // when discovered under a protected or already substituted atom.
-            let substitutions = parents
-                .iter()
-                .filter(|t| !anchors.get(t).is_some_and(|a| a.embedded) && memo.get(t).is_some_and(|new| new != *t))
-                .count();
-            Some(Outcome::Rewritten(out, substitutions as u64))
+            parents.retain(|(t, _)| {
+                !anchors.get(t).is_some_and(|a| a.embedded) && memo.get(t).is_some_and(|new| new != t)
+            });
+            Some(out)
         });
         budget.introduced += terms.len() - start;
-        if unchanged { Some(Outcome::Unchanged) } else { rewritten }
+        if unchanged {
+            return Some(Outcome::Unchanged);
+        }
+        let roots = rewritten?;
+        let substitutions = parents.into_iter().filter(|&edge| budget.counted.insert(edge, ()).is_none()).count();
+        Some(Outcome::Rewritten(roots, substitutions as u64))
     }
 }
 
@@ -243,6 +250,26 @@ mod tests {
         let out = s.embedded(&[], &[p, definition, left, right]).unwrap().unwrap();
         assert_eq!(out, expected);
         assert_eq!(s.last_telemetry.embedded_substitutions, 1, "one shared ITE condition");
+    }
+
+    #[test]
+    fn first_family_probe_does_not_recount_a_shared_base_condition() {
+        let mut s = solver();
+        let p = predicate(&mut s);
+        let [a, b, x, y] = ["a", "b", "x", "y"].map(|n| s.declare_bv(n, 5));
+        let mux = s.ite(p, a, b);
+        let base = s.bvslt(mux, x);
+        let probe = s.bvslt(mux, y);
+        s.assert(p);
+        s.assert(base);
+        s.begin_family();
+        for total in 1..=2 {
+            let result = s.check_sat_assuming(&[probe]);
+            let model = result.model().unwrap();
+            assert!([p, base, probe].iter().all(|&root| model.eval_bool(&s, root) == Some(true)));
+            assert_eq!(s.last_check_telemetry().embedded_substitutions, 1);
+            assert_eq!(s.stats().embedded_substitutions, total);
+        }
     }
 
     #[test]

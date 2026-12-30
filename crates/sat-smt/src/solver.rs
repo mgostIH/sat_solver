@@ -2002,7 +2002,7 @@ impl Solver {
             let count = input_domain(&prepared.domains, x, sort).count(sort.width());
             size = size.checked_mul(count)?;
             let fits_vec = count <= (isize::MAX as usize / size_of::<u64>()) as u128;
-            (size <= limit && fits_vec && !cancelled()).then_some(())
+            (size != 0 && size <= limit && fits_vec && !cancelled()).then_some(())
         };
         let feasible = if let Some(program) = self.programs.lookup(&self.terms, &prepared.evaluate) {
             program.inputs.iter().try_for_each(|&x| count_input(x, self.terms.sort(x)))
@@ -2011,6 +2011,10 @@ impl Solver {
         };
         if cancelled() {
             return Some(Self::interrupted());
+        }
+        if size == 0 {
+            self.stats.exhaustive_checks += 1;
+            return Some(SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: 0 }));
         }
         feasible?;
         let program = self.programs.get(&self.terms, &prepared.evaluate, false)?;
@@ -2107,9 +2111,9 @@ impl Solver {
             lits.as_slice()
         } else {
             let act = activation.expect("non-family activation");
-            for &r in suffix {
+            for (i, &r) in suffix.iter().enumerate() {
                 let lit = engine.blaster.lit(r);
-                engine.blaster.sink.add_clause(&[!act, lit]);
+                engine.blaster.add_batch_clause([!act, lit], suffix.len() - i)?;
             }
             activation.as_slice()
         };
@@ -2129,7 +2133,7 @@ impl Solver {
             }
             let remaining = engine.blaster.remaining_ticks()?;
             if remaining == Some(0) {
-                break SolveResult::Unknown(Reason::TickLimit);
+                return Err(GateLimit::Ticks);
             }
             let cdcl = &mut engine.blaster.sink.solver;
             let now = cdcl.stats().work_ticks();
@@ -2145,6 +2149,9 @@ impl Solver {
                 Status::Sat => {}
             }
             if let Some(charged) = refine_lazy(terms, engine, &prepared.roots, &mut cone, &mut self.stats)? {
+                if engine.blaster.remaining_ticks()? == Some(0) {
+                    return Err(GateLimit::Ticks);
+                }
                 if charged {
                     refinements += 1;
                     self.stats.refinements += 1;
@@ -2466,10 +2473,10 @@ fn count_active(terms: &Terms, assertions: &[Term], assumptions: &[Term]) -> (us
 }
 
 fn add_lemmas(terms: &Terms, engine: &mut SearchSession, lemmas: &[Term]) -> Result<(), GateLimit> {
-    for &l in lemmas {
+    for (i, &l) in lemmas.iter().enumerate() {
         engine.blaster.blast(terms, l)?;
         let lit = engine.blaster.lit(l);
-        engine.blaster.sink.add_clause(&[lit]);
+        engine.blaster.add_batch_clause([lit], lemmas.len() - i)?;
     }
     Ok(())
 }
@@ -2556,9 +2563,9 @@ fn refine_lazy(
         }
     }
     if !lemmas.is_empty() {
+        add_lemmas(terms, engine, &lemmas)?;
         stats.div_congruence_lemmas += div_lemmas;
         stats.mul_congruence_lemmas += mul_lemmas;
-        add_lemmas(terms, engine, &lemmas)?;
         return Ok(Some(charged));
     }
     // Facts queued this round: one another term queued first still constrains the term
@@ -2595,8 +2602,8 @@ fn refine_lazy(
         }
     }
     if !lemmas.is_empty() {
-        stats.div_axiom_lemmas += lemmas.len() as u64;
         add_lemmas(terms, engine, &lemmas)?;
+        stats.div_axiom_lemmas += lemmas.len() as u64;
         return Ok(Some(charged));
     }
     let charged = wrong.iter().any(current);
@@ -3419,6 +3426,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_input_domain_needs_neither_a_program_nor_a_value_vector() {
+        let mut s = cdcl_only();
+        let rm = s.declare("rm", Sort::RoundingMode);
+        let bits = s.rm_bits(rm);
+        let invalid = s.bv_u64(5, 3);
+        let root = s.eq(bits, invalid);
+        let mut domains = FxMap::default();
+        domains.insert(rm, Domain::constant(5));
+        let prepared = PreparedQuery { roots: vec![root], domains, evaluate: vec![root], recover: Vec::new() };
+        s.set_exhaustive_limit(1);
+        assert!(matches!(
+            s.try_exhaustive(&[root], &prepared),
+            Some(SolveResult::Unsat(UnsatCert::Exhaustive { domain_size: 0 }))
+        ));
+        assert_eq!((s.stats.exhaustive_checks, s.stats.exhaustive_points), (1, 0));
+        assert!(s.programs.lookup(&s, &[root]).is_none());
+    }
+
+    #[test]
     fn exhaustive_preflight_declines_huge_products_and_nested_non_words() {
         let mut s = cdcl_only();
         let [a, b, c] = ["a", "b", "c"].map(|n| s.declare_bv(n, 48));
@@ -3609,6 +3635,105 @@ mod tests {
         assert_eq!(result.model().expect("fresh witness").eval_bool(&s, eq), Some(false));
         assert_eq!(s.stats().theory.extensionality_lemmas, 3);
         assert_eq!(s.last_check_telemetry().refinements_array, 1);
+    }
+
+    #[test]
+    fn activation_batches_reserve_even_gate_free_links_on_a_warm_engine() {
+        let mut s = cdcl_only();
+        let roots: Vec<_> = (0..64).map(|_| s.declare_bool("root")).collect();
+        for limit in [0, 5 * roots.len() as u64 - 1] {
+            s.set_tick_limit(None);
+            assert!(s.check_sat().model().is_some());
+            assert!(s.engine.is_some());
+            s.set_tick_limit(Some(limit));
+            assert!(matches!(s.check_sat_assuming(&roots), SolveResult::Unknown(Reason::TickLimit)));
+            let t = s.last_check_telemetry();
+            assert_eq!((t.fresh_gates, t.cdcl_calls, t.cdcl_ticks), (0, 0, 0));
+            assert!(s.engine.is_none());
+        }
+        s.set_tick_limit(None);
+        let opposite = s.not(roots[0]);
+        assert!(s.check_sat_assuming(&[opposite]).model().is_some());
+    }
+
+    #[test]
+    fn lazy_link_tick_stop_precedes_refinement_limit_and_retires_the_family_engine() {
+        fn query(limit: Option<u64>) -> (Solver, SolveResult) {
+            let mut s = cdcl_only();
+            s.update_config(|c| {
+                c.tick_limit = limit;
+                c.max_refinements = 0;
+                c.cdcl = sat_cdcl::Config::baseline();
+            });
+            // A wide pin survives domain propagation. The lazy candidate can
+            // claim 0*y = 1, so its first refinement must link the multiplier.
+            let wide = s.declare_bv("wide", 65);
+            let x = s.extract(wide, 8, 0);
+            let y = s.declare_bv("y", 9);
+            let product = s.bvmul(x, y);
+            let zero = s.bv_zero(65);
+            let one = s.bv_u64(1, 9);
+            let pin = s.eq(wide, zero);
+            let wrong = s.eq(product, one);
+            s.assert(pin);
+            s.assert(wrong);
+            s.begin_family();
+            let result = s.check_sat();
+            (s, result)
+        }
+
+        let (reference, result) = query(None);
+        assert!(matches!(result, SolveResult::Unknown(Reason::RefinementLimit)));
+        assert_eq!(reference.stats().mul_refinements, 1);
+        let t = reference.last_check_telemetry();
+        let cost = t.linear_work + t.cdcl_ticks + 4 * t.fresh_gates;
+        for limit in [cost - 1, cost] {
+            let (mut s, result) = query(Some(limit));
+            assert!(matches!(result, SolveResult::Unknown(Reason::TickLimit)), "{result:?}");
+            let actual = s.last_check_telemetry();
+            assert_eq!((actual.cdcl_calls, actual.fresh_gates), (1, t.fresh_gates));
+            assert!(actual.linear_work + actual.cdcl_ticks + 4 * actual.fresh_gates <= limit);
+            assert_eq!(s.stats().mul_refinements, u64::from(limit == cost));
+            assert!(s.engine.is_none());
+            assert!(s.family.as_ref().unwrap().lits.is_empty());
+            s.set_tick_limit(None);
+            s.set_max_refinements(1);
+            assert!(matches!(s.check_sat(), SolveResult::Unsat(UnsatCert::SmtUnsat)));
+        }
+    }
+
+    #[test]
+    fn interrupted_arithmetic_lemmas_are_not_counted_as_installed() {
+        for (product, pair) in [(true, true), (false, true), (false, false)] {
+            let mut s = cdcl_only();
+            s.begin_family();
+            assert!(s.check_sat().model().is_some());
+            let [x, y, a, b] = ["x", "y", "a", "b"].map(|n| s.declare_bv(n, 8));
+            let ops = if product { [s.bvmul(x, y), s.bvmul(a, b)] } else { [s.bvudiv(x, y), s.bvudiv(a, b)] };
+            let roots = &ops[..if pair { 2 } else { 1 }];
+            let engine = s.engine.as_mut().unwrap();
+            let blast = &mut engine.blaster;
+            for &op in roots {
+                blast.blast(&s.terms, op).unwrap();
+            }
+            // Equal operands with distinct claimed results demand congruence;
+            // a single zero quotient for 0/0 demands a division axiom.
+            let mut pins = Vec::new();
+            for t in [x, y, a, b, ops[0]] {
+                if blast.is_blasted(t) {
+                    pins.extend(blast.bits(t).iter().map(|&bit| !bit));
+                }
+            }
+            if pair {
+                pins.extend_from_slice(blast.bits(ops[1]));
+            }
+            assert_eq!(blast.sink.solver.solve_with_assumptions(&pins), Status::Sat);
+            blast.gate_limit = blast.gate_count;
+            assert_eq!(refine_lazy(&mut s.terms, engine, roots, &mut None, &mut s.stats), Err(GateLimit::Lifetime));
+            assert_eq!(s.stats.mul_congruence_lemmas, 0);
+            assert_eq!(s.stats.div_congruence_lemmas, 0);
+            assert_eq!(s.stats.div_axiom_lemmas, 0);
+        }
     }
 
     #[test]

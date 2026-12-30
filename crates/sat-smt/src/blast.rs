@@ -243,6 +243,21 @@ impl<S: Sink> Blaster<S> {
         self.remaining_ticks().map(|_| ())
     }
 
+    /// Reserve the fixed insertion cost of all pending clauses (including
+    /// this one) before starting a batch. CDCL can also restore literals or
+    /// propagate, so check again at every insertion and after the last one.
+    pub fn add_batch_clause<const N: usize>(&mut self, clause: [Lit; N], pending: usize) -> Blast<()> {
+        // sat-cdcl::insertion_ticks: five ticks per binary, three per unit.
+        if self.remaining_ticks()?.is_some_and(|ticks| ticks / (2 * N as u64 + 1) < pending as u64) {
+            return Err(GateLimit::Ticks);
+        }
+        self.sink.add_clause(&clause);
+        if pending == 1 {
+            self.poll()?;
+        }
+        Ok(())
+    }
+
     fn gate(&mut self, g: Gate) -> Blast<Lit> {
         if let Some(&l) = self.gates.get(&g) {
             return Ok(l);
@@ -699,22 +714,25 @@ impl<S: Sink> Blaster<S> {
     pub fn refine_lazy(&mut self, terms: &Terms, batch: &[Term]) -> Blast<()> {
         self.poll()?;
         let mut staged = Vec::with_capacity(batch.len());
+        let mut links = 0;
         for &t in batch {
             self.poll()?;
             let args = terms.args(t);
             let (x, y) = (self.word(args[0]), self.word(args[1]));
-            staged.push(match terms.kind(t) {
+            let exact = match terms.kind(t) {
                 Kind::BvMul => self.mul(&x, &y)?,
                 kind => self.divide(kind, &x, &y)?,
-            });
+            };
+            links += 2 * exact.len();
+            staged.push(exact);
         }
-        self.poll()?;
         for (&t, exact) in batch.iter().zip(staged) {
             debug_assert_eq!(self.bits(t).len(), exact.len());
             for (i, e) in exact.into_iter().enumerate() {
                 let f = self.bits(t)[i];
-                self.sink.add_clause(&[!f, e]);
-                self.sink.add_clause(&[f, !e]);
+                self.add_batch_clause([!f, e], links)?;
+                self.add_batch_clause([f, !e], links - 1)?;
+                links -= 2;
             }
         }
         let mut refined = batch;
@@ -981,7 +999,7 @@ impl<S: Sink> Blaster<S> {
     fn encode(&mut self, terms: &Terms, t: Term) -> Blast<Vec<Lit>> {
         let args = terms.args(t);
         let w = terms.width(t) as usize;
-        let mut lazy_arithmetic = false;
+        let mut lazy = false;
         let bits = match terms.kind(t) {
             Kind::Bool(b) => vec![self.constant(b)],
             Kind::Const(_) => terms.bv_value(t).map_or_else(Vec::new, |v| self.const_bits(v)),
@@ -1069,7 +1087,7 @@ impl<S: Sink> Blaster<S> {
                 let significant = (x.len() - self.leading_zeros(&x)) + (y.len() - self.leading_zeros(&y));
                 let width = w.min(significant);
                 if width >= self.lazy_mul_width && symbolic(&x) && symbolic(&y) {
-                    lazy_arithmetic = true;
+                    lazy = true;
                     let zero = !self.t;
                     (0..w).map(|i| if i < width { self.fresh() } else { zero }).collect()
                 } else {
@@ -1079,7 +1097,7 @@ impl<S: Sink> Blaster<S> {
             Kind::BvUdiv | Kind::BvUrem | Kind::BvSdiv | Kind::BvSrem | Kind::BvSmod => {
                 let (x, y) = (self.word(args[0]), self.word(args[1]));
                 if w >= self.lazy_div_width && y.iter().any(|&l| self.as_const(l).is_none()) {
-                    lazy_arithmetic = true;
+                    lazy = true;
                     (0..w).map(|_| self.fresh()).collect()
                 } else {
                     self.divide(terms.kind(t), &x, &y)?
@@ -1131,7 +1149,13 @@ impl<S: Sink> Blaster<S> {
                     (0..w).map(|_| self.fresh()).collect()
                 }
             }
-            Kind::RomRead { rom, bytes, endian } => self.rom_read(terms, t, rom, bytes, endian)?,
+            Kind::RomRead { rom, bytes, endian } => match self.inline_rom(terms, t, rom, bytes, endian)? {
+                Some(bits) => bits,
+                None => {
+                    lazy = true;
+                    (0..w).map(|_| self.fresh()).collect()
+                }
+            },
             Kind::Store | Kind::ConstArray | Kind::RomArray { .. } => Vec::new(),
             Kind::Fp(op) => self.encode_fp(terms, t, op)?,
         };
@@ -1141,7 +1165,8 @@ impl<S: Sink> Blaster<S> {
             Kind::Select => self.selects.push(t),
             Kind::Apply(_) => self.applies.push(t),
             Kind::Eq if terms.sort(args[0]).is_array() => self.array_eqs.push(t),
-            _ if lazy_arithmetic => self.lazy.push(t),
+            Kind::RomRead { .. } if lazy => self.lazy_roms.push(t),
+            _ if lazy => self.lazy.push(t),
             _ => {}
         }
         Ok(bits)
@@ -1155,22 +1180,19 @@ impl<S: Sink> Blaster<S> {
         bits
     }
 
-    fn rom_read(
+    fn inline_rom(
         &mut self,
         terms: &Terms,
         t: Term,
         rom: crate::rom::RomId,
         bytes: u32,
         endian: Endian,
-    ) -> Blast<Vec<Lit>> {
+    ) -> Blast<Option<Vec<Lit>>> {
         let addr = terms.arg(t, 0);
         let aw = terms.width(addr);
         let w = 8 * bytes as usize;
         let candidates = terms.raw_domain(addr).values(aw, self.rom_inline_limit);
-        let Some(candidates) = candidates.filter(|c| !c.is_empty()) else {
-            self.lazy_roms.push(t);
-            return Ok((0..w).map(|_| self.fresh()).collect());
-        };
+        let Some(candidates) = candidates.filter(|c| !c.is_empty()) else { return Ok(None) };
         // The domain covers every possible address, so the last candidate needs no test.
         let table = terms.rom(rom);
         let address = self.bits(addr).to_vec();
@@ -1184,7 +1206,7 @@ impl<S: Sink> Blaster<S> {
                 *bit = self.ite(hit, value, *bit)?;
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
