@@ -5,12 +5,14 @@ use super::{CanonicalCnf, CircuitError, ProofLimit, ProofQuery};
 use sat_cdcl::{Config, ProofFormat, Solver};
 use sat_proof_elab::{
     DratArtifact, DratFormat, ElaborationError, ElaborationLimit, ElaborationLimits, ElaborationStats, LratArtifact,
-    elaborate,
+    LratProfile, elaborate,
 };
 use sat_types::{Model, Status, check_model};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+/// CDCL strategy, separate from the mandatory [`ElaborationLimits::profile`].
+/// The default avoids factoring but does not itself enforce RUP-only replay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BooleanProofMode {
     /// No structured variable addition (the RAT-producing definition pass).
@@ -21,10 +23,10 @@ pub enum BooleanProofMode {
 }
 
 impl BooleanProofMode {
-    fn config(self) -> Config {
-        match self {
-            Self::RupOriented => Config { factor: false, ..Config::default() },
-            Self::General => Config::default(),
+    fn config(self, profile: LratProfile) -> Config {
+        match (self, profile) {
+            (Self::General, LratProfile::RupRat) => Config::default(),
+            _ => Config { factor: false, ..Config::default() },
         }
     }
 }
@@ -32,6 +34,8 @@ impl BooleanProofMode {
 /// Untrusted evidence. Only a checker can establish the reduction and LRAT.
 #[derive(Debug)]
 pub struct BooleanProof {
+    /// Producer policy, not wire data. Consumers must select their own policy.
+    pub profile: LratProfile,
     pub canonical: CanonicalCnf,
     pub drat: DratArtifact,
     pub lrat: LratArtifact,
@@ -135,7 +139,7 @@ impl ProofQuery {
         let data = Arc::new(Mutex::new(Capture::default()));
         let limit = canonical.remaining_bytes.min(limits.max_input_bytes);
         let output = Output { data: data.clone(), limit, mirror };
-        let mut solver = Solver::new(mode.config());
+        let mut solver = Solver::new(mode.config(limits.profile));
         solver.set_tick_limit(Some(ticks));
         solver.set_proof(Box::new(output), ProofFormat::Binary);
         let mut solver = match solver.load_cnf_bounded(canonical.cnf()) {
@@ -191,6 +195,6 @@ impl ProofQuery {
         if lrat.original != canonical.original() {
             return fail(Error::Elaboration(ElaborationError::OriginalMismatch));
         }
-        Outcome::Unsat(Box::new(BooleanProof { canonical, drat, lrat, stats }))
+        Outcome::Unsat(Box::new(BooleanProof { profile: limits.profile, canonical, drat, lrat, stats }))
     }
 }

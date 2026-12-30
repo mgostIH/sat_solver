@@ -9,6 +9,8 @@
 //! of the standard theories, and the FloatingPoint theory without `fp.rem` and
 //! real-valued conversions. Its names are reserved in logics with floating point
 //! (and before `set-logic`), and ordinary symbols in the others.
+//! `set-option` accepts `:print-success`, `:produce-models` (on by default)
+//! and local declarations (`:global-declarations false`) only.
 
 use crate::bv::BvVal;
 use crate::fp::{Format, RoundingMode};
@@ -23,6 +25,8 @@ use std::io::Write;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SExpr {
     Symbol(String),
+    /// Still a symbol for name lookup, but not a Boolean option token.
+    QuotedSymbol(String),
     Keyword(String),
     Numeral(String),
     /// `#x` or `#b` literal.
@@ -34,7 +38,7 @@ pub enum SExpr {
 impl SExpr {
     fn symbol(&self) -> Option<&str> {
         match self {
-            SExpr::Symbol(s) => Some(s),
+            SExpr::Symbol(s) | SExpr::QuotedSymbol(s) => Some(s),
             _ => None,
         }
     }
@@ -97,7 +101,7 @@ pub fn parse(input: &str) -> Result<Vec<SExpr>, String> {
                 let start = i + 1;
                 let end = input[start..].find('|').ok_or(format!("line {line}: unterminated |symbol|"))? + start;
                 line += input[start..end].matches('\n').count();
-                push_atom(&mut stack, SExpr::Symbol(input[start..end].to_owned()))?;
+                push_atom(&mut stack, SExpr::QuotedSymbol(input[start..end].to_owned()))?;
                 i = end + 1;
             }
             _ => {
@@ -161,6 +165,7 @@ pub struct Driver {
     /// Names declared in each scope, to undo on `pop`.
     declared: Vec<Vec<String>>,
     print_success: bool,
+    produce_models: bool,
     /// Whether the logic has floating point (also before any `set-logic`): its names
     /// are reserved then, and ordinary symbols otherwise.
     float_logic: bool,
@@ -183,6 +188,7 @@ impl Driver {
             symbols: HashMap::new(),
             declared: vec![Vec::new()],
             print_success: false,
+            produce_models: true,
             float_logic: true,
             last: None,
             results: Vec::new(),
@@ -256,14 +262,20 @@ impl Driver {
             }
             "set-info" => self.success(out)?,
             "set-option" => {
-                if let (Some(SExpr::Keyword(k)), Some(v)) = (items.get(1), items.get(2)) {
-                    match k.as_str() {
-                        "print-success" => self.print_success = v.symbol() == Some("true"),
-                        "global-declarations" if v.symbol() == Some("true") => {
-                            return Err("unsupported option :global-declarations true".into());
-                        }
-                        _ => {}
-                    }
+                let [_, SExpr::Keyword(key), value] = items.as_slice() else {
+                    return Err("set-option expects a keyword and one value".into());
+                };
+                let enabled = match value {
+                    SExpr::Symbol(s) if s == "true" => true,
+                    SExpr::Symbol(s) if s == "false" => false,
+                    _ => return Err(format!("set-option :{key} expects true or false")),
+                };
+                match key.as_str() {
+                    "print-success" => self.print_success = enabled,
+                    "produce-models" => self.produce_models = enabled,
+                    "global-declarations" if !enabled => {} // Declarations are scoped by push/pop.
+                    "global-declarations" => return Err("unsupported option :global-declarations true".into()),
+                    _ => return Err(format!("unsupported option :{key}")),
                 }
                 self.success(out)?;
             }
@@ -448,6 +460,9 @@ impl Driver {
     }
 
     fn model(&self) -> Result<Model, String> {
+        if !self.produce_models {
+            return Err("model access disabled by :produce-models false".into());
+        }
         match &self.last {
             Some(SolveResult::Sat(m)) => Ok(m.clone()),
             _ => Err("model is not available".into()),
@@ -465,7 +480,7 @@ impl Driver {
     pub fn term(&mut self, e: &SExpr, env: &mut Vec<(String, Term)>) -> Result<Term, String> {
         match e {
             SExpr::Bits(v) => Ok(self.solver.bv(v.clone())),
-            SExpr::Symbol(s) => match s.as_str() {
+            SExpr::Symbol(s) | SExpr::QuotedSymbol(s) => match s.as_str() {
                 "true" => Ok(self.solver.tt()),
                 "false" => Ok(self.solver.ff()),
                 _ if rounding_mode(s).is_some() && self.lookup(s, env).is_none() => {
@@ -1074,7 +1089,7 @@ fn escape(s: &str) -> String {
 
 fn print_sexpr(e: &SExpr) -> String {
     match e {
-        SExpr::Symbol(s) => quote(s),
+        SExpr::Symbol(s) | SExpr::QuotedSymbol(s) => quote(s),
         SExpr::Keyword(k) => format!(":{k}"),
         SExpr::Numeral(n) => n.clone(),
         SExpr::Bits(v) => v.smtlib(),
@@ -1104,9 +1119,11 @@ fn check_width(w: u32) -> Result<(), String> {
 
 fn parse_sort(e: &SExpr) -> Result<Sort, String> {
     match e {
-        SExpr::Symbol(s) if s == "Bool" => Ok(Sort::Bool),
-        SExpr::Symbol(s) if s == "RoundingMode" => Ok(Sort::RoundingMode),
-        SExpr::Symbol(s) if matches!(s.as_str(), "Float16" | "Float32" | "Float64" | "Float128") => {
+        SExpr::Symbol(s) | SExpr::QuotedSymbol(s) if s == "Bool" => Ok(Sort::Bool),
+        SExpr::Symbol(s) | SExpr::QuotedSymbol(s) if s == "RoundingMode" => Ok(Sort::RoundingMode),
+        SExpr::Symbol(s) | SExpr::QuotedSymbol(s)
+            if matches!(s.as_str(), "Float16" | "Float32" | "Float64" | "Float128") =>
+        {
             Ok(Sort::Fp(match s.as_str() {
                 "Float16" => Format::F16,
                 "Float32" => Format::F32,

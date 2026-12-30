@@ -1,7 +1,7 @@
 //! The algebraic pass owns no SAT literals. Only a fixed single-check scope
 //! may project; a family always keeps its full base, even after a closed SAT.
 
-use super::{Prepared, Reason, Recover, SolveResult, Solver, Stats, UnsatCert};
+use super::{PreparedQuery, Reason, Recover, SolveResult, Solver, Stats, UnsatCert};
 use crate::gf2_linear::{Gf2Substitution, assignable};
 use crate::linear_bridge::{self, BridgeLimit, BridgeOutcome, BridgeRecovery, BridgeStats, Meter, Scope};
 use crate::obligation::Demands;
@@ -89,8 +89,7 @@ impl Solver {
             if goals.is_empty() || premises.is_empty() {
                 return ObligationOutcome::Unchanged;
             }
-            let Ok(forced) =
-                linear_bridge::implications(&self.terms, premises, &goals, options, &meter, &mut stats)
+            let Ok(forced) = linear_bridge::implications(&self.terms, premises, &goals, options, &meter, &mut stats)
             else {
                 return ObligationOutcome::Declined;
             };
@@ -110,8 +109,7 @@ impl Solver {
                         prefix_memo.insert(eq, terms.bool_val(value));
                     }
                     for &t in base {
-                        let new =
-                            terms.substitute_one_metered::<true>(t, &mut prefix_memo, |_, n| meter.charge(n))?;
+                        let new = terms.substitute_one_metered::<true>(t, &mut prefix_memo, |_, n| meter.charge(n))?;
                         if terms.bool_value(new) == Some(false) {
                             prefix_refuted = true;
                             return None;
@@ -223,7 +221,7 @@ impl Solver {
 
     pub(super) fn linear(
         &mut self,
-        prepared: &mut Prepared,
+        prepared: &mut PreparedQuery,
         original: &[Term],
         scope: Scope<'_>,
     ) -> Result<(), SolveResult> {
@@ -306,7 +304,12 @@ struct Projection {
 /// equations used to obtain the pivots. A domain variable stays protected: its
 /// defining constraints are kept separately for the exhaustive evaluator.
 /// Keep opaque RHSs in the residual, rather than duplicating their cones.
-fn project_scope(terms: &mut Terms, prepared: &Prepared, plan: &BridgeRecovery, meter: &Meter) -> Option<Projection> {
+fn project_scope(
+    terms: &mut Terms,
+    prepared: &PreparedQuery,
+    plan: &BridgeRecovery,
+    meter: &Meter,
+) -> Option<Projection> {
     let mut words = FxMap::default();
     for word in plan.words() {
         if prepared.domains.contains_key(&word.target) {

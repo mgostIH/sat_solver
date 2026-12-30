@@ -1,5 +1,7 @@
 use super::reduction::Reduction;
-use super::{OriginExpr, OriginExprId, OriginOp, ProofLimit, ProofProfile, ProofQuery, TheoryReductionEvidence};
+use super::{
+    OriginExpr, OriginExprId, OriginOp, ProofLimit, ProofOrigin, ProofProfile, ProofQuery, TheoryReductionEvidence,
+};
 use crate::{Kind, Sort};
 use sat_proof_elab::{ElaborationError, OriginalClauseIdentity};
 use sat_types::{Cnf, Lit, Var};
@@ -10,7 +12,8 @@ use sat_types::{Cnf, Lit, Var};
 /// The order is the supplied DAG's, not a normalization of arbitrary syntax.
 ///
 /// DIMACS 1 is T (first clause `[1]`); F is -1. Every allocation uses the next
-/// positive number. Scalar variables get consecutive bits at their node. Bool
+/// positive number. Scalar variables get consecutive bits at the first node
+/// of each declaration; all other nodes naming it reuse that range. Bool
 /// has one bit; all words and all per-bit loops are least significant first.
 /// Constants are signed references to 1. Arrays have no bits. Selects, array
 /// equalities and applications use marked fresh ranges; see
@@ -108,11 +111,14 @@ impl ProofQuery {
     /// Independent of all incremental solver state. Never promotes optimized
     /// terms to a claim about a pre-rewrite source expression.
     pub fn canonical_cnf(&self) -> Result<CanonicalCnf> {
-        if self.profile().require_original {
-            return Err(CircuitError::MissingOriginBridge);
-        }
+        self.check_origin().map_err(|_| CircuitError::MissingOriginBridge)?;
         let nodes = self.constraint_expressions();
         let mut circuit = Circuit::new(self.profile())?;
+        // Optimized captures already intern each variable. Raw nodes need not.
+        if self.origin() == ProofOrigin::RawTerms {
+            circuit.reserve::<Option<Var>>(self.declarations().len())?;
+            circuit.variables.resize(self.declarations().len(), None);
+        }
         circuit.reserve::<Vec<Lit>>(nodes.len())?;
         let mut words = Vec::with_capacity(nodes.len());
         let mut reduction = Reduction::new(nodes);
@@ -144,6 +150,7 @@ impl ProofQuery {
 
 pub(super) struct Circuit {
     cnf: Cnf,
+    variables: Vec<Option<Var>>,
     remaining_bytes: usize,
     remaining_ticks: u64,
 }
@@ -160,6 +167,7 @@ impl Circuit {
     fn new(profile: ProofProfile) -> Result<Self> {
         let mut out = Self {
             cnf: Cnf::with_vars(1),
+            variables: Vec::new(),
             remaining_bytes: profile.max_evidence_bytes,
             remaining_ticks: profile.max_proof_ticks,
         };
@@ -352,8 +360,17 @@ impl Circuit {
         let bits = |n: usize| word(n).iter().copied();
         let kind = match &node.op {
             OriginOp::Variable(_) if node.sort.is_array() => return Ok(Vec::new()),
-            OriginOp::Variable(_) => {
-                let first = self.fresh(width)?.index() as u32;
+            OriginOp::Variable(declaration) => {
+                let first = if self.variables.is_empty() {
+                    self.fresh(width)?
+                } else if let Some(first) = self.variables[declaration.index()] {
+                    first
+                } else {
+                    let first = self.fresh(width)?;
+                    self.variables[declaration.index()] = Some(first);
+                    first
+                };
+                let first = first.index() as u32;
                 return Ok((first..first + width).map(|i| Var::from_index(i).positive()).collect());
             }
             OriginOp::Constant(value) => return Ok((0..width).map(|i| constant(value.bit(i))).collect()),

@@ -51,7 +51,10 @@ pub use fp::{Format, FpOp, Rounded, RoundingMode};
 pub use gf2_packed::{Gf2PackedDecline, Gf2PackedOptions};
 pub use model::{ArrayModel, ArrayVal, EvalStats, Model, ModelEvaluator, Value};
 pub use rom::{Endian, RomId, RomTable};
-pub use solver::{CertifiedCnf, CheckTelemetry, Config, LinearFallback, Reason, SolveResult, Solver, Stats, UnsatCert};
+pub use sat_cdcl::Counters as CdclCounters;
+pub use solver::{
+    CertifiedCnf, CheckTelemetry, Config, LinearFallback, QueryOutcome, Reason, SolveResult, Solver, Stats, UnsatCert,
+};
 pub use term::{FunDecl, FunId, Kind, Sort, Term, Terms};
 pub use theory::TheoryStats;
 pub use word_eval::{CpuWordEvaluator, Program, WordEvaluator, WordSearch};

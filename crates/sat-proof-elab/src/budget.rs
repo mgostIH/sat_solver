@@ -1,10 +1,15 @@
-use crate::{ClauseId, ElaborationError, Result};
+use crate::{ClauseId, ElaborationError, LratProfile, Result};
+
+/// Shared default for DRAT input, SLR1 output and producer payload caps.
+pub const DEFAULT_PROOF_BYTES: usize = 64 << 20;
 
 /// All limits are inclusive. Byte limits concern the DRAT input and the exact
 /// LRAT wire image, not the caller-owned CNF or allocator overhead. The latter
 /// formula is charged to clauses, variables, occurrences and visits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElaborationLimits {
+    /// Out-of-band policy, never inferred from or encoded into the SLR1 header.
+    pub profile: LratProfile,
     pub max_input_bytes: usize,
     pub max_clauses: usize,
     pub max_variables: usize,
@@ -19,7 +24,8 @@ pub struct ElaborationLimits {
 impl Default for ElaborationLimits {
     fn default() -> Self {
         Self {
-            max_input_bytes: 64 << 20,
+            profile: LratProfile::default(),
+            max_input_bytes: DEFAULT_PROOF_BYTES,
             max_clauses: 1 << 21,
             max_variables: 1 << 20,
             max_active_occurrences: 1 << 23,
@@ -27,7 +33,7 @@ impl Default for ElaborationLimits {
             max_resolvent_size: 1 << 16,
             max_propagation_steps: 1 << 25,
             max_emitted_hints: 1 << 23,
-            max_output_bytes: 64 << 20,
+            max_output_bytes: DEFAULT_PROOF_BYTES,
         }
     }
 }

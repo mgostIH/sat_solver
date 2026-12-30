@@ -8,6 +8,63 @@ fn run(script: &str) -> String {
 }
 
 #[test]
+fn supported_options_change_only_the_requested_behavior() {
+    let output = run("(set-option :print-success true)
+         (set-option :global-declarations false)
+         (set-option :produce-models true)
+         (set-option :print-success false)
+         (declare-const |a b| Bool) (assert |a b|) (check-sat) (get-value (|a b|))");
+    assert_eq!(output, "success\nsuccess\nsuccess\nsat\n((|a b| true))\n");
+    let mut driver = Driver::default();
+    let mut out = Vec::new();
+    driver.run("(set-option :produce-models false) (check-sat)", &mut out).unwrap();
+    assert_eq!(out, b"sat\n");
+    for bad in ["(get-model)", "(get-value (true))", "(set-option :produce-models true extra)", "(get-model)"] {
+        out.clear();
+        assert!(driver.run(bad, &mut out).is_err(), "{bad}");
+        assert!(out.starts_with(b"(error "));
+    }
+    out.clear();
+    driver.run("(set-option :produce-models true) (get-value (true))", &mut out).unwrap();
+    assert_eq!(out, b"((true true))\n");
+}
+
+#[test]
+fn invalid_options_report_errors_without_changing_print_success() {
+    for bad in [
+        "(set-option)",
+        "(set-option :print-success)",
+        "(set-option print-success false)",
+        "(set-option |:print-success| false)",
+        "(set-option :print-success false extra)",
+        "(set-option :print-success 0)",
+        "(set-option :print-success #b0)",
+        "(set-option :print-success \"false\")",
+        "(set-option :print-success |false|)",
+        "(set-option :print-success :false)",
+        "(set-option :print-success (not true))",
+        "(set-option :print-success FALSE)",
+        "(set-option :produce-models nope)",
+        "(set-option :global-declarations 0)",
+        "(set-option :global-declarations true)",
+        "(set-option :produce-proofs true)",
+        "(set-option :produce-unsat-cores true)",
+        "(set-option :produce-proofs false)",
+        "(set-option :unknown false)",
+    ] {
+        let mut driver = Driver::default();
+        let mut out = Vec::new();
+        driver.run("(set-option :print-success true)", &mut out).unwrap();
+        out.clear();
+        assert!(driver.run(bad, &mut out).is_err(), "{bad}");
+        assert!(out.starts_with(b"(error "), "{bad}: {out:?}");
+        out.clear();
+        driver.run("(push 1)", &mut out).unwrap();
+        assert_eq!(out, b"success\n", "{bad}");
+    }
+}
+
+#[test]
 fn checks_models_and_values() {
     let out = run(r"
         (set-logic QF_BV)

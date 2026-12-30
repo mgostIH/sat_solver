@@ -1,6 +1,6 @@
 use sat_proof_elab::{
     DratArtifact, DratFormat, ElaborationError as Error, ElaborationLimit as Limit, ElaborationLimits as Limits,
-    LratArtifact, LratStep, OriginalClauseIdentity, RatBlock, elaborate,
+    LratArtifact, LratProfile, LratStep, OriginalClauseIdentity, RatBlock, elaborate,
 };
 use sat_types::{Cnf, Lit};
 
@@ -57,6 +57,43 @@ fn explicit_rup_order_and_binary_multibyte_pivot() {
 }
 
 #[test]
+fn rup_only_forbids_rat_even_without_opposite_occurrences() {
+    let strict = Limits { profile: LratProfile::RupOnly, ..Limits::default() };
+    let general = Limits { profile: LratProfile::RupRat, ..Limits::default() };
+    for (cnf, drat) in [(square(), text(b"3 0\n1 0\n0\n")), rat()] {
+        assert_eq!(elaborate(&cnf, &drat, strict), Err(Error::RatForbidden));
+        let (proof, _) = elaborate(&cnf, &drat, general).unwrap();
+        let wire = proof.to_bytes(general).unwrap();
+        assert_eq!(wire[48], 2);
+        assert_eq!(proof.to_bytes(strict), Err(Error::RatForbidden));
+        assert_eq!(proof.validate(&cnf, strict), Err(Error::RatForbidden));
+        assert_eq!(LratArtifact::from_bytes(&cnf, &wire, strict), Err(Error::RatForbidden));
+        assert_eq!(LratArtifact::from_bytes(&cnf, &wire, general).unwrap(), proof);
+    }
+}
+
+#[test]
+fn strict_rup_round_trip_has_the_same_wire_and_requires_a_final_empty_step() {
+    let cnf = square();
+    let strict = Limits { profile: LratProfile::RupOnly, ..Limits::default() };
+    let drat = text(b"1 2 0\nd 1 2 0\n1 0\n0\n");
+    let (a, _) = elaborate(&cnf, &drat, strict).unwrap();
+    let mut bytes = a.to_bytes(strict).unwrap();
+    assert_eq!(&bytes[..4], b"SLR1");
+    assert_eq!(&bytes[4..36], &a.original.sha256);
+    assert_eq!(&bytes[36..40], &cnf.num_vars().to_le_bytes());
+    assert_eq!(&bytes[40..48], &(cnf.num_clauses() as u64).to_le_bytes());
+    assert_eq!(bytes[48], 1);
+    assert_eq!(bytes, round_trip(&cnf, &drat).to_bytes(Limits::default()).unwrap());
+    assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, strict).unwrap(), a);
+    a.validate(&cnf, strict).unwrap();
+    assert_eq!(LratArtifact::from_bytes(&cnf, &bytes[..48], strict), Err(Error::MissingEmptyClause));
+    bytes.push(0);
+    bytes.extend(1u64.to_le_bytes());
+    assert_eq!(LratArtifact::from_bytes(&cnf, &bytes, strict), Err(Error::AfterEmptyClause));
+}
+
+#[test]
 fn rat_covers_each_opposite_and_only_tautologies_have_empty_hints() {
     let (cnf, proof) = rat();
     let mut a = round_trip(&cnf, &proof);
@@ -73,8 +110,13 @@ fn rat_covers_each_opposite_and_only_tautologies_have_empty_hints() {
             RatBlock { opposite: 10, hints: vec![] },
         ]
     );
+    blocks.swap(0, 1);
+    let general = Limits { profile: LratProfile::RupRat, ..Limits::default() };
+    let swapped = a.to_bytes(general).unwrap();
+    assert_eq!(LratArtifact::from_bytes(&cnf, &swapped, general), Err(Error::InvalidRat));
+    let LratStep::Rat { blocks, .. } = &mut a.steps[0] else { unreachable!() };
     blocks.remove(0);
-    assert_eq!(a.validate(&cnf, Limits::default()), Err(Error::InvalidRat));
+    assert_eq!(a.validate(&cnf, general), Err(Error::InvalidRat));
     let mut b = round_trip(&cnf, &proof);
     let LratStep::Rat { blocks, .. } = &mut b.steps[0] else { panic!("expected RAT") };
     blocks[1].hints.clear();
@@ -193,6 +235,7 @@ fn all_nine_budgets_are_inclusive_and_fail_closed() {
     let (cnf, proof) = rat();
     let (artifact, s) = elaborate(&cnf, &proof, Limits::default()).unwrap();
     let exact = Limits {
+        profile: LratProfile::RupRat,
         max_input_bytes: s.input_bytes,
         max_clauses: s.clauses,
         max_variables: s.variables,

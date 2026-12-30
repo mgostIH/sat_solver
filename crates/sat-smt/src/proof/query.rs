@@ -6,11 +6,15 @@ use crate::{Solver, Term, Terms};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-/// `Terms` has already rewritten the caller's expressions. Nothing in this
-/// interface can promote the surviving DAG to the missing pre-rewrite input.
+mod raw;
+pub use raw::{RawDeclaration, RawNode, RawOp};
+
+/// The constructor fixes provenance; there is no promotion of a live capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProofOrigin {
     OptimizedTerms,
+    /// External pre-rewrite syntax validated by [`ProofQuery::from_raw`].
+    RawTerms,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -18,6 +22,9 @@ struct Input {
     origin: ProofOrigin,
     declarations: Box<[Declaration]>,
     expressions: Box<[OriginExpr]>,
+    /// Input positions of reachable raw nodes in constraint/output DFS order.
+    /// Keep even syntactically identical occurrences distinguishable.
+    raw_node_ids: Box<[u32]>,
     scope_starts: Box<[usize]>,
     assertions: Box<[OriginExprId]>,
     assumptions: Box<[OriginExprId]>,
@@ -98,16 +105,14 @@ impl CapturedQuery {
             origin: ProofOrigin::OptimizedTerms,
             declarations: origins.declarations.into_boxed_slice(),
             expressions: origins.expressions.into_boxed_slice(),
+            raw_node_ids: Box::default(),
             scope_starts: scopes.into(),
             assertions,
             assumptions: assumption_ids,
             requested_outputs,
         };
-        let mut hash = Fx::default();
-        input.hash(&mut hash);
+        let query = ProofQuery::new(input, profile, constraint_nodes);
         poll(stop)?;
-        let identity = Arc::new(InputIdentity { fingerprint: hash.finish(), input });
-        let query = ProofQuery { identity, profile, constraint_nodes };
         let captured = Self { query, arena_id: solver.arena_id(), origins: origins.seen };
         debug_assert!(
             solver
@@ -139,14 +144,40 @@ impl CapturedQuery {
     }
 
     pub(super) fn eligible(&self) -> Result<EligibleSubject<'_>, Unsupported> {
-        if self.query.profile().require_original && self.query.origin() == ProofOrigin::OptimizedTerms {
-            return Err(Unsupported::MissingOriginBridge);
-        }
+        self.query.check_origin()?;
         Ok(EligibleSubject(self))
     }
 }
 
 impl ProofQuery {
+    fn new(input: Input, profile: ProofProfile, constraint_nodes: usize) -> Self {
+        let mut hash = Fx::default();
+        input.hash(&mut hash);
+        let identity = Arc::new(InputIdentity { fingerprint: hash.finish(), input });
+        Self { identity, profile, constraint_nodes }
+    }
+
+    pub(super) fn check_origin(&self) -> Result<(), Unsupported> {
+        if self.profile.require_original && self.origin() != ProofOrigin::RawTerms {
+            return Err(Unsupported::MissingOriginBridge);
+        }
+        Ok(())
+    }
+
+    /// Deterministic accelerator for the complete query, including provenance,
+    /// ordered input and production profile. Compare the full query on a hit.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash = Fx::default();
+        self.identity.hash(&mut hash);
+        self.profile.hash(&mut hash);
+        hash.finish()
+    }
+
+    /// Original zero-based node position, absent on optimized solver captures.
+    pub fn raw_node_id(&self, id: OriginExprId) -> Option<u32> {
+        self.identity.input.raw_node_ids.get(id.index()).copied()
+    }
+
     pub fn identity(&self) -> &InputIdentity {
         &self.identity
     }

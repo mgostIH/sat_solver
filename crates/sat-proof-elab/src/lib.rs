@@ -12,10 +12,10 @@ mod lrat;
 mod occurrence;
 mod propagation;
 
-pub use budget::{ElaborationLimit, ElaborationLimits, ElaborationStats};
+pub use budget::{DEFAULT_PROOF_BYTES, ElaborationLimit, ElaborationLimits, ElaborationStats};
 pub use drat::{DratArtifact, DratFormat};
 pub use identity::OriginalClauseIdentity;
-pub use lrat::{ClauseId, LratArtifact, LratStep, RatBlock};
+pub use lrat::{ClauseId, LratArtifact, LratProfile, LratStep, RatBlock};
 
 use budget::Budget;
 use database::ClauseDb;
@@ -34,6 +34,7 @@ pub enum ElaborationError {
     InactiveClause(ClauseId),
     InvalidClauseId,
     InvalidHints,
+    RatForbidden,
     InvalidRat,
     MissingEmptyClause,
     AfterEmptyClause,
@@ -52,7 +53,8 @@ pub fn elaborate(
 ) -> Result<(LratArtifact, ElaborationStats)> {
     let mut budget = Budget::new(limits, proof.bytes.len())?;
     budget.output(lrat::HEADER)?;
-    let mut db = ClauseDb::load(cnf, &mut budget)?;
+    // Hint search needs occurrences even for RUP-only proofs; hint replay does not.
+    let mut db = ClauseDb::load(cnf, &mut budget, true)?;
     let mut reader = drat::Reader::new(&proof.bytes, proof.format);
     let mut propagation = Propagation::default();
     let mut resolvent = Vec::new();
@@ -76,6 +78,7 @@ pub fn elaborate(
             LratStep::Rup { id, clause, hints }
         } else {
             let &pivot = clause.first().ok_or(ElaborationError::InvalidHints)?;
+            limits.profile.require_rat()?;
             let mut blocks = Vec::new();
             for &opposite in db.occurrences.ids(!pivot) {
                 budget.block()?;

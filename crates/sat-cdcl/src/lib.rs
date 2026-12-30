@@ -19,4 +19,4 @@ mod walk;
 pub use config::{Config, CutSweep, ModePolicy, RestartPolicy, TargetPhases};
 pub use proof::ProofFormat;
 pub use solver::{LoadStop, Solver};
-pub use stats::Stats;
+pub use stats::{Counters, Stats};

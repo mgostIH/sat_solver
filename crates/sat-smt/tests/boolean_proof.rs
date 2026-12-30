@@ -2,8 +2,8 @@
 
 use sat_smt::proof::{
     BooleanProof, BooleanProofError as Error, BooleanProofMode as Mode, BooleanProofOutcome as Outcome, CircuitError,
-    ElaborationError, ElaborationLimit, ElaborationLimits as Limits, IndexPremise, LratArtifact, LratStep, ProofLimit,
-    ProofProfile, ProofQuery, ReadIndex, TheoryRule, TheorySymbol,
+    ElaborationError, ElaborationLimit, ElaborationLimits as Limits, IndexPremise, LratArtifact, LratProfile, LratStep,
+    ProofLimit, ProofProfile, ProofQuery, ReadIndex, TheoryRule, TheorySymbol,
 };
 use sat_smt::{ForwardConfig, Solver, Sort, Term, VisibleDiffFormula};
 use sat_types::check_model;
@@ -78,6 +78,17 @@ fn exact_units_include_assumptions_preserve_duplicates_and_exclude_outputs() {
 }
 
 #[test]
+fn producer_and_elaborator_share_the_64_mib_payload_default() {
+    let producer = ProofProfile::default();
+    let limits = Limits::default();
+    assert_eq!(producer.max_origin_bytes, 64 << 20);
+    assert_eq!(producer.max_evidence_bytes, 64 << 20);
+    assert_eq!(limits.max_input_bytes, 64 << 20);
+    assert_eq!(limits.max_output_bytes, 64 << 20);
+    assert_eq!(limits.profile, LratProfile::RupRat);
+}
+
+#[test]
 fn general_cdcl_emits_factoring_rat_while_rup_mode_does_not() {
     // Five objects cannot occupy four distinct slots. The negative binary
     // cliques admit profitable 2x3 factoring after root simplification.
@@ -98,6 +109,12 @@ fn general_cdcl_emits_factoring_rat_while_rup_mode_does_not() {
     let rup = refute(&q, Mode::RupOriented);
     assert!(rup.lrat.steps.iter().all(|step| !matches!(step, LratStep::Rat { .. })));
     let general = refute(&q, Mode::General);
+    let strict = Limits { profile: LratProfile::RupOnly, ..Limits::default() };
+    assert_eq!(general.profile, LratProfile::RupRat);
+    assert_eq!(general.lrat.validate(general.canonical.cnf(), strict), Err(ElaborationError::RatForbidden));
+    let Outcome::Unsat(proof) = q.prove_boolean(Mode::General, strict) else { panic!("strict RUP proof") };
+    assert_eq!(proof.profile, LratProfile::RupOnly);
+    proof.lrat.validate(proof.canonical.cnf(), strict).unwrap();
     assert_eq!(general.canonical.original(), rup.canonical.original());
     assert!(general.lrat.steps.iter().any(|step| matches!(step, LratStep::Rat { clause, blocks, .. }
         if clause[0].var().index() >= general.canonical.cnf().num_vars() as usize && blocks.len() >= 2)));

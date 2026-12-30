@@ -1,6 +1,6 @@
 //! Opt-in, transactional evidence for one exact SMT query. Ordinary checks
-//! retain no origin maps or proof state. [`ProofQuery`] describes the solver's
-//! optimized input **only**; a raw-source theorem needs a separate bridge.
+//! retain no origin maps or proof state. Solver captures describe optimized
+//! input only; [`ProofQuery::from_raw`] takes a separate, pre-rewrite DAG.
 //! [`EvidenceResult::Complete`] is replayable data, not checker acceptance.
 
 mod boolean_proof;
@@ -32,13 +32,13 @@ pub(crate) use exchange::{Links, Trace};
 pub use gf2::{Gf2ContradictionEvidence, Gf2ExtractionEvidence, Gf2Row, Gf2Rule};
 pub use modular::{ModAtom, ModContradictionEvidence, ModExtractionEvidence, ModRow, ModStep, ResizeRule};
 pub use origin::{Declaration, DeclarationId, OriginExpr, OriginExprId, OriginOp};
-pub use query::{InputIdentity, ProofOrigin, ProofQuery};
+pub use query::{InputIdentity, ProofOrigin, ProofQuery, RawDeclaration, RawNode, RawOp};
 pub use reduction::{
     ArrayRead, IndexPremise, ReadIndex, TheoryLemma, TheoryReductionEvidence, TheoryRule, TheorySymbol, TheoryVariable,
 };
 pub use sat_proof_elab::{
     DratArtifact, DratFormat, ElaborationError, ElaborationLimit, ElaborationLimits, ElaborationStats, LratArtifact,
-    LratStep, OriginalClauseIdentity, RatBlock,
+    LratProfile, LratStep, OriginalClauseIdentity, RatBlock,
 };
 
 use crate::{SolveResult, Solver, Term};
@@ -169,7 +169,7 @@ impl Solver {
         }
     }
 
-    /// Replay from the captured constraints, never rewritten `Prepared` roots,
+    /// Replay from the captured constraints, never rewritten `PreparedQuery` roots,
     /// family bases or output-only nodes. This pass cannot supply a SAT answer.
     fn algebraic(
         &self,

@@ -51,6 +51,17 @@ pub enum ProofResult {
 
 #[derive(Debug)]
 pub enum ProofError {
+    /// Duplicate declaration ID or invalid declaration sort.
+    InvalidRawDeclaration(u32),
+    /// Malformed operand, sort, declaration reference, arity or immediate.
+    InvalidRawNode(u32),
+    /// Out of range, or a non-Boolean assertion or assumption.
+    InvalidRawRoot(u32),
+    /// No checked translation for this operator; never replace it by a solver term.
+    UnsupportedRawOperator {
+        node: u32,
+        kind: crate::Kind,
+    },
     BudgetExceeded(ProofLimit),
     Cancelled,
     Writer(io::Error),

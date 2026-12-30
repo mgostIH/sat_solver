@@ -8,6 +8,25 @@ pub type ClauseId = u64;
 const MAGIC: [u8; 4] = *b"SLR1";
 pub(crate) const HEADER: usize = 4 + 32 + 4 + 8;
 
+/// The caller selects the accepted SLR1 language. The default preserves
+/// general DRAT elaboration and exact active opposite-pivot coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LratProfile {
+    /// No tag 2, including vacuous RAT steps with zero opposite clauses.
+    RupOnly,
+    #[default]
+    RupRat,
+}
+
+impl LratProfile {
+    pub(crate) fn require_rat(self) -> Result<()> {
+        match self {
+            Self::RupOnly => Err(ElaborationError::RatForbidden),
+            Self::RupRat => Ok(()),
+        }
+    }
+}
+
 /// RUP chain for `(C minus pivot) union (D minus opposite pivot)`. Empty
 /// hints require complementary literals in this resolvent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +94,10 @@ impl LratArtifact {
                     continue;
                 }
                 LratStep::Rup { id, clause, .. } => (1, id, clause),
-                LratStep::Rat { id, clause, .. } => (2, id, clause),
+                LratStep::Rat { id, clause, .. } => {
+                    limits.profile.require_rat()?;
+                    (2, id, clause)
+                }
             };
             budget.addition(clause.len())?;
             out.push(tag);
@@ -180,6 +202,9 @@ impl Reader<'_> {
 
     fn step(&mut self, budget: &mut Budget) -> Result<LratStep> {
         let [tag] = self.take()?;
+        if tag == 2 {
+            budget.limits.profile.require_rat()?;
+        }
         let id = self.id()?;
         if tag == 0 {
             return Ok(LratStep::Delete { id });
@@ -220,7 +245,7 @@ impl Replay {
     fn new(cnf: &Cnf, original: OriginalClauseIdentity, limits: ElaborationLimits) -> Result<Self> {
         let mut budget = Budget::new(limits, 0)?;
         budget.output(HEADER)?;
-        let db = ClauseDb::load(cnf, &mut budget)?;
+        let db = ClauseDb::load(cnf, &mut budget, limits.profile == LratProfile::RupRat)?;
         budget.visit(cnf.num_lits())?;
         if original != OriginalClauseIdentity::for_cnf(cnf)? {
             return Err(ElaborationError::OriginalMismatch);
@@ -237,7 +262,11 @@ impl Replay {
                 self.budget.output(9)?;
                 return self.db.delete(*id, &mut self.budget);
             }
-            LratStep::Rup { id, clause, .. } | LratStep::Rat { id, clause, .. } => (*id, clause),
+            LratStep::Rup { id, clause, .. } => (*id, clause),
+            LratStep::Rat { id, clause, .. } => {
+                self.budget.limits.profile.require_rat()?;
+                (*id, clause)
+            }
         };
         self.budget.addition(clause.len())?;
         self.budget.visit(clause.len())?;

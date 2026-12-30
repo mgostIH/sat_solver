@@ -225,7 +225,7 @@ impl<'a> Reduction<'a> {
     }
 
     fn drain_reads(&mut self, c: &mut Circuit, words: &[Vec<Lit>]) -> Result<()> {
-        let mut bases: HashMap<OriginExprId, Vec<ArrayRead>> = HashMap::new();
+        let mut bases: HashMap<DeclarationId, Vec<ArrayRead>> = HashMap::new();
         let mut next = 0;
         while next < self.pending.len() {
             c.charge(1)?;
@@ -236,8 +236,8 @@ impl<'a> Reduction<'a> {
             let args = &array.args;
             let word = |n: usize| words[args[n].index()].iter().copied();
             match array.op {
-                OriginOp::Variable(_) => {
-                    let previous = bases.entry(read.array).or_default();
+                OriginOp::Variable(declaration) => {
+                    let previous = bases.entry(declaration).or_default();
                     for &earlier in previous.iter() {
                         let same_index =
                             c.equal(self.index_bits(words, earlier.index), self.index_bits(words, read.index))?;

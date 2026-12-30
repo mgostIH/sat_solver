@@ -15,9 +15,10 @@ impl OriginExprId {
     }
 }
 
-/// Index into the query's reachable declarations, in first-use order.
+/// Index into this query's declarations: supplied order for raw inputs,
+/// first-use order for optimized captures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DeclarationId(usize);
+pub struct DeclarationId(pub(super) usize);
 
 impl DeclarationId {
     pub fn index(self) -> usize {
@@ -25,8 +26,8 @@ impl DeclarationId {
     }
 }
 
-/// `occurrence` distinguishes fresh symbols declared with identical names
-/// and signatures, even when only one of them occurs in this query.
+/// `occurrence` is the caller's declaration ID for raw variables. On optimized
+/// captures it distinguishes fresh symbols with identical names and signatures.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub enum Declaration {
     Variable {

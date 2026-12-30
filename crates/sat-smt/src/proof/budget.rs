@@ -5,10 +5,11 @@ use crate::{Solver, Term, Terms};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Proof-production policy, **not** part of the mathematical input identity.
+/// Proof-production policy. Bound by [`super::ProofQuery::fingerprint`], not
+/// by the policy-independent mathematical [`super::InputIdentity`].
 /// Byte limits count retained payload, not allocator overhead, the sink's own
 /// copies, or the solvers' working memory. Charges precede allocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProofProfile {
     /// A caller requiring a pre-rewrite theorem must not accept a proof about
     /// the optimizing term store alone.
@@ -32,9 +33,9 @@ impl Default for ProofProfile {
         Self {
             require_original: false,
             max_origin_nodes: 1 << 20,
-            max_origin_bytes: 64 << 20,
+            max_origin_bytes: sat_proof_elab::DEFAULT_PROOF_BYTES,
             max_declaration_scans: 1 << 16,
-            max_evidence_bytes: 64 << 20,
+            max_evidence_bytes: sat_proof_elab::DEFAULT_PROOF_BYTES,
             max_proof_ticks: 1 << 27,
         }
     }

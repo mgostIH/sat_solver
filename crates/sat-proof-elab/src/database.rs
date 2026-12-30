@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub(crate) struct ClauseDb {
     slots: Vec<Option<Arc<[Lit]>>>,
     by_content: HashMap<Arc<[Lit]>, BTreeSet<ClauseId>>,
+    index_occurrences: bool,
     pub occurrences: Occurrences,
 }
 
@@ -32,9 +33,9 @@ fn charge_lookup(key: &[Lit], budget: &mut Budget) -> Result<()> {
 }
 
 impl ClauseDb {
-    pub fn load(cnf: &Cnf, budget: &mut Budget) -> Result<Self> {
+    pub fn load(cnf: &Cnf, budget: &mut Budget, index_occurrences: bool) -> Result<Self> {
         budget.variables(cnf.num_vars() as usize)?;
-        let mut db = Self::default();
+        let mut db = Self { index_occurrences, ..Self::default() };
         for clause in cnf.clauses() {
             db.insert(clause, budget)?;
         }
@@ -50,7 +51,9 @@ impl ClauseDb {
         let id = budget.clauses(1)?;
         let sorted = key(clause, budget)?;
         budget.insert(sorted.len())?;
-        self.occurrences.insert(id, &sorted);
+        if self.index_occurrences {
+            self.occurrences.insert(id, &sorted);
+        }
         let data: Arc<[Lit]> = sorted.into();
         self.by_content.entry(data.clone()).or_default().insert(id);
         self.slots.push(Some(data));
@@ -72,7 +75,9 @@ impl ClauseDb {
             .and_then(Option::take)
             .ok_or(ElaborationError::InactiveClause(id))?;
         budget.remove(data.len())?;
-        self.occurrences.remove(id, &data);
+        if self.index_occurrences {
+            self.occurrences.remove(id, &data);
+        }
         charge_lookup(&data, budget)?;
         if let Entry::Occupied(mut entry) = self.by_content.entry(data) {
             entry.get_mut().remove(&id);

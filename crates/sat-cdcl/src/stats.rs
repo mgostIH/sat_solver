@@ -211,6 +211,127 @@ impl Stats {
     }
 }
 
+// One allowlist for snapshotting, subtracting and retiring counters. In particular,
+// never clone sweep_timeline, sum an initial/remaining size, or subtract a clock.
+macro_rules! counters {
+    ($($scalar:ident),*; $($array:ident: $n:literal),*) => {
+        /// Deterministic additive part of [`Stats`], either absolute or a delta.
+        /// Excludes clocks, histories, high-water marks and current-state gauges.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Counters {
+            /// Inclusive [`Stats::work_ticks`]; the breakdown below is not additional work.
+            pub work_ticks: u64,
+            $(pub $scalar: u64,)*
+            $(pub $array: [u64; $n],)*
+        }
+
+        impl Stats {
+            /// Allocation-free snapshot. Take one on each side of the measured interval.
+            pub fn counters(&self) -> Counters {
+                Counters {
+                    work_ticks: self.work_ticks(),
+                    $($scalar: self.$scalar,)*
+                    $($array: self.$array,)*
+                }
+            }
+        }
+
+        impl Counters {
+            fn combine(&self, other: &Self, op: impl Fn(u64, u64) -> u64) -> Self {
+                Self {
+                    work_ticks: op(self.work_ticks, other.work_ticks),
+                    $($scalar: op(self.$scalar, other.$scalar),)*
+                    $($array: std::array::from_fn(|i| op(self.$array[i], other.$array[i])),)*
+                }
+            }
+
+            /// Difference of two snapshots from the same cumulative stream.
+            pub fn delta_since(&self, before: &Self) -> Self {
+                self.combine(before, u64::saturating_sub)
+            }
+
+            /// Combine disjoint intervals or engines.
+            pub fn saturating_add(&self, other: &Self) -> Self {
+                self.combine(other, u64::saturating_add)
+            }
+        }
+    };
+}
+
+counters! {
+    solves, decisions, random_decisions, random_sequences, propagations, watch_replacement_probes,
+    retained_satisfied_watches, conflicts, restarts, restart_mode_switches, restart_rephases, ticks, work_extra,
+    mode_switches, rephase_original, rephase_inverted, rephase_best, rephase_walk, walks_skipped, walk_flips,
+    walk_ticks, walk_improvements,
+    vivify_rounds, vivify_candidates, vivify_shortened, vivify_literals_removed, vivify_units, vivify_ticks,
+    probe_rounds, probe_candidates, probe_units, probe_ticks,
+    substitute_rounds, substituted_vars, substitute_ticks,
+    congruence_rounds, congruence_and_gates, congruence_xor_gates, congruence_xor_merges, congruence_ite_gates,
+    congruence_ite_merges, congruence_merges, congruence_units, congruence_unary,
+    cut_and_gates, cut_rounds, cut_nodes, cut_merges, cut_units, cut_ticks, cut_proof_lines,
+    sweep_rounds, sweep_environments, sweep_environment_vars, sweep_environment_clauses, sweep_sat, sweep_unsat,
+    sweep_unknown, sweep_unknown_ticks, sweep_flips, sweep_units, sweep_equivalences, sweep_substituted_vars,
+    sweep_setup_ticks, sweep_mini_ticks, sweep_flip_ticks, sweep_gather_ticks, sweep_extraction_ticks,
+    sweep_rewrite_ticks, sweep_ticks,
+    eliminate_rounds, eliminated_vars, eliminate_resolvents, eliminate_removed, eliminate_restored, eliminate_ticks,
+    eliminate_initial_resolvents, eliminate_initial_resolvent_literals, reductions, simplifications,
+    subsume_rounds, subsume_skipped, subsumed, strengthened, subsume_units, subsume_ticks,
+    factor_ticks, factor_variables, factor_clauses_removed, factor_literals_removed,
+    garbage_collections, learnt_clauses, learnt_units, learnt_binaries, conflict_trail_literals,
+    learnt_literals_raw, learnt_literals_shrunk, learnt_literals, learnt_lbd_sum, shrunken_blocks,
+    binary_minimized_literals, deleted_learnts, eager_subsumed, deleted_satisfied;
+    lucky_success: 6, mode_propagations: 2, mode_conflicts: 2, mode_decisions: 2, mode_restarts: 2,
+    mode_forced_restarts: 2, backjump_levels: 2, backjump_literals: 2, restart_literals: 2, learnt_lbd_histogram: 5
+}
+
+#[test]
+fn pass_deltas_are_additive_but_ticks_are_inclusive() {
+    let mut stats = Stats { ticks: 100, sweep_ticks: 10, learnt_live: 12, ..Stats::default() };
+    let before = stats.counters();
+    stats.learnt_live = 1;
+    stats.eliminate_remaining_vars = 44;
+    stats.sweep_first_conflict = 33;
+    stats.cut_micros = 200;
+    stats.subsume_seconds = 1.0;
+    stats.sweep_seconds = 2.0;
+    assert_eq!(stats.counters(), before);
+
+    stats.ticks += 10;
+    stats.vivify_ticks += 6;
+    stats.probe_units += 1;
+    stats.substituted_vars += 2;
+    stats.congruence_merges += 3;
+    stats.cut_ticks += 4;
+    stats.sweep_ticks += 20;
+    stats.sweep_mini_ticks += 8;
+    stats.eliminate_ticks += 30;
+    stats.subsume_ticks += 40;
+    stats.factor_ticks += 50;
+    stats.mode_conflicts[1] += 7;
+    let after = stats.counters();
+    let delta = after.delta_since(&before);
+    assert_eq!(
+        delta,
+        Counters {
+            work_ticks: 150,
+            ticks: 10,
+            vivify_ticks: 6,
+            probe_units: 1,
+            substituted_vars: 2,
+            congruence_merges: 3,
+            cut_ticks: 4,
+            sweep_ticks: 20,
+            sweep_mini_ticks: 8,
+            eliminate_ticks: 30,
+            subsume_ticks: 40,
+            factor_ticks: 50,
+            mode_conflicts: [0, 7],
+            ..Counters::default()
+        }
+    );
+    assert_eq!(before.saturating_add(&delta), after);
+}
+
 impl fmt::Display for Stats {
     /// One `name value` pair per line, ready to be prefixed with `c ` by a CLI.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
