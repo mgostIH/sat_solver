@@ -154,6 +154,7 @@ impl From<GateLimit> for Reason {
         match limit {
             GateLimit::Lifetime => Reason::GateLimit,
             GateLimit::Ticks => Reason::TickLimit,
+            GateLimit::Interrupted => Reason::Incomplete("cancelled".into()),
         }
     }
 }
@@ -1230,22 +1231,26 @@ impl Solver {
         let Some(gates) = self.config.gate_limit.checked_sub(self.retired.gates) else {
             return SolveResult::Unknown(Reason::GateLimit);
         };
-        let sink = match OnlineSink::new(
+        let sink = OnlineSink::new(
             &mut self.terms,
             &prepared.roots,
             assumptions,
             &self.config,
             self.terminate.as_ref(),
             &mut remaining,
-        ) {
+        );
+        self.online_stats.setup_ticks = self.work.remaining_ticks() - remaining;
+        let sink = match sink {
             Ok(sink) => sink,
-            Err(stop) => {
-                self.online_stats.setup_ticks = self.work.remaining_ticks() - remaining;
-                return SolveResult::Unknown(stop.into());
-            }
+            Err(stop) => return SolveResult::Unknown(stop.into()),
         };
         if self.terms.over_limit() {
             return SolveResult::Unknown(Reason::TermLimit);
+        }
+        // Blaster::new inserts the truth unit (3 ticks) and dequeues it
+        // from the empty watch list (1). begin_check counts both from zero.
+        if remaining < 4 {
+            return SolveResult::Unknown(Reason::TickLimit);
         }
         let mut engine = SearchSession::new(sink, &self.config, gates);
         engine.blaster.begin_check(0, self.work.cdcl_budget().map(|_| remaining));

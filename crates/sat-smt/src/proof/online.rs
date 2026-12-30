@@ -90,14 +90,17 @@ impl ProofQuery {
         }
         // Prepay the bounded forward traversal, including declaration slots
         // and operand visits. The remaining allowance is shared with O1.
-        let mut cost = self.declarations().len() as u64;
-        for expr in self.expressions() {
-            cost = cost
-                .checked_add(1 + expr.args.len() as u64 + u64::from(expr.sort.width()))
-                .ok_or(OnlineProofError::SearchLimit(Reason::TickLimit))?;
-        }
         if let Some(ticks) = &mut config.tick_limit {
-            *ticks = ticks.checked_sub(cost).ok_or(OnlineProofError::SearchLimit(Reason::TickLimit))?;
+            let mut charge = |n| {
+                *ticks = ticks.checked_sub(n).ok_or(OnlineProofError::SearchLimit(Reason::TickLimit))?;
+                Ok(())
+            };
+            charge(self.declarations().len() as u64)?;
+            charge(self.assertions().len() as u64)?;
+            charge(self.assumptions().len() as u64)?;
+            for expr in self.expressions() {
+                charge(1 + expr.args.len() as u64 + u64::from(expr.sort.width()))?;
+            }
         }
         let mut s = Solver::with_config(config);
         s.set_online(true);
@@ -200,8 +203,9 @@ impl ProofQuery {
                 continue;
             }
             let conclusion = e.conclusion.map(raw).transpose()?;
-            if let Some(q) = conclusion {
-                if needed.remove(&(q.atom, q.positive)).is_none() {
+            if let (Some(q), Some(lit)) = (conclusion, e.conclusion) {
+                let aliases = &ledger.atoms()[lit.boolean.var().index()].raw;
+                if !aliases.iter().any(|&id| needed.remove(&(id, q.positive)).is_some()) {
                     continue;
                 }
             } else if conflict {

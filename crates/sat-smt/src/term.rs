@@ -484,6 +484,9 @@ pub struct Terms {
     /// Reads of ite arrays by `(array, index)`: both branches of nested ites often reach
     /// one shared array, which would otherwise be read once per path.
     ite_reads: FxMap<(Term, Term), Term>,
+    /// Private index symbols only, never Boolean ranges or assumptions.
+    /// Arena ownership prevents reuse after replacement of the term store.
+    online_witnesses: FxMap<Term, Term>,
     /// Slices by `(term, hi, lo)`: slicing pushes through shared operands (sums,
     /// products, bitwise operations), which would otherwise be revisited once per path
     /// through the DAG. Each comes with the depth budget it was built with (`u32::MAX`
@@ -527,6 +530,7 @@ impl Default for Terms {
             roms: Vec::new(),
             has_stores: false,
             ite_reads: FxMap::default(),
+            online_witnesses: FxMap::default(),
             extracts: FxMap::default(),
             bit_eqs: FxMap::default(),
             fp_domains: FxMap::default(),
@@ -1087,6 +1091,18 @@ impl Terms {
     pub(crate) fn auxiliary(&mut self, sort: Sort) -> Term {
         debug_assert!(!sort.is_array());
         self.variable(None, sort)
+    }
+
+    /// Called only during search, outside speculative rewrite scopes. A
+    /// witness is never returned to the caller or shared by different pairs.
+    pub(crate) fn online_witness(&mut self, equality: Term, width: u32) -> Term {
+        debug_assert!(!self.log.active);
+        if let Some(&k) = self.online_witnesses.get(&equality) {
+            return k;
+        }
+        let k = self.auxiliary(Sort::BitVec(width));
+        self.online_witnesses.insert(equality, k);
+        k
     }
 
     fn variable(&mut self, name: Option<&str>, sort: Sort) -> Term {

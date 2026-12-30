@@ -57,8 +57,9 @@ impl Arrays {
                 Kind::Select if arrays.reads.len() < MAX_WATCHES => {
                     let (array, j) = (ts.arg(t, 0), ts.arg(t, 1));
                     meter.spend(8)?;
-                    let mut read =
-                        |ts: &mut Terms, base| ts.select_unexpanded_with(base, j, |_| meter.spend(1).ok()).ok_or(Stop);
+                    let mut read = |ts: &mut Terms, base| {
+                        ts.select_unexpanded_with(base, j, |_| meter.spend(1).ok()).ok_or(Stop::Limit)
+                    };
                     let (guard, hit, miss) = match ts.kind(array) {
                         Kind::Store => {
                             let (base, i, v) = (ts.arg(array, 0), ts.arg(array, 1), ts.arg(array, 2));
@@ -156,7 +157,7 @@ pub(crate) fn link<S: Sink>(
     eq: Term,
     fresh: FreshWitness,
 ) -> Result<(), GateLimit> {
-    let k = ts.auxiliary(Sort::BitVec(fresh.width));
+    let k = ts.online_witness(eq, fresh.width);
     let bits: Vec<_> = (0..fresh.width).map(|i| Var::from_index(fresh.first.index() as u32 + i).positive()).collect();
     blaster.bind_auxiliary(ts, k, &bits);
     let same = theory.witness(ts, eq, k);

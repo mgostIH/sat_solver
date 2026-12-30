@@ -6,7 +6,7 @@ use crate::{Reason, SolveResult, Solver, Sort};
 use sat_testkit::Rng;
 
 fn adapter(ts: &mut Terms, roots: &[Term]) -> Adapter {
-    Adapter::prepare(ts, roots, &[], &mut 1_000_000).unwrap()
+    Adapter::prepare(ts, roots, &[], None, &mut 1_000_000).unwrap()
 }
 
 fn atom(a: &Adapter, t: Term) -> Lit {
@@ -163,6 +163,7 @@ fn signed_and_unsigned_equalities_require_both_matching_directions() {
     assert_eq!(a.next(&mut 1_000_000).unwrap(), Propagation::None);
     observe(&mut a, &[!yx]);
     implication(&mut a, vec![!xy, !yx], ff);
+    assert_eq!(a.ledger.lemmas()[0].rule, Rule::Congruence);
     assert!(a.graph.exchanges > 0);
     a.backtrack(2, 2);
     observe(&mut a, &[!ff]);
@@ -252,6 +253,7 @@ fn delayed_real_congruence_conflict_relevels_before_analysis_and_restarts() {
             self.0.backtrack(keep, levels);
         }
         fn final_check(&mut self, model: &[bool], b: &mut TheoryBudget) -> FinalCheck {
+            assert_eq!(self.0.final_check(&model[..model.len() - 1], b), FinalCheck::Incomplete);
             self.0.final_check(model, b)
         }
     }
@@ -331,6 +333,94 @@ fn interrupts_and_budget_stops_retire_the_entire_online_query() {
     assert!(matches!(s.check_sat_assuming(&[lt]), SolveResult::Unknown(Reason::GateLimit)));
 }
 
+#[test]
+fn bootstrap_reserves_truth_unit_and_keeps_interrupted_setup_ticks() {
+    let mut s = Solver::new();
+    s.set_online(true);
+    for ticks in 0..4 {
+        s.set_tick_limit(Some(ticks));
+        assert!(matches!(s.check_sat(), SolveResult::Unknown(Reason::TickLimit)));
+        assert_eq!(s.last_check_telemetry().cdcl_ticks, 0);
+    }
+    s.set_tick_limit(None);
+    let a = s.declare_array("a", 3, 3);
+    let [i, j, v] = ["i", "j", "v"].map(|n| s.declare_bv(n, 3));
+    let store = s.store(a, i, v);
+    let read = s.select(store, j);
+    let hit = s.eq(read, v);
+    let limit = s.len() as u64;
+    s.set_term_limit(Some(limit));
+    assert!(matches!(s.check_sat_assuming(&[hit]), SolveResult::Unknown(Reason::TermLimit)));
+    assert!(s.last_online_stats().setup_ticks > 0);
+    assert_eq!(s.last_check_telemetry().cdcl_ticks, 0);
+}
+
+#[test]
+fn retired_witness_terms_are_bounded_and_distinct_pairs_can_differ_at_disjoint_indices() {
+    let mut s = Solver::new();
+    s.set_online(true);
+    let (a, b) = (s.declare_array("a", 3, 3), s.declare_array("b", 3, 3));
+    let eq = s.eq(a, b);
+    let ne = s.not(eq);
+    assert_eq!(s.check_sat_assuming(&[ne]).status(), Status::Sat);
+    let count = s.len();
+    s.set_term_limit(Some(count as u64));
+    for _ in 0..64 {
+        let result = s.check_sat_assuming(&[ne]);
+        assert_eq!(result.model().unwrap().eval(&s, ne).as_bool(), Some(true));
+        assert_eq!(s.len(), count);
+        assert_eq!(s.last_online_stats().root_expansions, 1);
+    }
+    s.set_term_limit(None);
+    let (zero, one) = (s.bv_zero(3), s.bv_u64(1, 3));
+    let base = s.const_array(3, zero);
+    let different = [zero, one].map(|index| {
+        let stored = s.store(base, index, one);
+        let same = s.eq(base, stored);
+        s.not(same)
+    });
+    for _ in 0..2 {
+        assert_eq!(s.check_sat_assuming(&different).status(), Status::Sat);
+        assert_eq!(s.last_online_stats().root_expansions, 2);
+    }
+}
+
+#[test]
+fn registration_interrupts_between_repeated_roots_without_falling_back() {
+    struct Cancel(Arc<AtomicBool>, usize);
+    impl Charge for Cancel {
+        fn spend(&mut self, _: usize) -> Result<(), Stop> {
+            self.1 += 1;
+            self.0.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let mut ts = Terms::new();
+    let roots = [ts.declare_bool("x"); 1024];
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut meter = Cancel(flag.clone(), 0);
+    assert!(matches!(Adapter::prepare(&mut ts, &roots, &[], Some(&flag), &mut meter), Err(Stop::Interrupted)));
+    assert!(meter.1 < roots.len());
+    let mut ticks = u64::MAX;
+    let sink = OnlineSink::new(&mut ts, &roots, &[], &Config::default(), Some(&flag), &mut ticks);
+    assert!(matches!(sink, Err(GateLimit::Interrupted)));
+    assert_eq!(ticks, u64::MAX);
+}
+
+#[test]
+fn raw_limits_charge_each_assertion_and_assumption_occurrence() {
+    let repeated = [0; 1024];
+    for (assertions, assumptions) in [(&repeated[..], &[][..]), (&[][..], &repeated[..])] {
+        let node = RawNode { sort: Sort::Bool, op: RawOp::Builtin(Kind::Bool(true)), args: Box::default() };
+        let raw =
+            ProofQuery::from_raw(vec![], vec![node], assertions, assumptions, &[], ProofProfile::default()).unwrap();
+        for ticks in [0, 1024, 1025] {
+            let config = Config { tick_limit: Some(ticks), ..Config::default() };
+            assert!(matches!(raw.solve_online(config), Err(OnlineProofError::SearchLimit(Reason::TickLimit))));
+        }
+    }
+}
+
 fn raw_transitivity(reverse: bool) -> ProofQuery {
     let w = Sort::BitVec(4);
     let b = Sort::Bool;
@@ -385,6 +475,37 @@ fn portable_residual_preserves_source_and_checks_every_negation_before_use() {
     assert!(raw.replay_online(&proof, limits).is_err());
     let tight = ElaborationLimits { max_output_bytes: 0, ..limits };
     assert!(raw.prove_online(ledger, mode, tight).is_err());
+}
+
+#[test]
+fn a_contradicted_later_raw_occurrence_retains_the_implication() {
+    let w = Sort::BitVec(3);
+    let op = |kind, args: &[u32]| RawNode { sort: Sort::Bool, op: RawOp::Builtin(kind), args: args.into() };
+    let var = |id| RawNode { sort: w, op: RawOp::Variable(id), args: Box::default() };
+    let raw = ProofQuery::from_raw(
+        (0..3).map(|id| RawDeclaration { id, name: None, sort: w }).collect(),
+        vec![
+            var(0),
+            var(1),
+            var(2),
+            op(Kind::Eq, &[0, 2]),
+            op(Kind::Bool(true), &[]),
+            op(Kind::Or, &[3, 4]),
+            op(Kind::Eq, &[0, 1]),
+            op(Kind::Eq, &[1, 2]),
+            op(Kind::Eq, &[0, 2]),
+            op(Kind::Not, &[8]),
+        ],
+        &[5, 6, 7],
+        &[9],
+        &[],
+        ProofProfile::default(),
+    )
+    .unwrap();
+    let run = raw.solve_online(Config::default()).unwrap();
+    let proof = raw.prove_online(run.ledger(), BooleanProofMode::RupOriented, ElaborationLimits::default()).unwrap();
+    assert_eq!(proof.lemmas.len(), 1);
+    assert_eq!(proof.lemmas[0].clause.len(), 3);
 }
 
 #[test]

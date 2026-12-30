@@ -24,7 +24,7 @@ use sat_cdcl::theory::{
 };
 use sat_types::{Lit, Status, Var};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // A large query can still use the complete candidate loop. At a registration
 // cap discard the entire optional view, never a partial term or definition.
@@ -55,7 +55,10 @@ pub struct OnlineStats {
 }
 
 #[derive(Debug)]
-struct Stop;
+enum Stop {
+    Limit,
+    Interrupted,
+}
 
 trait Charge {
     fn spend(&mut self, work: usize) -> Result<(), Stop>;
@@ -63,7 +66,7 @@ trait Charge {
 
 impl Charge for TheoryBudget {
     fn spend(&mut self, work: usize) -> Result<(), Stop> {
-        self.charge(work as u64).then_some(()).ok_or(Stop)
+        self.charge(work as u64).then_some(()).ok_or(Stop::Limit)
     }
 }
 
@@ -74,7 +77,7 @@ impl Charge for u64 {
             Ok(())
         } else {
             *self = 0;
-            Err(Stop)
+            Err(Stop::Limit)
         }
     }
 }
@@ -95,7 +98,7 @@ impl Plan {
             return Ok(lit);
         }
         if self.atoms.len() == MAX_ATOMS {
-            return Err(Stop);
+            return Err(Stop::Limit);
         }
         let lit = Var::from_index(self.atoms.len() as u32).positive();
         self.atoms.push(t);
@@ -113,7 +116,7 @@ impl Plan {
             let args = ts.eval_args(t);
             self.operands += args.len();
             if self.nodes.len() >= MAX_NODES || self.operands > MAX_OPERANDS {
-                return Err(Stop);
+                return Err(Stop::Limit);
             }
             meter.spend(4 + args.len())?;
             self.ids.insert(t, self.nodes.len());
@@ -174,16 +177,31 @@ struct Adapter {
 }
 
 impl Adapter {
-    fn prepare(ts: &mut Terms, roots: &[Term], assumptions: &[Term], meter: &mut impl Charge) -> Result<Self, Stop> {
+    fn prepare(
+        ts: &mut Terms,
+        roots: &[Term],
+        assumptions: &[Term],
+        terminate: Option<&Arc<AtomicBool>>,
+        meter: &mut impl Charge,
+    ) -> Result<Self, Stop> {
+        let poll = || {
+            if terminate.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(Stop::Interrupted);
+            }
+            Ok(())
+        };
         let mut plan = Plan::default();
         for &root in roots {
+            poll()?;
             plan.add(ts, root, meter)?;
         }
+        poll()?;
         let arrays = Arrays::register(ts, &mut plan, meter)?;
         let n = plan.atoms.len();
         meter.spend(n * (10 + n.max(1).ilog2() as usize) + assumptions.len())?;
         let mut equations = vec![None; n];
         for (slot, &t) in plan.atoms.iter().enumerate() {
+            poll()?;
             if ts.kind(t) == Kind::Eq {
                 let a = ts.arg(t, 0);
                 if ts.sort(a).is_bv() || ts.sort(a).is_array() {
@@ -194,7 +212,7 @@ impl Adapter {
             }
         }
         Ok(Self {
-            ledger: TheoryLemmaLedger::new(ts, &plan, assumptions),
+            ledger: TheoryLemmaLedger::new(ts, &plan, assumptions, poll)?,
             stats: OnlineStats { atoms: n as u64, ..OnlineStats::default() },
             euf: Euf::new(ts, &plan, meter)?,
             graph: Graph::new(ts, &plan, meter)?,
@@ -238,7 +256,7 @@ impl Adapter {
 
     fn next(&mut self, meter: &mut impl Charge) -> Result<Propagation, Stop> {
         if self.stopped {
-            return Err(Stop);
+            return Err(Stop::Limit);
         }
         if !self.dirty {
             return Ok(Propagation::None);
@@ -278,7 +296,7 @@ impl Adapter {
         why.premises.sort_unstable();
         why.premises.dedup();
         if self.ledger.entries.len() >= MAX_LEMMAS || self.ledger.literals + why.premises.len() + 1 > MAX_LITERALS {
-            return Err(Stop);
+            return Err(Stop::Limit);
         }
         let lemma_id = self.ledger.record(why.rule, &why.premises, why.conclusion, None);
         Ok(match why.conclusion {
@@ -341,7 +359,8 @@ impl ExternalTheory for Adapter {
     fn final_check(&mut self, candidate: &[bool], budget: &mut TheoryBudget) -> FinalCheck {
         // Consistent only for the watched fragment. SearchSession still has
         // to link fresh definitions, refine, reconstruct and validate.
-        if !budget.charge(self.values.len() as u64)
+        if candidate.len() < self.values.len()
+            || !budget.charge(self.values.len() as u64)
             || self.stopped
             || self.conflict.is_some()
             || self.dirty
@@ -369,11 +388,12 @@ impl OnlineSink {
         ticks: &mut u64,
     ) -> Result<Self, GateLimit> {
         let start = *ticks;
-        let mut adapter = match Adapter::prepare(ts, roots, assumptions, ticks) {
+        let mut adapter = match Adapter::prepare(ts, roots, assumptions, terminate, ticks) {
             Ok(adapter) => adapter,
-            Err(_) if *ticks == 0 => return Err(GateLimit::Ticks),
-            Err(_) => {
-                let mut empty = Adapter::prepare(ts, &[], &[], ticks).map_err(|_| GateLimit::Ticks)?;
+            Err(Stop::Interrupted) => return Err(GateLimit::Interrupted),
+            Err(Stop::Limit) if *ticks == 0 => return Err(GateLimit::Ticks),
+            Err(Stop::Limit) => {
+                let mut empty = Adapter::prepare(ts, &[], &[], None, ticks).map_err(|_| GateLimit::Ticks)?;
                 empty.stats.registration_declined = true;
                 empty
             }

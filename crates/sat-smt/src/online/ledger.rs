@@ -90,9 +90,15 @@ impl TheoryLemmaLedger {
         self.source.as_ref()
     }
 
-    pub(super) fn new(ts: &Terms, plan: &super::Plan, assumptions: &[Term]) -> Self {
+    pub(super) fn new(
+        ts: &Terms,
+        plan: &super::Plan,
+        assumptions: &[Term],
+        poll: impl Fn() -> Result<(), super::Stop>,
+    ) -> Result<Self, super::Stop> {
         let mut active = FxMap::default();
         for &a in assumptions {
+            poll()?;
             let negative = ts.kind(a) == Kind::Not;
             let t = if negative { ts.arg(a, 0) } else { a };
             if let Some(&lit) = plan.slots.get(&t) {
@@ -101,7 +107,7 @@ impl TheoryLemmaLedger {
         }
         let atoms =
             plan.atoms.iter().map(|&term| AtomBinding { boolean: plan.slots[&term], term, raw: Vec::new() }).collect();
-        Self { atoms, assumptions: active, ..Self::default() }
+        Ok(Self { atoms, assumptions: active, ..Self::default() })
     }
 
     pub(super) fn record(

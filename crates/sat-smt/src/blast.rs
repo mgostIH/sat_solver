@@ -97,6 +97,7 @@ enum Gate {
 pub(crate) enum GateLimit {
     Lifetime,
     Ticks,
+    Interrupted,
 }
 
 type Blast<T> = Result<T, GateLimit>;

@@ -175,14 +175,18 @@ impl Euf {
                     Reason::Integer(path) => {
                         meter.spend(path.len())?;
                         out.premises.extend_from_slice(path);
-                        out.rule = Rule::IntegerEquality;
+                        if out.rule == Rule::Equality {
+                            out.rule = Rule::IntegerEquality;
+                        }
                     }
                     Reason::Congruence => {
                         let lhs = &self.exprs[link.a];
                         let rhs = &self.exprs[link.b];
                         meter.spend(lhs.args.len())?;
                         pairs.extend(lhs.args.iter().copied().zip(rhs.args.iter().copied()));
-                        out.rule = if lhs.op == Kind::Select { Rule::ReadCongruence } else { Rule::Congruence };
+                        if out.rule == Rule::Equality {
+                            out.rule = if lhs.op == Kind::Select { Rule::ReadCongruence } else { Rule::Congruence };
+                        }
                     }
                 }
             }
