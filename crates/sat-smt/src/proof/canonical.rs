@@ -128,6 +128,14 @@ impl CanonicalCnf {
     pub fn theory(&self) -> &TheoryReductionEvidence {
         &self.theory
     }
+
+    pub fn remaining_bytes(&self) -> usize {
+        self.remaining_bytes
+    }
+
+    pub fn remaining_ticks(&self) -> u64 {
+        self.remaining_ticks
+    }
 }
 
 impl ProofQuery {
